@@ -299,6 +299,8 @@ fn benchmark_target(
     Ok(AgentSessionTarget {
         term,
         pty_write: Arc::new(Mutex::new(write)),
+        input_authority: Arc::default(),
+        input_handoff: Arc::default(),
         title: Some("benchmark".into()),
         cwd: Some(PathBuf::from("/work/scribe")),
     })

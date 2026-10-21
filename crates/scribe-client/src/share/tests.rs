@@ -26,6 +26,80 @@ fn participant(id: u64, device: &str, login: &str) -> ParticipantInfo {
     }
 }
 
+#[test]
+fn mobile_control_hint_is_session_scoped_and_reclaim_is_explicit() {
+    use scribe_common::{ids::SessionId, protocol::SessionInputHolder};
+    let controlled = SessionId::new();
+    let untouched = SessionId::new();
+    let mut chrome = ShareChrome::new();
+    let window_id = WindowId::new();
+    chrome.set_session_controls(
+        vec![SessionInputHolder { session_id: controlled, device_name: "phone".into() }],
+        &[],
+        window_id,
+    );
+    assert!(chrome.session_is_viewer(controlled));
+    assert!(!chrome.session_is_viewer(untouched));
+    assert_eq!(
+        chrome.intercept_session_key(Some(untouched), ShareKey::Other),
+        ShareKeyOutcome::Passthrough
+    );
+    assert_eq!(
+        chrome.intercept_session_key(Some(controlled), ShareKey::Enter),
+        ShareKeyOutcome::Suppressed
+    );
+    assert_eq!(
+        chrome.intercept_session_key(Some(controlled), ShareKey::Enter),
+        ShareKeyOutcome::Emit(ControlIntent::ReclaimSession { session_id: controlled })
+    );
+    chrome.set_session_controls(vec![], &[], window_id);
+    assert_eq!(
+        chrome.intercept_session_key(Some(controlled), ShareKey::Other),
+        ShareKeyOutcome::Passthrough
+    );
+    assert!(
+        matches!(ControlIntent::ReclaimSession { session_id: controlled }.into_message(), ClientMessage::ReclaimSession { session_id } if session_id == controlled)
+    );
+    // A pending mobile request is a modal prompt that follows the inventory.
+    let request = scribe_common::protocol::SessionControlRequest {
+        session_id: controlled,
+        request_id: 4,
+        device_name: "phone".into(),
+    };
+    chrome.set_session_controls(vec![], std::slice::from_ref(&request), window_id);
+    assert!(chrome.has_prompt());
+    assert_eq!(
+        chrome.intercept_session_key(Some(untouched), ShareKey::Other),
+        ShareKeyOutcome::Suppressed
+    );
+    assert_eq!(
+        chrome.intercept_session_key(Some(untouched), ShareKey::Enter),
+        ShareKeyOutcome::Emit(ControlIntent::DecideSession {
+            session_id: controlled,
+            request_id: 4,
+            accept: true,
+        })
+    );
+    assert!(!chrome.has_prompt());
+    chrome.set_session_controls(vec![], std::slice::from_ref(&request), window_id);
+    assert_eq!(
+        chrome.intercept_session_key(None, ShareKey::Escape),
+        ShareKeyOutcome::Emit(ControlIntent::DecideSession {
+            session_id: controlled,
+            request_id: 4,
+            accept: false,
+        })
+    );
+    chrome.set_session_controls(vec![], std::slice::from_ref(&request), window_id);
+    chrome.set_session_controls(vec![], &[], window_id);
+    assert!(!chrome.has_prompt(), "a withdrawn request clears the prompt");
+    assert!(matches!(
+        ControlIntent::DecideSession { session_id: controlled, request_id: 4, accept: true }
+            .into_message(),
+        ClientMessage::SessionControlDecision { request_id: 4, accept: true, .. }
+    ));
+}
+
 fn shared_state(holder: Option<u64>) -> ShareState {
     let mut owner = participant(1, "this machine", "");
     owner.is_local = true;

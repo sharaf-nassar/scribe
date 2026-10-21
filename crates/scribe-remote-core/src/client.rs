@@ -1,0 +1,520 @@
+//! Session observer connection shared by mobile platforms.
+//!
+//! Requests are serialized; failures invalidate the stream instead of replaying
+//! uncertain operations. Transport setup never starts or upgrades a host server.
+
+#[cfg(test)]
+mod tests;
+
+use std::{
+    net::{IpAddr, SocketAddr},
+    sync::Arc,
+    time::Duration,
+};
+
+use rcgen::{CertificateParams, KeyPair, PKCS_ED25519};
+use rustls::pki_types::{CertificateDer, PrivatePkcs8KeyDer};
+use serde::{Deserialize, Serialize};
+use tokio::{
+    io::{AsyncRead, AsyncWrite},
+    net::TcpStream,
+};
+
+use crate::{
+    bootstrap::{Offer, PREAMBLE_LIMIT, Preamble, SESSION_VERSION},
+    frame::{Frame, FrameError},
+    framing::{self, REQUEST_LIMIT, RESPONSE_LIMIT, WireError},
+    session::{ControlStatus, InputAction, InputOutcome, Refusal, Request, Response, SessionEntry},
+    tls::{DeviceId, DevicePins, LanTls, LanTlsError},
+};
+
+const IO_TIMEOUT: Duration = Duration::from_secs(10);
+
+#[derive(Debug, thiserror::Error)]
+pub enum ClientError {
+    #[error(transparent)]
+    Wire(#[from] WireError),
+    #[error(transparent)]
+    Io(#[from] std::io::Error),
+    #[error(transparent)]
+    Tls(#[from] LanTlsError),
+    #[error(transparent)]
+    Frame(#[from] FrameError),
+    #[error("connection timed out")]
+    Timeout,
+    #[error("server refused the connection: {0}")]
+    Authentication(String),
+    #[error("server does not support this session profile")]
+    Incompatible,
+    #[error("server sent an unexpected response")]
+    Protocol,
+    #[error("the session connection is closed")]
+    Closed,
+    #[error("session operation refused: {0:?}")]
+    Refused(Refusal),
+    #[error("verify this host's fingerprint before connecting: {0}")]
+    UnverifiedHost(String),
+    #[error("the saved host's identity changed; explicit re-pairing is required")]
+    HostChanged,
+    #[error("plaintext dialing requires a Tailscale node address and an active VPN route")]
+    NotTailnet,
+    #[error("device certificate generation failed: {0}")]
+    Identity(#[from] rcgen::Error),
+}
+
+/// Platform storage must encrypt the private bytes before persisting them.
+/// Intentionally has no Debug or serde implementation.
+pub struct DeviceCredential {
+    pub certificate: Vec<u8>,
+    pub private_key: Vec<u8>,
+}
+
+pub fn generate_credential() -> Result<DeviceCredential, ClientError> {
+    let key = KeyPair::generate_for(&PKCS_ED25519)?;
+    let certificate = CertificateParams::new(vec!["scribe".into()])?.self_signed(&key)?;
+    Ok(DeviceCredential {
+        certificate: certificate.der().to_vec(),
+        private_key: key.serialize_der(),
+    })
+}
+
+struct HostPin(Option<DeviceId>);
+impl DevicePins for HostPin {
+    fn is_pinned(&self, id: &DeviceId) -> bool {
+        self.0.as_ref() == Some(id)
+    }
+}
+
+trait Stream: AsyncRead + AsyncWrite + Send + Unpin {}
+impl<T: AsyncRead + AsyncWrite + Send + Unpin> Stream for T {}
+type Link = Box<dyn Stream>;
+
+#[derive(Deserialize, Serialize)]
+#[serde(tag = "type")]
+enum BootstrapReply {
+    RemoteHandshakeReply { accepted: bool, refusal: Option<String> },
+    LanApprovalPending,
+    LanApprovalResult { approved: bool, refusal: Option<String> },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PixelRequest {
+    pub revision: u64,
+    pub image_id: u64,
+    pub generation: u64,
+    pub offset: u64,
+    pub length: u32,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PixelChunk {
+    pub data: Vec<u8>,
+    pub final_chunk: bool,
+}
+
+pub struct Observer {
+    stream: Option<Link>,
+    next_request: u64,
+    attachment: Option<String>,
+    control: ControlStatus,
+    control_available: bool,
+    next_input: u64,
+}
+
+impl Observer {
+    /// The caller must verify OS VPN routing before invoking plaintext dialing.
+    /// Names must be resolved by the caller and every candidate address checked.
+    pub async fn tailnet(address: SocketAddr) -> Result<Self, ClientError> {
+        if !is_tailnet_address(address.ip()) {
+            return Err(ClientError::NotTailnet);
+        }
+        let mut stream = connect(address).await?;
+        let hello = Preamble::RemoteHandshake {
+            remote_protocol_version: 0,
+            scribe_version: env!("CARGO_PKG_VERSION").into(),
+            device_name: "Scribe mobile".into(),
+            session_profile: Some(Offer::v1()),
+        };
+        let operation = async {
+            framing::write(&mut stream, &hello, PREAMBLE_LIMIT).await?;
+            let reply: BootstrapReply = framing::read(&mut stream, PREAMBLE_LIMIT).await?;
+            match reply {
+                BootstrapReply::RemoteHandshakeReply { accepted: true, refusal: None } => Ok(()),
+                BootstrapReply::RemoteHandshakeReply { refusal, .. } => Err(auth_error(refusal)),
+                _ => Err(ClientError::Protocol),
+            }
+        };
+        tokio::time::timeout(IO_TIMEOUT, operation).await.map_err(|_| ClientError::Timeout)??;
+        Self::welcome(Box::new(stream)).await
+    }
+
+    /// Observe and verify the server key before sending a session preamble.
+    /// An unknown host returns its fingerprint and closes, requiring explicit
+    /// confirmation followed by a new connection with that exact pin.
+    pub async fn lan(
+        address: SocketAddr,
+        credential: DeviceCredential,
+        expected_host: Option<DeviceId>,
+    ) -> Result<Self, ClientError> {
+        let tls = LanTls::new(
+            vec![CertificateDer::from(credential.certificate)],
+            PrivatePkcs8KeyDer::from(credential.private_key).into(),
+            Arc::new(HostPin(expected_host)),
+        );
+        let tcp = connect(address).await?;
+        let (mut stream, peer) = tokio::time::timeout(IO_TIMEOUT, tls.connect(tcp))
+            .await
+            .map_err(|_| ClientError::Timeout)??;
+        match expected_host {
+            None => return Err(ClientError::UnverifiedHost(hex_id(&peer.device_id))),
+            Some(pin) if pin != peer.device_id => return Err(ClientError::HostChanged),
+            Some(_) => {}
+        }
+        let hello = Preamble::LanHello {
+            device_name: "Scribe mobile".into(),
+            remote_protocol_version: 0,
+            session_profile: Some(Offer::v1()),
+        };
+        framing::write(&mut stream, &hello, PREAMBLE_LIMIT).await?;
+        tokio::time::timeout(Duration::from_mins(2), approve(&mut stream))
+            .await
+            .map_err(|_| ClientError::Timeout)??;
+        Self::welcome(Box::new(stream)).await
+    }
+
+    async fn welcome(mut stream: Link) -> Result<Self, ClientError> {
+        let reply = tokio::time::timeout(IO_TIMEOUT, framing::read(&mut stream, PREAMBLE_LIMIT))
+            .await
+            .map_err(|_| ClientError::Timeout)??;
+        let Response::Welcome { version: SESSION_VERSION, control_available, .. } = reply else {
+            return Err(ClientError::Incompatible);
+        };
+        Ok(Self {
+            stream: Some(stream),
+            next_request: 1,
+            attachment: None,
+            control: ControlStatus::default(),
+            control_available,
+            next_input: 0,
+        })
+    }
+
+    pub fn disconnect(&mut self) {
+        self.stream = None;
+        self.attachment = None;
+        self.control = ControlStatus::default();
+    }
+
+    #[must_use]
+    pub fn control(&self) -> &ControlStatus {
+        &self.control
+    }
+
+    pub async fn claim(&mut self) -> Result<ControlStatus, ClientError> {
+        if !self.control_available || !self.control.can_claim {
+            return Err(ClientError::Refused(self.control.refusal.unwrap_or(Refusal::NotReady)));
+        }
+        let attachment_id = self.attachment.clone().ok_or(ClientError::Closed)?;
+        let response =
+            self.exchange(Request::Claim { request_id: self.next_request, attachment_id }).await?;
+        self.control_reply(response)
+    }
+
+    /// Release held control, or withdraw a pending request (epoch zero).
+    pub async fn release(&mut self) -> Result<ControlStatus, ClientError> {
+        let epoch = if self.control.pending() {
+            0
+        } else {
+            self.control
+                .epoch
+                .filter(|_| self.control.yours())
+                .ok_or(ClientError::Refused(Refusal::ControlLost))?
+        };
+        let attachment_id = self.attachment.clone().ok_or(ClientError::Closed)?;
+        let response = self
+            .exchange(Request::Release { request_id: self.next_request, attachment_id, epoch })
+            .await?;
+        self.control_reply(response)
+    }
+
+    fn control_reply(&mut self, response: Response) -> Result<ControlStatus, ClientError> {
+        let Response::Control { control, .. } = response else { return self.protocol_error() };
+        self.receive_control(control)?;
+        Ok(self.control.clone())
+    }
+
+    fn receive_control(&mut self, control: ControlStatus) -> Result<(), ClientError> {
+        if control.yours() != control.epoch.is_some()
+            || control.epoch == Some(0)
+            || (control.yours() && control.holder.is_none())
+            || (control.can_claim
+                && control.refusal.is_some_and(|reason| reason != Refusal::ApprovalDenied))
+            || (control.pending() && control.can_claim)
+        {
+            return self.protocol_error();
+        }
+        self.control = control;
+        Ok(())
+    }
+
+    pub async fn input(&mut self, action: InputAction) -> Result<InputOutcome, ClientError> {
+        let epoch = self
+            .control
+            .epoch
+            .filter(|_| self.control.yours())
+            .ok_or(ClientError::Refused(Refusal::ControlLost))?;
+        let attachment_id = self.attachment.clone().ok_or(ClientError::Closed)?;
+        self.next_input = self.next_input.checked_add(1).ok_or(ClientError::Protocol)?;
+        let sequence = self.next_input;
+        let response = self
+            .exchange(Request::Input {
+                request_id: self.next_request,
+                attachment_id,
+                epoch,
+                sequence,
+                action,
+            })
+            .await?;
+        match response {
+            Response::Input { sequence: actual, outcome, .. } if actual == sequence => {
+                if outcome == InputOutcome::Uncertain {
+                    self.control = ControlStatus::default();
+                }
+                Ok(outcome)
+            }
+            _ => self.protocol_error(),
+        }
+    }
+
+    pub async fn sessions(&mut self) -> Result<Vec<SessionEntry>, ClientError> {
+        let response = self.exchange(Request::List { request_id: self.next_request }).await?;
+        match response {
+            Response::Sessions { sessions, .. } if sessions.len() <= 256 => Ok(sessions),
+            _ => self.protocol_error(),
+        }
+    }
+
+    pub async fn attach(&mut self, session_id: String) -> Result<(), ClientError> {
+        let response = self
+            .exchange(Request::Attach {
+                request_id: self.next_request,
+                session_id: session_id.clone(),
+            })
+            .await?;
+        match response {
+            Response::Attached { session_id: actual, attachment_id, .. }
+                if actual == session_id && attachment_id.len() == 36 =>
+            {
+                self.attachment = Some(attachment_id);
+                self.control = ControlStatus::default();
+                Ok(())
+            }
+            _ => self.protocol_error(),
+        }
+    }
+
+    pub async fn frame(&mut self, history_offset: u32, images: bool) -> Result<Frame, ClientError> {
+        let attachment_id = self.attachment.clone().ok_or(ClientError::Closed)?;
+        let response = self
+            .exchange(Request::Read {
+                request_id: self.next_request,
+                attachment_id: attachment_id.clone(),
+                history_offset,
+                images,
+            })
+            .await?;
+        match response {
+            Response::Frame { attachment_id: actual, frame, control, .. }
+                if actual == attachment_id =>
+            {
+                if let Err(error) = frame.validate() {
+                    self.disconnect();
+                    return Err(ClientError::Frame(error));
+                }
+                self.receive_control(control)?;
+                Ok(*frame)
+            }
+            _ => self.protocol_error(),
+        }
+    }
+
+    /// Resize only the controlled session; the desktop size returns on release.
+    pub async fn resize(&mut self, columns: u16, rows: u16) -> Result<(), ClientError> {
+        crate::frame::validate_size(columns, rows).map_err(|_| ClientError::Protocol)?;
+        let epoch = self
+            .control
+            .epoch
+            .filter(|_| self.control.yours())
+            .ok_or(ClientError::Refused(Refusal::ControlLost))?;
+        let attachment_id = self.attachment.clone().ok_or(ClientError::Closed)?;
+        let response = self
+            .exchange(Request::Resize {
+                request_id: self.next_request,
+                attachment_id,
+                epoch,
+                columns,
+                rows,
+            })
+            .await?;
+        match response {
+            Response::Resized { columns: actual_columns, rows: actual_rows, .. }
+                if actual_columns == columns && actual_rows == rows =>
+            {
+                Ok(())
+            }
+            _ => self.protocol_error(),
+        }
+    }
+
+    /// Pull one validated slice of canonical pixels for a frame's definition.
+    pub async fn pixels(&mut self, pull: PixelRequest) -> Result<PixelChunk, ClientError> {
+        if pull.length == 0 || pull.length > crate::frame::MAX_PIXEL_CHUNK_BYTES {
+            return Err(ClientError::Protocol);
+        }
+        let attachment_id = self.attachment.clone().ok_or(ClientError::Closed)?;
+        let response = self
+            .exchange(Request::Pixels {
+                request_id: self.next_request,
+                attachment_id,
+                revision: pull.revision,
+                image_id: pull.image_id,
+                generation: pull.generation,
+                offset: pull.offset,
+                length: pull.length,
+            })
+            .await?;
+        match response {
+            Response::Pixels {
+                revision, image_id, generation, offset, data, final_chunk, ..
+            } if revision == pull.revision
+                && image_id == pull.image_id
+                && generation == pull.generation
+                && offset == pull.offset
+                && data.len() == usize::try_from(pull.length).unwrap_or(usize::MAX) =>
+            {
+                Ok(PixelChunk { data: data.as_slice().to_vec(), final_chunk })
+            }
+            _ => self.protocol_error(),
+        }
+    }
+
+    pub async fn detach(&mut self) -> Result<(), ClientError> {
+        let Some(attachment_id) = self.attachment.clone() else { return Ok(()) };
+        let response =
+            self.exchange(Request::Detach { request_id: self.next_request, attachment_id }).await?;
+        match response {
+            Response::Detached { .. } => {
+                self.attachment = None;
+                self.control = ControlStatus::default();
+                Ok(())
+            }
+            _ => self.protocol_error(),
+        }
+    }
+
+    fn protocol_error<T>(&mut self) -> Result<T, ClientError> {
+        self.disconnect();
+        Err(ClientError::Protocol)
+    }
+
+    async fn exchange(&mut self, request: Request) -> Result<Response, ClientError> {
+        let id = self.next_request;
+        self.next_request = id.checked_add(1).ok_or(ClientError::Protocol)?;
+        // Own the stream inside this future. Cancellation drops it instead of
+        // leaving a partially sent request or response available for reuse.
+        let mut stream = self.stream.take().ok_or(ClientError::Closed)?;
+        let control = std::mem::take(&mut self.control);
+        let operation = async {
+            framing::write(&mut stream, &request, REQUEST_LIMIT).await?;
+            framing::read::<Response, _>(&mut stream, RESPONSE_LIMIT).await
+        };
+        let response = match tokio::time::timeout(IO_TIMEOUT, operation).await {
+            Ok(Ok(response)) => response,
+            result => {
+                self.disconnect();
+                return Err(match result {
+                    Ok(Err(error)) => ClientError::Wire(error),
+                    _ => ClientError::Timeout,
+                });
+            }
+        };
+        if let Response::Shutdown { reason } = response {
+            self.disconnect();
+            return Err(ClientError::Refused(reason));
+        }
+        if response.request_id() != Some(id) {
+            return self.protocol_error();
+        }
+        self.stream = Some(stream);
+        self.control = control;
+        match response {
+            Response::Refused { reason, .. } => {
+                if matches!(
+                    reason,
+                    Refusal::ControlLost
+                        | Refusal::ApprovalRequired
+                        | Refusal::DesktopUpdateRequired
+                        | Refusal::NotReady
+                ) {
+                    self.control = ControlStatus::default();
+                }
+                Err(ClientError::Refused(reason))
+            }
+            other => Ok(other),
+        }
+    }
+}
+
+async fn connect(address: SocketAddr) -> Result<TcpStream, ClientError> {
+    let stream = tokio::time::timeout(Duration::from_secs(5), TcpStream::connect(address))
+        .await
+        .map_err(|_| ClientError::Timeout)??;
+    stream.set_nodelay(true)?;
+    Ok(stream)
+}
+
+async fn approve<S: AsyncRead + Unpin>(stream: &mut S) -> Result<(), ClientError> {
+    loop {
+        match framing::read::<BootstrapReply, _>(stream, PREAMBLE_LIMIT).await? {
+            BootstrapReply::LanApprovalPending => {}
+            BootstrapReply::LanApprovalResult { approved: true, refusal: None } => return Ok(()),
+            BootstrapReply::LanApprovalResult { refusal, .. } => return Err(auth_error(refusal)),
+            BootstrapReply::RemoteHandshakeReply { .. } => return Err(ClientError::Protocol),
+        }
+    }
+}
+
+fn auth_error(reason: Option<String>) -> ClientError {
+    match reason.as_deref() {
+        Some("incompatible_version") => ClientError::Incompatible,
+        Some(
+            "disabled"
+            | "unauthorized"
+            | "identity_unavailable"
+            | "busy"
+            | "declined"
+            | "not_trusted_network",
+        ) => ClientError::Authentication(reason.unwrap_or_default()),
+        _ => ClientError::Protocol,
+    }
+}
+
+#[must_use]
+pub fn is_tailnet_address(address: IpAddr) -> bool {
+    match address {
+        IpAddr::V4(address) => u32::from(address) & 0xffc0_0000 == 0x6440_0000,
+        IpAddr::V6(address) => {
+            address.segments().iter().take(3).copied().eq([0xfd7a, 0x115c, 0xa1e0])
+        }
+    }
+}
+
+#[must_use]
+pub fn hex_id(bytes: &DeviceId) -> String {
+    const HEX: &[u8] = b"0123456789abcdef";
+    bytes
+        .iter()
+        .flat_map(|byte| [byte >> 4, byte & 15])
+        .filter_map(|nibble| HEX.get(usize::from(nibble)).copied().map(char::from))
+        .collect()
+}

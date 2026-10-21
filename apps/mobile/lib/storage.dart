@@ -1,0 +1,144 @@
+import 'dart:convert';
+
+import 'package:flutter/services.dart';
+
+import 'src/rust/api/simple.dart';
+
+const platform = MethodChannel('scribe/platform');
+
+class SavedHost {
+  const SavedHost({
+    required this.address,
+    required this.port,
+    required this.tailnet,
+    this.pin,
+  });
+  final String address;
+  final int port;
+  final bool tailnet;
+  final String? pin;
+  String get key => '${tailnet ? 'tailnet' : 'lan'}:$address:$port';
+  String get label => '$address:$port';
+  SavedHost withPin(String value) =>
+      SavedHost(address: address, port: port, tailnet: tailnet, pin: value);
+  Map<String, Object?> toJson() => {
+    'address': address,
+    'port': port,
+    'tailnet': tailnet,
+    'pin': pin,
+  };
+
+  factory SavedHost.fromJson(Map<String, dynamic> value) {
+    final address = value['address'];
+    final port = value['port'];
+    final tailnet = value['tailnet'];
+    final pin = value['pin'];
+    if (address is! String ||
+        address.isEmpty ||
+        address.length > 253 ||
+        port is! int ||
+        port < 1 ||
+        port > 65535 ||
+        tailnet is! bool ||
+        (pin != null &&
+            (pin is! String || !RegExp(r'^[0-9a-f]{64}$').hasMatch(pin)))) {
+      throw const FormatException('Saved host data is invalid.');
+    }
+    return SavedHost(
+      address: address,
+      port: port,
+      tailnet: tailnet,
+      pin: pin as String?,
+    );
+  }
+}
+
+/// Android stores this entire payload with AES-GCM in no-backup storage.
+/// No terminal content or pending input is persisted here.
+class SavedState {
+  Credential? credential;
+  List<SavedHost> hosts = [];
+
+  Future<void> load() async {
+    final bytes = await platform.invokeMethod<Uint8List>('loadState');
+    if (bytes == null) return;
+    final value = jsonDecode(utf8.decode(bytes));
+    if (value is! Map<String, dynamic> ||
+        value['version'] != 1 ||
+        value['hosts'] is! List) {
+      throw const FormatException('Saved Scribe state is invalid.');
+    }
+    final entries = value['hosts'] as List;
+    if (entries.length > 32 ||
+        entries.any((item) => item is! Map<String, dynamic>)) {
+      throw const FormatException('Saved host list is invalid.');
+    }
+    final restored = entries
+        .map((item) => SavedHost.fromJson(item as Map<String, dynamic>))
+        .toList();
+    final identity = value['credential'];
+    Credential? restoredCredential;
+    if (identity != null) {
+      if (identity is! Map<String, dynamic> ||
+          identity['certificate'] is! String ||
+          identity['key'] is! String) {
+        throw const FormatException('Saved device identity is invalid.');
+      }
+      final cert = base64Decode(identity['certificate'] as String);
+      final key = base64Decode(identity['key'] as String);
+      if (cert.isEmpty ||
+          cert.length > 8192 ||
+          key.isEmpty ||
+          key.length > 8192) {
+        throw const FormatException(
+          'Saved device identity exceeds its bounds.',
+        );
+      }
+      restoredCredential = Credential(certificate: cert, privateKey: key);
+    }
+    hosts = restored;
+    credential = restoredCredential;
+  }
+
+  Future<void> save() async {
+    final identity = credential;
+    final bytes = utf8.encode(
+      jsonEncode({
+        'version': 1,
+        'hosts': hosts.map((host) => host.toJson()).toList(),
+        'credential': identity == null
+            ? null
+            : {
+                'certificate': base64Encode(identity.certificate),
+                'key': base64Encode(identity.privateKey),
+              },
+      }),
+    );
+    if (bytes.length > 65536) {
+      throw const FormatException('Saved host data is too large.');
+    }
+    await platform.invokeMethod<void>('saveState', Uint8List.fromList(bytes));
+  }
+
+  Future<void> remember(SavedHost host) async {
+    if (!hosts.any((item) => item.key == host.key) && hosts.length >= 32) {
+      throw const FormatException('Remove a saved host before adding another.');
+    }
+    await _replaceHosts([...hosts.where((item) => item.key != host.key), host]);
+  }
+
+  Future<void> forget(SavedHost host) =>
+      _replaceHosts(hosts.where((item) => item.key != host.key).toList());
+
+  Future<void> _replaceHosts(List<SavedHost> next) async {
+    final previous = hosts;
+    hosts = next;
+    var committed = false;
+    try {
+      await save();
+      committed = true;
+    } finally {
+      if (!committed) hosts = previous;
+    }
+  }
+}

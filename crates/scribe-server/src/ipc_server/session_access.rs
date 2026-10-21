@@ -1,0 +1,585 @@
+//! Authenticated session access, separate from window registration and dispatch.
+//!
+//! One bounded pull response per connection keeps slow links off the PTY path.
+//! Input uses explicit session leases; image-enabled viewports remain refused.
+//! This module never grants legacy window access.
+
+use std::{str::FromStr as _, time::Duration};
+
+use scribe_remote_core::{
+    bootstrap::SESSION_VERSION,
+    framing::{self, REQUEST_LIMIT, RESPONSE_LIMIT, WireError},
+    session::{Refusal, Request, Response, SessionEntry},
+};
+use tokio::io::{AsyncRead, AsyncWrite};
+
+use super::{Arc, IpcServerState, REMOTE_IDLE_READ_TIMEOUT, SessionId, WorkspaceId};
+
+pub(super) async fn register_desktop(context: &mut super::ClientDispatchContext<'_>) {
+    {
+        let mut shares = context.server.window_shares.write().await;
+        let Some(participant) = shares
+            .get_mut(&context.window_id)
+            .and_then(|share| share.participant_for_writer_mut(context.writer))
+        else {
+            return;
+        };
+        participant.session_controls = super::SessionControlSupport::Supported;
+    }
+    notify_desktop_window(context.server, context.window_id).await;
+}
+
+/// Whether this desktop connection may reclaim or decide control for one of
+/// its window's sessions: an opted-in local owner or the window's controller.
+pub(super) async fn desktop_may_control(
+    context: &super::ClientDispatchContext<'_>,
+    session_id: SessionId,
+) -> bool {
+    if !super::session_owned_by_window(
+        &context.server.workspace_manager,
+        session_id,
+        context.window_id,
+    )
+    .await
+    {
+        return false;
+    }
+    let shares = context.server.window_shares.read().await;
+    shares.get(&context.window_id).is_some_and(|share| {
+        share.participant_for_writer(context.writer).is_some_and(|participant| {
+            participant.session_controls == super::SessionControlSupport::Supported
+                && (matches!(participant.identity, super::ControllerIdentity::Local)
+                    || share.is_controlled_by(context.writer))
+        })
+    })
+}
+
+pub(super) async fn reclaim_desktop(
+    context: &mut super::ClientDispatchContext<'_>,
+    session_id: SessionId,
+) {
+    if !desktop_may_control(context, session_id).await {
+        return;
+    }
+    let handles = {
+        let sessions = context.server.live_sessions.read().await;
+        sessions.get(&session_id).map(|session| {
+            (
+                Arc::clone(&session.pty_write),
+                Arc::clone(&session.input_authority),
+                Arc::clone(&session.input_handoff),
+            )
+        })
+    };
+    let Some((writer, authority, handoff)) = handles else { return };
+    let reclaim = async {
+        let _handoff = handoff.lock().await;
+        let _write = writer.lock().await;
+        authority.lock().unwrap_or_else(std::sync::PoisonError::into_inner).revoke();
+    };
+    if tokio::time::timeout(Duration::from_secs(2), reclaim).await.is_err() {
+        super::send_error(
+            context.writer,
+            "Session input is busy; retry reclaim after the current paste finishes",
+        )
+        .await;
+        return;
+    }
+    super::mobile_control::after_control_change(context.server, session_id).await;
+    notify_desktop_window(context.server, context.window_id).await;
+}
+
+pub(super) async fn notify_desktop_window(server: &IpcServerState, window_id: super::WindowId) {
+    let ids = server.workspace_manager.read().await.sessions_for_window(window_id);
+    let mut generations = std::collections::HashMap::new();
+    let mut requests = Vec::new();
+    let holders = {
+        let now = std::time::Instant::now();
+        let sessions = server.live_sessions.read().await;
+        ids.into_iter()
+            .filter_map(|session_id| {
+                let session = sessions.get(&session_id)?;
+                let authority = session
+                    .input_authority
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                generations.insert(session_id, authority.generation());
+                if let Some(pending) = authority.pending(now) {
+                    requests.push(scribe_common::protocol::SessionControlRequest {
+                        session_id,
+                        request_id: pending.request_id,
+                        device_name: pending.label.clone(),
+                    });
+                }
+                let holder = authority.holder(now)?;
+                Some(scribe_common::protocol::SessionInputHolder {
+                    session_id,
+                    device_name: holder.label.clone(),
+                })
+            })
+            .collect()
+    };
+    let writers: Vec<_> = {
+        let shares = server.window_shares.read().await;
+        shares
+            .get(&window_id)
+            .into_iter()
+            .flat_map(|share| share.participants.values())
+            .filter(|participant| {
+                participant.session_controls == super::SessionControlSupport::Supported
+            })
+            .map(|participant| Arc::clone(&participant.writer))
+            .collect()
+    };
+    let message = super::ServerMessage::SessionControls { holders, generations, requests };
+    for writer in writers {
+        super::send_message(&writer, &message).await;
+    }
+}
+
+#[derive(Clone, Copy)]
+pub(super) struct ObserverIdentity<'a> {
+    pub connection: crate::session_control::ConnectionId,
+    pub label: &'a str,
+}
+
+#[derive(Clone, Copy)]
+pub(super) struct Access<'a> {
+    pub server: &'a IpcServerState,
+    pub identity: ObserverIdentity<'a>,
+}
+
+pub(super) struct HeldControl {
+    pub epoch: u64,
+    pub window: Option<super::WindowId>,
+}
+
+pub(super) struct Attachment {
+    pub id: String,
+    pub session: SessionId,
+    pub ready: bool,
+    pub held: Option<HeldControl>,
+}
+
+/// Called only after transport authorization, version selection and slot
+/// registration. A sever signal cancels reads, capture and blocked writes alike.
+pub(super) async fn serve<R, W>(
+    mut reader: R,
+    mut writer: W,
+    server: &IpcServerState,
+    mut revoked: tokio::sync::oneshot::Receiver<()>,
+    identity: ObserverIdentity<'_>,
+) where
+    R: AsyncRead + Unpin,
+    W: AsyncWrite + Unpin,
+{
+    let access = Access { server, identity };
+    let mut attachment = None;
+    let was_revoked = tokio::select! {
+        biased;
+        _ = &mut revoked => true,
+        result = run(&mut reader, &mut writer, access, &mut attachment) => {
+            if let Err(error) = result {
+                tracing::debug!(%error, "session-profile connection ended");
+            }
+            false
+        }
+    };
+    if let Some(target) = attachment.as_mut() {
+        super::mobile_control::disconnect(access, target).await;
+    }
+    if was_revoked {
+        let notice = Response::Shutdown { reason: Refusal::AccessRevoked };
+        if !matches!(
+            tokio::time::timeout(
+                Duration::from_millis(250),
+                framing::write(&mut writer, &notice, RESPONSE_LIMIT),
+            )
+            .await,
+            Ok(Ok(()))
+        ) {
+            tracing::debug!("session revocation notice could not be delivered before close");
+        }
+    }
+}
+
+async fn run<R: AsyncRead + Unpin, W: AsyncWrite + Unpin>(
+    reader: &mut R,
+    writer: &mut W,
+    access: Access<'_>,
+    attachment: &mut Option<Attachment>,
+) -> Result<(), WireError> {
+    send(
+        writer,
+        &Response::Welcome {
+            version: SESSION_VERSION,
+            connection_id: SessionId::new().to_full_string(),
+            control_available: true,
+        },
+    )
+    .await?;
+    let mut last_request = 0;
+    let mut cadence = tokio::time::interval(Duration::from_millis(50));
+    cadence.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    loop {
+        cadence.tick().await;
+        let request = next_request(reader, access, attachment).await?;
+        let id = request.id();
+        if id <= last_request {
+            send(writer, &refused(id, Refusal::InvalidRequest)).await?;
+            return Ok(());
+        }
+        last_request = id;
+        let response = dispatch(request, attachment, access).await;
+        match send(writer, &response).await {
+            Err(WireError::Limit) => {
+                if let Some(target) = attachment.as_mut() {
+                    target.ready = false;
+                    super::mobile_control::disconnect(access, target).await;
+                }
+                send(writer, &refused(id, Refusal::ResourceLimit)).await?;
+            }
+            result => {
+                result?;
+                if let (Some(target), Response::Frame { .. }) = (attachment.as_mut(), &response) {
+                    target.ready = true;
+                }
+            }
+        }
+    }
+}
+
+async fn next_request<R: AsyncRead + Unpin>(
+    reader: &mut R,
+    access: Access<'_>,
+    attachment: &mut Option<Attachment>,
+) -> Result<Request, WireError> {
+    let deadline = if let Some(target) = attachment.as_ref() {
+        super::mobile_control::deadline(access, target).await
+    } else {
+        None
+    };
+    let read = tokio::time::timeout(
+        REMOTE_IDLE_READ_TIMEOUT,
+        framing::read::<Request, _>(reader, REQUEST_LIMIT),
+    );
+    tokio::pin!(read);
+    if let Some(deadline) = deadline {
+        tokio::select! {
+            result = &mut read => return timed_read(result),
+            () = tokio::time::sleep_until(tokio::time::Instant::from_std(deadline)) => {
+                if let Some(target) = attachment.as_mut() { super::mobile_control::expire(access, target).await; }
+            }
+        }
+    }
+    // Preserve the partially read frame across the expiry branch.
+    timed_read(read.await)
+}
+
+fn timed_read(
+    result: Result<Result<Request, WireError>, tokio::time::error::Elapsed>,
+) -> Result<Request, WireError> {
+    result.map_err(|_| {
+        std::io::Error::new(std::io::ErrorKind::TimedOut, "session request timed out")
+    })?
+}
+
+async fn send<W: AsyncWrite + Unpin>(writer: &mut W, response: &Response) -> Result<(), WireError> {
+    tokio::time::timeout(Duration::from_secs(10), framing::write(writer, response, RESPONSE_LIMIT))
+        .await
+        .map_err(|_| {
+            std::io::Error::new(std::io::ErrorKind::TimedOut, "session response timed out")
+        })?
+}
+
+const fn refused(request_id: u64, reason: Refusal) -> Response {
+    Response::Refused { request_id, reason }
+}
+
+async fn dispatch(
+    request: Request,
+    attachment: &mut Option<Attachment>,
+    access: Access<'_>,
+) -> Response {
+    let server = access.server;
+    match request {
+        Request::List { request_id } => {
+            Response::Sessions { request_id, sessions: catalog(server).await }
+        }
+        Request::Ping { request_id } => Response::Pong { request_id },
+        Request::Attach { request_id, session_id } => {
+            attach(request_id, &session_id, attachment, server).await
+        }
+        Request::Pixels {
+            request_id,
+            attachment_id,
+            revision,
+            image_id,
+            generation,
+            offset,
+            length,
+        } => {
+            let Some(target) = attachment.as_ref().filter(|target| target.id == attachment_id)
+            else {
+                return refused(request_id, Refusal::StaleAttachment);
+            };
+            let pull = PixelPull { revision, image_id, generation, offset, length };
+            match read_pixels(server, target.session, pull).await {
+                Ok((data, final_chunk)) => Response::Pixels {
+                    request_id,
+                    revision,
+                    image_id,
+                    generation,
+                    offset,
+                    data,
+                    final_chunk,
+                },
+                Err(reason) => refused(request_id, reason),
+            }
+        }
+        Request::Read { request_id, attachment_id, history_offset, images } => {
+            let Some(target) = attachment.as_mut().filter(|target| target.id == attachment_id)
+            else {
+                return refused(request_id, Refusal::StaleAttachment);
+            };
+            match read_frame(server, target.session, history_offset, images).await {
+                Ok(frame) => Response::Frame {
+                    request_id,
+                    attachment_id,
+                    frame: Box::new(frame),
+                    control: super::mobile_control::status(access, target, true).await,
+                },
+                Err(reason) => {
+                    target.ready = false;
+                    super::mobile_control::disconnect(access, target).await;
+                    refused(request_id, reason)
+                }
+            }
+        }
+        Request::Detach { request_id, attachment_id } => {
+            if attachment.as_ref().is_none_or(|target| target.id != attachment_id) {
+                return refused(request_id, Refusal::StaleAttachment);
+            }
+            if let Some(target) = attachment.as_mut() {
+                super::mobile_control::disconnect(access, target).await;
+            }
+            *attachment = None;
+            Response::Detached { request_id }
+        }
+        action @ (Request::Claim { .. }
+        | Request::Release { .. }
+        | Request::Input { .. }
+        | Request::Resize { .. }) => {
+            super::mobile_control::dispatch(action, attachment.as_mut(), access).await
+        }
+    }
+}
+
+async fn attach(
+    request_id: u64,
+    session_id: &str,
+    attachment: &mut Option<Attachment>,
+    server: &IpcServerState,
+) -> Response {
+    if attachment.is_some() {
+        return refused(request_id, Refusal::InvalidRequest);
+    }
+    let Ok(session) = SessionId::from_str(session_id) else {
+        return refused(request_id, Refusal::SessionNotFound);
+    };
+    if !server.live_sessions.read().await.contains_key(&session) {
+        return refused(request_id, Refusal::SessionNotFound);
+    }
+    let id = SessionId::new().to_full_string();
+    *attachment = Some(Attachment { id: id.clone(), session, ready: false, held: None });
+    Response::Attached { request_id, attachment_id: id, session_id: session.to_full_string() }
+}
+
+fn display(value: &str, limit: usize) -> String {
+    value.chars().filter(|character| !character.is_control()).take(limit).collect()
+}
+
+async fn catalog(server: &IpcServerState) -> Vec<SessionEntry> {
+    let staged: Vec<(SessionId, WorkspaceId, SessionEntry)> = {
+        let sessions = server.live_sessions.read().await;
+        sessions
+            .iter()
+            .take(256)
+            .map(|(id, live)| {
+                let title = live
+                    .task_label
+                    .as_deref()
+                    .or(live.icon_title.as_deref())
+                    .or(live.title.as_deref())
+                    .unwrap_or(&live.shell_name);
+                (
+                    *id,
+                    live.workspace_id,
+                    SessionEntry {
+                        session_id: id.to_full_string(),
+                        workspace_id: live.workspace_id.to_full_string(),
+                        window_id: None,
+                        title: display(title, 256),
+                        cwd: live.cwd.as_ref().map(|cwd| display(&cwd.to_string_lossy(), 1024)),
+                        shell: display(&live.shell_name, 64),
+                        workspace: None,
+                        ai_state: live.ai_state.as_ref().map(|state| format!("{:?}", state.state)),
+                    },
+                )
+            })
+            .collect()
+    };
+    let workspaces = server.workspace_manager.read().await;
+    let mut result: Vec<_> = staged
+        .into_iter()
+        .map(|(id, workspace, mut item)| {
+            item.window_id = workspaces.window_for_session(id).map(super::WindowId::to_full_string);
+            item.workspace = workspaces
+                .workspace_info(workspace)
+                .and_then(|info| info.0)
+                .map(|name| display(&name, 256));
+            item
+        })
+        .collect();
+    result.sort_by(|left, right| {
+        (&left.workspace, &left.title, &left.session_id).cmp(&(
+            &right.workspace,
+            &right.title,
+            &right.session_id,
+        ))
+    });
+    result
+}
+
+#[derive(Clone, Copy)]
+struct PixelPull {
+    revision: u64,
+    image_id: u64,
+    generation: u64,
+    offset: u64,
+    length: u32,
+}
+
+async fn read_pixels(
+    server: &IpcServerState,
+    id: SessionId,
+    pull: PixelPull,
+) -> Result<(scribe_remote_core::terminal_images::BoundedImageBytes, bool), Refusal> {
+    if pull.length == 0 || pull.length > scribe_remote_core::frame::MAX_PIXEL_CHUNK_BYTES {
+        return Err(Refusal::InvalidRequest);
+    }
+    let images = {
+        let sessions = server.live_sessions.read().await;
+        Arc::clone(&sessions.get(&id).ok_or(Refusal::SessionNotFound)?.terminal_images)
+    };
+    let images = images.lock().await;
+    if images.scene_revision() != pull.revision {
+        return Err(Refusal::StaleScene);
+    }
+    let definition = images
+        .canonical_definitions()
+        .into_iter()
+        .find(|definition| {
+            definition.id.0 == pull.image_id && definition.generation.0 == pull.generation
+        })
+        .ok_or(Refusal::StaleScene)?;
+    let end = pull.offset.checked_add(u64::from(pull.length)).ok_or(Refusal::InvalidRequest)?;
+    if end > definition.rgba_bytes {
+        return Err(Refusal::InvalidRequest);
+    }
+    let data = images
+        .canonical_rgba_slice(&definition, pull.offset, pull.length)
+        .ok_or(Refusal::ImagesUnavailable)?;
+    let data = scribe_remote_core::terminal_images::BoundedImageBytes::new(data)
+        .map_err(|_| Refusal::ResourceLimit)?;
+    Ok((data, end == definition.rgba_bytes))
+}
+
+async fn read_frame(
+    server: &IpcServerState,
+    id: SessionId,
+    history_offset: u32,
+    images: bool,
+) -> Result<scribe_remote_core::frame::Frame, Refusal> {
+    tokio::time::timeout(Duration::from_secs(5), capture_frame(server, id, history_offset, images))
+        .await
+        .map_err(|_| Refusal::NotReady)?
+}
+
+fn capture_scene(images: &super::PtyTerminalImageState) -> scribe_remote_core::frame::SceneImages {
+    let state = images.state();
+    let definitions = images.canonical_definitions();
+    let total: u64 = definitions.iter().map(|definition| definition.rgba_bytes).sum();
+    let observation = images.grid_observer().observation();
+    let (cell_width_pixels, cell_height_pixels) =
+        (observation.cell_width_pixels, observation.cell_height_pixels);
+    scribe_remote_core::frame::SceneImages {
+        revision: images.scene_revision(),
+        definitions,
+        placements: images
+            .canonical_placements()
+            .into_iter()
+            .filter(|(screen, _)| *screen == state.active_screen)
+            .map(|(_, placement)| placement)
+            .collect(),
+        screen: state.active_screen,
+        within_budget: total <= scribe_remote_core::frame::MAX_MOBILE_SCENE_BYTES,
+        cell_width_pixels: cell_width_pixels.max(1),
+        cell_height_pixels: cell_height_pixels.max(1),
+    }
+}
+
+async fn capture_frame(
+    server: &IpcServerState,
+    id: SessionId,
+    history_offset: u32,
+    with_images: bool,
+) -> Result<scribe_remote_core::frame::Frame, Refusal> {
+    let (term, images, gate) = {
+        let sessions = server.live_sessions.read().await;
+        let live = sessions.get(&id).ok_or(Refusal::SessionNotFound)?;
+        (Arc::clone(&live.term), Arc::clone(&live.terminal_images), Arc::clone(&live.exit_gate))
+    };
+    let mut stopped = gate.subscribe();
+    let capture = async {
+        loop {
+            // Check synchronization under the same lock that commits images.
+            let images = images.lock().await;
+            let mut updates = images.presentation_updates();
+            let pending = *updates.borrow();
+            if pending {
+                drop(images);
+                updates.changed().await.map_err(|_| Refusal::SessionNotFound)?;
+                continue;
+            }
+            let has_images =
+                images.state().definition_count > 0 || images.state().placement_count > 0;
+            if has_images && !with_images {
+                return Err(Refusal::ImagesUnavailable);
+            }
+            let scene = with_images.then(|| capture_scene(&images));
+            let term = term.lock_owned().await;
+            if gate.is_finalized() {
+                return Err(Refusal::SessionNotFound);
+            }
+            // CPU work is bounded; the image guard excludes ingress until done.
+            let frame = tokio::task::spawn_blocking(move || {
+                crate::session_frame::capture(&term, history_offset)
+            })
+            .await
+            .map_err(|error| {
+                tracing::error!(%error, "session viewport capture task failed");
+                Refusal::InternalError
+            })?;
+            drop(images);
+            let mut frame = frame.map_err(|_| Refusal::ResourceLimit)?;
+            frame.images = scene;
+            return Ok(frame);
+        }
+    };
+    tokio::select! {
+        biased;
+        () = stopped.cancelled() => Err(Refusal::SessionNotFound),
+        result = capture => result,
+    }
+}

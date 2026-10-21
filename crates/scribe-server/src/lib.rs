@@ -1,4 +1,6 @@
-//! Library entry point for scribe-server integration tests.
+//! Library surface for shared server logic and integration tests.
+//!
+//! The binary also shares the pure session input-authority model from here.
 //!
 //! Re-exports the internal modules that integration tests rely on. The binary
 //! entry point remains `main.rs`; this `lib.rs` exists alongside it so tests
@@ -25,7 +27,9 @@ pub mod mirror_stream;
 pub mod pty_guard;
 pub mod releases;
 pub mod search_cache;
+pub mod session_control;
 pub mod session_exit;
+pub mod session_frame;
 pub mod session_manager;
 pub mod shell_integration;
 pub mod state_dump;

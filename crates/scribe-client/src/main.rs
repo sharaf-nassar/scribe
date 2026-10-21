@@ -5505,11 +5505,19 @@ impl TerminalView {
     /// server's `KeyInput` size limit accepts and wrapped in the DEC 2004
     /// markers when the application asked for them.
     fn deliver_paste(&self, text: &str, bracketed: bool, target: Option<SessionId>) {
-        for chunk in paste_chunks(text, bracketed) {
-            match target {
-                Some(session_id) => self.send_session_key_bytes(session_id, chunk),
-                None => self.send_key_bytes(chunk),
+        let active = || self.shared.active_session.lock().ok().and_then(|guard| *guard);
+        let Some(session_id) = target.or_else(active) else { return };
+        match self.sink.atomic_paste(session_id, text) {
+            Ok(true) => {
+                self.snap_to_bottom_for_input(session_id, text.as_bytes());
+                scribe_common::perf_probe::record_input_sent(session_id);
             }
+            Ok(false) => {
+                for chunk in paste_chunks(text, bracketed) {
+                    self.send_session_key_bytes(session_id, chunk);
+                }
+            }
+            Err(error) => self.report_refused_input(error),
         }
     }
 
@@ -13502,7 +13510,10 @@ impl TerminalView {
             "escape" => ShareKey::Escape,
             _ => ShareKey::Other,
         };
-        let Ok(outcome) = self.shared.share.lock().map(|mut share| share.intercept_key(key)) else {
+        let session = self.focused_session();
+        let Ok(outcome) =
+            self.shared.share.lock().map(|mut share| share.intercept_session_key(session, key))
+        else {
             return false;
         };
         match outcome {
@@ -17576,6 +17587,7 @@ where
     ctx.shared.workspace_transfer.store(false, Ordering::Release);
     ctx.shared.workspace_move.store(false, Ordering::Release);
     ctx.shared.tab_transfer.store(false, Ordering::Release);
+    ctx.sink.reset_session_controls();
 
     // Write the connection handshake directly before draining the shared
     // outbound queue. A reconnect may have queued UI work while no stream was
@@ -17645,6 +17657,7 @@ where
     // A fully written create may never have been acknowledged. Invalidate
     // before any redial can dispatch replies against the surviving FIFO.
     ctx.sink.invalidate_pending_create_origin();
+    ctx.sink.discard_connection_input();
     result
 }
 
@@ -19026,8 +19039,7 @@ fn server_message_variant(message: &ServerMessage) -> &'static str {
         ServerMessage::PtyOutput { .. } => "PtyOutput",
         ServerMessage::ScreenSnapshot { .. } => "ScreenSnapshot",
         ServerMessage::SessionReplay { .. } => "SessionReplay",
-        ServerMessage::AiStateChanged { .. } => "AiStateChanged",
-        ServerMessage::AiStateCleared { .. } => "AiStateCleared",
+        ServerMessage::AiStateChanged { .. } | ServerMessage::AiStateCleared { .. } => "AiState",
         ServerMessage::CwdChanged { .. } => "CwdChanged",
         ServerMessage::SessionContextChanged { .. } => "SessionContextChanged",
         ServerMessage::TitleChanged { .. } => "TitleChanged",
@@ -19056,6 +19068,7 @@ fn server_message_variant(message: &ServerMessage) -> &'static str {
         ServerMessage::WorkspaceMoveResult { .. } => "WorkspaceMoveResult",
         ServerMessage::SearchResults { .. } => "SearchResults",
         ServerMessage::Welcome { .. } => "Welcome",
+        ServerMessage::SessionControls { .. } => "SessionControls",
         ServerMessage::TerminalImageLive { .. } => "TerminalImageLive",
         ServerMessage::TerminalImageReplay { .. } => "TerminalImageReplay",
         ServerMessage::TerminalImageCapabilityMismatch { .. } => "TerminalImageCapabilityMismatch",
@@ -19408,6 +19421,14 @@ async fn dispatch_server_message(
 ) -> Result<(), String> {
     match message {
         welcome @ ServerMessage::Welcome { .. } => on_welcome(ctx, registry, welcome),
+        ServerMessage::SessionControls { holders, generations, requests } => {
+            ctx.sink
+                .set_session_controls(holders.iter().map(|holder| holder.session_id), generations);
+            let window_id = registry.adopted_window().unwrap_or_default();
+            update_share_chrome(ctx, |share| {
+                share.set_session_controls(holders, &requests, window_id);
+            });
+        }
         ServerMessage::SessionList { sessions, workspaces, workspace_tree } => {
             if let Some(tree) = workspace_tree.as_ref() {
                 file_tree_pane_sessions(ctx, tree);
@@ -20652,6 +20673,7 @@ fn on_welcome(
         other_windows,
         participant_id,
         clipboard_gating,
+        session_controls,
         beads_detail,
         beads_write,
         beads_flow,
@@ -20665,6 +20687,10 @@ fn on_welcome(
         return;
     };
     registry.adopt_window(window_id);
+    ctx.sink.reset_session_controls();
+    if let Err(error) = ctx.sink.negotiate_session_controls(session_controls) {
+        set_status(&ctx.status, &ctx.generation, format!("session input unavailable: {error}"));
+    }
     ctx.pi_provider.store(pi_provider, Ordering::Release);
     ctx.workspace_transfer.store(workspace_transfer, Ordering::Release);
     ctx.workspace_move.store(workspace_move, Ordering::Release);
@@ -21570,6 +21596,24 @@ mod tests {
                     // With no ACK, the complete frame left the writer queue but
                     // its pending claim survives into the next connection.
                     let Some((session_id, sessions)) = acknowledgement else { return };
+                    // A real server answers Hello before any list; without
+                    // Welcome the sink keeps input pending for this connection.
+                    write_message(&mut server, &ServerMessage::Welcome {
+                        session_controls: false,
+                        window_id: WindowId::new(),
+                        other_windows: vec![],
+                        clipboard_gating: true,
+                        participant_id: None,
+                        terminal_images: scribe_common::terminal_images::TerminalImageCapabilities::default(),
+                        beads_detail: false,
+                        beads_write: false,
+                        beads_flow: false,
+                        pi_provider: false,
+                        agent_api: false,
+                        workspace_transfer: false,
+                        workspace_move: false,
+                        tab_transfer: false,
+                    }).await.unwrap();
                     write_message(&mut server, &ServerMessage::SessionList {
                         sessions, workspaces: vec![], workspace_tree: None,
                     }).await.unwrap();

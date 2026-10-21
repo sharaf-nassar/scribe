@@ -1,3 +1,7 @@
+mod mobile_control;
+mod session_access;
+
+use scribe_remote_core::bootstrap::{Hello as RemoteHello, Preamble};
 use std::borrow::Cow;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::net::{IpAddr, SocketAddr};
@@ -73,15 +77,14 @@ use crate::session_manager::{
 };
 use crate::terminal_image_replay;
 use crate::terminal_image_sharing::{
-    SessionImageSharing, augment_device_attributes, effective_connection_subset,
+    PtyImageReply, SessionImageSharing, augment_device_attributes, effective_connection_subset,
     images_master_enabled, plan_pty_replies, set_images_master_enabled,
 };
 use crate::terminal_image_state::{
     ObservedTerminalGridSpan, ProductionTerminalFeed, PtyTerminalImageState, SessionTerminalCommit,
-    SessionTerminalError, SessionTerminalOutput, TerminalGridObservation,
-    TerminalGridObserverHandle, TerminalImageBoundary, TerminalImageProcessPolicy,
-    feed_terminal_image_result_production, flush_terminal_observed_production,
-    observe_terminal_resize, process_pty_reader_ingress,
+    SessionTerminalError, SessionTerminalOutput, TerminalGridObserverHandle, TerminalImageBoundary,
+    TerminalImageProcessPolicy, feed_terminal_image_result_production,
+    flush_terminal_observed_production, observe_terminal_resize, process_pty_reader_ingress,
 };
 use crate::updater::UpdaterHandle;
 use crate::workspace_manager::{
@@ -784,11 +787,18 @@ impl From<bool> for TabTransferCapability {
     }
 }
 
-/// Feature 015 (T006, D1): one attached machine's membership in a window share.
-/// Absorbs the per-connection state feature 013 spread across the three retired
-/// per-window maps plus the existing per-connection `OutputSink` queue (carried on
-/// `writer`).
+/// Whether a desktop participant can explain and reclaim per-session control.
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+enum SessionControlSupport {
+    #[default]
+    Unsupported,
+    Supported,
+}
+
+/// One machine's membership in a window share, including its output queue and
+/// negotiated capabilities.
 pub struct Participant {
+    session_controls: SessionControlSupport,
     /// Stable id for this connection's lifetime; roster + control-grant target.
     pub id: ParticipantId,
     /// The connection's write sink and identity token: `Arc::ptr_eq` on this Arc
@@ -845,6 +855,7 @@ impl Participant {
             viewport: TerminalSize::default(),
             clipboard_gating,
             ci_run_bar: false,
+            session_controls: SessionControlSupport::Unsupported,
             agent_api,
             workspace_transfer: WorkspaceTransferCapability::Unsupported,
             workspace_move: WorkspaceMoveCapability::Unsupported,
@@ -1634,6 +1645,8 @@ fn lock_resize_pacer(
 /// attach and detach.
 pub struct LiveSession {
     pty_write: Arc<Mutex<WriteHalf<scribe_pty::async_fd::AsyncPtyFd>>>,
+    input_authority: crate::session_control::SharedAuthority,
+    input_handoff: Arc<Mutex<()>>,
     resize_fd: Arc<OwnedFd>,
     pub(crate) term:
         Arc<Mutex<alacritty_terminal::Term<scribe_pty::event_listener::ScribeEventListener>>>,
@@ -1777,6 +1790,7 @@ struct SessionExitHandles {
 
 pub struct AttachSessionData {
     pub session_id: SessionId,
+    pub input_authority: crate::session_control::SharedAuthority,
     pub workspace_id: WorkspaceId,
     pub shell_name: String,
     pub ai_launch_origin: Option<bool>,
@@ -1784,7 +1798,6 @@ pub struct AttachSessionData {
     pub attachment: SessionAttachment,
     pub term: Arc<Mutex<alacritty_terminal::Term<scribe_pty::event_listener::ScribeEventListener>>>,
     pub term_commit: SessionCommit,
-    pub terminal_grid_observer: TerminalGridObserverHandle,
     /// The session's canonical image seam and its capability latch, so a fresh
     /// sink can be paid its replay debt at attach instead of on the next
     /// committed PTY read.
@@ -1799,7 +1812,26 @@ pub struct AttachSessionData {
     pub exit_gate: Arc<SessionExitGate>,
 }
 
+/// Handles needed to mutate text geometry and canonical images together.
+pub struct TerminalGridTarget {
+    pub session_id: SessionId,
+    pub term: Arc<Mutex<alacritty_terminal::Term<scribe_pty::event_listener::ScribeEventListener>>>,
+    pub images: SessionImageState,
+    pub client_writer: ClientWriter,
+    pub sharing: SharedImageSharing,
+}
+
 impl LiveSession {
+    fn grid_target(&self, session_id: SessionId) -> TerminalGridTarget {
+        TerminalGridTarget {
+            session_id,
+            term: Arc::clone(&self.term),
+            images: Arc::clone(&self.terminal_images),
+            client_writer: Arc::clone(&self.client_writer),
+            sharing: Arc::clone(&self.image_sharing),
+        }
+    }
+
     pub fn prepare_attach_data(
         &mut self,
         session_id: SessionId,
@@ -1813,6 +1845,7 @@ impl LiveSession {
 
         AttachSessionData {
             session_id,
+            input_authority: Arc::clone(&self.input_authority),
             workspace_id: self.workspace_id,
             shell_name: self.shell_name.clone(),
             ai_launch_origin: self.ai_launch_origin,
@@ -1820,7 +1853,6 @@ impl LiveSession {
             attachment: Arc::clone(&self.attachment),
             term: Arc::clone(&self.term),
             term_commit: Arc::clone(&self.term_commit),
-            terminal_grid_observer: self.terminal_grid_observer.clone(),
             terminal_images: Arc::clone(&self.terminal_images),
             image_sharing: Arc::clone(&self.image_sharing),
             resize_fd: Arc::clone(&self.resize_fd),
@@ -3336,7 +3368,7 @@ impl RemoteControl {
             self.deactivate_lan(state, runtime, None).await;
             return;
         };
-        let accept = self.lan_accept_context(identity, sup);
+        let accept = self.lan_accept_context(&identity, sup);
         self.stop(Transport::Lan, state);
         self.start_lan(state, LanBind { port: cfg.port, addrs }, runtime, accept).await;
     }
@@ -3349,7 +3381,7 @@ impl RemoteControl {
     /// approval prompt's network label). Cheap to clone per accepted connection.
     fn lan_accept_context(
         self: &Arc<Self>,
-        identity: Arc<DeviceIdentity>,
+        identity: &DeviceIdentity,
         sup: LanSupervise<'_>,
     ) -> LanAccept {
         let pins: Arc<dyn DevicePins> =
@@ -3357,7 +3389,7 @@ impl RemoteControl {
         LanAccept {
             server: sup.server.clone(),
             control: Arc::clone(self),
-            lan_tls: Arc::new(LanTls::new(identity, pins)),
+            lan_tls: Arc::new(LanTls::new(identity.cert_chain(), identity.signing_key(), pins)),
             networks: Arc::clone(sup.networks),
         }
     }
@@ -4133,9 +4165,10 @@ async fn handle_lan_client(stream: TcpStream, peer_addr: SocketAddr, accept: Lan
 
     // 2. `LanHello` preamble (bounded + timed). A malformed / non-`LanHello` /
     //    timed-out first frame closes bare.
-    let Some((device_name, client_version)) = read_lan_preamble(&mut reader).await else {
+    let Some(hello) = read_lan_preamble(&mut reader).await else {
         return;
     };
+    let device_name = hello.device_name.clone();
 
     // 3. Device-approval gate (contract step 4). A pinned device proceeds; an
     //    unknown device is held pending the owning user's decision, revealing NO
@@ -4146,7 +4179,7 @@ async fn handle_lan_client(stream: TcpStream, peer_addr: SocketAddr, accept: Lan
     }
 
     // 4. Exact protocol-version gate (contract step 5, research D3).
-    if client_version != REMOTE_PROTOCOL_VERSION {
+    if !hello.compatible(REMOTE_PROTOCOL_VERSION) {
         refuse_lan(&mut write_half, &device_name, LanRefusal::IncompatibleVersion).await;
         return;
     }
@@ -4178,6 +4211,23 @@ async fn handle_lan_client(stream: TcpStream, peer_addr: SocketAddr, accept: Lan
         // The dialer vanished before it could be admitted; unwind the slot.
         accept.control.deregister_connection(Transport::Lan, conn_id).await;
         drop(permit);
+        return;
+    }
+    if hello.session_profile.is_some() {
+        info!(target: REMOTE_AUDIT_TARGET, device = %device_name, "lan: accepted session observer");
+        session_access::serve(
+            reader,
+            write_half,
+            &accept.server,
+            sever_rx,
+            session_access::ObserverIdentity {
+                connection: crate::session_control::ConnectionId(conn_id),
+                label: &device_name,
+            },
+        )
+        .await;
+        accept.control.deregister_connection(Transport::Lan, conn_id).await;
+        info!(target: REMOTE_AUDIT_TARGET, device = %device_name, "lan: session observer disconnected");
         return;
     }
     let (sink, drain_task) =
@@ -4297,14 +4347,18 @@ where
 /// peer's advertised display name + `remote_protocol_version`, or `None` for any
 /// oversized / malformed / non-`LanHello` / timed-out / EOF first frame (all
 /// close bare).
-async fn read_lan_preamble<R>(reader: &mut R) -> Option<(String, u32)>
+async fn read_lan_preamble<R>(reader: &mut R) -> Option<RemoteHello>
 where
     R: tokio::io::AsyncRead + Unpin,
 {
     let read = read_bounded_handshake(reader);
     match tokio::time::timeout(REMOTE_HANDSHAKE_TIMEOUT, read).await {
-        Ok(Ok(ClientMessage::LanHello { device_name, remote_protocol_version })) => {
-            Some((device_name, remote_protocol_version))
+        Ok(Ok(Preamble::LanHello { device_name, remote_protocol_version, session_profile })) => {
+            Some(RemoteHello {
+                device_name,
+                desktop_version: remote_protocol_version,
+                session_profile,
+            })
         }
         Ok(Ok(other)) => {
             debug!(?other, "LAN first frame was not LanHello; closing");
@@ -4522,13 +4576,14 @@ async fn handle_remote_client(
 ) {
     let (mut reader, mut write_half) = tokio::io::split(stream);
 
-    let Some(client_version) = read_remote_preamble(&mut reader).await else {
+    let Some(hello) = read_remote_preamble(&mut reader).await else {
         // Malformed / non-`RemoteHandshake` first frame, timeout, or EOF: bare
         // close, no reply (FR-003 — nothing protocol-aware to answer).
         return;
     };
 
-    match authorize_remote(&control, peer_addr, client_version).await {
+    let client_version = hello.desktop_version;
+    match authorize_remote(&control, peer_addr, hello.compatible(REMOTE_PROTOCOL_VERSION)).await {
         Ok((identity, permit)) => {
             // Reserve the sever-channel registration — which re-checks the disable
             // flag under the same lock `sever_all_connections` drains under — BEFORE
@@ -4558,6 +4613,23 @@ async fn handle_remote_client(
                 return;
             };
             send_handshake_reply(&mut write_half, client_version, None).await;
+            if hello.session_profile.is_some() {
+                info!(target: REMOTE_AUDIT_TARGET, peer = %identity.node_name, "remote: accepted session observer");
+                session_access::serve(
+                    reader,
+                    write_half,
+                    &server,
+                    sever_rx,
+                    session_access::ObserverIdentity {
+                        connection: crate::session_control::ConnectionId(conn_id),
+                        label: &identity.node_name,
+                    },
+                )
+                .await;
+                control.deregister_connection(Transport::Tailnet, conn_id).await;
+                info!(target: REMOTE_AUDIT_TARGET, peer = %identity.node_name, "remote: session observer disconnected");
+                return;
+            }
             // Feature 013 (T029, research D5): interpose a bounded per-connection
             // output queue between the fan-out hot path and this (possibly slow)
             // tailnet link. The drain task owns the TCP write half; the
@@ -4613,7 +4685,7 @@ struct RemoteReject {
 async fn authorize_remote(
     control: &Arc<RemoteControl>,
     peer_addr: SocketAddr,
-    client_version: u32,
+    protocol_compatible: bool,
 ) -> Result<(crate::tailnet::TailnetIdentity, tokio::sync::OwnedSemaphorePermit), RemoteReject> {
     // Disable race: `remote.enabled` flipped off between accept and here.
     if !control.tailnet.enabled.load(Ordering::SeqCst) {
@@ -4645,7 +4717,7 @@ async fn authorize_remote(
     };
 
     // Exact protocol-version gate (v1 policy, research D3).
-    if client_version != REMOTE_PROTOCOL_VERSION {
+    if !protocol_compatible {
         return Err(RemoteReject {
             refusal: RemoteRefusal::IncompatibleVersion,
             peer_label: identity.node_name,
@@ -4670,15 +4742,22 @@ async fn authorize_remote(
 /// time ([`REMOTE_HANDSHAKE_TIMEOUT`]). Returns the dialer's
 /// `remote_protocol_version`, or `None` for any oversized / malformed /
 /// non-preamble / timed-out / EOF first frame (all of which close bare).
-async fn read_remote_preamble<R>(reader: &mut R) -> Option<u32>
+async fn read_remote_preamble<R>(reader: &mut R) -> Option<RemoteHello>
 where
     R: tokio::io::AsyncRead + Unpin,
 {
     let read = read_bounded_handshake(reader);
     match tokio::time::timeout(REMOTE_HANDSHAKE_TIMEOUT, read).await {
-        Ok(Ok(ClientMessage::RemoteHandshake { remote_protocol_version, .. })) => {
-            Some(remote_protocol_version)
-        }
+        Ok(Ok(Preamble::RemoteHandshake {
+            remote_protocol_version,
+            device_name,
+            session_profile,
+            ..
+        })) => Some(RemoteHello {
+            device_name,
+            desktop_version: remote_protocol_version,
+            session_profile,
+        }),
         Ok(Ok(other)) => {
             debug!(?other, "remote first frame was not RemoteHandshake; closing");
             None
@@ -4700,7 +4779,7 @@ where
 /// prefix cannot make the server allocate a large buffer before identity,
 /// authorization, and version are checked. Same framing/decoding as
 /// [`read_message`], just with the tighter bound.
-async fn read_bounded_handshake<R>(reader: &mut R) -> Result<ClientMessage, ScribeError>
+async fn read_bounded_handshake<R>(reader: &mut R) -> Result<Preamble, ScribeError>
 where
     R: tokio::io::AsyncRead + Unpin,
 {
@@ -5048,7 +5127,7 @@ async fn serve_connection<R>(
         }
     }
 
-    let exit = run_client_message_loop(&mut reader, window_id, conn, sever_rx).await;
+    let exit = Box::pin(run_client_message_loop(&mut reader, window_id, conn, sever_rx)).await;
     finish_served_connection(exit, window_id, conn, remote_identity.as_ref()).await;
 }
 
@@ -5161,7 +5240,18 @@ async fn claim_hello_window(
         tab_transfer: tab_transfer.into(),
         attached_ids: conn.attached_ids,
     };
-    Some(handle_client_hello(claim, conn.server, conn.writer).await)
+    let assigned = handle_client_hello(claim, conn.server, conn.writer).await;
+    let registered = conn
+        .server
+        .window_shares
+        .read()
+        .await
+        .get(&assigned)
+        .is_some_and(|share| share.participant_for_writer(conn.writer).is_some());
+    if registered {
+        mobile_control::desktop_attached(conn.server, assigned).await;
+    }
+    Some(assigned)
 }
 
 async fn establish_client_window<R>(
@@ -5239,6 +5329,10 @@ where
                 );
                 return None;
             }
+            Ok(msg) if needs_established_window(&msg) => {
+                debug!("session control requires an established window connection");
+                return None;
+            }
             Ok(msg) => {
                 // Charge the connection to the pool its first frame classifies it
                 // into BEFORE any work is dispatched, so a hook burst is bounded
@@ -5298,6 +5392,18 @@ fn claim_local_slot(slot: Option<&mut LocalSlot>, kind: LocalSlotKind) -> bool {
         }
     }
     false
+}
+
+/// Session-control and protected-paste frames act on a registered window, so
+/// they can never be a connection's first frame.
+fn needs_established_window(msg: &ClientMessage) -> bool {
+    matches!(
+        msg,
+        ClientMessage::SessionControlsReady
+            | ClientMessage::ReclaimSession { .. }
+            | ClientMessage::SessionControlDecision { .. }
+            | ClientMessage::PasteInput { .. }
+    )
 }
 
 /// Whether a local non-`Hello` first frame is a one-shot transient action — one
@@ -5837,6 +5943,7 @@ fn welcome_message(
     agent_api: bool,
 ) -> ServerMessage {
     ServerMessage::Welcome {
+        session_controls: true,
         window_id,
         other_windows,
         clipboard_gating: true,
@@ -6418,6 +6525,7 @@ fn requires_window_control(msg: &ClientMessage) -> bool {
         msg,
         ClientMessage::CreateSession { .. }
             | ClientMessage::KeyInput { .. }
+            | ClientMessage::PasteInput { .. }
             | ClientMessage::Resize { .. }
             | ClientMessage::CloseSession { .. }
             | ClientMessage::CloseWindow { .. }
@@ -6484,7 +6592,9 @@ fn share_connection_may_type(
                 return false;
             };
             match msg {
-                ClientMessage::KeyInput { .. } | ClientMessage::Resize { .. } => true,
+                ClientMessage::KeyInput { .. }
+                | ClientMessage::PasteInput { .. }
+                | ClientMessage::Resize { .. } => true,
                 // Lifecycle / focus / search: owner (`Local`) only in this mode.
                 _ => matches!(participant.identity, ControllerIdentity::Local),
             }
@@ -6866,6 +6976,23 @@ fn apply_tab_order_from_tree(wm: &mut WorkspaceManager, tree: &WorkspaceTreeNode
     }
 }
 
+/// The desktop side of per-session mobile control: opt-in, reclaim, decision.
+async fn dispatch_session_control_message(
+    msg: ClientMessage,
+    context: &mut ClientDispatchContext<'_>,
+) {
+    match msg {
+        ClientMessage::SessionControlsReady => session_access::register_desktop(context).await,
+        ClientMessage::ReclaimSession { session_id } => {
+            session_access::reclaim_desktop(context, session_id).await;
+        }
+        ClientMessage::SessionControlDecision { session_id, request_id, accept } => {
+            mobile_control::decide_desktop(context, session_id, request_id, accept).await;
+        }
+        other => debug!(?other, "ignored non-control message in session control dispatcher"),
+    }
+}
+
 /// Dispatch a single `ClientMessage` to the appropriate handler.
 async fn dispatch_message(msg: ClientMessage, context: &mut ClientDispatchContext<'_>) {
     // Feature 013 takeover authorization: a connection displaced by a takeover
@@ -6888,6 +7015,7 @@ async fn dispatch_message(msg: ClientMessage, context: &mut ClientDispatchContex
     match msg {
         msg @ (ClientMessage::CreateSession { .. }
         | ClientMessage::KeyInput { .. }
+        | ClientMessage::PasteInput { .. }
         | ClientMessage::CloseSession { .. }
         | ClientMessage::Resize { .. }
         | ClientMessage::AttachSessions { .. }
@@ -6958,7 +7086,8 @@ async fn dispatch_message(msg: ClientMessage, context: &mut ClientDispatchContex
         msg @ (ClientMessage::MirrorViewport { .. }
         | ClientMessage::MirrorClose { .. }
         | ClientMessage::MirrorScroll { .. }) => dispatch_mirror_message(msg, context).await,
-        other => debug!(?other, "unhandled client message"),
+        // Per-session control frames; that dispatcher logs anything else.
+        other => dispatch_session_control_message(other, context).await,
     }
 }
 
@@ -7125,6 +7254,7 @@ async fn session_message_is_authorized(
 ) -> bool {
     let session_id = match msg {
         ClientMessage::KeyInput { session_id, .. }
+        | ClientMessage::PasteInput { session_id, .. }
         | ClientMessage::Resize { session_id, .. }
         | ClientMessage::CloseSession { session_id }
         | ClientMessage::SearchRequest { session_id, .. }
@@ -7140,8 +7270,15 @@ async fn session_message_is_authorized(
             window_id = %context.window_id,
             "dropping session mutation from a window that no longer owns the session"
         );
+        return false;
     }
-    allowed
+    match msg {
+        ClientMessage::KeyInput { generation, .. }
+        | ClientMessage::PasteInput { generation, .. } => {
+            input_generation_present(*generation, context).await
+        }
+        _ => true,
+    }
 }
 
 async fn dispatch_session_message(msg: ClientMessage, context: &mut ClientDispatchContext<'_>) {
@@ -7173,11 +7310,15 @@ async fn dispatch_session_message(msg: ClientMessage, context: &mut ClientDispat
                 context,
             )
             .await;
+            session_access::notify_desktop_window(context.server, context.window_id).await;
         }
-        ClientMessage::KeyInput { session_id, data, dismisses_attention } => {
+        ClientMessage::PasteInput { session_id, text, generation } => {
+            handle_paste_input(session_id, &text, generation, context).await;
+        }
+        ClientMessage::KeyInput { session_id, data, dismisses_attention, generation } => {
             handle_key_input(
                 session_id,
-                &data,
+                (&data, generation),
                 dismisses_attention,
                 &context.server.live_sessions,
                 context.attached_ids,
@@ -8039,6 +8180,11 @@ async fn commit_workspace_transfer(
     for &session_id in &moved {
         if let Some(session) = sessions.get_mut(&session_id) {
             session.env_window_id = target_window_id;
+            session
+                .input_authority
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .revoke();
             if sever_transfer_sinks(session, &viewers) {
                 lock_resize_pacer(&session.resize_pacer).discard_pending();
             }
@@ -8127,6 +8273,11 @@ async fn finalize_workspace_transfer(
     // Re-announce in-flight agent activity leases; the forwarder resolves
     // each session's window at send time, which is now the destination.
     server.agent_api.activity().rebroadcast_active(&moved);
+    for session_id in &moved {
+        mobile_control::after_control_change(server, *session_id).await;
+    }
+    session_access::notify_desktop_window(server, source_window).await;
+    session_access::notify_desktop_window(server, target_window_id).await;
 
     info!(
         source_window = %source_window,
@@ -8749,6 +8900,11 @@ fn commit_cross_window_move(
     {
         if let Some(session) = sessions.get_mut(&session_id) {
             session.env_window_id = destination;
+            session
+                .input_authority
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .revoke();
             sever_moved_session_routes(session, source_viewers.iter().chain(&target_viewers));
             attachments.push((session_id, Arc::clone(&session.attachment)));
         }
@@ -8890,6 +9046,11 @@ async fn finalize_workspace_move(
         broadcast_share_roster(server, target_window_id).await;
     }
     server.agent_api.activity().rebroadcast_active(&moved);
+    // The commit revoked mobile control on every moved session; hand back
+    // any geometry a controller had overridden before the new window lays out.
+    for session_id in &moved {
+        mobile_control::after_control_change(server, *session_id).await;
+    }
     info!(
         %source_window,
         target_window = %target_window_id,
@@ -9253,6 +9414,7 @@ async fn start_session(
     #[rustfmt::skip]
     let live = LiveSession {
         pty_write: Arc::clone(&shared.pty_write), resize_fd: Arc::new(resize_fd),
+        input_authority: Arc::default(), input_handoff: Arc::default(),
         term: Arc::clone(&term), term_commit: Arc::clone(&shared.term_commit),
         terminal_grid_observer: terminal_grid_observer.clone(),
         terminal_images: Arc::clone(&terminal_images), search_cache: Arc::clone(&shared.search_cache),
@@ -9574,10 +9736,34 @@ fn ai_provider_uses_claude_picker_filter(ai_provider: Option<AiProvider>) -> boo
     matches!(ai_provider, Some(AiProvider::ClaudeCode))
 }
 
+async fn input_generation_present(
+    generation: Option<u64>,
+    context: &ClientDispatchContext<'_>,
+) -> bool {
+    if generation.is_some() {
+        return true;
+    }
+    let required = context
+        .server
+        .window_shares
+        .read()
+        .await
+        .get(&context.window_id)
+        .and_then(|share| share.participant_for_writer(context.writer))
+        .is_some_and(|participant| {
+            participant.session_controls == SessionControlSupport::Supported
+        });
+    if required {
+        send_error(context.writer, "Input state is not ready; no input was written").await;
+        session_access::notify_desktop_window(context.server, context.window_id).await;
+    }
+    !required
+}
+
 /// Write key input data to the PTY.
 async fn handle_key_input(
     session_id: SessionId,
-    data: &[u8],
+    (data, generation): (&[u8], Option<u64>),
     dismisses_attention: bool,
     live_sessions: &LiveSessionRegistry,
     attached_ids: &AttachedSessionIds,
@@ -9597,23 +9783,122 @@ async fn handle_key_input(
         return;
     }
 
-    let pty_write = {
-        let mut sessions = live_sessions.write().await;
-        let Some(session) = sessions.get_mut(&session_id) else {
-            warn!(%session_id, "KeyInput for unknown session");
-            return;
-        };
-
-        if dismisses_attention {
-            dismiss_persisted_attention_state(session);
-        }
-
-        Arc::clone(&session.pty_write)
+    let Some(handles) =
+        prepare_legacy_input(session_id, dismisses_attention, generation, live_sessions).await
+    else {
+        return;
     };
+    write_legacy_input(session_id, handles, LegacyInputData::Key(data)).await;
+}
 
-    let mut pty_write = pty_write.lock().await;
-    if let Err(e) = pty_write.write_all(data).await {
-        warn!(%session_id, "failed to write to PTY: {e}");
+struct LegacyInputHandles {
+    generation: u64,
+    writer: Arc<Mutex<WriteHalf<scribe_pty::async_fd::AsyncPtyFd>>>,
+    authority: crate::session_control::SharedAuthority,
+    handoff: Arc<Mutex<()>>,
+    term: Arc<Mutex<alacritty_terminal::Term<scribe_pty::event_listener::ScribeEventListener>>>,
+}
+
+enum LegacyInputData<'a> {
+    Key(&'a [u8]),
+    Paste(&'a str),
+}
+
+async fn prepare_legacy_input(
+    session_id: SessionId,
+    dismisses_attention: bool,
+    generation: Option<u64>,
+    live_sessions: &LiveSessionRegistry,
+) -> Option<LegacyInputHandles> {
+    let mut sessions = live_sessions.write().await;
+    let session = sessions.get_mut(&session_id)?;
+    let current = {
+        let authority =
+            session.input_authority.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        if !authority.permits(None, std::time::Instant::now())
+            || generation.is_some_and(|value| value != authority.generation())
+        {
+            return None;
+        }
+        authority.generation()
+    };
+    if dismisses_attention {
+        dismiss_persisted_attention_state(session);
+    }
+    Some(LegacyInputHandles {
+        generation: current,
+        writer: Arc::clone(&session.pty_write),
+        authority: Arc::clone(&session.input_authority),
+        handoff: Arc::clone(&session.input_handoff),
+        term: Arc::clone(&session.term),
+    })
+}
+
+async fn handle_paste_input(
+    session_id: SessionId,
+    text: &str,
+    generation: Option<u64>,
+    context: &ClientDispatchContext<'_>,
+) {
+    if text.len() > scribe_common::protocol::MAX_ATOMIC_PASTE_BYTES {
+        send_error(context.writer, "Paste exceeds the 4 MiB limit; no input was written").await;
+        return;
+    }
+    if !attached_contains(context.attached_ids, session_id).await {
+        return;
+    }
+    let Some(handles) =
+        prepare_legacy_input(session_id, true, generation, &context.server.live_sessions).await
+    else {
+        return;
+    };
+    write_legacy_input(session_id, handles, LegacyInputData::Paste(text)).await;
+}
+
+async fn write_legacy_input(
+    session_id: SessionId,
+    handles: LegacyInputHandles,
+    data: LegacyInputData<'_>,
+) {
+    let _handoff = handles.handoff.lock().await;
+    let mut initial = Some(handles.writer.lock().await);
+    if !crate::session_control::permits_legacy_at(&handles.authority, handles.generation) {
+        return;
+    }
+    let bytes = match data {
+        LegacyInputData::Key(bytes) => Cow::Borrowed(bytes),
+        LegacyInputData::Paste(text) => {
+            let bracketed = handles
+                .term
+                .lock()
+                .await
+                .mode()
+                .contains(alacritty_terminal::term::TermMode::BRACKETED_PASTE);
+            if bracketed {
+                let mut bytes = Vec::with_capacity(text.len() + 12);
+                bytes.extend_from_slice(b"\x1b[200~");
+                bytes.extend_from_slice(text.as_bytes());
+                bytes.extend_from_slice(b"\x1b[201~");
+                Cow::Owned(bytes)
+            } else {
+                Cow::Borrowed(text.as_bytes())
+            }
+        }
+    };
+    // Yield the PTY lock between chunks so terminal-query replies keep flowing.
+    // The separate handoff barrier prevents a mobile claim cutting the paste.
+    for chunk in bytes.chunks(MAX_KEY_INPUT_BYTES) {
+        let mut writer = match initial.take() {
+            Some(writer) => writer,
+            None => handles.writer.lock().await,
+        };
+        if !crate::session_control::permits_legacy(&handles.authority) {
+            return;
+        }
+        if let Err(error) = writer.write_all(chunk).await {
+            warn!(%session_id, %error, "failed to write user input to PTY");
+            return;
+        }
     }
 }
 
@@ -9637,8 +9922,14 @@ async fn session_has_focus_mode(session: &LiveSession) -> bool {
 
 /// Write a CSI focus byte sequence to a session's PTY if it has opted in.
 async fn send_focus_event(session: &LiveSession, bytes: &[u8]) {
+    if !crate::session_control::permits_legacy(&session.input_authority) {
+        return;
+    }
     if session_has_focus_mode(session).await {
         let mut pty_write = session.pty_write.lock().await;
+        if !crate::session_control::permits_legacy(&session.input_authority) {
+            return;
+        }
         if let Err(e) = pty_write.write_all(bytes).await {
             debug!("focus event write failed: {e}");
         }
@@ -10155,22 +10446,15 @@ async fn apply_grid_to_window_sessions(
         let handles = {
             let sessions = server.live_sessions.read().await;
             sessions.get(&session_id).map(|s| {
-                (
-                    Arc::clone(&s.term),
-                    Arc::clone(&s.resize_fd),
-                    s.terminal_grid_observer.clone(),
-                    s.cell_width,
-                    s.cell_height,
-                )
+                (s.grid_target(session_id), Arc::clone(&s.resize_fd), s.cell_width, s.cell_height)
             })
         };
-        let Some((term, resize_fd, terminal_grid_observer, cell_width, cell_height)) = handles
-        else {
-            continue;
-        };
-        terminal_grid_observer.set_cell_size(cell_width, cell_height);
-        let reflowed = resize_term(&term, &terminal_grid_observer, cols, rows).await;
+        let Some((target, resize_fd, cell_width, cell_height)) = handles else { continue };
         let size = TerminalSize { cols, rows, cell_width, cell_height };
+        if desktop_resize_deferred(session_id, size, &server.live_sessions).await {
+            continue;
+        }
+        let reflowed = resize_term(&target, size).await;
         if let Err(e) = set_pty_winsize(resize_fd.as_ref(), size) {
             warn!(%session_id, "authoritative-grid TIOCSWINSZ failed: {e}");
         }
@@ -10215,6 +10499,17 @@ async fn handle_resize(
         };
         session.cell_width = size.cell_width.max(1);
         session.cell_height = size.cell_height.max(1);
+        // A request during a mobile geometry override never enters the pacer:
+        // the restore that ends the override clears paced state, so a held
+        // request would be lost instead of becoming the restore target.
+        let deferred = session
+            .input_authority
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .defer_desktop_resize(size, std::time::Instant::now());
+        if deferred {
+            return;
+        }
         lock_resize_pacer(&session.resize_pacer).admit(size, std::time::Instant::now())
     };
 
@@ -10284,28 +10579,42 @@ async fn apply_session_resize(
     size: TerminalSize,
     live_sessions: &LiveSessionRegistry,
 ) -> bool {
-    let (term, resize_fd, terminal_grid_observer) = {
+    let (target, resize_fd) = {
         let sessions = live_sessions.read().await;
         let Some(session) = sessions.get(&session_id) else {
             warn!(%session_id, "Resize for unknown session");
             return false;
         };
-        (
-            Arc::clone(&session.term),
-            Arc::clone(&session.resize_fd),
-            session.terminal_grid_observer.clone(),
-        )
+        (session.grid_target(session_id), Arc::clone(&session.resize_fd))
     };
+    if desktop_resize_deferred(session_id, size, live_sessions).await {
+        return false;
+    }
 
-    // Resize the Term state (lock + drop before any await).
-    terminal_grid_observer.set_cell_size(size.cell_width, size.cell_height);
-    let reflowed = resize_term(&term, &terminal_grid_observer, size.cols, size.rows).await;
+    let reflowed = resize_term(&target, size).await;
 
     // Signal the PTY with TIOCSWINSZ.
     if let Err(e) = set_pty_winsize(resize_fd.as_ref(), size) {
         warn!(%session_id, "TIOCSWINSZ failed: {e}");
     }
     reflowed
+}
+
+/// A mobile controller that resized this session owns its geometry until its
+/// control ends; desktop requests only update the size restored afterwards.
+async fn desktop_resize_deferred(
+    session_id: SessionId,
+    size: TerminalSize,
+    live_sessions: &LiveSessionRegistry,
+) -> bool {
+    let sessions = live_sessions.read().await;
+    sessions.get(&session_id).is_some_and(|session| {
+        session
+            .input_authority
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .defer_desktop_resize(size, std::time::Instant::now())
+    })
 }
 
 /// Push the grid a deferred resize just applied to every sink attached to
@@ -10548,19 +10857,25 @@ impl alacritty_terminal::grid::Dimensions for ResizeDimensions {
 /// clients a repaint: a reflow that changed nothing leaves every client's own
 /// `RequestSnapshot` answer still correct, so re-pushing the screen would be a
 /// redundant full repaint (scribe-k9o).
-pub async fn resize_term(
-    term: &Arc<Mutex<alacritty_terminal::Term<scribe_pty::event_listener::ScribeEventListener>>>,
-    terminal_grid_observer: &TerminalGridObserverHandle,
-    cols: u16,
-    rows: u16,
-) -> bool {
-    // Guard dropped at the end of the body — before any subsequent .await.
-    let mut term_guard = term.lock().await;
-    let before = (term_guard.columns(), term_guard.screen_lines());
-    let size = ResizeDimensions { cols: usize::from(cols), lines: usize::from(rows) };
-    term_guard.resize(size);
-    let changed = before != (term_guard.columns(), term_guard.screen_lines());
-    observe_terminal_resize(terminal_grid_observer, &*term_guard, changed);
+pub async fn resize_term(target: &TerminalGridTarget, size: TerminalSize) -> bool {
+    // Match ingress/capture lock order. Publish the resize span before either
+    // lock can expose the new dimensions alongside old image placements.
+    let mut images = target.images.lock().await;
+    let observer = images.grid_observer();
+    observer.set_cell_size(size.cell_width, size.cell_height);
+    let mut terminal = target.term.lock().await;
+    let before = (terminal.columns(), terminal.screen_lines());
+    terminal
+        .resize(ResizeDimensions { cols: usize::from(size.cols), lines: usize::from(size.rows) });
+    let changed = before != (terminal.columns(), terminal.screen_lines());
+    let span = observe_terminal_resize(&observer, &*terminal, changed);
+    publish_grid_span(
+        target.session_id,
+        &mut images,
+        &span,
+        &target.client_writer,
+        &target.sharing,
+    );
     changed
 }
 
@@ -10992,6 +11307,7 @@ async fn apply_ci_dismissal(
 /// snapshotted under the read lock, then sent with NO lock held (D5 — a send never
 /// awaits a socket under the share lock).
 async fn broadcast_share_roster(server: &IpcServerState, window_id: WindowId) {
+    session_access::notify_desktop_window(server, window_id).await;
     let snapshot = {
         let shares = server.window_shares.read().await;
         let Some(share) = shares.get(&window_id) else {
@@ -11374,6 +11690,7 @@ async fn handle_attach_sessions(
     )
     .await;
     attached_extend(context.attached_ids, attached).await;
+    session_access::notify_desktop_window(context.server, context.window_id).await;
 }
 
 /// Apply the image capability contract to one attach batch.
@@ -12288,6 +12605,8 @@ async fn handle_transient_agent_request(
                 sessions.get(&session_id).map(|session| crate::agent_api::AgentSessionTarget {
                     term: Arc::clone(&session.term),
                     pty_write: Arc::clone(&session.pty_write),
+                    input_authority: Arc::clone(&session.input_authority),
+                    input_handoff: Arc::clone(&session.input_handoff),
                     title: session.title.clone(),
                     cwd: session.cwd.clone(),
                 })
@@ -12591,14 +12910,15 @@ async fn select_pty_read_or_clipboard(
         tokio::pin!(sleep);
         tokio::select! {
             () = &mut sleep => {
-                let observer = state.terminal_images.lock().await.grid_observer();
-                let observation = stop_term_sync(
-                    &state.term,
-                    &observer,
-                    &mut state.ansi_processor,
-                )
-                .await;
-                state.terminal_images.lock().await.record_grid_observation(&observation);
+                let images_handle = Arc::clone(&state.terminal_images);
+                let mut images = images_handle.lock().await;
+                let span = stop_term_sync(&state.term, &images.grid_observer(), &mut state.ansi_processor).await;
+                state.search_cache.invalidate();
+                state.term_commit.advance(1);
+                crate::state_dump::mark_dirty();
+                publish_grid_span(state.session_id, &mut images, &span, &state.client_writer, &state.image_sharing);
+                images.set_presentation_pending(false);
+                drop(images);
                 maybe_capture_preserved_ai_scrollback_baseline(state).await;
                 None
             }
@@ -12782,18 +13102,20 @@ async fn process_pty_chunk(state: &mut PtyReaderState, bytes: &[u8]) {
         },
     )
     .await;
-    // Everything below reborrows the seam through `state`, so the ingress
-    // guard has to be surrendered first.
+    // Publish canonical mutations before releasing the same lock used by
+    // viewport capture. No reader can pair this text with the previous scene.
+    let replies = image_result
+        .as_ref()
+        .map_or_else(|_| Vec::new(), |commit| publish_image_commit(state, &mut images, commit));
+    images.set_presentation_pending(state.ansi_processor.sync_timeout().sync_timeout().is_some());
     drop(images);
 
-    // Step 2: State path — the shared ingress seam fed filtered bytes into
-    // Term. Image sequence rejection never suppresses ordinary delivery.
-    if let Ok(image_commit) = image_result {
-        // Step 2a: answer the PTY and fan typed records to capable viewers
-        // BEFORE `process_metadata_events` drains the Term's own event queue.
-        // That single ordering is what puts a Kitty result ahead of the DA1
-        // reply an application requests immediately behind its probe.
-        deliver_image_commit(state, &image_commit).await;
+    // Reply I/O cannot hold up coherent view capture. Image replies still
+    // precede the Term's metadata replies, including a following DA1 query.
+    for reply in replies {
+        debug!(session_id = %state.session_id, sequence = reply.sequence.0,
+            bytes = reply.bytes.len(), "writing terminal image reply to PTY");
+        write_term_response(&state.pty_write, state.session_id, &reply.bytes).await;
     }
 
     maybe_capture_preserved_ai_scrollback_baseline(state).await;
@@ -12813,39 +13135,27 @@ async fn process_pty_chunk(state: &mut PtyReaderState, bytes: &[u8]) {
     process_metadata_events(state).await;
 }
 
-/// Answer the PTY and fan committed image records out for one read.
-///
-/// Ordering is the whole point: every reply this read owes is written to the
-/// PTY in image-output-sequence order first, then the canonical mutations are
-/// committed and published to the capable sinks. Both steps are skipped for a
-/// session whose capability is unlatched or killed, so a disabled Scribe
-/// answers no discovery probe and leaks no records.
-async fn deliver_image_commit(state: &mut PtyReaderState, commit: &SessionTerminalCommit) {
+/// Commit and publish while ingress still holds the image lock, then return
+/// ordered PTY replies for delivery after releasing that lock. An unlatched or
+/// disabled session neither publishes records nor answers discovery probes.
+fn publish_image_commit(
+    state: &mut PtyReaderState,
+    images: &mut PtyTerminalImageState,
+    commit: &SessionTerminalCommit,
+) -> Vec<PtyImageReply> {
     let (enabled, required) = {
         let sharing = lock_image_sharing(&state.image_sharing);
         (sharing.images_enabled(), sharing.effective())
     };
-    let mut replies = 0u64;
-    for reply in plan_pty_replies(commit, enabled) {
-        replies += 1;
-        debug!(
-            session_id = %state.session_id,
-            sequence = reply.sequence.0,
-            bytes = reply.bytes.len(),
-            "writing terminal image reply to PTY"
-        );
-        write_term_response(&state.pty_write, state.session_id, &reply.bytes).await;
-    }
+    let replies = plan_pty_replies(commit, enabled);
     if !enabled {
-        return;
+        return replies;
     }
     // The seam backs each definition with the canonical RGBA it retained while
     // committing this read, so the provider adds nothing here. A definition the
     // session could not pay to retain is withdrawn together with every
     // placement naming it, and the viewer converges on a scene holding exactly
     // what the server can prove.
-    let images_handle = Arc::clone(&state.terminal_images);
-    let mut images = images_handle.lock().await;
     let messages = match images.commit_and_publish(commit, &mut |_| None) {
         Ok(messages) => messages,
         Err(error) => {
@@ -12854,10 +13164,15 @@ async fn deliver_image_commit(state: &mut PtyReaderState, commit: &SessionTermin
                 error = %error,
                 "terminal image publication rejected a committed read"
             );
-            return;
+            return replies;
         }
     };
-    record_image_application_evidence(state, &images, commit, replies);
+    record_image_application_evidence(
+        state,
+        images,
+        commit,
+        u64::try_from(replies.len()).unwrap_or(u64::MAX),
+    );
     let session_id = state.session_id;
     if !messages.is_empty() {
         let frames: Vec<ServerMessage> = messages
@@ -12872,7 +13187,38 @@ async fn deliver_image_commit(state: &mut PtyReaderState, commit: &SessionTermin
             "fanned terminal image records to capable viewers"
         );
     }
-    deliver_image_replay(&state.client_writer, state.session_id, &images, required);
+    deliver_image_replay(&state.client_writer, state.session_id, images, required);
+    replies
+}
+
+/// Commit an out-of-band grid effect while its image lock still excludes capture.
+fn publish_grid_span(
+    session_id: SessionId,
+    images: &mut PtyTerminalImageState,
+    span: &ObservedTerminalGridSpan,
+    client_writer: &ClientWriter,
+    sharing: &SharedImageSharing,
+) {
+    images.record_grid_observation(&span.observation);
+    let capability = *lock_image_sharing(sharing);
+    if !capability.images_enabled() {
+        return;
+    }
+    let messages = match images.commit_span_and_publish(span, &mut |_| None) {
+        Ok(messages) => messages,
+        Err(error) => {
+            warn!(%session_id, %error, "terminal image grid publication failed");
+            return;
+        }
+    };
+    let frames: Vec<_> = messages
+        .into_iter()
+        .map(|message| ServerMessage::TerminalImageLive { session_id, message })
+        .collect();
+    if !frames.is_empty() {
+        send_image_records(client_writer, session_id, capability.effective(), &frames);
+    }
+    deliver_image_replay(client_writer, session_id, images, capability.effective());
 }
 
 /// Pay a just-attached sink's replay debt without waiting for a PTY read.
@@ -12955,10 +13301,8 @@ fn deliver_image_replay(
 /// Write one line naming what a real application's graphics did, when it
 /// changes.
 ///
-/// A live viewer does not receive canonical pixels yet, so this summary is the
-/// only place a pinned application's protocol choice becomes observable
-/// end-to-end: which protocol it transmitted, whether Scribe answered its
-/// discovery probe, and which placement kind survived on the grid.
+/// This summary records protocol choices, planned PTY replies, and placement
+/// kinds in the committed scene without retaining any terminal payload.
 // @lat: [[terminal-images#Terminal Images#Pinned Application Corpus]]
 fn record_image_application_evidence(
     state: &mut PtyReaderState,
@@ -13071,7 +13415,7 @@ async fn deliver_focus_state_when_reporting_enables(state: &mut PtyReaderState) 
     if !focus_mode_newly_enabled(&mut state.focus_mode_was_active, active) {
         return;
     }
-    let focused = state.has_focus.load(Ordering::Relaxed);
+    let focused = state.has_focus.load(Ordering::Relaxed) || mobile_input_active(state).await;
     let event = if focused { FOCUS_GAINED } else { FOCUS_LOST };
     debug!(
         session_id = %state.session_id,
@@ -13479,8 +13823,8 @@ async fn stop_term_sync(
     term: &Arc<Mutex<alacritty_terminal::Term<scribe_pty::event_listener::ScribeEventListener>>>,
     observer: &TerminalGridObserverHandle,
     ansi_processor: &mut AnsiProcessor,
-) -> TerminalGridObservation {
-    flush_terminal_observed_production(observer, term, ansi_processor).await.observation
+) -> ObservedTerminalGridSpan {
+    flush_terminal_observed_production(observer, term, ansi_processor).await
 }
 
 fn capture_osc_metadata_events(state: &mut PtyReaderState, bytes: &[u8]) {
@@ -13669,6 +14013,9 @@ async fn handle_clipboard_store(
 ) {
     use scribe_common::config::ClipboardMode;
 
+    if mobile_input_active(state).await {
+        return;
+    }
     let policy = state.clipboard_burst.policy.clone();
     let selection = clipboard_selection_from(kind);
 
@@ -13795,6 +14142,13 @@ fn defer_clipboard_write_during_prompt(
     }
 }
 
+async fn mobile_input_active(state: &PtyReaderState) -> bool {
+    let sessions = state.live_sessions.read().await;
+    sessions
+        .get(&state.session_id)
+        .is_some_and(|session| !crate::session_control::permits_legacy(&session.input_authority))
+}
+
 /// Handle an OSC 52 `ClipboardLoad` event (spec 010 contract C4 read arm).
 //
 // @lat: [[server#Sessions#Clipboard Gating]]
@@ -13805,6 +14159,10 @@ async fn handle_clipboard_load(
 ) {
     use scribe_common::config::ClipboardMode;
 
+    if mobile_input_active(state).await {
+        spawn_empty_pty_reply(state, &formatter);
+        return;
+    }
     let policy_read = state.clipboard_burst.policy.read_mode;
     let selection = clipboard_selection_from(kind);
 
@@ -14001,15 +14359,18 @@ async fn handle_clipboard_prompt_response(
     let Some(pending) = take_matching_pending_prompt(state, request_id) else {
         return;
     };
+    let effective = if mobile_input_active(state).await {
+        scribe_common::protocol::ClipboardDecision::DenyOnce
+    } else {
+        decision
+    };
     state.clipboard_burst.outstanding_prompt = None;
-    state.clipboard_burst.record_decision(pending.op, decision);
-    apply_always_decision_to_policy(state, pending.op, decision);
+    state.clipboard_burst.record_decision(pending.op, effective);
+    apply_always_decision_to_policy(state, pending.op, effective);
 
-    // Apply the decision to the originating prompt first, then drain any
-    // requests parked behind it. The same `decision` value flows through
-    // both paths so the burst inherits the user's choice (FR-016).
-    apply_pending_prompt_decision(state, pending, decision).await;
-    drain_pending_for_prompt(state, decision).await;
+    // A mobile input holder never inherits a pending desktop clipboard grant.
+    apply_pending_prompt_decision(state, pending, effective).await;
+    drain_pending_for_prompt(state, effective).await;
 }
 
 /// Take the in-flight `pending_clipboard_prompt` only if its `request_id`
@@ -14145,9 +14506,36 @@ async fn handle_clipboard_bridge_read_reply(
     };
     // `BridgeError` collapses onto an empty payload per UX-002 and research
     // decision 7's headless mapping.
-    let text = payload.unwrap_or_default();
-    let response = formatter(&text);
-    write_term_response(&state.pty_write, state.session_id, response.as_bytes()).await;
+    let authority = state
+        .live_sessions
+        .read()
+        .await
+        .get(&state.session_id)
+        .map(|session| Arc::clone(&session.input_authority));
+    if let Err(error) =
+        write_clipboard_reply(&state.pty_write, authority, &formatter, &payload.unwrap_or_default())
+            .await
+    {
+        debug!(session_id = %state.session_id, %error, "clipboard reply write failed");
+    }
+}
+
+async fn write_clipboard_reply(
+    writer: &Mutex<tokio::io::WriteHalf<scribe_pty::async_fd::AsyncPtyFd>>,
+    authority: Option<crate::session_control::SharedAuthority>,
+    formatter: &ClipboardReplyFormatter,
+    text: &str,
+) -> std::io::Result<()> {
+    let generation = authority.as_ref().map(|authority| {
+        authority.lock().unwrap_or_else(std::sync::PoisonError::into_inner).generation()
+    });
+    let mut writer = writer.lock().await;
+    // A queued reply cannot inherit authority after a claim/release cycle.
+    let allowed = authority.as_ref().zip(generation).is_some_and(|(authority, generation)| {
+        crate::session_control::permits_legacy_at(authority, generation)
+    });
+    let response = formatter(if allowed { text } else { "" });
+    writer.write_all(response.as_bytes()).await
 }
 
 fn update_ai_provider_state(state: &mut PtyReaderState, event: &MetadataEvent) {
@@ -15431,6 +15819,9 @@ fn resolve_window_assignment<V>(
 #[cfg(test)]
 mod tests {
     mod agent_compat;
+    mod session_graphics;
+    mod session_input;
+    mod session_observer;
 
     use super::*;
     use scribe_common::ai_state::{AiProcessState, AiProvider, AiState};
@@ -19155,7 +19546,7 @@ mod tests {
         right_workspace: WorkspaceId,
         left_session: SessionId,
         right_session: SessionId,
-        _slaves: Vec<std::os::fd::OwnedFd>,
+        slaves: Vec<std::os::fd::OwnedFd>,
     }
 
     fn transfer_leaf(workspace_id: WorkspaceId, session_ids: Vec<SessionId>) -> WorkspaceTreeNode {
@@ -19306,7 +19697,7 @@ mod tests {
             right_workspace: right.0,
             left_session: left.1,
             right_session: right.1,
-            _slaves: handoff.slaves,
+            slaves: handoff.slaves,
         }
     }
 
@@ -20743,6 +21134,7 @@ mod tests {
                 session_id: moved,
                 data: vec![b'x'],
                 dismisses_attention: false,
+                generation: None,
             },
             ClientMessage::Resize { session_id: moved, size: viewport(80, 24) },
             ClientMessage::SearchRequest { session_id: moved, query: String::from("x"), limit: 1 },

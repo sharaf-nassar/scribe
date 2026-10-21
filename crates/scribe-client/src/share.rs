@@ -29,11 +29,14 @@
 //! [`ShareChrome::intercept_key`] before the terminal encoder, and the render
 //! pass lowers it with [`share_overlay`] plus the status bar's presence badge.
 
-use std::time::{Duration, Instant};
+use std::{
+    collections::HashMap,
+    time::{Duration, Instant},
+};
 
 use gpui::{AnyElement, Rgba, div, prelude::*, px};
 use scribe_common::config::SharingMode;
-use scribe_common::ids::WindowId;
+use scribe_common::ids::{SessionId, WindowId};
 use scribe_common::protocol::{ClientMessage, ParticipantInfo, ShareEndReason};
 use scribe_common::theme::ChromeColors;
 
@@ -51,12 +54,29 @@ pub const HINT_DURATION: Duration = Duration::from_secs(5);
 /// `ControlClaim`, but the client deliberately emits only the modeled variant.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ControlIntent {
+    ReclaimSession {
+        session_id: SessionId,
+    },
     /// A participant takes input control directly (`FreeClaim`, or the owner).
-    Claim { window_id: WindowId },
+    Claim {
+        window_id: WindowId,
+    },
     /// A viewer asks for input control (`RequestAndGrant`).
-    Request { window_id: WindowId },
+    Request {
+        window_id: WindowId,
+    },
     /// The holder/owner answers a pending request: transfer or deny.
-    Grant { window_id: WindowId, participant_id: u64, accept: bool },
+    Grant {
+        window_id: WindowId,
+        participant_id: u64,
+        accept: bool,
+    },
+    /// The owner answers a mobile request for one session.
+    DecideSession {
+        session_id: SessionId,
+        request_id: u64,
+        accept: bool,
+    },
 }
 
 impl ControlIntent {
@@ -64,10 +84,14 @@ impl ControlIntent {
     #[must_use]
     pub fn into_message(self) -> ClientMessage {
         match self {
+            Self::ReclaimSession { session_id } => ClientMessage::ReclaimSession { session_id },
             Self::Claim { window_id } => ClientMessage::ControlClaim { window_id },
             Self::Request { window_id } => ClientMessage::ControlRequest { window_id },
             Self::Grant { window_id, participant_id, accept } => {
                 ClientMessage::ControlGrant { window_id, participant_id, accept }
+            }
+            Self::DecideSession { session_id, request_id, accept } => {
+                ClientMessage::SessionControlDecision { session_id, request_id, accept }
             }
         }
     }
@@ -239,6 +263,8 @@ pub struct ControlRequestPrompt {
     window_id: WindowId,
     requester_id: u64,
     requester_label: String,
+    /// A mobile petition for one session rather than a share participant.
+    session: Option<SessionId>,
 }
 
 impl ControlRequestPrompt {
@@ -249,6 +275,21 @@ impl ControlRequestPrompt {
             window_id,
             requester_id: from.participant_id,
             requester_label: participant_label(from),
+            session: None,
+        }
+    }
+
+    /// Build the prompt for a mobile session-control request.
+    #[must_use]
+    pub fn for_session(
+        request: &scribe_common::protocol::SessionControlRequest,
+        window_id: WindowId,
+    ) -> Self {
+        Self {
+            window_id,
+            requester_id: request.request_id,
+            requester_label: request.device_name.clone(),
+            session: Some(request.session_id),
         }
     }
 
@@ -267,7 +308,11 @@ impl ControlRequestPrompt {
     /// Banner headline: `<requester> wants control`.
     #[must_use]
     pub fn headline(&self) -> String {
-        format!("{} wants control", self.requester_label)
+        if self.session.is_some() {
+            format!("{} wants control of a session", self.requester_label)
+        } else {
+            format!("{} wants control", self.requester_label)
+        }
     }
 
     /// The grant/deny hint drawn under the headline.
@@ -280,11 +325,18 @@ impl ControlRequestPrompt {
     /// transfers control to the requester, `false` denies.
     #[must_use]
     pub fn answer(&self, accept: bool) -> ControlIntent {
-        ControlIntent::Grant {
-            window_id: self.window_id,
-            participant_id: self.requester_id,
-            accept,
-        }
+        self.session.map_or(
+            ControlIntent::Grant {
+                window_id: self.window_id,
+                participant_id: self.requester_id,
+                accept,
+            },
+            |session_id| ControlIntent::DecideSession {
+                session_id,
+                request_id: self.requester_id,
+                accept,
+            },
+        )
     }
 }
 
@@ -318,6 +370,8 @@ pub enum ShareKeyOutcome {
 /// written by the IPC reader and read by the key path and the render pass.
 #[derive(Debug, Default)]
 pub struct ShareChrome {
+    session_holders: HashMap<SessionId, String>,
+    session_hint: Option<SessionId>,
     state: Option<ShareState>,
     prompt: Option<ControlRequestPrompt>,
     hint: Option<ControlHint>,
@@ -336,6 +390,61 @@ impl ShareChrome {
     /// exactly even when two entries share a device name.
     pub fn set_self_id(&mut self, participant_id: Option<u64>) {
         self.self_id = participant_id;
+        self.session_holders.clear();
+        self.session_hint = None;
+    }
+
+    /// Mirror a full session-control inventory. The prompt follows the
+    /// inventory's first pending request, so a granted, denied, cancelled or
+    /// lapsed request clears it on the next notice. A share prompt is never
+    /// replaced by a session one.
+    pub fn set_session_controls(
+        &mut self,
+        holders: Vec<scribe_common::protocol::SessionInputHolder>,
+        requests: &[scribe_common::protocol::SessionControlRequest],
+        window_id: WindowId,
+    ) {
+        self.session_holders =
+            holders.into_iter().map(|holder| (holder.session_id, holder.device_name)).collect();
+        if self.session_hint.is_some_and(|session| !self.session_holders.contains_key(&session)) {
+            self.session_hint = None;
+            self.hint = None;
+        }
+        if self.prompt.as_ref().is_none_or(|prompt| prompt.session.is_some()) {
+            self.prompt = requests
+                .first()
+                .map(|request| ControlRequestPrompt::for_session(request, window_id));
+        }
+    }
+
+    #[must_use]
+    pub fn session_is_viewer(&self, session: SessionId) -> bool {
+        self.session_holders.contains_key(&session)
+    }
+
+    pub fn intercept_session_key(
+        &mut self,
+        session: Option<SessionId>,
+        key: ShareKey,
+    ) -> ShareKeyOutcome {
+        if self.prompt.is_some() || self.is_viewer() {
+            return self.intercept_key(key);
+        }
+        let Some(session) = session else { return self.intercept_key(key) };
+        let Some(holder) = self.session_holders.get(&session) else {
+            return self.intercept_key(key);
+        };
+        let active = self.session_hint == Some(session)
+            && self.hint.as_ref().is_some_and(|hint| !hint.is_expired());
+        if active && key == ShareKey::Enter {
+            self.hint = Some(ControlHint::new("Reclaiming session input…".into()));
+            return ShareKeyOutcome::Emit(ControlIntent::ReclaimSession { session_id: session });
+        }
+        self.hint = Some(ControlHint::new(format!(
+            "{holder} controls this session. Press Enter to reclaim."
+        )));
+        self.session_hint = Some(session);
+        ShareKeyOutcome::Suppressed
     }
 
     /// Mirror a fresh `ShareRoster`. A roster that drains back to a single

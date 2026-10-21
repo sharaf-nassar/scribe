@@ -1692,6 +1692,77 @@ Disabling lands on two independent timescales, and only the second one is the `C
 
 Neither transition is signalled to a running shell, and no wire message exists to signal one. A shell live across a disable keeps emitting its baseline and per-prompt deltas byte-for-byte as before — the server drops them at the gate, so the disable is server-side only and costs the shell nothing it can observe. A shell live across a disable/re-enable round trip inside one server run resumes persisting on its next delta, since `drop_scheduler` keeps the baseline and working delta; the "restart or re-init required" semantic binds only the shell whose baseline emit was itself dropped. The shell-side gate is therefore exported at spawn — `SCRIBE_ENV_PERSIST`, see [[server#Shell Integration]] — and follows the value current at shell start, never changing under a shell that is already running. That is what makes "costs the shell nothing" true only for shells that outlived the flip: a shell *started* while the feature is off skips the whole snapshot/diff/fork path instead of running it for the server to discard.
 
+## Mobile Session Observation
+
+The session profile reuses authenticated remote listeners without claiming a window. Clients attach by session UUID, pull authoritative viewports and explicitly acquire a session input lease. Physical-device and release validation remain open.
+
+[[crates/scribe-server/src/ipc_server/session_access.rs#serve]] is reached only
+after the existing tailnet identity or LAN device approval gates, independent
+session-version negotiation, connection-cap admission and sever registration.
+It never enters the window dispatcher, subscribes a desktop sink or resizes a PTY.
+A sever signal cancels capture and blocked writes as well as idle reads.
+
+Desktop window connections opt into full session-control inventories with
+`SessionControlsReady`. Only opted-in participants receive them. An explicit
+`ReclaimSession` requires current window membership and an eligible local owner
+or window controller; revocation takes the input-handoff barrier and PTY writer
+with a two-second acquisition deadline. A protected desktop paste retains the
+handoff barrier across both bracket markers while yielding the writer between
+chunks so terminal replies can flow.
+
+[[crates/scribe-server/src/ipc_server/mobile_control.rs#dispatch]] accepts claims
+only after a complete viewport response, under free-claim policy and with every
+registered desktop participant opted in. Under request-and-grant policy a claim
+raises one petition per session; the owning window's opted-in participants see
+it in their inventory, and
+[[crates/scribe-server/src/ipc_server/mobile_control.rs#decide_desktop]] applies
+an eligible owner's or controller's decision under the same handoff and writer
+serialization as a claim. A grant creates the lease; the phone adopts it on its
+next status read. A denial or a 60-second lapse is reported to the requester
+once. Withdrawal, detach and disconnect cancel the petition, and revocation
+cancels it with the ownership it was raised against. Each input names the
+attachment, connection-owned epoch and strictly increasing input sequence.
+Authoritative terminal modes determine key encoding and optional Enter after
+committed text. Writes recheck authority after obtaining the PTY writer; uncertain
+writes are never resent automatically.
+
+Viewport reads and accepted input renew a 15-second lease. Idle expiry preserves
+partially received request frames and clears desktop notices. Detach, sever and
+disconnect release only that connection's lease; desktop attachment and session
+moves revoke it. Revocation advances a generation checked after asynchronous
+claim-policy reads, so a queued claim cannot resurrect revoked control. An
+unmapped session with desktop sinks refuses claims until ownership is known.
+Legacy focus events cannot override mobile focus.
+
+A controller's explicit `Resize` reflows only its session through the shared
+[[crates/scribe-server/src/ipc_server.rs#resize_term]] path and records the
+current grid as the restore target. While that override holds, a desktop report
+is recorded as the restore target before pacer admission, and any already paced,
+shared-window or trailing apply passes through
+[[crates/scribe-server/src/ipc_server.rs#desktop_resize_deferred]] instead of
+reflowing. The restore clears paced state, so nothing newer can be held there.
+[[crates/scribe-server/src/ipc_server/mobile_control.rs#after_control_change]]
+runs after release, expiry, disconnect, reclaim, desktop attach and session
+moves; it restores that target with pacing bookkeeping and a repaint push.
+Observer viewport changes never resize the host. OSC 52 writes
+are dropped and reads receive empty replies while mobile control is active,
+including replies to pending desktop requests. Clipboard replies and agent input
+capture a generation before waiting and recheck it under the PTY writer. Desktop
+input also carries the negotiated generation, so an intervening claim/release
+cannot revive stale bytes. Legacy callers retain a server-side generation check.
+
+One request/response at a time, paced to 20 requests per second, bounds each
+connection without enqueueing PTY bytes. Registry guards are released before
+waiting on session state; terminal locks are released before socket writes.
+The observer refuses stale attachment IDs and legacy mutating messages. Capture
+waits on a synchronization watch without holding terminal/image locks and cancels
+on session exit or transport revocation. A five-second total capture deadline
+bounds lock waits and an update that never finishes. Image-bearing sessions
+refuse text-only reads; graphics-capable reads capture scene metadata under the
+same image lock as the text grid. Pixel pulls read bounded slices of retained
+canonical RGBA without copying whole images and refuse stale scene revisions. The Android UI drives explicit control and
+input actions; these paths are verified on an emulator only.
+
 ## Remote Control
 
 Feature 013 lets another of the user's tailnet machines attach to and control a window over TCP, gated by Tailscale identity and off by default. The owning-side transport, authorization, takeover, flow control, and audit all live here.
@@ -1802,7 +1873,13 @@ The `SeverRegistry` keeps a secondary `device_id → {connection ids}` index —
 
 ### LAN Identity and TLS
 
-The LAN link is mutual TLS 1.3 pinned to a per-install device identity.  mints the identity and  wraps the stream and enforces the pin; both fail closed when the identity or keyring is unavailable.
+The LAN link uses mutual TLS 1.3 and a per-install device identity. Desktop key storage stays in `lan::identity`; [[crates/scribe-remote-core/src/tls.rs#LanTls]] owns the shared verifier and receives certificate/key material from callers.
+
+The verifier checks TLS signatures and classifies known versus first-seen keys.
+Owning-side device approval remains a server policy decision. The mobile dialer
+also compares the actual server SPKI against its saved host pin before sending a
+session preamble, returning a fingerprint confirmation or changed-host error
+instead of silently trusting a newly presented key.
 
  is a self-signed Ed25519 X.509 cert whose  is `SHA-256(SubjectPublicKeyInfo)` — the 32-byte trust anchor and mDNS TXT `id`, stable across a cert re-mint.  generates it once on first LAN enable, sealing the private key in the OS keyring (never plaintext on disk);  and  derive the word-list SAS shown on the approval prompt and in Settings (research D8). A headless machine with no keyring cannot be an owning-side LAN host in v1 (fails closed).
 

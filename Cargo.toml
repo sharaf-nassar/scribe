@@ -168,6 +168,7 @@ x509-parser = "0.18"
 
 # Workspace crates
 scribe-common = { path = "crates/scribe-common" }
+scribe-remote-core = { path = "crates/scribe-remote-core" }
 scribe-pty = { path = "crates/scribe-pty" }
 scribe-server = { path = "crates/scribe-server" }
 scribe-image-decode = { path = "crates/scribe-image-decode" }

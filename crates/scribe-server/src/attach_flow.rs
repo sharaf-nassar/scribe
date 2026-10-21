@@ -14,11 +14,10 @@ use scribe_common::screen_replay::{SessionReplay, build_session_replay};
 use crate::ipc_server::{
     AttachSessionData, AttachedSessionIds, ClientWriter, LiveSessionRegistry, SessionAttachment,
     SessionCommit, SessionImageState, SharedImageSharing, SharedWriter, TermCommit,
-    begin_sink_attach, drain_image_replay_debt, finish_sink_attach, note_unpaced_resize_apply,
-    resize_term, send_message, set_pty_winsize,
+    TerminalGridTarget, begin_sink_attach, drain_image_replay_debt, finish_sink_attach,
+    note_unpaced_resize_apply, resize_term, send_message, set_pty_winsize,
 };
 use crate::session_manager::snapshot_term;
-use crate::terminal_image_state::TerminalGridObserverHandle;
 
 /// How many sessions may be in the attach replay stage at once, process-wide.
 ///
@@ -48,6 +47,7 @@ static REPLAY_BUILD_SLOTS: Semaphore = Semaphore::const_new(MAX_CONCURRENT_REPLA
 #[derive(Clone)]
 struct AttachEntry {
     session_id: SessionId,
+    input_authority: crate::session_control::SharedAuthority,
     workspace_id: scribe_common::ids::WorkspaceId,
     shell_name: String,
     ai_launch_origin: Option<bool>,
@@ -55,7 +55,6 @@ struct AttachEntry {
     attachment: SessionAttachment,
     term: Arc<Mutex<alacritty_terminal::Term<scribe_pty::event_listener::ScribeEventListener>>>,
     term_commit: SessionCommit,
-    terminal_grid_observer: TerminalGridObserverHandle,
     terminal_images: SessionImageState,
     image_sharing: SharedImageSharing,
     resize_fd: Arc<OwnedFd>,
@@ -68,6 +67,7 @@ impl From<AttachSessionData> for AttachEntry {
     fn from(data: AttachSessionData) -> Self {
         Self {
             session_id: data.session_id,
+            input_authority: data.input_authority,
             workspace_id: data.workspace_id,
             shell_name: data.shell_name,
             ai_launch_origin: data.ai_launch_origin,
@@ -75,7 +75,6 @@ impl From<AttachSessionData> for AttachEntry {
             attachment: data.attachment,
             term: data.term,
             term_commit: data.term_commit,
-            terminal_grid_observer: data.terminal_grid_observer,
             terminal_images: data.terminal_images,
             image_sharing: data.image_sharing,
             resize_fd: data.resize_fd,
@@ -246,6 +245,9 @@ async fn attach_one_session(
         return false;
     }
     begin_sink_attach(&entry.client_writer, writer, additive).await;
+    // A newly attached desktop must not inherit an invisible input block.
+    // Advance the generation so a claim awaiting policy cannot undo this revoke.
+    entry.input_authority.lock().unwrap_or_else(std::sync::PoisonError::into_inner).revoke();
     let snapshot_commit = send_attach_replay(entry, writer, live_sessions).await;
     finish_sink_attach(&entry.client_writer, writer, snapshot_commit, entry.session_id);
     // The text replay this sink just received carries no images, and on a quiet
@@ -281,7 +283,14 @@ async fn send_attach_replay(
         // first; resizing before that replay can make a live foreground
         // process redraw and overwrite the restored history immediately.
         if size.has_grid() {
-            resize_term(&entry.term, &entry.terminal_grid_observer, size.cols, size.rows).await;
+            let target = TerminalGridTarget {
+                session_id,
+                term: Arc::clone(&entry.term),
+                images: Arc::clone(&entry.terminal_images),
+                client_writer: Arc::clone(&entry.client_writer),
+                sharing: Arc::clone(&entry.image_sharing),
+            };
+            resize_term(&target, size).await;
             if let Err(error) = set_pty_winsize(entry.resize_fd.as_ref(), size) {
                 warn!(%session_id, "pre-snapshot TIOCSWINSZ failed: {error}");
             }
@@ -441,6 +450,7 @@ mod tests {
     fn sample_entry(session_id: SessionId, workspace_id: WorkspaceId) -> AttachEntry {
         AttachEntry {
             session_id,
+            input_authority: Arc::default(),
             workspace_id,
             shell_name: String::from("zsh"),
             ai_launch_origin: Some(true),
@@ -450,10 +460,6 @@ mod tests {
             attachment: Arc::new(Mutex::new(None)),
             term: Arc::new(Mutex::new(make_term(session_id))),
             term_commit: Arc::new(TermCommit::default()),
-            terminal_grid_observer: crate::terminal_image_state::PtyTerminalImageState::new(
-                crate::terminal_image_state::TerminalImageProcessPolicy::v1(),
-            )
-            .grid_observer(),
             terminal_images: Arc::new(Mutex::new(
                 crate::terminal_image_state::PtyTerminalImageState::new(
                     crate::terminal_image_state::TerminalImageProcessPolicy::v1(),

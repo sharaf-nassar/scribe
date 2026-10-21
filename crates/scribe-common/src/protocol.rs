@@ -55,7 +55,11 @@ use crate::terminal_images::{
 ///
 /// Bumped to `11` because remote session metadata and live AI state may now
 /// carry [`AiState::WaitingForBackground`].
-pub const REMOTE_PROTOCOL_VERSION: u32 = 11;
+pub const REMOTE_PROTOCOL_VERSION: u32 = 12;
+
+/// One desktop paste protected against input-control handoff, including large prompts.
+/// Larger pastes are refused before any bytes reach the PTY.
+pub const MAX_ATOMIC_PASTE_BYTES: usize = 4 * 1024 * 1024;
 
 /// OSC 52 operation type (spec 010 E2).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -767,9 +771,19 @@ pub enum WorkspaceMoveOperation {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "type")]
 pub enum ClientMessage {
+    /// Whole paste protected by the session input-handoff barrier.
+    PasteInput {
+        session_id: SessionId,
+        text: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        generation: Option<u64>,
+    },
     KeyInput {
         session_id: SessionId,
         data: Vec<u8>,
+        /// Required once session-control inventories are negotiated.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        generation: Option<u64>,
         /// Whether this input should dismiss client-attention AI states such
         /// as waiting-for-input and permission prompts.
         #[serde(default)]
@@ -942,6 +956,18 @@ pub enum ClientMessage {
     /// sends it only delays that release.
     SearchClosed {
         session_id: SessionId,
+    },
+    /// Opt in to per-session controller notices after this connection's Hello.
+    SessionControlsReady,
+    /// Explicitly release a mobile holder from one session owned by this window.
+    ReclaimSession {
+        session_id: SessionId,
+    },
+    /// Answer a pending mobile control request for one owned session.
+    SessionControlDecision {
+        session_id: SessionId,
+        request_id: u64,
+        accept: bool,
     },
     /// First message after connect — identifies this window to the server.
     /// `None` means the client is starting fresh and the server should assign
@@ -1263,9 +1289,33 @@ pub enum ClientMessage {
 
 // ── Server → UI ──────────────────────────────────────────────────
 
+/// A mobile controller of one session, independent of window sharing.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SessionInputHolder {
+    pub session_id: SessionId,
+    pub device_name: String,
+}
+
+/// A mobile request awaiting the desktop's grant or denial.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SessionControlRequest {
+    pub session_id: SessionId,
+    pub request_id: u64,
+    pub device_name: String,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "type")]
 pub enum ServerMessage {
+    /// Full state for this window, sent only after `SessionControlsReady`.
+    /// Requests are complete too: an absent request was granted, denied,
+    /// cancelled or expired, so the desktop prompt follows the inventory.
+    SessionControls {
+        holders: Vec<SessionInputHolder>,
+        generations: std::collections::HashMap<SessionId, u64>,
+        #[serde(default)]
+        requests: Vec<SessionControlRequest>,
+    },
     /// Fast path: raw PTY output bytes.
     PtyOutput {
         session_id: SessionId,
@@ -1461,6 +1511,9 @@ pub enum ServerMessage {
     /// windows that need to be spawned (for session restoration on startup).
     Welcome {
         window_id: WindowId,
+        /// Session-control readiness and generation-tagged input are supported.
+        #[serde(default)]
+        session_controls: bool,
         /// Window IDs that have detached sessions but no connected client.
         /// The receiving client should spawn a new process for each.
         other_windows: Vec<WindowId>,
@@ -2982,6 +3035,7 @@ mod tests {
             rmp_serde::from_slice(&hello_bytes).expect("old client schema decodes new Hello");
 
         let welcome = ServerMessage::Welcome {
+            session_controls: true,
             window_id: WindowId::new(),
             other_windows: Vec::new(),
             clipboard_gating: true,
@@ -3035,7 +3089,10 @@ mod tests {
         let welcome_bytes = rmp_serde::to_vec_named(&welcome).expect("serialize old Welcome");
         let decoded_welcome: ServerMessage =
             rmp_serde::from_slice(&welcome_bytes).expect("deserialize old Welcome");
-        assert!(matches!(decoded_welcome, ServerMessage::Welcome { agent_api: false, .. }));
+        assert!(matches!(
+            decoded_welcome,
+            ServerMessage::Welcome { agent_api: false, session_controls: false, .. }
+        ));
     }
 
     // @lat: [[protocol#Client Messages#Workspace transfer]]
@@ -3109,6 +3166,7 @@ mod tests {
             workspace_transfer: true,
             workspace_move: false,
             tab_transfer: false,
+            session_controls: true,
         };
         let new_welcome_bytes =
             rmp_serde::to_vec_named(&new_welcome).expect("serialize new Welcome");
@@ -3186,6 +3244,7 @@ mod tests {
             workspace_transfer: true,
             workspace_move: true,
             tab_transfer: false,
+            session_controls: true,
         };
         let new_welcome_bytes =
             rmp_serde::to_vec_named(&new_welcome).expect("serialize new Welcome");
@@ -3266,6 +3325,7 @@ mod tests {
             workspace_transfer: true,
             workspace_move: true,
             tab_transfer: true,
+            session_controls: true,
         };
         let new_welcome_bytes =
             rmp_serde::to_vec_named(&new_welcome).expect("serialize new Welcome");
@@ -3645,7 +3705,7 @@ mod tests {
     /// session metadata or live AI state that carries it.
     #[test]
     fn remote_protocol_advances_for_background_wait() {
-        assert_eq!(REMOTE_PROTOCOL_VERSION, 11);
+        assert_eq!(REMOTE_PROTOCOL_VERSION, 12);
     }
 
     /// The bump must keep the refusal legible: a v8 dialer meeting this server
@@ -4120,6 +4180,7 @@ mod tests {
         ));
 
         let message = ServerMessage::Welcome {
+            session_controls: true,
             window_id: WindowId::new(),
             other_windows: Vec::new(),
             clipboard_gating: true,
@@ -4170,6 +4231,7 @@ mod tests {
             [(false, false, true), (true, false, true), (false, true, false), (true, true, true)]
         {
             let message = ServerMessage::Welcome {
+                session_controls: true,
                 window_id: WindowId::new(),
                 other_windows: Vec::new(),
                 clipboard_gating: true,

@@ -1,0 +1,513 @@
+use super::session_observer::{request, response};
+use super::*;
+use scribe_remote_core::session::{
+    ControlStatus, InputAction, InputOutcome, Refusal, Request, Response,
+};
+use std::io::Read as _;
+
+const PHONE: crate::session_control::ConnectionId = crate::session_control::ConnectionId(100);
+
+struct Phone {
+    fixture: TransferFixture,
+    socket: tokio::io::DuplexStream,
+    peer: StdUnixStream,
+    worker: tokio::task::JoinHandle<()>,
+    _revocation: tokio::sync::oneshot::Sender<()>,
+    attachment: String,
+    next_request: u64,
+}
+
+async fn phone(capacity: usize) -> Phone {
+    let fixture = transfer_fixture([None, None]).await;
+    let (pty_end, peer) = StdUnixStream::pair().unwrap();
+    pty_end.set_nonblocking(true).unwrap();
+    peer.set_nonblocking(true).unwrap();
+    let fd: std::os::fd::OwnedFd = pty_end.into();
+    let (_, writer) = tokio::io::split(scribe_pty::async_fd::AsyncPtyFd::new(fd).unwrap());
+    fixture.server.live_sessions.write().await.get_mut(&fixture.left_session).unwrap().pty_write =
+        Arc::new(Mutex::new(writer));
+    let (mut socket, host) = tokio::io::duplex(capacity);
+    let (read, write) = tokio::io::split(host);
+    let (revoked, receiver) = tokio::sync::oneshot::channel();
+    let server = fixture.server.clone();
+    let worker = tokio::spawn(async move {
+        let identity = session_access::ObserverIdentity { connection: PHONE, label: "test phone" };
+        session_access::serve(read, write, &server, receiver, identity).await;
+    });
+    assert!(matches!(response(&mut socket).await, Response::Welcome { .. }));
+    let session_id = fixture.left_session.to_full_string();
+    let attached = request(&mut socket, &Request::Attach { request_id: 1, session_id }).await;
+    let Response::Attached { attachment_id, .. } = attached else { panic!("attach failed") };
+    Phone {
+        fixture,
+        socket,
+        peer,
+        worker,
+        _revocation: revoked,
+        attachment: attachment_id,
+        next_request: 2,
+    }
+}
+
+impl Phone {
+    fn id(&mut self) -> u64 {
+        let id = self.next_request;
+        self.next_request += 1;
+        id
+    }
+
+    async fn read(&mut self) -> Response {
+        let message = Request::Read {
+            request_id: self.id(),
+            attachment_id: self.attachment.clone(),
+            history_offset: 0,
+            images: false,
+        };
+        request(&mut self.socket, &message).await
+    }
+
+    async fn claim(&mut self) -> Response {
+        let message =
+            Request::Claim { request_id: self.id(), attachment_id: self.attachment.clone() };
+        request(&mut self.socket, &message).await
+    }
+
+    async fn release(&mut self, epoch: u64) -> Response {
+        let message = Request::Release {
+            request_id: self.id(),
+            attachment_id: self.attachment.clone(),
+            epoch,
+        };
+        request(&mut self.socket, &message).await
+    }
+
+    async fn text(&mut self, epoch: u64, sequence: u64, text: &str, submit: bool) -> Response {
+        let message = Request::Input {
+            request_id: self.id(),
+            attachment_id: self.attachment.clone(),
+            epoch,
+            sequence,
+            action: InputAction::Text { text: text.into(), submit },
+        };
+        request(&mut self.socket, &message).await
+    }
+
+    /// Reads, then claims; readiness follows the first delivered frame.
+    async fn ready_claim(&mut self) -> ControlStatus {
+        assert!(matches!(self.read().await, Response::Frame { .. }));
+        control(self.claim().await)
+    }
+
+    fn pty_bytes(&mut self, count: usize) -> Vec<u8> {
+        let mut bytes = vec![0; count];
+        self.peer.read_exact(&mut bytes).unwrap();
+        bytes
+    }
+
+    fn assert_pty_idle(&mut self) {
+        let error = self.peer.read(&mut [0; 16]).unwrap_err();
+        assert_eq!(error.kind(), std::io::ErrorKind::WouldBlock);
+    }
+
+    fn desktop(&self) -> ClientDispatchContext<'_> {
+        ClientDispatchContext {
+            server: &self.fixture.server,
+            writer: &self.fixture.writer,
+            attached_ids: &self.fixture.attached_ids,
+            window_id: self.fixture.source_window,
+            is_remote: false,
+        }
+    }
+
+    async fn inventory(
+        &mut self,
+    ) -> (
+        Vec<scribe_common::protocol::SessionInputHolder>,
+        Vec<scribe_common::protocol::SessionControlRequest>,
+    ) {
+        let notice: ServerMessage = tokio::time::timeout(
+            std::time::Duration::from_secs(20),
+            read_message(&mut self.fixture.client_read),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        let ServerMessage::SessionControls { holders, requests, .. } = notice else {
+            panic!("expected inventory, got {notice:?}")
+        };
+        (holders, requests)
+    }
+
+    fn winsize(&self) -> (u16, u16) {
+        let size = rustix::termios::tcgetwinsize(self.fixture.slaves.first().unwrap()).unwrap();
+        (size.ws_col, size.ws_row)
+    }
+
+    async fn generation(&self) -> u64 {
+        let sessions = self.fixture.server.live_sessions.read().await;
+        let session = sessions.get(&self.fixture.left_session).unwrap();
+        session.input_authority.lock().unwrap().generation()
+    }
+}
+
+fn control(response: Response) -> ControlStatus {
+    match response {
+        Response::Frame { control, .. } | Response::Control { control, .. } => control,
+        other => panic!("expected control status, got {other:?}"),
+    }
+}
+
+fn grid(response: Response) -> (u16, u16) {
+    match response {
+        Response::Frame { frame, .. } => (frame.columns, frame.rows),
+        other => panic!("expected a frame, got {other:?}"),
+    }
+}
+
+/// Send a claim, wait until it has taken the PTY writer (and is therefore
+/// blocked on whatever the test holds), run `release`, and return the result.
+async fn claim_blocked_on_writer(
+    socket: &mut tokio::io::DuplexStream,
+    message: &Request,
+    writer: &Mutex<tokio::io::WriteHalf<scribe_pty::async_fd::AsyncPtyFd>>,
+    release: impl FnOnce(),
+) -> Response {
+    let claim = request(socket, message);
+    tokio::pin!(claim);
+    let writer_taken = async {
+        while writer.try_lock().is_ok() {
+            tokio::task::yield_now().await;
+        }
+    };
+    tokio::select! {
+        biased;
+        _ = &mut claim => panic!("claim bypassed the held policy registry"),
+        taken = tokio::time::timeout(std::time::Duration::from_secs(1), writer_taken) => taken.unwrap(),
+    }
+    release();
+    claim.await
+}
+
+async fn opt_in(fixture: &mut TransferFixture) {
+    let mut context = ClientDispatchContext {
+        server: &fixture.server,
+        writer: &fixture.writer,
+        attached_ids: &fixture.attached_ids,
+        window_id: fixture.source_window,
+        is_remote: false,
+    };
+    dispatch_message(ClientMessage::SessionControlsReady, &mut context).await;
+    let _: ServerMessage = read_message(&mut fixture.client_read).await.unwrap();
+}
+
+async fn finish(phone: Phone) {
+    drop(phone.socket);
+    tokio::time::timeout(std::time::Duration::from_secs(3), phone.worker).await.unwrap().unwrap();
+    let sessions = phone.fixture.server.live_sessions.read().await;
+    let session = sessions.get(&phone.fixture.left_session).unwrap();
+    assert!(crate::session_control::permits_legacy(&session.input_authority));
+    assert_eq!(sessions.len(), 2);
+}
+
+// @lat: [[test#Test Harness#Mobile Input Transactions]]
+#[tokio::test]
+async fn mobile_claim_requires_replay_and_desktop_opt_in_then_writes_once() {
+    let mut phone = phone(64 * 1024).await;
+    let denied = phone.claim().await;
+    assert!(matches!(denied, Response::Refused { reason: Refusal::NotReady, .. }));
+    assert!(matches!(phone.read().await, Response::Frame { .. }));
+    let old_desktop = phone.claim().await;
+    assert!(matches!(
+        old_desktop,
+        Response::Refused { reason: Refusal::DesktopUpdateRequired, .. }
+    ));
+    opt_in(&mut phone.fixture).await;
+    let granted = control(phone.claim().await);
+    assert!(granted.yours());
+    let epoch = granted.epoch.unwrap();
+    let written = phone.text(epoch, 1, "hello", true).await;
+    assert!(matches!(written, Response::Input { outcome: InputOutcome::Written, .. }));
+    assert_eq!(phone.pty_bytes(6), b"hello\r");
+    let duplicate = phone.text(epoch, 1, "duplicate", true).await;
+    assert!(matches!(duplicate, Response::Refused { reason: Refusal::RepeatedInput, .. }));
+    phone.assert_pty_idle();
+    assert!(!control(phone.release(epoch).await).yours());
+    finish(phone).await;
+}
+
+// @lat: [[test#Test Harness#Mobile Input Transactions]]
+#[tokio::test]
+async fn desktop_input_from_before_a_control_cycle_is_fenced_at_the_pty() {
+    let mut phone = phone(64 * 1024).await;
+    opt_in(&mut phone.fixture).await;
+    let epoch = phone.ready_claim().await.epoch.unwrap();
+    assert!(!control(phone.release(epoch).await).yours());
+    let session_id = phone.fixture.left_session;
+    let current = phone.generation().await;
+    let mut context = phone.desktop();
+    let stale_key = ClientMessage::KeyInput {
+        session_id,
+        data: b"stale".to_vec(),
+        dismisses_attention: true,
+        generation: Some(0),
+    };
+    let stale_paste =
+        ClientMessage::PasteInput { session_id, text: "stale paste".into(), generation: Some(0) };
+    dispatch_message(stale_key, &mut context).await;
+    dispatch_message(stale_paste, &mut context).await;
+    let fresh = ClientMessage::KeyInput {
+        session_id,
+        data: b"fresh!".to_vec(),
+        dismisses_attention: true,
+        generation: Some(current),
+    };
+    dispatch_message(fresh, &mut context).await;
+    assert_eq!(phone.pty_bytes(6), b"fresh!");
+    phone.assert_pty_idle();
+    finish(phone).await;
+}
+
+// @lat: [[test#Test Harness#Mobile Input Transactions]]
+#[tokio::test]
+async fn controller_resize_owns_geometry_until_release_restores_the_desktop_size() {
+    let mut phone = phone(64 * 1024).await;
+    opt_in(&mut phone.fixture).await;
+    assert_eq!(grid(phone.read().await), (80, 24));
+    let epoch = control(phone.claim().await).epoch.unwrap();
+    let resize = Request::Resize {
+        request_id: phone.id(),
+        attachment_id: phone.attachment.clone(),
+        epoch,
+        columns: 40,
+        rows: 10,
+    };
+    let resized = request(&mut phone.socket, &resize).await;
+    assert!(matches!(resized, Response::Resized { columns: 40, rows: 10, .. }));
+    assert_eq!(grid(phone.read().await), (40, 10));
+    assert_eq!(phone.winsize(), (40, 10));
+    // A desktop request during the override only updates the restore target.
+    let desktop_resize = ClientMessage::Resize {
+        session_id: phone.fixture.left_session,
+        size: TerminalSize { cols: 100, rows: 30, cell_width: 8, cell_height: 16 },
+    };
+    dispatch_message(desktop_resize, &mut phone.desktop()).await;
+    assert_eq!(grid(phone.read().await), (40, 10));
+    assert!(!control(phone.release(epoch).await).yours());
+    tokio::time::timeout(std::time::Duration::from_secs(2), async {
+        while grid(phone.read().await) != (100, 30) {}
+    })
+    .await
+    .unwrap();
+    assert_eq!(phone.winsize(), (100, 30));
+    finish(phone).await;
+}
+
+async fn request_and_grant_fixture() -> Phone {
+    let mut phone = phone(64 * 1024).await;
+    opt_in(&mut phone.fixture).await;
+    phone.fixture.server.remote_control.sharing.lock().unwrap().control_acquisition =
+        scribe_config::ControlAcquisition::RequestAndGrant;
+    // Readiness follows the first delivered frame, so status is read twice.
+    phone.read().await;
+    let first = control(phone.read().await);
+    assert!(first.can_claim && !first.pending());
+    phone
+}
+
+// @lat: [[test#Test Harness#Mobile Input Transactions]]
+#[tokio::test]
+async fn request_and_grant_reports_a_denial_once_and_reopens_claiming() {
+    let mut phone = request_and_grant_fixture().await;
+    let requested = control(phone.claim().await);
+    assert!(requested.pending() && !requested.yours() && !requested.can_claim);
+    let (holders, requests) = phone.inventory().await;
+    assert!(holders.is_empty());
+    assert_eq!(requests.len(), 1);
+    assert_eq!(requests[0].device_name, "test phone");
+    let decision = ClientMessage::SessionControlDecision {
+        session_id: phone.fixture.left_session,
+        request_id: requests[0].request_id,
+        accept: false,
+    };
+    dispatch_message(decision, &mut phone.desktop()).await;
+    assert!(phone.inventory().await.1.is_empty());
+    let denied = control(phone.read().await);
+    assert_eq!(denied.refusal, Some(Refusal::ApprovalDenied));
+    assert!(!denied.pending() && denied.can_claim);
+    assert_eq!(control(phone.read().await).refusal, None);
+    finish(phone).await;
+}
+
+// @lat: [[test#Test Harness#Mobile Input Transactions]]
+#[tokio::test]
+async fn request_and_grant_lease_is_adopted_and_typed_with() {
+    let mut phone = request_and_grant_fixture().await;
+    assert!(control(phone.claim().await).pending());
+    let (_, requests) = phone.inventory().await;
+    let decision = ClientMessage::SessionControlDecision {
+        session_id: phone.fixture.left_session,
+        request_id: requests[0].request_id,
+        accept: true,
+    };
+    dispatch_message(decision, &mut phone.desktop()).await;
+    let (holders, pending) = phone.inventory().await;
+    assert!(pending.is_empty());
+    assert_eq!(holders.len(), 1);
+    let granted = control(phone.read().await);
+    assert!(granted.yours() && !granted.pending());
+    let epoch = granted.epoch.unwrap();
+    let written = phone.text(epoch, 1, "ok", false).await;
+    assert!(matches!(written, Response::Input { outcome: InputOutcome::Written, .. }));
+    assert_eq!(phone.pty_bytes(2), b"ok");
+    finish(phone).await;
+}
+
+// @lat: [[test#Test Harness#Mobile Input Transactions]]
+#[tokio::test]
+async fn a_server_handoff_never_carries_a_mobile_lease_forward() {
+    let mut phone = phone(64 * 1024).await;
+    opt_in(&mut phone.fixture).await;
+    assert!(phone.ready_claim().await.yours());
+    // The old process serializes its live sessions while the lease is held.
+    let (sessions, _fds) = serialize_live_for_handoff(&phone.fixture.server.live_sessions).await;
+    let state = crate::handoff::HandoffState {
+        version: crate::handoff::HANDOFF_VERSION,
+        sessions,
+        ..serde_json::from_str("{\"version\":0,\"sessions\":[],\"workspaces\":[]}").unwrap()
+    };
+    let encoded = serde_json::to_vec(&state).unwrap();
+    let decoded: crate::handoff::HandoffState = serde_json::from_slice(&encoded).unwrap();
+    // No field in the payload names the holder, its epoch or a request.
+    let text = String::from_utf8(encoded).unwrap();
+    assert!(!text.contains("test phone") && !text.contains("lease") && !text.contains("epoch"));
+    assert_eq!(decoded.sessions.len(), 2);
+    // The successor restores the PTYs into a fresh registry; every restored
+    // session accepts desktop input and the old epoch names nothing.
+    let masters: Vec<std::os::fd::OwnedFd> =
+        decoded.sessions.iter().map(|_| nix::pty::openpty(None, None).unwrap().master).collect();
+    let manager = SessionManager::restore_from_handoff(&decoded, masters, 100).unwrap();
+    let live_sessions = new_live_session_registry();
+    activate_pending_sessions(
+        &manager,
+        &Arc::new(RwLock::new(WorkspaceManager::new(Vec::new()))),
+        &live_sessions,
+        &new_window_shares(),
+        &Arc::new(GitRefWatcherControl::new(false)),
+    )
+    .await;
+    wait_for_live_sessions(&live_sessions, 2).await;
+    let restored = live_sessions.read().await;
+    for session in restored.values() {
+        assert!(crate::session_control::permits_legacy(&session.input_authority));
+        let authority = session.input_authority.lock().unwrap();
+        assert!(!authority.permits(Some((PHONE, 1)), std::time::Instant::now()));
+        assert!(authority.holder(std::time::Instant::now()).is_none());
+    }
+    drop(restored);
+    finish(phone).await;
+}
+
+#[tokio::test]
+async fn lifecycle_revocation_cannot_be_undone_by_a_claim_awaiting_policy() {
+    let mut phone = phone(64 * 1024).await;
+    opt_in(&mut phone.fixture).await;
+    assert!(matches!(phone.read().await, Response::Frame { .. }));
+    let (writer, authority) = {
+        let sessions = phone.fixture.server.live_sessions.read().await;
+        let session = sessions.get(&phone.fixture.left_session).unwrap();
+        (Arc::clone(&session.pty_write), Arc::clone(&session.input_authority))
+    };
+    // Hold the policy registry through a cloned handle so the guard does not
+    // pin `phone` for the rest of the test.
+    let shares = Arc::clone(&phone.fixture.server.window_shares);
+    let policy = shares.write().await;
+    let message =
+        Request::Claim { request_id: phone.id(), attachment_id: phone.attachment.clone() };
+    let revoke_then_release = || {
+        authority.lock().unwrap().revoke();
+        drop(policy);
+    };
+    let result =
+        claim_blocked_on_writer(&mut phone.socket, &message, &writer, revoke_then_release).await;
+    assert!(matches!(result, Response::Refused { reason: Refusal::ControlLost, .. }));
+    assert!(crate::session_control::permits_legacy(&authority));
+    finish(phone).await;
+}
+
+#[tokio::test]
+async fn queued_clipboard_reply_rechecks_control_after_the_writer_lock() {
+    let mut phone = phone(64 * 1024).await;
+    let (writer, authority) = {
+        let sessions = phone.fixture.server.live_sessions.read().await;
+        let session = sessions.get(&phone.fixture.left_session).unwrap();
+        (Arc::clone(&session.pty_write), Arc::clone(&session.input_authority))
+    };
+    let held = writer.lock().await;
+    let formatter: ClipboardReplyFormatter = Arc::new(|text| format!("<{text}>"));
+    let reply = write_clipboard_reply(
+        &writer,
+        Some(Arc::clone(&authority)),
+        &formatter,
+        "private clipboard",
+    );
+    tokio::pin!(reply);
+    tokio::select! {
+        biased;
+        _ = &mut reply => panic!("clipboard reply bypassed the held writer"),
+        () = std::future::ready(()) => {},
+    }
+    authority.lock().unwrap().claim(PHONE, "phone".into(), std::time::Instant::now()).unwrap();
+    authority.lock().unwrap().revoke();
+    drop(held);
+    reply.await.unwrap();
+    assert_eq!(phone.pty_bytes(2), b"<>");
+    phone.assert_pty_idle();
+    finish(phone).await;
+}
+
+#[tokio::test]
+async fn lease_expiry_preserves_a_partially_received_request() {
+    use tokio::io::AsyncWriteExt as _;
+    let mut phone = phone(2).await;
+    opt_in(&mut phone.fixture).await;
+    assert!(phone.ready_claim().await.yours());
+    assert_eq!(phone.inventory().await.0.len(), 1);
+    let deadline = {
+        let sessions = phone.fixture.server.live_sessions.read().await;
+        let session = sessions.get(&phone.fixture.left_session).unwrap();
+        session.input_authority.lock().unwrap().deadline(PHONE).unwrap()
+    };
+    let payload = rmp_serde::to_vec_named(&Request::Ping { request_id: 4 }).unwrap();
+    let mut wire = u32::try_from(payload.len()).unwrap().to_be_bytes().to_vec();
+    wire.extend(payload);
+    // Three bytes cannot fit in this two-byte pipe until the read has begun.
+    phone.socket.write_all(&wire[..3]).await.unwrap();
+    assert!(std::time::Instant::now() < deadline);
+    assert!(phone.inventory().await.0.is_empty(), "the lease must lapse on time");
+    phone.socket.write_all(&wire[3..]).await.unwrap();
+    assert!(matches!(response(&mut phone.socket).await, Response::Pong { request_id: 4 }));
+    finish(phone).await;
+}
+
+#[tokio::test]
+async fn mobile_input_rejects_a_scope_move_and_request_grant_policy() {
+    let mut phone = phone(64 * 1024).await;
+    opt_in(&mut phone.fixture).await;
+    let epoch = phone.ready_claim().await.epoch.unwrap();
+    let foreign = WindowId::new();
+    phone
+        .fixture
+        .server
+        .workspace_manager
+        .write()
+        .await
+        .assign_session_to_window(foreign, phone.fixture.left_session);
+    let moved = phone.text(epoch, 1, "wrong scope", true).await;
+    assert!(matches!(moved, Response::Refused { reason: Refusal::ControlLost, .. }));
+    phone.fixture.server.remote_control.sharing.lock().unwrap().control_acquisition =
+        scribe_config::ControlAcquisition::RequestAndGrant;
+    let restricted = control(phone.claim().await);
+    assert!(restricted.pending() && !restricted.yours());
+    phone.assert_pty_idle();
+    finish(phone).await;
+}

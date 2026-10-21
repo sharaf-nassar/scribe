@@ -2697,6 +2697,23 @@ impl SessionTerminal {
             .map(|retained| retained.to_vec())
     }
 
+    /// One bounded slice of retained canonical RGBA, without copying the image.
+    #[must_use]
+    pub fn canonical_rgba_slice(
+        &self,
+        definition: &TerminalImageDefinition,
+        offset: u64,
+        length: u32,
+    ) -> Option<Vec<u8>> {
+        let retained = self
+            .canonical_rgba
+            .get(&definition.id)
+            .filter(|retained| retained.len() as u64 == definition.rgba_bytes)?;
+        let start = usize::try_from(offset).ok()?;
+        let end = start.checked_add(usize::try_from(length).ok()?)?;
+        retained.get(start..end).map(<[u8]>::to_vec)
+    }
+
     fn append_image(
         &self,
         range: RawByteRange,
@@ -3088,13 +3105,38 @@ fn rejection_category(reason: TerminalImageRejectionReason) -> GraphicsFailureCa
 // @lat: [[terminal-images#Terminal Images#Server-Owned Session State Seam]]
 pub struct PtyTerminalImageState {
     terminal: SessionTerminal,
+    presentation_pending: tokio::sync::watch::Sender<bool>,
+    /// Advances on every canonical publication so pixel pulls can detect a
+    /// scene change without comparing definitions or placements.
+    scene_revision: u64,
 }
 
 impl PtyTerminalImageState {
     /// Construct the reader-owned seam from process policy.
     #[must_use]
     pub fn new(policy: Arc<TerminalImageProcessPolicy>) -> Self {
-        Self { terminal: SessionTerminal::new(policy) }
+        let (presentation_pending, _) = tokio::sync::watch::channel(false);
+        Self { terminal: SessionTerminal::new(policy), presentation_pending, scene_revision: 0 }
+    }
+
+    /// Current canonical scene identity for bounded mobile pixel pulls.
+    #[must_use]
+    pub const fn scene_revision(&self) -> u64 {
+        self.scene_revision
+    }
+
+    /// Image checkpoints can flush a partial Term while VTE remains synchronized.
+    /// Update under the image lock so capture never mistakes that state for a frame.
+    pub fn set_presentation_pending(&mut self, pending: bool) {
+        if *self.presentation_pending.borrow() != pending {
+            self.presentation_pending.send_replace(pending);
+        }
+    }
+
+    /// Subscribe under the image lock before testing whether capture must wait.
+    #[must_use]
+    pub fn presentation_updates(&self) -> tokio::sync::watch::Receiver<bool> {
+        self.presentation_pending.subscribe()
     }
 
     /// Return payload-free state facts for diagnostics and evidence.
@@ -3136,6 +3178,7 @@ impl PtyTerminalImageState {
     pub fn release_for_policy_disable(
         &mut self,
     ) -> Result<Option<SessionTerminalCommit>, SessionTerminalError> {
+        self.scene_revision = self.scene_revision.saturating_add(1);
         self.terminal.release_for_policy_disable()
     }
 
@@ -3178,6 +3221,7 @@ impl PtyTerminalImageState {
         commit: &SessionTerminalCommit,
         payload: DefinitionPayload<'_>,
     ) -> Result<Vec<TerminalImageLiveMessage>, SessionTerminalError> {
+        self.scene_revision = self.scene_revision.saturating_add(1);
         self.terminal.commit_and_publish(commit, payload)
     }
 
@@ -3187,6 +3231,7 @@ impl PtyTerminalImageState {
         span: &ObservedTerminalGridSpan,
         payload: DefinitionPayload<'_>,
     ) -> Result<Vec<TerminalImageLiveMessage>, SessionTerminalError> {
+        self.scene_revision = self.scene_revision.saturating_add(1);
         self.terminal.commit_span_and_publish(span, payload)
     }
 
@@ -3202,6 +3247,7 @@ impl PtyTerminalImageState {
         state: &SessionImageHandoff,
         install: &mut dyn FnMut(&TerminalImageDefinition, Vec<u8>),
     ) -> Result<(), SessionTerminalError> {
+        self.scene_revision = self.scene_revision.saturating_add(1);
         self.terminal.restore_handoff(state, install)
     }
 
@@ -3216,6 +3262,17 @@ impl PtyTerminalImageState {
     #[must_use]
     pub fn canonical_rgba(&self, definition: &TerminalImageDefinition) -> Option<Vec<u8>> {
         self.terminal.canonical_rgba(definition)
+    }
+
+    /// One bounded slice of retained pixels for a mobile pull.
+    #[must_use]
+    pub fn canonical_rgba_slice(
+        &self,
+        definition: &TerminalImageDefinition,
+        offset: u64,
+        length: u32,
+    ) -> Option<Vec<u8>> {
+        self.terminal.canonical_rgba_slice(definition, offset, length)
     }
 
     /// Payload-free canonical definitions for inspection and evidence.

@@ -1,0 +1,259 @@
+//! Session-scoped observation messages. No legacy window or host-admin commands.
+
+use serde::{Deserialize, Serialize};
+
+use crate::frame::Frame;
+
+/// Exactly one request is processed at a time per authenticated connection.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum Request {
+    List {
+        request_id: u64,
+    },
+    Attach {
+        request_id: u64,
+        session_id: String,
+    },
+    Read {
+        request_id: u64,
+        attachment_id: String,
+        history_offset: u32,
+        /// Client renders canonical images; otherwise image-bearing views refuse.
+        #[serde(default)]
+        images: bool,
+    },
+    /// One bounded slice of canonical RGBA for a definition the frame described.
+    Pixels {
+        request_id: u64,
+        attachment_id: String,
+        revision: u64,
+        image_id: u64,
+        generation: u64,
+        offset: u64,
+        length: u32,
+    },
+    Detach {
+        request_id: u64,
+        attachment_id: String,
+    },
+    Ping {
+        request_id: u64,
+    },
+    Claim {
+        request_id: u64,
+        attachment_id: String,
+    },
+    Release {
+        request_id: u64,
+        attachment_id: String,
+        epoch: u64,
+    },
+    Input {
+        request_id: u64,
+        attachment_id: String,
+        epoch: u64,
+        sequence: u64,
+        action: InputAction,
+    },
+    /// The controller's explicit grid for its one session; ends with its control.
+    Resize {
+        request_id: u64,
+        attachment_id: String,
+        epoch: u64,
+        columns: u16,
+        rows: u16,
+    },
+}
+
+impl Request {
+    #[must_use]
+    pub const fn id(&self) -> u64 {
+        match self {
+            Self::List { request_id }
+            | Self::Attach { request_id, .. }
+            | Self::Read { request_id, .. }
+            | Self::Pixels { request_id, .. }
+            | Self::Detach { request_id, .. }
+            | Self::Ping { request_id }
+            | Self::Claim { request_id, .. }
+            | Self::Release { request_id, .. }
+            | Self::Input { request_id, .. }
+            | Self::Resize { request_id, .. } => *request_id,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SessionEntry {
+    pub session_id: String,
+    pub workspace_id: String,
+    pub window_id: Option<String>,
+    pub title: String,
+    pub cwd: Option<String>,
+    pub shell: String,
+    pub workspace: Option<String>,
+    pub ai_state: Option<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Refusal {
+    SessionNotFound,
+    StaleAttachment,
+    InvalidRequest,
+    ResourceLimit,
+    ImagesUnavailable,
+    /// The scene changed; request a new frame before more pixels.
+    StaleScene,
+    Disabled,
+    AccessRevoked,
+    InternalError,
+    DesktopUpdateRequired,
+    ApprovalRequired,
+    /// The desktop denied this connection's request, or it lapsed unanswered.
+    ApprovalDenied,
+    ControlLost,
+    InputBusy,
+    RepeatedInput,
+    NotReady,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum InputAction {
+    /// Committed IME text, with an optional explicit Enter in the same transaction.
+    Text {
+        text: String,
+        #[serde(default)]
+        submit: bool,
+    },
+    /// One virtual keystroke. Only Pressed is accepted; the server appends a
+    /// release when the application's keyboard protocol requests it.
+    Key { key: crate::keyboard::KeyInput },
+}
+
+/// This connection's relationship to the session's input lease.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ControlRole {
+    /// Observing; `can_claim` says whether a claim may be attempted.
+    #[default]
+    Observer,
+    /// This connection's request-and-grant petition awaits the desktop.
+    Pending,
+    /// This connection holds the lease named by `epoch`.
+    Holder,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ControlStatus {
+    pub holder: Option<String>,
+    pub epoch: Option<u64>,
+    #[serde(default)]
+    pub role: ControlRole,
+    pub can_claim: bool,
+    pub refusal: Option<Refusal>,
+}
+
+impl ControlStatus {
+    #[must_use]
+    pub fn yours(&self) -> bool {
+        self.role == ControlRole::Holder
+    }
+
+    #[must_use]
+    pub fn pending(&self) -> bool {
+        self.role == ControlRole::Pending
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum InputOutcome {
+    Written,
+    NoBytes,
+    Uncertain,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum Response {
+    Shutdown {
+        reason: Refusal,
+    },
+    Welcome {
+        version: u16,
+        connection_id: String,
+        /// Whether host acquisition policy permits explicit free claims.
+        control_available: bool,
+    },
+    Sessions {
+        request_id: u64,
+        sessions: Vec<SessionEntry>,
+    },
+    Attached {
+        request_id: u64,
+        attachment_id: String,
+        session_id: String,
+    },
+    Frame {
+        request_id: u64,
+        attachment_id: String,
+        frame: Box<Frame>,
+        #[serde(default)]
+        control: ControlStatus,
+    },
+    Control {
+        request_id: u64,
+        control: ControlStatus,
+    },
+    Input {
+        request_id: u64,
+        sequence: u64,
+        outcome: InputOutcome,
+    },
+    Detached {
+        request_id: u64,
+    },
+    Resized {
+        request_id: u64,
+        columns: u16,
+        rows: u16,
+    },
+    Pixels {
+        request_id: u64,
+        revision: u64,
+        image_id: u64,
+        generation: u64,
+        offset: u64,
+        data: crate::terminal_images::BoundedImageBytes,
+        final_chunk: bool,
+    },
+    Pong {
+        request_id: u64,
+    },
+    Refused {
+        request_id: u64,
+        reason: Refusal,
+    },
+}
+
+impl Response {
+    #[must_use]
+    pub const fn request_id(&self) -> Option<u64> {
+        match self {
+            Self::Welcome { .. } | Self::Shutdown { .. } => None,
+            Self::Sessions { request_id, .. }
+            | Self::Attached { request_id, .. }
+            | Self::Frame { request_id, .. }
+            | Self::Detached { request_id }
+            | Self::Resized { request_id, .. }
+            | Self::Pixels { request_id, .. }
+            | Self::Pong { request_id }
+            | Self::Refused { request_id, .. }
+            | Self::Control { request_id, .. }
+            | Self::Input { request_id, .. } => Some(*request_id),
+        }
+    }
+}

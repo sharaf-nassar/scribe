@@ -120,7 +120,11 @@ impl LanDialer {
             device_id = %identity.device_id_hex(),
             "built the LAN dial identity from the local server"
         );
-        Ok(Self { tls: LanTls::new(Arc::new(identity), Arc::new(NoServerPins)), host, port })
+        Ok(Self {
+            tls: LanTls::new(identity.cert_chain(), identity.signing_key(), Arc::new(NoServerPins)),
+            host,
+            port,
+        })
     }
 
     /// The peer this dialer targets, for logging and status copy.

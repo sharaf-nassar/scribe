@@ -1,0 +1,599 @@
+use super::*;
+use scribe_remote_core::{
+    bootstrap::{Hello, Offer, Preamble},
+    framing::{self, REQUEST_LIMIT, RESPONSE_LIMIT},
+    session::{Refusal, Request, Response},
+};
+use tokio::io::DuplexStream;
+
+// Test-only fixture pins never enter the production listener configuration.
+struct FixturePhones;
+impl crate::lan::tls::DevicePins for FixturePhones {
+    fn is_pinned(&self, _peer: &crate::lan::tls::DeviceId) -> bool {
+        true
+    }
+}
+
+/// A raw fixture slave captures input without a shell, echo or signal delivery.
+fn raw_slave(fixture: &TransferFixture) -> scribe_pty::async_fd::AsyncPtyFd {
+    let fd = fixture.slaves.first().unwrap().try_clone().unwrap();
+    let mut attributes = rustix::termios::tcgetattr(&fd).unwrap();
+    attributes.make_raw();
+    rustix::termios::tcsetattr(&fd, rustix::termios::OptionalActions::Now, &attributes).unwrap();
+    scribe_pty::async_fd::AsyncPtyFd::new(fd).unwrap()
+}
+
+/// Seed the fixture session: desktop opt-in, title, two text lines, a green
+/// classic image and a blue Unicode-placeholder image. The latter two prove
+/// real pixel transport and both placement paint paths on the phone.
+async fn seed_device_session(
+    fixture: &TransferFixture,
+    slave: &mut scribe_pty::async_fd::AsyncPtyFd,
+) {
+    {
+        let mut shares = fixture.server.window_shares.write().await;
+        shares
+            .get_mut(&fixture.source_window)
+            .unwrap()
+            .participant_for_writer_mut(&fixture.writer)
+            .unwrap()
+            .session_controls = SessionControlSupport::Supported;
+    }
+    let (images, term) = {
+        let mut sessions = fixture.server.live_sessions.write().await;
+        let session = sessions.get_mut(&fixture.left_session).unwrap();
+        session.title = Some("Mobile fixture".into());
+        let mut sharing = lock_image_sharing(&session.image_sharing);
+        sharing.set_master_enabled(true);
+        sharing.latch(TerminalImageCapabilities::V1);
+        (Arc::clone(&session.terminal_images), Arc::clone(&session.term))
+    };
+    {
+        let mut terminal = term.lock().await;
+        let mut parser: vte::ansi::Processor = vte::ansi::Processor::new();
+        parser.advance(
+            &mut *terminal,
+            b"Scribe mobile live fixture\r\nAuthenticated session observation\r\n",
+        );
+    }
+    slave
+        .write_all(b"\x1b[3;1H\x1b_Ga=T,f=24,s=2,v=2,i=5,c=4,r=2;AP8AAP8AAP8AAP8A\x1b\\\r\n")
+        .await
+        .unwrap();
+    let placeholder = "\x1b[6;1H\x1b_Ga=T,U=1,f=24,s=2,v=1,i=6,c=2,r=1;AAD/AAD/\x1b\\\x1b[38;5;6m\u{10eeee}\u{0305}\u{0305}\u{10eeee}\u{0305}\u{030d}\x1b[39m\r\n";
+    slave.write_all(placeholder.as_bytes()).await.unwrap();
+    tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        while images.lock().await.state().placement_count != 2 {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+}
+
+/// Read one ESC-terminated reply from the application side of the PTY.
+async fn read_reply(slave: &mut scribe_pty::async_fd::AsyncPtyFd) -> Vec<u8> {
+    let mut reply = Vec::new();
+    while !reply.ends_with(b"\x1b\\") {
+        let mut byte = [0; 1];
+        tokio::io::AsyncReadExt::read_exact(slave, &mut byte).await.unwrap();
+        reply.push(byte[0]);
+    }
+    reply
+}
+
+/// Collect every byte the phone connections write until `stopped`, plus a
+/// short drain for what the last connection wrote just before it closed.
+async fn collect_soak_input(
+    slave: &mut scribe_pty::async_fd::AsyncPtyFd,
+    mut stopped: tokio::sync::oneshot::Receiver<()>,
+) -> Vec<u8> {
+    let mut collected = Vec::new();
+    let mut buffer = [0; 256];
+    loop {
+        tokio::select! {
+            _ = &mut stopped => break,
+            read = tokio::io::AsyncReadExt::read(slave, &mut buffer) => {
+                collected.extend_from_slice(&buffer[..read.unwrap()]);
+            }
+        }
+    }
+    let drain = std::time::Duration::from_millis(500);
+    while let Ok(Ok(read)) =
+        tokio::time::timeout(drain, tokio::io::AsyncReadExt::read(slave, &mut buffer)).await
+    {
+        if read == 0 {
+            break;
+        }
+        collected.extend_from_slice(&buffer[..read]);
+    }
+    collected
+}
+
+/// The application side of the fixture PTY: consume the two Kitty replies the
+/// seed owes, then either count soak markers or answer one control exchange.
+async fn device_application(
+    mut slave: scribe_pty::async_fd::AsyncPtyFd,
+    soak: bool,
+    stopped: tokio::sync::oneshot::Receiver<()>,
+) -> Vec<u8> {
+    tokio::time::timeout(std::time::Duration::from_mins(30), async {
+        assert_eq!(read_reply(&mut slave).await, b"\x1b_Gi=5;OK\x1b\\");
+        assert_eq!(read_reply(&mut slave).await, b"\x1b_Gi=6;OK\x1b\\");
+        if soak {
+            return collect_soak_input(&mut slave, stopped).await;
+        }
+        let mut bytes = [0; 7];
+        tokio::io::AsyncReadExt::read_exact(&mut slave, &mut bytes).await.unwrap();
+        assert_eq!(&bytes, b"phone\r\x03");
+        slave.write_all(b"\r\nMobile input accepted\r\n").await.unwrap();
+        Vec::new()
+    })
+    .await
+    .unwrap()
+}
+
+/// Bind the loopback listener, publish its metadata for the driver, and return
+/// the accept context the production LAN handler needs.
+async fn device_listener(fixture: &TransferFixture) -> (TcpListener, LanAccept) {
+    use rustls::pki_types::{CertificateDer, PrivatePkcs8KeyDer};
+    let host = scribe_remote_core::client::generate_credential().unwrap();
+    let host_id =
+        crate::lan::tls::device_id_from_cert(&CertificateDer::from(host.certificate.clone()))
+            .unwrap();
+    let control = RemoteControl::new();
+    control.lan.enabled.store(true, Ordering::SeqCst);
+    let accept = LanAccept {
+        server: fixture.server.clone(),
+        control: Arc::clone(&control),
+        networks: Arc::clone(&control.trusted_networks),
+        lan_tls: Arc::new(LanTls::new(
+            vec![CertificateDer::from(host.certificate)],
+            PrivatePkcs8KeyDer::from(host.private_key).into(),
+            Arc::new(FixturePhones),
+        )),
+    };
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let metadata = serde_json::json!({
+        "port": listener.local_addr().unwrap().port(),
+        "fingerprint": scribe_remote_core::client::hex_id(&host_id),
+        "session_id": fixture.left_session.to_full_string(),
+    });
+    let output = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../test-output/mobile-device-peer.json");
+    std::fs::create_dir_all(output.parent().unwrap()).unwrap();
+    let temporary = output.with_extension("json.tmp");
+    std::fs::write(&temporary, serde_json::to_vec(&metadata).unwrap()).unwrap();
+    std::fs::rename(temporary, &output).unwrap();
+    (listener, accept)
+}
+
+/// An explicit device-test fixture, never started by the ordinary test suite.
+/// Serves only two in-memory PTYs on loopback, with no user shells or trust
+/// writes. `SCRIBE_MOBILE_SOAK=N` switches to the reconnect soak: the driver
+/// reconnects N times and sends one marker per connection; the fixture counts
+/// every byte that actually reached the PTY.
+#[tokio::test]
+#[ignore = "requires the Android integration-test driver"]
+async fn mobile_device_fixture() {
+    let fixture = transfer_fixture([None, None]).await;
+    let mut slave = raw_slave(&fixture);
+    seed_device_session(&fixture, &mut slave).await;
+    let soak: Option<usize> =
+        std::env::var("SCRIBE_MOBILE_SOAK").ok().and_then(|value| value.parse().ok());
+    let (stop_input, stopped) = tokio::sync::oneshot::channel::<()>();
+    let application = tokio::spawn(device_application(slave, soak.is_some(), stopped));
+    let (listener, accept) = device_listener(&fixture).await;
+    // First TLS connection discovers the host key and closes; every later one
+    // verifies that pin and uses the ordinary authenticated LAN handler.
+    for _ in 0..soak.map_or(2, |count| count + 1) {
+        let wait = std::time::Duration::from_mins(3);
+        let (socket, address) =
+            tokio::time::timeout(wait, listener.accept()).await.unwrap().unwrap();
+        tokio::time::timeout(wait, handle_lan_client(socket, address, accept.clone()))
+            .await
+            .unwrap();
+    }
+    drop(stop_input);
+    let collected = application.await.unwrap();
+    if let Some(count) = soak {
+        // Exactly one marker per connection, in order, and nothing else.
+        let expected: Vec<u8> =
+            (0..count).flat_map(|index| format!("r{index}\r").into_bytes()).collect();
+        assert_eq!(String::from_utf8_lossy(&collected), String::from_utf8_lossy(&expected));
+    }
+    let sessions = fixture.server.live_sessions.read().await;
+    assert_eq!(sessions.len(), 2);
+    assert!(crate::session_control::permits_legacy(
+        &sessions.get(&fixture.left_session).unwrap().input_authority
+    ));
+    assert_eq!(fixture.server.window_shares.read().await.len(), 1);
+}
+
+#[tokio::test]
+async fn queued_desktop_input_rechecks_authority_at_the_pty_write_boundary() {
+    use std::io::Read as _;
+    let fixture = transfer_fixture([None, None]).await;
+    let (socket, mut peer) = std::os::unix::net::UnixStream::pair().unwrap();
+    socket.set_nonblocking(true).unwrap();
+    peer.set_nonblocking(true).unwrap();
+    let fd: std::os::fd::OwnedFd = socket.into();
+    let (_, output) = tokio::io::split(scribe_pty::async_fd::AsyncPtyFd::new(fd).unwrap());
+    let writer = Arc::new(Mutex::new(output));
+    let (authority, handoff) = {
+        let mut sessions = fixture.server.live_sessions.write().await;
+        let session = sessions.get_mut(&fixture.left_session).unwrap();
+        session.pty_write = Arc::clone(&writer);
+        session.ai_state = Some(AiProcessState::new(AiState::WaitingForInput));
+        (Arc::clone(&session.input_authority), Arc::clone(&session.input_handoff))
+    };
+    let held = handoff.lock().await;
+    let sessions = Arc::clone(&fixture.server.live_sessions);
+    let attached = Arc::clone(&fixture.attached_ids);
+    let target = fixture.left_session;
+    let queued = tokio::spawn(async move {
+        handle_key_input(target, (b"stale command\r", None), true, &sessions, &attached).await;
+    });
+    // Attention dismissal proves the first authorization check already passed.
+    let attention_cleared = async {
+        while fixture.server.live_sessions.read().await.get(&target).unwrap().ai_state.is_some() {
+            tokio::task::yield_now().await;
+        }
+    };
+    tokio::time::timeout(std::time::Duration::from_secs(1), attention_cleared).await.unwrap();
+    {
+        let _write = writer.lock().await;
+        authority
+            .lock()
+            .unwrap()
+            .claim(
+                crate::session_control::ConnectionId(1),
+                "phone".into(),
+                std::time::Instant::now(),
+            )
+            .unwrap();
+    }
+    // A full claim/release cycle must not revive the old queued input either.
+    authority.lock().unwrap().revoke();
+    drop(held);
+    queued.await.unwrap();
+    let error = peer.read(&mut [0u8; 32]).unwrap_err();
+    assert_eq!(error.kind(), std::io::ErrorKind::WouldBlock);
+    {
+        let _handoff = handoff.lock().await;
+        let _write = writer.lock().await;
+        authority.lock().unwrap().revoke();
+    }
+    handle_key_input(
+        target,
+        (b"ok", None),
+        false,
+        &fixture.server.live_sessions,
+        &fixture.attached_ids,
+    )
+    .await;
+    let mut bytes = [0u8; 2];
+    peer.read_exact(&mut bytes).unwrap();
+    assert_eq!(&bytes, b"ok");
+}
+
+#[tokio::test]
+async fn desktop_session_control_opt_in_and_reclaim_are_window_scoped() {
+    let mut fixture = transfer_fixture([None, None]).await;
+    let (writer, authority) = {
+        let sessions = fixture.server.live_sessions.read().await;
+        let session = sessions.get(&fixture.left_session).unwrap();
+        (Arc::clone(&session.pty_write), Arc::clone(&session.input_authority))
+    };
+    let phone = crate::session_control::ConnectionId(1);
+    let epoch = {
+        let _guard = writer.lock().await;
+        authority.lock().unwrap().claim(phone, "phone".into(), std::time::Instant::now()).unwrap()
+    };
+    let mut context = ClientDispatchContext {
+        server: &fixture.server,
+        writer: &fixture.writer,
+        attached_ids: &fixture.attached_ids,
+        window_id: fixture.source_window,
+        is_remote: false,
+    };
+    dispatch_message(ClientMessage::SessionControlsReady, &mut context).await;
+    let notice: ServerMessage = read_message(&mut fixture.client_read).await.unwrap();
+    assert!(
+        matches!(notice, ServerMessage::SessionControls { holders, .. } if holders.len() == 1 && holders.first().unwrap().session_id == fixture.left_session)
+    );
+    fixture
+        .server
+        .workspace_manager
+        .write()
+        .await
+        .assign_session_to_window(WindowId::new(), fixture.left_session);
+    dispatch_message(
+        ClientMessage::ReclaimSession { session_id: fixture.left_session },
+        &mut context,
+    )
+    .await;
+    assert!(authority.lock().unwrap().permits(Some((phone, epoch)), std::time::Instant::now()));
+    fixture
+        .server
+        .workspace_manager
+        .write()
+        .await
+        .assign_session_to_window(fixture.source_window, fixture.left_session);
+    dispatch_message(
+        ClientMessage::ReclaimSession { session_id: fixture.left_session },
+        &mut context,
+    )
+    .await;
+    let cleared: ServerMessage = read_message(&mut fixture.client_read).await.unwrap();
+    assert!(
+        matches!(cleared, ServerMessage::SessionControls { holders, .. } if holders.is_empty())
+    );
+    assert!(crate::session_control::permits_legacy(&authority));
+}
+
+#[tokio::test]
+async fn desktop_paste_holds_handoff_barrier_through_the_closing_marker() {
+    use std::io::Read as _;
+    let fixture = transfer_fixture([None, None]).await;
+    let (socket, mut peer) = std::os::unix::net::UnixStream::pair().unwrap();
+    socket.set_nonblocking(true).unwrap();
+    peer.set_read_timeout(Some(std::time::Duration::from_secs(3))).unwrap();
+    let fd: std::os::fd::OwnedFd = socket.into();
+    let (_, output) = tokio::io::split(scribe_pty::async_fd::AsyncPtyFd::new(fd).unwrap());
+    let writer = Arc::new(Mutex::new(output));
+    let (handoff, term) = {
+        let mut sessions = fixture.server.live_sessions.write().await;
+        let session = sessions.get_mut(&fixture.left_session).unwrap();
+        session.pty_write = Arc::clone(&writer);
+        (Arc::clone(&session.input_handoff), Arc::clone(&session.term))
+    };
+    {
+        let mut terminal = term.lock().await;
+        let mut parser: vte::ansi::Processor = vte::ansi::Processor::new();
+        parser.advance(&mut *terminal, b"\x1b[?2004h");
+    }
+    let held = writer.lock().await;
+    let server = fixture.server.clone();
+    let origin = Arc::clone(&fixture.writer);
+    let attached = Arc::clone(&fixture.attached_ids);
+    let window_id = fixture.source_window;
+    let session_id = fixture.left_session;
+    let text = "é".repeat(3000);
+    let expected = format!("\x1b[200~{text}\x1b[201~").into_bytes();
+    let paste = tokio::spawn(async move {
+        let mut context = ClientDispatchContext {
+            server: &server,
+            writer: &origin,
+            attached_ids: &attached,
+            window_id,
+            is_remote: false,
+        };
+        dispatch_message(
+            ClientMessage::PasteInput { session_id, text, generation: None },
+            &mut context,
+        )
+        .await;
+    });
+    tokio::time::timeout(std::time::Duration::from_secs(1), async {
+        while handoff.try_lock().is_ok() {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+    assert!(handoff.try_lock().is_err(), "handoff cannot cut an admitted paste");
+    let received = tokio::task::spawn_blocking(move || {
+        let mut bytes = vec![0; expected.len()];
+        peer.read_exact(&mut bytes).unwrap();
+        assert_eq!(bytes, expected);
+    });
+    drop(held);
+    paste.await.unwrap();
+    received.await.unwrap();
+    assert!(handoff.try_lock().is_ok(), "closing marker releases the barrier");
+}
+
+struct ApprovedPhone(crate::lan::tls::DeviceId);
+impl crate::lan::tls::DevicePins for ApprovedPhone {
+    fn is_pinned(&self, peer: &crate::lan::tls::DeviceId) -> bool {
+        &self.0 == peer
+    }
+}
+
+#[tokio::test]
+async fn authenticated_lan_observer_uses_real_client_and_honors_sever() {
+    use rustls::pki_types::{CertificateDer, PrivatePkcs8KeyDer};
+    use scribe_remote_core::client::{Observer, generate_credential};
+    let fixture = transfer_fixture([None, None]).await;
+    let host = generate_credential().unwrap();
+    let phone = generate_credential().unwrap();
+    let host_id =
+        crate::lan::tls::device_id_from_cert(&CertificateDer::from(host.certificate.clone()))
+            .unwrap();
+    let phone_id =
+        crate::lan::tls::device_id_from_cert(&CertificateDer::from(phone.certificate.clone()))
+            .unwrap();
+    let control = RemoteControl::new();
+    control.lan.enabled.store(true, Ordering::SeqCst);
+    let accept = LanAccept {
+        server: fixture.server.clone(),
+        control: Arc::clone(&control),
+        networks: Arc::clone(&control.trusted_networks),
+        lan_tls: Arc::new(LanTls::new(
+            vec![CertificateDer::from(host.certificate)],
+            PrivatePkcs8KeyDer::from(host.private_key).into(),
+            Arc::new(ApprovedPhone(phone_id)),
+        )),
+    };
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let worker = tokio::spawn(async move {
+        let (socket, peer) = listener.accept().await.unwrap();
+        handle_lan_client(socket, peer, accept).await;
+    });
+    let mut viewer = Observer::lan(address, phone, Some(host_id)).await.unwrap();
+    assert_eq!(viewer.sessions().await.unwrap().len(), 2);
+    viewer.attach(fixture.left_session.to_full_string()).await.unwrap();
+    let frame = viewer.frame(0, false).await.unwrap();
+    assert_eq!((frame.columns, frame.rows), (80, 24));
+    assert_eq!(control.sever_all_connections(Transport::Lan).await, 1);
+    tokio::time::timeout(std::time::Duration::from_secs(3), worker).await.unwrap().unwrap();
+    assert!(viewer.frame(0, false).await.is_err());
+    assert_eq!(fixture.server.live_sessions.read().await.len(), 2);
+    assert_eq!(fixture.server.window_shares.read().await.len(), 1);
+    assert_eq!(control.lan.conn_limit.available_permits(), LAN_CONNECTION_CAP);
+}
+
+pub(super) async fn response(stream: &mut DuplexStream) -> Response {
+    tokio::time::timeout(std::time::Duration::from_secs(3), framing::read(stream, RESPONSE_LIMIT))
+        .await
+        .unwrap()
+        .unwrap()
+}
+
+pub(super) async fn request(stream: &mut DuplexStream, request: &Request) -> Response {
+    framing::write(stream, request, REQUEST_LIMIT).await.unwrap();
+    response(stream).await
+}
+
+/// Decode one preamble's wire bytes into the negotiation view a server builds.
+fn negotiated(bytes: &[u8]) -> Hello {
+    let decoded: Preamble = rmp_serde::from_slice(bytes).unwrap();
+    let (Preamble::RemoteHandshake {
+        device_name, remote_protocol_version, session_profile, ..
+    }
+    | Preamble::LanHello { device_name, remote_protocol_version, session_profile }) = decoded;
+    Hello { device_name, desktop_version: remote_protocol_version, session_profile }
+}
+
+#[test]
+fn session_offer_still_refuses_on_a_legacy_server() {
+    let tailnet_offer = rmp_serde::to_vec_named(&Preamble::RemoteHandshake {
+        remote_protocol_version: 0,
+        scribe_version: "test".into(),
+        device_name: "phone".into(),
+        session_profile: Some(Offer::v1()),
+    })
+    .unwrap();
+    let lan_offer = rmp_serde::to_vec_named(&Preamble::LanHello {
+        device_name: "phone".into(),
+        remote_protocol_version: 0,
+        session_profile: Some(Offer::v1()),
+    })
+    .unwrap();
+    // An old server decodes the offer through its legacy message type and
+    // sees reserved desktop version zero, which it refuses as a mismatch.
+    let as_legacy: ClientMessage = rmp_serde::from_slice(&tailnet_offer).unwrap();
+    assert!(matches!(as_legacy, ClientMessage::RemoteHandshake { remote_protocol_version: 0, .. }));
+    let lan_as_legacy: ClientMessage = rmp_serde::from_slice(&lan_offer).unwrap();
+    assert!(matches!(lan_as_legacy, ClientMessage::LanHello { remote_protocol_version: 0, .. }));
+    // A new server selects the session profile on both transports.
+    for offer in [&tailnet_offer, &lan_offer] {
+        let hello = negotiated(offer);
+        assert!(hello.compatible(REMOTE_PROTOCOL_VERSION));
+        assert_ne!(hello.desktop_version, REMOTE_PROTOCOL_VERSION);
+        assert!(hello.session_profile.is_some());
+    }
+    // An old desktop client without the offer keeps exact-match negotiation
+    // when decoded through the new preamble type on both transports.
+    let old_tailnet = ClientMessage::RemoteHandshake {
+        remote_protocol_version: REMOTE_PROTOCOL_VERSION,
+        scribe_version: "old".into(),
+        device_name: "laptop".into(),
+    };
+    let old_lan = ClientMessage::LanHello {
+        device_name: "laptop".into(),
+        remote_protocol_version: REMOTE_PROTOCOL_VERSION,
+    };
+    for old in [old_tailnet, old_lan] {
+        let hello = negotiated(&rmp_serde::to_vec_named(&old).unwrap());
+        assert!(hello.session_profile.is_none());
+        assert!(hello.compatible(REMOTE_PROTOCOL_VERSION));
+        assert!(!hello.compatible(REMOTE_PROTOCOL_VERSION + 1));
+    }
+}
+
+// @lat: [[test#Test Harness#Mobile Session Observer]]
+#[tokio::test]
+async fn session_observer_is_read_only_and_never_claims_a_window() {
+    let fixture = transfer_fixture([Some("not-for-mobile"), None]).await;
+    let server = fixture.server.clone();
+    let before_windows = server.window_shares.read().await.len();
+    let before_attached = fixture.attached_ids.lock().await.clone();
+    let (mut phone, host) = tokio::io::duplex(64 * 1024);
+    let (read, write) = tokio::io::split(host);
+    let (revoke_handle, severed) = tokio::sync::oneshot::channel();
+    let worker_server = server.clone();
+    let worker = tokio::spawn(async move {
+        session_access::serve(
+            read,
+            write,
+            &worker_server,
+            severed,
+            session_access::ObserverIdentity {
+                connection: crate::session_control::ConnectionId(100),
+                label: "phone",
+            },
+        )
+        .await;
+    });
+    assert!(matches!(
+        response(&mut phone).await,
+        Response::Welcome { control_available: true, .. }
+    ));
+    let list = request(&mut phone, &Request::List { request_id: 1 }).await;
+    let bytes = rmp_serde::to_vec_named(&list).unwrap();
+    assert!(!bytes.windows(14).any(|part| part == b"not-for-mobile"));
+    let Response::Sessions { sessions: catalog, .. } = list else { panic!("missing catalog") };
+    assert_eq!(catalog.len(), 2);
+    let attached = request(
+        &mut phone,
+        &Request::Attach { request_id: 2, session_id: fixture.left_session.to_full_string() },
+    )
+    .await;
+    let Response::Attached { attachment_id, .. } = attached else { panic!("missing attachment") };
+    let viewport = request(
+        &mut phone,
+        &Request::Read {
+            request_id: 3,
+            attachment_id: attachment_id.clone(),
+            history_offset: 0,
+            images: false,
+        },
+    )
+    .await;
+    let Response::Frame { frame, .. } = viewport else { panic!("missing viewport") };
+    frame.validate().unwrap();
+    assert_eq!((frame.columns, frame.rows), (80, 24));
+    let forged = request(
+        &mut phone,
+        &Request::Read {
+            request_id: 4,
+            attachment_id: "forged".into(),
+            history_offset: 0,
+            images: false,
+        },
+    )
+    .await;
+    assert!(matches!(forged, Response::Refused { reason: Refusal::StaleAttachment, .. }));
+    // A legacy mutating frame is never routed to the desktop dispatcher.
+    framing::write(
+        &mut phone,
+        &ClientMessage::CloseWindow { window_id: fixture.source_window },
+        REQUEST_LIMIT,
+    )
+    .await
+    .unwrap();
+    tokio::time::timeout(std::time::Duration::from_secs(3), worker).await.unwrap().unwrap();
+    drop(revoke_handle);
+    assert_eq!(server.live_sessions.read().await.len(), 2);
+    assert_eq!(server.window_shares.read().await.len(), before_windows);
+    assert_eq!(*fixture.attached_ids.lock().await, before_attached);
+    let term = {
+        let live = server.live_sessions.read().await;
+        Arc::clone(&live.get(&fixture.left_session).unwrap().term)
+    };
+    let grid = term.lock().await;
+    assert_eq!((grid.columns(), grid.screen_lines()), (80, 24));
+}

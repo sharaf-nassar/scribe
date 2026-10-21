@@ -266,6 +266,8 @@ macro_rules! unused_server_message {
             | ServerMessage::WorkspaceTransferResult { .. }
             | ServerMessage::WorkspaceMoveResult { .. }
             | ServerMessage::ShareRoster { .. }
+            // This daemon does not send SessionControlsReady or claim mobile control.
+            | ServerMessage::SessionControls { .. }
             | ServerMessage::ControlRequested { .. }
             | ServerMessage::ControlDenied { .. }
             | ServerMessage::ShareEnded { .. }
@@ -1793,7 +1795,8 @@ async fn handle_send(
     data: Vec<u8>,
     server_writer: &Arc<Mutex<OwnedWriteHalf>>,
 ) -> DaemonResponse {
-    let msg = ClientMessage::KeyInput { session_id, data, dismisses_attention: true };
+    let msg =
+        ClientMessage::KeyInput { session_id, data, dismisses_attention: true, generation: None };
     match send_to_server(server_writer, &msg).await {
         Ok(()) => DaemonResponse::Ok,
         Err(e) => DaemonResponse::Error { message: format!("failed to send KeyInput: {e}") },
@@ -2588,6 +2591,7 @@ mod tests {
         write_message(
             &mut server,
             &ServerMessage::Welcome {
+                session_controls: false,
                 window_id,
                 other_windows: Vec::new(),
                 clipboard_gating: true,

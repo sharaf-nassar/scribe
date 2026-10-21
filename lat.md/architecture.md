@@ -9,13 +9,31 @@ The UI (client) and process manager (server) are separate OS processes connected
 
 ## Crate Map
 
-The workspace contains eight crates, each with a focused responsibility.
+The workspace contains nine crates, each with a focused responsibility.
 
 ### scribe-common
 
-Shared types used by every other crate: the IPC protocol, error definitions, configuration, theme system, and socket path conventions. This is a leaf dependency with no internal cross-crate references.
+Shared desktop types: IPC protocol, errors, configuration, themes and socket paths. Terminal-image wire types are re-exported from `scribe-remote-core`, keeping the portable model independent of desktop configuration.
 
 The protocol surface also carries the  /  message pair that backs the settings window's release-history panel.
+
+### scribe-remote-core
+
+Portable session wire types, bounded framing, display frames, terminal-image scene and geometry, keyboard encoding, shared LAN TLS verification and the mobile observer client. It owns no PTY, GUI, desktop keyring or platform service.
+
+The server and mobile client share this crate without linking a desktop
+application. [[crates/scribe-remote-core/src/framing.rs]] is the four-byte
+length plus MessagePack codec with separate request and response ceilings.
+[[crates/scribe-remote-core/src/bootstrap.rs]] carries the session-profile offer
+inside the existing remote preambles; [[crates/scribe-remote-core/src/session.rs]]
+is the bounded request/response enum; [[crates/scribe-remote-core/src/client.rs]]
+is the one-request-at-a-time observer that owns its stream per RPC. TLS receives
+certificate/key material from its caller; server keyring access remains in
+`scribe-server::lan::identity`. Desktop modules re-export the moved
+implementations (TLS, image types and scene, keyboard encoder) to preserve
+caller paths; the placement geometry and placeholder table are imported from
+this crate directly, so the desktop keeps no dead shim for them. The `client` feature pulls
+in `rcgen`, `rustls` and Tokio networking; the server uses only `tls`.
 
 ### scribe-pty
 
@@ -66,6 +84,54 @@ Reads `SCRIBE_HOOK_SOCK` and `SCRIBE_SESSION_ID` from env (both injected by Scri
 ### scribe-test
 
 Integration test harness with PTY capture, IPC helpers, and assertion utilities.
+
+## Mobile Session Client
+
+The Android-first client shares Flutter UI and portable Rust logic with a future iOS app. Session access is independent of desktop window ownership and runs over the existing authenticated LAN and Tailscale listeners.
+
+The server side is [[crates/scribe-server/src/ipc_server/session_access.rs]]
+(catalog, attach, bounded frame pull, pixel pull, detach) and
+[[crates/scribe-server/src/ipc_server/mobile_control.rs]] (claims, requests,
+input, resize, desktop decisions), both reached only after transport
+authorization and never through the window dispatcher.
+[[crates/scribe-server/src/session_control.rs]] holds each session's input
+lease, generation, pending request and geometry override;
+[[crates/scribe-server/src/session_frame.rs]] captures authoritative display
+frames from the real Term. `apps/mobile/` is the Flutter application:
+`apps/mobile/rust/src/api/simple.rs` is the generated-binding boundary that owns
+connections, frame deduplication and the bounded pixel cache;
+`apps/mobile/lib/main.dart` owns hosts, sessions, control and input flow;
+`apps/mobile/lib/terminal_view.dart` paints frames and decoded images;
+`apps/mobile/lib/storage.dart` persists hosts and device identity through
+`MainActivity.kt`, which wraps them with Android Keystore AES-GCM, checks the
+active VPN and disables screen capture. See [[client#Mobile Session Client]],
+[[server#Mobile Session Observation]] and [[protocol#Mobile Display Frames]].
+
+Verified on an isolated emulator: observation, explicit free-claim and
+request-and-grant control, IME-gated input, classic and placeholder images,
+fit-to-phone geometry with desktop restore, and a 100-reconnect soak. A signed
+build, physical-device validation, release memory measurement, licensing
+decision and iOS execution remain open under Beads epic `scribe-8wnk`.
+
+`specs/031-mobile-session-client/spec.md` defines scope, extraction boundaries,
+mobile lifecycle, input control, geometry and verification gates.
+`specs/031-mobile-session-client/contract.md` proposes a separately versioned
+session profile over the existing authenticated LAN and Tailscale listeners.
+`specs/031-mobile-session-client/research.md` records repository evidence,
+platform sources, alternatives and unresolved portability/licensing gates.
+Implementation and dependencies are tracked under Beads epic `scribe-8wnk`.
+
+The isolated `tools/mobile-client-spike/core/` probe consumes the pinned desktop
+Alacritty engine and production replay encoding, links the shared image scene
+from `scribe-remote-core` directly, and source-includes only the desktop
+palette, without linking GPUI or the server. `tools/mobile-client-spike/app/` paints its fixed-grid
+fixtures in Flutter through generated Rust bindings and stages native IME text
+until explicit commit. It tests mobile feasibility, not remote connectivity.
+
+The native-assets build hook respects Flutter's declared Android minimum instead
+of the helper dependency's hardcoded API 35. The artifact checker verifies 16 KiB
+APK/ELF alignment and absence of PTY/process-spawn dynamic imports in the bridge.
+The user deferred iOS execution; shared-code design does not count as an iOS build.
 
 ## Build Tooling
 
@@ -128,7 +194,7 @@ Release CI disables `Swatinem/rust-cache` caching for `~/.cargo/bin` and uses a 
 
 New Rust lint suppressions are blocked by a committed baseline so contributors must fix the underlying warning instead of adding `#[allow]` or `#[expect]`.
 
-`tools/check-no-new-lint-suppressions.sh` scans the staged, working, or CI target tree and compares the discovered suppression inventory against `tools/lint-suppressions-allowlist.txt`. That keeps the repo's three narrowly scoped unavoidable suppressions explicit while rejecting any drift. The guard runs in pre-commit, `just lint-suppressions`, and the normal pull-request quality workflow. `third_party/` is pruned from the scan so vendored upstream suppressions do not need allowlist entries.
+`tools/check-no-new-lint-suppressions.sh` scans the staged, working, or CI target tree and compares the discovered suppression inventory against `tools/lint-suppressions-allowlist.txt`. That keeps the repo's narrowly scoped unavoidable suppressions explicit while rejecting any drift. The guard runs in pre-commit, `just lint-suppressions`, and the normal pull-request quality workflow. `third_party/` is pruned from the scan so vendored upstream suppressions do not need allowlist entries. The two `flutter_rust_bridge` generated binding files under `apps/mobile/` and the spike are allowlisted by their canonical header because codegen rewrites that header on every run; the allowlist key is the whitespace-stripped attribute, not the displayed text.
 
 In `--working-tree` mode, `git worktree list --porcelain` resolves every other linked worktree of the repo (such as an implement-ready task checkout under `.worktrees/`) and prunes those paths from the walk, since a sibling worktree's own tracked source is not part of this working tree's suppression inventory. Staged and range scans already exclude other worktrees because `git checkout-index` and `git archive` only ever materialize tracked content for the target ref, so this pruning is `--working-tree`-only. `tools/check-no-new-lint-suppressions-tests.sh` (run via `just lint-suppressions-tests`) is the regression coverage: it builds an isolated fixture repo with a nested linked worktree to prove that worktree's suppressions are ignored while a real new suppression in tracked source is still rejected.
 
@@ -202,6 +268,8 @@ Trust-boundary forks, consumed as path dependencies rather than patches because 
 
 Scribe maintainers own CVE and RustSec review, upstream-diff review, and emergency patches for both decoder forks. Each upstream release and each regular dependency advisory audit triggers a diff against the pinned revision; audited decoder security fixes are ported, the adversarial Docker corpus, `cargo deny`, and the dependency tree are rerun, and the pin, checksum, fork delta, and licenses are updated together. Report a suspected vulnerability privately through a GitHub security advisory on this repository rather than a public issue.
 
+`deny.toml` fails the pre-commit hook on any unignored RustSec advisory, so a fixable advisory is cleared by a patch bump of the named crate in `Cargo.lock` rather than an ignore. Each ignore entry names an owner, a review date, and the upstream change that retires it; the pinned GPUI revision owns the longest-lived set (zbus 5 family, rustybuzz, ttf-parser) because those move only when the GPUI pin does.
+
 ### Package Install Flow
 
 `just install` builds and installs the stable `scribe` package, while `just install-dev` builds and installs an isolated `scribe-dev` package with renamed binaries, service unit, and share directory.
@@ -267,3 +335,18 @@ The restore pipeline has three layers:  persists per-window snapshots and a glob
 Feature 013 runs the same write/read pipeline between two machines: a connecting client dials the owning machine's tailnet TCP listener instead of the local Unix socket, exchanges the , then speaks the ordinary message catalogue.
 
 The PTY still lives only on the owning machine, so `Hello` / `KeyInput` / `PtyOutput` / `SessionReplay` cross the tailnet unchanged once the handshake's WhoIs identity check and version gate pass. The differences from the local path are three: the owning side wraps each remote writer in a bounded  queue that drops backlog and resyncs via `SessionReplay` rather than stalling the authoritative Term; single-writer window ownership gains  so a claim can displace the current controller (or land in lost control), a displacement the owner then enforces by barring the lost connection from mutating or re-attaching its old window (); and a dropped link drives the client's  instead of the local server-relaunch recovery. Terminal contents leave the device only over the tailnet's encrypted transport to the user's own authenticated machine, and only while `remote.enabled`.
+
+### Mobile Session Path
+
+A phone authenticates on the same listeners, then pulls bounded authoritative frames instead of joining the window pipeline. Its input reaches the PTY only through an explicit per-session lease.
+
+The preamble carries a session-profile offer with reserved desktop version zero,
+so an old server refuses it as an ordinary version mismatch and never admits a
+window claim. A new server selects the profile after the identity or device
+approval gate and serves one request at a time: catalog, attach by UUID, frame
+reads captured under the image-then-Term lock order, bounded pixel slices,
+claims and sequenced input. No desktop sink is installed and no PTY bytes queue
+behind a slow phone; a changed scene or lost control is reported on the next
+read rather than resent. Desktop windows that opt in receive per-session holder
+and request inventories with generations, so their already queued input is
+fenced at the PTY write boundary across a complete claim and release.

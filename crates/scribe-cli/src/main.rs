@@ -221,7 +221,12 @@ where
         };
 
         let data = buf.get(..n).map_or_else(Vec::new, <[u8]>::to_vec);
-        let msg = ClientMessage::KeyInput { session_id, data, dismisses_attention: true };
+        let msg = ClientMessage::KeyInput {
+            session_id,
+            data,
+            dismisses_attention: true,
+            generation: None,
+        };
 
         if write_message(&mut writer, &msg).await.is_err() {
             break;

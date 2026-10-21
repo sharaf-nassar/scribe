@@ -122,13 +122,13 @@ The cap never rejects anything. An event whose own payload exceeds it is handed 
 
 #### Bounded outbound queue
 
-The writer channel is [[crates/scribe-client/src/ipc_bridge.rs#outbound_channel]], bounded at [[crates/scribe-client/src/ipc_bridge.rs#OUTBOUND_QUEUE_FRAMES]] frames under a deliberately different policy from the inbound one: all-or-nothing, never a per-frame drop.
+The writer channel is [[crates/scribe-client/src/ipc_bridge.rs#outbound_channel]], bounded at [[crates/scribe-client/src/ipc_bridge.rs#OUTBOUND_QUEUE_FRAMES]] frames. Admission refuses overflow; a connection change discards user input instead of replaying it.
 
-The asymmetry is the whole point. Inbound frames are output, so losing some and resyncing the pane is recoverable. Outbound frames are user *input* — a keystroke, a resize, a session the user asked for — and evicting one queued `KeyInput` does not lose a byte, it hands the server the truncated remainder of a command line that then executes. So [[crates/scribe-client/src/ipc_bridge.rs#OutboundState#admit]] refuses the *incoming* frame at the cap, keeps everything already queued, and reports the refusal to its caller.
+[[crates/scribe-client/src/ipc_bridge.rs#OutboundState#admit]] refuses an incoming frame at the cap and reports the refusal. It does not evict a frame from a live connection's queue, which could leave a command missing an earlier keystroke.
 
-A refusal does two things. It raises a tear request, which [[crates/scribe-client/src/ipc_bridge.rs#OutboundTear#wait]] delivers to [[crates/scribe-client/src/main.rs#run_writer]] even mid-write, through the [[crates/scribe-client/src/ipc_bridge.rs#write_or_tear]] race — the cap is only reachable behind a writer wedged on a socket the server has stopped reading, so the refusal has to interrupt that write rather than wait it out — and the redial then drains the same queue onto a fresh stream. And it becomes visible: [[crates/scribe-client/src/main.rs#TerminalView#report_refused_input]] puts the refused keystroke in the window status bar's live region, while [[crates/scribe-client/src/main.rs#supervise_connection]] keeps naming the refusal on every backoff for as long as the queue stays at its cap. Input that never reached the server is never silently swallowed.
+A refusal raises a tear request through [[crates/scribe-client/src/ipc_bridge.rs#OutboundTear#wait]] and [[crates/scribe-client/src/ipc_bridge.rs#write_or_tear]], interrupting a wedged write. [[crates/scribe-client/src/main.rs#TerminalView#report_refused_input]] publishes admission refusals in the status bar's live region. A disconnect cannot prove whether an in-flight command executed; users must inspect the session before retrying.
 
-Tearing costs no input either: the frame the writer already took is returned by [[crates/scribe-client/src/ipc_bridge.rs#OutboundReceiver#requeue]] and goes out first on the next stream, so the real high-water mark is the cap plus that one frame. The tear request itself is scoped to the connection it was refused on and cleared when a new one opens, because a refusal taken while no stream was alive has nothing to tear and carrying it forward would tear each redial before it wrote a frame. The backlog is never pruned across a redial — a `CreateSession` queued before the stream died is still a session the user asked for, and dropping it would be the client acting on its own behalf rather than the user's.
+[[crates/scribe-client/src/ipc_bridge.rs#OutboundReceiver#requeue]] discards uncertain key/paste frames. Connection teardown runs [[crates/scribe-client/src/ipc_bridge.rs#IpcSink#discard_connection_input]], which drops queued input but keeps the last negotiated capability answer, so a window that never reconnects is not left pending. The pre-`Hello` [[crates/scribe-client/src/ipc_bridge.rs#IpcSink#reset_session_controls]] additionally blocks new input until the new connection's `Welcome` answers. Non-input messages retain their existing requeue policy and can exceed the cap by one in-flight frame. The old stream's tear request is cleared on redial.
 
 ### Sync Frame Queueing
 
@@ -3415,7 +3415,12 @@ Verifies traversal claims plain Tab and Shift+Tab once chrome owns focus, while 
 
 The GPUI rebuild reproduces the level-4 terminal byte encoder in , byte-identical to the winit client's  across legacy xterm, Kitty CSI-u, DECCKM, and DECPAM output.
 
-Because GPUI's `Keystroke` drops numeric-keypad location and a distinct unshifted base vs shifted glyph, the encoder consumes an intermediate [[crates/scribe-client/src/input.rs#KeyInput]] carrying the key token, base character, associated text, modifiers, location, and press/repeat/release state. [[crates/scribe-client/src/input.rs#KeyInput#from_key_down]] and [[crates/scribe-client/src/input.rs#KeyInput#from_key_up]] lower GPUI events into that shape — numpad location is unavailable on this boundary, so callers with richer platform data set it directly. Negotiated Kitty flags and DEC modes travel together through [[crates/scribe-client/src/input.rs#TerminalMode]]. Associated-text encoding drops C0 and C1 controls before building its Kitty field.
+Because GPUI's `Keystroke` drops numeric-keypad location and a distinct unshifted base vs shifted glyph, the encoder consumes an intermediate [[crates/scribe-client/src/input.rs#KeyInput]] carrying the key token, base character, associated text, modifiers, location, and press/repeat/release state. [[crates/scribe-client/src/input.rs#KeyInput#from_key_down]] and [[crates/scribe-client/src/input.rs#KeyInput#from_key_up]] lower GPUI events into that shape — numpad location is unavailable on this boundary, so callers with richer platform data set it directly. Negotiated Kitty flags and DEC modes travel together through [[crates/scribe-remote-core/src/keyboard.rs#TerminalMode]]. Associated-text encoding drops C0 and C1 controls before building its Kitty field.
+
+The pure byte encoder and key/mode types now live in `scribe-remote-core::keyboard`.
+The desktop module retains GPUI event lowering and adapts modifiers at the boundary;
+its existing golden fixtures remain unchanged. Mobile input can use the same
+legacy, DEC and Kitty encoder without linking GPUI.
 
 The keybinding dispatch above this encoder remains press-only, and the level-4 byte encoder is the binary's own production path: [[crates/scribe-client/src/main.rs#encode_key_down]] and [[crates/scribe-client/src/main.rs#encode_key_up]] call [[crates/scribe-client/src/input.rs#encode]] with the focused pane's current mode. Root key-up handling does not run overlays, bindings, share claims, or the Codex override. The port remains verified against `tests/fixtures/gpui-client/keyboard-byte-golden.json`, with production regressions for negotiated Shift+Enter, release routing, Codex Alt+Enter, text-special report-all encoding, C0/C1 filtering, Kitty stack/screen/pane isolation, and live DEC modes.
 
@@ -3720,7 +3725,7 @@ Each GPUI pane owns an immutable, bounded CPU image scene that advances atomical
 `TerminalImageLive` records enter the same ordered inbound queue as `PtyOutput`.
 [[crates/scribe-client/src/terminal.rs#DisplayOnlyTerminal#apply_image_live]]
 hands each record to
-[[crates/scribe-client/src/terminal_image_scene.rs#LiveImageScene#apply]], which
+[[crates/scribe-remote-core/src/image_scene.rs#LiveImageScene#apply]], which
 clones the committed scene on `Begin`, stages definitions, contiguous bounded
 chunks, placements, deletes, and grid effects, then swaps one `Arc` only on a
 matching `Commit`. Invalid, stale, interrupted, or incomplete generations drop
@@ -3743,12 +3748,12 @@ scope may add an unplaced definition, preventing unrelated data sweeps.
 the committed CPU scene with the text snapshot but no GPUI image resource or
 cache.
 
-[[crates/scribe-client/src/terminal_image_scene.rs#filter_terminal_image_placeholders]]
+[[crates/scribe-remote-core/src/image_scene.rs#filter_terminal_image_placeholders]]
 removes `U+10EEEE` and at most its three zero-width coordinate marks from
 selection/copy and outbound search queries while retaining ordinary surrounding
 and combining text. A typed capability mismatch reaches the visible pane status
 strip through
-[[crates/scribe-client/src/terminal_image_scene.rs#capability_mismatch_message]];
+[[crates/scribe-remote-core/src/image_scene.rs#capability_mismatch_message]];
 the client continues offering false image capabilities until painting exists.
 
 ### Server Lifecycle
@@ -3764,6 +3769,79 @@ Stable macOS launches also repair bundled AI hooks before any window mode is cho
 If the socket is unreachable while a server PID remains alive, the typed autostart failure raises the same restart-required dialog instead of unregistering a job or killing the process. [[crates/scribe-client/src/server_lifecycle.rs#perform_macos_cold_restart]] is reachable only from the detached helper launched after that dialog's primary action. The helper first gives the normal `QuitAll` broadcast a bounded opportunity to close clients, then sends `SIGTERM` only to surviving client PIDs. Terminal clients install an async-signal-safe flag handler; every hosted GPUI view observes it on the foreground lifecycle tick, flushes its geometry and restore snapshot independently, and only the last view exits the process. This makes approval work even when IPC is already dead without killing a client before its recovery state is durable. The helper then awaits both unregisters, terminates and verifies all server survivors, clears stale sockets, registers primary, and waits for readiness. Any failure before that verification leaves the sockets intact, and the helper always attempts to relaunch the installed client so a failed recovery does not leave the UI closed.
 
 Manual DMG replacement detection uses the later of the installed server inode's modification and change times. Finder and `ditto` may preserve the release artifact's older modification time, but installing a new inode advances its change time, so the next client launch still activates a warm replacement instead of silently continuing on the old server.
+
+## Desktop Session Control Notices
+
+A desktop client opts into session-specific controller inventories after its window handshake. Input suppression and explicit reclaim apply only to the named sessions, not the whole window.
+
+The shared `IpcSink` blocks keyboard, paste and synthetic bytes for controlled
+sessions across every clone. Other panes keep accepting input. `ShareChrome`
+uses the existing control hint: the first key explains who holds the focused
+session, and a subsequent Enter sends `ReclaimSession`. A cleared inventory
+restores input. Reconnect clears stale inventories before accepting fresh state.
+`Welcome.session_controls` gates readiness, so old local servers never receive
+an unknown opt-in message. A pending mobile request in the inventory raises the
+existing modal grant/deny prompt; Enter grants and Escape denies through
+`SessionControlDecision`, and an inventory without the request clears it. A
+share-participant prompt keeps precedence over a session prompt. Modern inventories include every session's generation.
+The sink tags keys and paste with that generation and refuses input while waiting
+for fresh state. The server rejects old generations even after control returns to
+the desktop. Old local servers retain the legacy byte path.
+
+## Mobile Session Client
+
+`apps/mobile/` is the Android-first Flutter session client backed by `scribe-remote-core`. It offers observation, explicit or approved session input, geometry override and canonical images. Release validation remains incomplete.
+
+[[apps/mobile/rust/src/api/simple.rs]] is the single generated-binding boundary:
+it owns the cancellable dial and session, maps shared errors to stable failure
+codes, deduplicates unchanged frames and control state, projects placements
+through the shared geometry module and caches canonical pixels per scene
+revision within the 8 MiB budget. `apps/mobile/lib/main.dart` owns saved
+hosts, fingerprint confirmation, the session picker, polling, control and input
+actions and reconnect backoff. `apps/mobile/lib/terminal_view.dart` paints
+row runs, decorations, cursor and three image layers from decoded textures.
+`apps/mobile/lib/storage.dart` round-trips hosts, pins and the device
+credential through the platform channel implemented by
+`apps/mobile/android/app/src/main/kotlin/dev/scribe/scribe_mobile/MainActivity.kt`.
+
+LAN dialing verifies the actual server SPKI before sending a session preamble.
+An unknown host requires fingerprint confirmation; a saved host with a changed key
+fails until the user explicitly forgets it. Manual entry reuses a saved endpoint's
+pin rather than silently treating it as a new host. Android stores credentials
+and hosts using Keystore AES-GCM under no-backup storage; storage failure never
+falls back to plaintext or silently removes a remembered pin.
+
+The native Android adapter checks for an active VPN before Tailscale dialing;
+the Rust client additionally restricts destination IPs to Tailscale node ranges.
+Backgrounding cancels an in-flight dial and closes the observer. Foreground
+reconnect uses bounded backoff and returns only to viewing, never window takeover.
+One frame request is outstanding at a time, and unchanged Rust frames and control
+state do not cross the UI boundary or trigger a repaint. Control operations ignore
+older viewport callbacks and force the next frame across the cache boundary. Local font and scroll actions never
+send PTY resize or input frames. Copy is user-initiated; terminal content is not
+stored on disk. Android screen capture is disabled. iOS execution is deferred.
+
+Take/release controls apply to the selected session. Under request-and-grant
+the same control shows the request as pending and offers cancellation; a denial
+or lapse is shown once. The native IME composer
+sends only explicitly submitted text after composition completes, with an optional
+Enter in the same transaction. A shortcut strip supplies complete virtual key
+strokes through the shared encoder. Device learning, autocorrection and smart
+punctuation are disabled; typed text can be hidden. Pending text clears on
+control loss, session change and backgrounding. Uncertain input never retries;
+a warning survives reconnect until the user acknowledges inspecting the session.
+Small keyboard-visible layouts scroll rather than changing PTY geometry. Only
+the explicit fit-to-phone action, available while controlling, resizes the host
+session, using the measured cell box at the current local font size.
+
+Graphics-capable reads carry the host's committed scene. The Rust bridge pulls
+canonical pixels once per scene revision in bounded chunks, retains at most
+8 MiB, and omits pixels for a revision the UI already decoded. Flutter decodes
+RGBA into textures, disposes them on revision change or disconnect, and paints
+classic Kitty/Sixel placements through the shared geometry rules in three layers
+around cell backgrounds and text. Unicode-placeholder images decode their cells
+from the frame's retained combining marks and colours, one clipped paint per
+cell. Over-budget scenes are labeled rather than painted partially.
 
 ## Remote Control
 

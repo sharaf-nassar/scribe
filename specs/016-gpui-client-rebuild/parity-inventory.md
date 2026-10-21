@@ -91,7 +91,7 @@ upgrade. The `Bell` row was `manual` for the same reason and has since been
 upgraded to `scripted-E2E`: FU-22 found the routed behaviour lands on the
 window's `WM_HINTS` urgency flag, which a script can read directly.
 
-## Client messages (62 variants, 56 reachable)
+## Client messages (66 variants, 60 reachable)
 
 Every `ClientMessage` variant from `crates/scribe-common/src/protocol.rs` must
 remain serializable and be emitted by the corresponding GPUI interaction.
@@ -156,24 +156,28 @@ remain serializable and be emitted by the corresponding GPUI interaction.
 | `MirrorViewport` | tab mirror asks the session's program for frames at its grid | unit | `mirror_window.rs::MirrorView::set_viewport` → `ipc_bridge.rs::IpcSink::mirror_viewport` | required |
 | `MirrorClose` | tab mirror stops asking for frames | unit | `mirror_window.rs::MirrorView::set_viewport` → `ipc_bridge.rs::IpcSink::mirror_close` | required |
 | `MirrorScroll` | wheel over a program-fed tab mirror | unit | `mirror_window.rs::MirrorView::on_scroll` → `ipc_bridge.rs::IpcSink::mirror_scroll` | required |
+| `PasteInput` | whole paste protected by the session input-handoff barrier | unit | `main.rs::TerminalView::deliver_paste` → `ipc_bridge.rs::IpcSink::atomic_paste` | required |
+| `SessionControlsReady` | opt-in to per-session mobile controller notices after Welcome | unit | `main.rs::on_welcome` → `ipc_bridge.rs::IpcSink::negotiate_session_controls` | required |
+| `ReclaimSession` | owner reclaims one session from a mobile controller | unit | `main.rs::TerminalView::run_share_key` → `share.rs::ShareChrome::intercept_session_key` → `ipc_bridge.rs::IpcSink::control_intent` | required |
+| `SessionControlDecision` | owner grants or denies a mobile session-control request | unit | `main.rs::TerminalView::run_share_key` → `share.rs::ShareChrome::intercept_key` → `ipc_bridge.rs::IpcSink::control_intent` | required |
 | `RequestBeadsBoard` | workspace Beads board open, hover refresh and pinned poll | visual-E2E | `main.rs::park_workspace_info`, `main.rs::TerminalView::poll_beads_board`, titlebar/region bead hover and click → `ipc_bridge.rs::IpcSink::request_beads_board` — `tests/e2e/visual/beads-board.sh` | required |
 | `RequestBeadsIssueDetail` | workspace Beads issue detail panel | unit | — (unwired; protocol-only slice, panel wiring pending) | required |
 | `BeadsIssueWrite` | workspace Beads issue detail edits | unit | — (unwired; protocol-only slice, editing pending a guard-capable bd) | required |
 | `RequestBeadsEpicGraph` | workspace Beads Flow epic dependency graph | unit | `beads_board.rs::BeadsBoards::request_card_flow` → `main.rs::TerminalView::sync_beads_board_strips` → `ipc_bridge.rs::IpcSink::request_beads_epic_graph` | required |
 
-**Reachability:** 56 of 62 rows name a live-path symbol; 6 are unwired and 0
+**Reachability:** 60 of 66 rows name a live-path symbol; 6 are unwired and 0
 are missing. Three of them — `HookEvent`, `MirrorStreamAttach` and
 `MirrorFrame` — name `scribe-hook-helper` symbols rather than client ones,
 because the hook ingress and the mirror-stream bridge are a separate binary by
 design; they are the only out-of-client rows in the whole inventory.
 
-## Server messages (80 variants, 73 reachable)
+## Server messages (81 variants, 74 reachable)
 
 Every `ServerMessage` variant from `crates/scribe-common/src/protocol.rs` must
 be handled without loss, including additive sharing and LAN variants.
 
-The live reader's dispatcher `main.rs::dispatch_server_message` handles 69 of
-76 variants and routes the rest to `main.rs::unhandled_server_message`, which
+The live reader's dispatcher `main.rs::dispatch_server_message` handles 70 of
+77 variants and routes the rest to `main.rs::unhandled_server_message`, which
 logs the variant name and increments a process counter rather than dropping it
 silently; the `_ => {}` catch-all the audit found is gone. Five variants —
 `UpdateCheckResult`, `ReleaseList`, `EnvPreflightResult`, `TrustedDeviceList`,
@@ -266,6 +270,7 @@ erase a replacement.
 | `MirrorScroll` | stream-bound wheel step; a window only ignores it | unit | `main.rs::dispatch_server_message` (stream-bound arm) | required |
 | `MirrorFeed` | whether a tab mirror's program feed is live | unit | `main.rs::dispatch_server_message` → `mirror_window.rs::drop_mirror_feed` | required |
 | `MirrorOutput` | program-rendered tab-mirror frame | unit | `main.rs::dispatch_server_message` → `mirror_window.rs::feed_mirror_frame` → `mirror_window.rs::MirrorView::grid` | required |
+| `SessionControls` | per-session mobile holder, request and generation inventory | unit | `main.rs::dispatch_server_message` → `ipc_bridge.rs::IpcSink::set_session_controls` and `share.rs::ShareChrome::set_session_controls` | required |
 | `BeadsBoard` | workspace Beads board snapshot, loading, unavailable and not-detected states | visual-E2E | `main.rs::dispatch_workspace_message` → `beads_board.rs::BeadsBoards::update` → `beads_board.rs::render` — `tests/e2e/visual/beads-board.sh` | required |
 | `BeadsIssueDetail` | workspace Beads issue detail panel | unit | — (unwired; protocol-only slice, panel wiring pending) | required |
 | `BeadsIssueWriteResult` | workspace Beads issue detail write outcome | unit | — (unwired; protocol-only slice, editing pending a guard-capable bd) | required |
@@ -274,7 +279,7 @@ erase a replacement.
 | `BeadsEpicGraph` | workspace Beads Flow epic dependency graph reply | unit | `main.rs::dispatch_workspace_message` → `beads_board.rs::BeadsBoards::apply_epic_graph` → `beads_board.rs::flow_strip` | required |
 | `IssueFocused` | local unshared Flow live-agent issue binding | unit | `main.rs::dispatch_workspace_message` → `beads_board.rs::BeadsBoards::set_focused_issue` → `beads_flow.rs::node_dot` | required |
 
-**Reachability:** 73 of 80 rows name a live-path symbol; 7 are unwired and 0
+**Reachability:** 74 of 81 rows name a live-path symbol; 7 are unwired and 0
 are missing. (The audit's original figures at `f56ef95` were 18 reachable, 11
 unwired and 30 missing.)
 
@@ -497,20 +502,20 @@ with them. They are the launch gate's metric — not the unit-test count.
 
 | Table | Rows | Reachable | Unwired | Missing |
 | --- | --- | --- | --- | --- |
-| Client messages | 62 | 56 | 6 | 0 |
-| Server messages | 80 | 73 | 7 | 0 |
+| Client messages | 66 | 60 | 6 | 0 |
+| Server messages | 81 | 74 | 7 | 0 |
 | Input and keybinding actions | 56 | 56 | 0 | 0 |
 | Rendering and window | 6 | 6 | 0 | 0 |
 | Spec behaviour requirements | 28 | 28 | 0 | 0 |
 | Removed configuration keys | 9 | 9 | 0 | 0 |
-| **Total** | **241** | **228** | **13** | **0** |
+| **Total** | **246** | **233** | **13** | **0** |
 
 Excluding the nine removed-configuration-key rows (satisfied by *absence* of
-behaviour), the user-facing parity surface is **232 rows, of which 219 are
-reachable (94%)** and 13 are not. **3 of those 232** rows — `HookEvent`,
+behaviour), the user-facing parity surface is **237 rows, of which 224 are
+reachable (95%)** and 13 are not. **3 of those 237** rows — `HookEvent`,
 `MirrorStreamAttach` and `MirrorFrame`, whose named symbols are
 `scribe-hook-helper`'s — are out-of-client by design, so
-the in-client figure is **216 of 232**.
+the in-client figure is **221 of 237**.
 
 At the `f56ef95` audit baseline the same surface was 164 rows with 51 reachable
 (31%), against a roll-up total of 173 rows and 60 reachable; the sixth

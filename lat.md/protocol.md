@@ -560,6 +560,56 @@ Each [[crates/scribe-common/src/protocol.rs#Release]] carries `version`, `name`,
 
 `Error` carries a human-readable error message string.
 
+## Mobile Display Frames
+
+The mobile session profile captures complete viewports and effective input modes from the server Term instead of resuming an ANSI parser. Explicit session control uses expiring epochs and sequenced input.
+
+[[crates/scribe-server/src/session_frame.rs#capture]] reads a bounded viewport
+without mutating the session's display offset or dimensions. Combining marks,
+wide-cell spacers, underline color/styles and effective Kitty/DEC modes travel
+explicitly through [[crates/scribe-remote-core/src/frame.rs#Frame]]. Adjacent
+identical cells use bounded row runs; validation precedes client allocation.
+
+Parser continuation state and both terminal grids stay on the host. A subsequent
+frame reflects the host's result after a partial escape completes or an inactive
+screen becomes visible, so reconnect requires no private Alacritty checkpoint.
+The standalone capture is tested against the production attach/replay path;
+graphics-capable reads add the committed image scene under the same lock.
+The initial pull protocol permits one bounded response at a time and caps capture
+cadence, so a slow observer cannot backpressure a PTY.
+
+[[crates/scribe-remote-core/src/bootstrap.rs#Preamble]] retains the existing
+`RemoteHandshake`/`LanHello` names and adds an optional session-version offer.
+An offering client uses reserved desktop version zero; old servers ignore the
+extra field and refuse that desktop version. New servers authenticate first,
+select the separate session profile, and send a profile `Welcome` after the
+existing transport reply. Legacy window clients keep exact version matching.
+
+A graphics-capable client sets `images` on `Read`; the frame then carries the
+committed scene metadata for the captured screen, including the scene revision,
+definitions, placements and host cell pixel size. Canonical RGBA is pulled with
+bounded `Pixels` requests of at most 256 KiB, each validated against the
+revision, definition identity and exact byte range. The phone retains at most
+8 MiB of canonical pixels per attachment; larger scenes are marked over budget
+and rendered as a truthful diagnostic rather than partially painted.
+
+The unreleased session profile remains version `1`. Frames include `ControlStatus`,
+whose `role` is exactly one of observer, pending or holder;
+`Claim`, `Release` and `Input` require the current attachment UUID. Claims require
+a delivered frame; under request-and-grant they return `pending` status and
+`Release` with epoch zero withdraws the petition. `ApprovalDenied` appears once
+after a denial or lapse. `SessionControls` inventories carry pending requests
+so a desktop prompt follows them, and `SessionControlDecision` answers one. Input carries the granted
+epoch and an increasing sequence; repeated sequences never reach the PTY. Committed
+text excludes control characters, may explicitly append Enter in the same write,
+and shares the 4 KiB encoded-input limit with keys. `Resize` names the held
+epoch and a grid within the frame cell ceiling; `Resized` confirms the applied
+size and later frames carry it. Observers cannot resize. A key action is a complete
+virtual stroke; only `Pressed` input is accepted and the server appends a release
+when negotiated keyboard flags require one. `Written` acknowledges PTY
+write completion, not command execution. `Uncertain` ends control and requires
+inspection rather than retry. Reconnecting restores observation only.
+
 ## Remote Protocol
 
 Feature 013 carries the existing framed protocol over TCP to another of the user's tailnet machines, layering a remote-only preamble, single-controller takeover, and typed refusals over the local message catalogue.
@@ -579,6 +629,17 @@ Suppressed AI ED 3 changes bump the constant to `7`: the server no longer emits 
 Structured Pi provider support bumps the constant to `8` because remote session metadata, live AI state, and task-label frames may now carry `AiProvider::Pi`. The local Unix-socket path stays on additive capability negotiation rather than a version gate: `Hello.pi_provider` / `Welcome.pi_provider` default `false` via serde, and a peer that did not advertise support receives session and live frames downgraded to legacy `ShellTool::Pi` metadata in place of structured Pi state.
 
 `AiState::WaitingForBackground` bumps the constant to `11` for the same reason: session metadata and live AI state may carry a value a v10 peer cannot decode. Locally, `Hello.ai_background_wait` negotiates it the same additive way, downgrading the state to `Processing` for a client that did not advertise it.
+
+Per-session desktop control notices advance the desktop remote protocol to `12`.
+`Welcome.session_controls`, defaulting false, gates `SessionControlsReady`.
+Only advertised servers receive that opt-in. `SessionControls` carries holders
+and current generations for every session in the window. Negotiated `KeyInput`
+and `PasteInput` require a matching generation at the PTY write boundary. A paste is
+bounded at 4 MiB and its complete bracketed transaction holds the session's
+input-handoff barrier. Individual PTY writes remain chunked so terminal replies
+can flow. Old local servers that do not advertise support keep old chunking. `ReclaimSession` targets one owned session and
+requires an eligible registered participant. Old clients never receive these
+notices. The separate mobile session profile stays at version `1`.
 
 ### Remote Transport
 

@@ -1,8 +1,8 @@
 # Scribe — repo guide for agents
 
 Rust GPU-accelerated terminal emulator: session-owning server + GPUI client
-over Unix-socket IPC. Cargo workspace of eight `crates/*` (common, pty,
-server, client, cli, hook-helper, image-decode, test) pinned to Rust
+over Unix-socket IPC. Cargo workspace of nine `crates/*` (common, remote-core,
+pty, server, client, cli, hook-helper, image-decode, test) pinned to Rust
 1.95.0; GPUI pinned to a Zed git rev; vendored forks in `third_party/`;
 packaging assets committed under `dist/`; `just` drives everything.
 

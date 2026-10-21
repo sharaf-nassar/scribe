@@ -83,6 +83,11 @@ find cells so the search accent keeps its existing precedence.
 Placements sort by z-index, image id, placement id, then committed chronology;
 Sixel retains completion order in its background raster band.
 
+[[crates/scribe-remote-core/src/image_geometry.rs]] owns ordering, classic clipping,
+placeholder coordinate inheritance and aspect-fit geometry. GPUI adapts its
+pixel rectangles and native colors to these shared rules; mobile can consume the
+same calculations without linking GPUI or maintaining a second placement engine.
+
 Accepted image `Scroll` effects mutate Alacritty's grid directly and bypass `Term` damage. Live commits and replay commits that drain these effects therefore force a viewport reread through [[crates/scribe-client/src/terminal.rs#DisplayOnlyTerminal#make_content_with_damage]]. Equal rows still retain identity; text and image publication remain atomic. This also covers accepted effects not currently emitted by the stock server.
 
 Classic placements derive destination bounds from current logical cell metrics,
@@ -98,11 +103,11 @@ physical clip; their matching terminal cells remain authoritative.
 
 Unicode-placeholder cells preserve their three zero-width coordinate marks and
 underline colour in [[crates/scribe-client/src/terminal.rs#Cell]].
-[[crates/scribe-client/src/kitty_placeholder.rs#kitty_placeholder_diacritic_index]]
+[[crates/scribe-remote-core/src/kitty_placeholder.rs#kitty_placeholder_diacritic_index]]
 maps the official 297 marks, and
-[[crates/scribe-client/src/terminal_element.rs#paint_placeholder_cells]] resolves
-8/24/32-bit image identity, deterministic missing placement identity, and
-left-cell inheritance. It aspect-fits the source once across the virtual
+[[crates/scribe-client/src/terminal_element.rs#paint_placeholder_cells]] uses the
+shared geometry module for 8/24/32-bit identity, deterministic missing placement
+identity and left-cell inheritance. It aspect-fits the source once across the virtual
 placement, then clips that destination through each matching cell, preserving
 transparent cell backgrounds and source aspect. Placeholder markers remain
 absent from the shaped glyph pass; the reserved IPC background byte adds no

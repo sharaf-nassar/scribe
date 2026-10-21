@@ -8,7 +8,7 @@
 //! `calt` OpenType feature gated on `appearance.ligatures`.
 
 use std::cell::RefCell;
-use std::collections::{HashMap, HashSet};
+use std::collections::HashSet;
 use std::rc::Rc;
 use std::sync::Arc;
 
@@ -24,7 +24,6 @@ use scribe_client::{
         CroppedImageGeometry, GpuiImageCache, GpuiImageError, GpuiImageKey,
         paint_cropped_image_clipped,
     },
-    kitty_placeholder::kitty_placeholder_diacritic_index,
     layout::Rect,
     link_feedback::{ANNOTATION_MARK, AnnotationColors, AnnotationLayout},
     opacity::{opaque_slot, scale_alpha},
@@ -43,9 +42,13 @@ use scribe_common::{
     config::{AppearanceConfig, CursorShape},
     ids::SessionId,
     terminal_images::{
-        TerminalImageDefinition, TerminalImageId, TerminalImagePlacement,
-        TerminalImagePlacementKind, TerminalImageProtocol, TerminalPlacementId,
+        TerminalImageDefinition, TerminalImagePlacement, TerminalImagePlacementKind,
+        TerminalPlacementId,
     },
+};
+
+use scribe_remote_core::image_geometry::{
+    self, ImagePaintPhase, default_placeholder_placements, image_phase, image_sort_key,
 };
 
 use crate::terminal::{Cell, Content, CursorPlacement, Flags, ShellCursorShape, ViewportPoint};
@@ -1424,59 +1427,6 @@ fn restore_highlights_over_selection(
     }
 }
 
-const KITTY_BACKGROUND_Z_CUTOFF: i32 = -1_073_741_824;
-
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum ImagePaintPhase {
-    BehindCellBackgrounds,
-    Negative,
-    Nonnegative,
-}
-
-fn image_phase(placement: &TerminalImagePlacement) -> ImagePaintPhase {
-    if placement.protocol == TerminalImageProtocol::Sixel
-        || placement.z_index < KITTY_BACKGROUND_Z_CUTOFF
-    {
-        ImagePaintPhase::BehindCellBackgrounds
-    } else if placement.z_index < 0 {
-        ImagePaintPhase::Negative
-    } else {
-        ImagePaintPhase::Nonnegative
-    }
-}
-
-fn image_sort_key(
-    phase: ImagePaintPhase,
-    placement: &TerminalImagePlacement,
-    chronology: usize,
-) -> (u8, i32, u64, u64, usize) {
-    if phase == ImagePaintPhase::BehindCellBackgrounds
-        && placement.protocol == TerminalImageProtocol::Sixel
-    {
-        // Sixel has no z-index. It occupies the legacy graphics layer after
-        // deepest Kitty images and preserves raster completion chronology.
-        (1, 0, 0, 0, chronology)
-    } else {
-        (0, placement.z_index, placement.image_id.0, placement.id.0, chronology)
-    }
-}
-
-fn default_placeholder_placements(
-    scene: &CommittedImageScene,
-) -> HashMap<TerminalImageId, TerminalPlacementId> {
-    scene
-        .placements()
-        .iter()
-        .filter(|placement| placement.kind == TerminalImagePlacementKind::KittyUnicodePlaceholder)
-        .fold(HashMap::new(), |mut choices, placement| {
-            choices
-                .entry(placement.image_id)
-                .and_modify(|id| *id = (*id).min(placement.id))
-                .or_insert(placement.id);
-            choices
-        })
-}
-
 /// Release a session's GPU sources when the renderer itself failed.
 ///
 /// Bounded per-image rejections (a limit, a bad crop, an inconsistent
@@ -1537,46 +1487,13 @@ fn classic_geometry(
     placement: &TerminalImagePlacement,
     geometry: ImageGridGeometry,
 ) -> Option<ClassicGeometry> {
-    let ImageGridGeometry { viewport, cell_width, line_height } = geometry;
-    let destination = Bounds::new(
-        point(
-            viewport.left()
-                + px(cell_width * f32::from(placement.anchor.column))
-                + px(f32::from(placement.pixel_offset_x)),
-            viewport.top()
-                + line_height * grid_i32_f32(placement.anchor.row)
-                + px(f32::from(placement.pixel_offset_y)),
-        ),
-        size(
-            px(cell_width * f32::from(placement.destination.columns)),
-            line_height * f32::from(placement.destination.rows),
-        ),
-    );
-    let mut clip = intersect_bounds(destination, viewport)?;
-    if let Some(cell_clip) = placement.cell_clip {
-        let logical_clip = Bounds::new(
-            point(
-                viewport.left() + px(cell_width * cell_clip_f32(cell_clip.left)),
-                viewport.top() + line_height * cell_clip_f32(cell_clip.top),
-            ),
-            size(
-                px(cell_width * cell_clip_f32(cell_clip.right.saturating_sub(cell_clip.left))),
-                line_height * cell_clip_f32(cell_clip.bottom.saturating_sub(cell_clip.top)),
-            ),
-        );
-        clip = intersect_bounds(clip, logical_clip)?;
-    }
-    Some(ClassicGeometry { destination, clip })
+    image_geometry::classic_geometry(placement, geometry.portable()).map(|result| ClassicGeometry {
+        destination: image_bounds(result.destination),
+        clip: image_bounds(result.clip),
+    })
 }
 
-#[derive(Clone, Copy)]
-struct PlaceholderCellState {
-    row: u16,
-    column: u16,
-    image_msb: Option<u16>,
-    foreground: vte::ansi::Color,
-    underline: Option<vte::ansi::Color>,
-}
+type PlaceholderCellState = image_geometry::PlaceholderCellState<vte::ansi::Color>;
 
 #[derive(Clone, Copy)]
 struct ImageGridGeometry {
@@ -1588,6 +1505,25 @@ struct ImageGridGeometry {
 struct PlaceholderGeometry {
     destination: Bounds<Pixels>,
     clip: Bounds<Pixels>,
+}
+
+impl ImageGridGeometry {
+    fn portable(self) -> image_geometry::ImageGridGeometry {
+        image_geometry::ImageGridGeometry {
+            viewport: image_geometry::Rect {
+                left: f32::from(self.viewport.left()),
+                top: f32::from(self.viewport.top()),
+                width: f32::from(self.viewport.size.width),
+                height: f32::from(self.viewport.size.height),
+            },
+            cell_width: self.cell_width,
+            line_height: f32::from(self.line_height),
+        }
+    }
+}
+
+fn image_bounds(rect: image_geometry::Rect) -> Bounds<Pixels> {
+    Bounds::new(point(px(rect.left), px(rect.top)), size(px(rect.width), px(rect.height)))
 }
 
 fn paint_placeholder_cells(
@@ -1658,11 +1594,12 @@ fn placeholder_placement_matches(
     placement_id_in_underline: bool,
     default_placement_id: Option<TerminalPlacementId>,
 ) -> bool {
-    let requested = placement_id_in_underline
-        .then(|| placeholder_color_id(cell.underline_color))
-        .flatten()
-        .filter(|id| *id != 0);
-    requested.map_or_else(|| default_placement_id == Some(placement.id), |id| id == placement.id.0)
+    image_geometry::placeholder_placement_matches(
+        placement,
+        placeholder_color_id(cell.underline_color),
+        placement_id_in_underline,
+        default_placement_id,
+    )
 }
 
 fn placeholder_cell_geometry(
@@ -1671,82 +1608,31 @@ fn placeholder_cell_geometry(
     grid_cell: (usize, usize),
     geometry: ImageGridGeometry,
 ) -> Result<Option<PlaceholderGeometry>, GpuiImageError> {
-    let ImageGridGeometry { viewport, cell_width, line_height } = geometry;
-    let (row_index, column_index) = grid_cell;
-    let cell_bounds = Bounds::new(
-        point(
-            viewport.left() + px(cell_width * grid_f32(column_index)),
-            viewport.top() + line_height * grid_f32(row_index),
-        ),
-        size(px(cell_width), line_height),
-    );
-    let source_width = f32::from(
-        u16::try_from(placement.source.width).map_err(|_| GpuiImageError::InvalidSourceCrop)?,
-    );
-    let source_height = f32::from(
-        u16::try_from(placement.source.height).map_err(|_| GpuiImageError::InvalidSourceCrop)?,
-    );
-    let slot_width = cell_width * f32::from(placement.destination.columns);
-    let slot_height = f32::from(line_height) * f32::from(placement.destination.rows);
-    let fit_scale = (slot_width / source_width).min(slot_height / source_height);
-    let fitted_width = source_width * fit_scale;
-    let fitted_height = source_height * fit_scale;
-    let slot_left = f32::from(cell_bounds.left()) - cell_width * f32::from(state.column)
-        + f32::from(placement.pixel_offset_x);
-    let slot_top = f32::from(cell_bounds.top()) - f32::from(line_height) * f32::from(state.row)
-        + f32::from(placement.pixel_offset_y);
-    let destination = Bounds::new(
-        point(
-            px(slot_left + (slot_width - fitted_width) / 2.0),
-            px(slot_top + (slot_height - fitted_height) / 2.0),
-        ),
-        size(px(fitted_width), px(fitted_height)),
-    );
-    let Some(cell_clip) = intersect_bounds(cell_bounds, destination) else { return Ok(None) };
-    Ok(intersect_bounds(cell_clip, viewport).map(|clip| PlaceholderGeometry { destination, clip }))
+    image_geometry::placeholder_cell_geometry(
+        placement,
+        (state.row, state.column),
+        grid_cell,
+        geometry.portable(),
+    )
+    .map(|result| {
+        result.map(|result| PlaceholderGeometry {
+            destination: image_bounds(result.destination),
+            clip: image_bounds(result.clip),
+        })
+    })
+    .map_err(|_| GpuiImageError::InvalidSourceCrop)
 }
 
 fn decode_placeholder_cell(
     cell: &Cell,
     previous: Option<PlaceholderCellState>,
 ) -> Option<PlaceholderCellState> {
-    let marks = cell
-        .zerowidth()
-        .iter()
-        .map(|mark| kitty_placeholder_diacritic_index(*mark))
-        .collect::<Option<Vec<_>>>()?;
-    let inherits = |prior: PlaceholderCellState| {
-        prior.foreground == cell.fg && prior.underline == cell.underline_color
-    };
-    let (row, column, image_msb) = match marks.as_slice() {
-        [] => {
-            let prior = previous.filter(|prior| inherits(*prior))?;
-            (prior.row, prior.column.checked_add(1)?, prior.image_msb)
-        }
-        [row] => {
-            let prior = previous.filter(|prior| inherits(*prior) && prior.row == *row)?;
-            (*row, prior.column.checked_add(1)?, prior.image_msb)
-        }
-        [row, column] => {
-            let inherited_msb = previous
-                .filter(|prior| {
-                    inherits(*prior)
-                        && prior.row == *row
-                        && prior.column.checked_add(1) == Some(*column)
-                })
-                .and_then(|prior| prior.image_msb);
-            (*row, *column, inherited_msb)
-        }
-        [row, column, image_msb] => (*row, *column, Some(*image_msb)),
-        _ => return None,
-    };
-    Some(PlaceholderCellState {
-        row,
-        column,
-        image_msb,
-        foreground: cell.fg,
-        underline: cell.underline_color,
-    })
+    image_geometry::decode_placeholder_cell(
+        cell.zerowidth().iter().copied(),
+        cell.fg,
+        cell.underline_color,
+        previous,
+    )
 }
 
 fn placeholder_image_id(
@@ -1754,13 +1640,11 @@ fn placeholder_image_id(
     image_msb: Option<u16>,
     identity_bits: u8,
 ) -> Option<u64> {
-    let low = placeholder_color_id(Some(foreground))?;
-    match identity_bits {
-        8 => Some(low & 0xff),
-        24 => Some(low & 0x00ff_ffff),
-        32 => Some((u64::from(image_msb?) << 24) | (low & 0x00ff_ffff)),
-        _ => None,
-    }
+    image_geometry::placeholder_image_id(
+        placeholder_color_id(Some(foreground)),
+        image_msb,
+        identity_bits,
+    )
 }
 
 fn placeholder_color_id(color: Option<vte::ansi::Color>) -> Option<u64> {
@@ -1771,29 +1655,6 @@ fn placeholder_color_id(color: Option<vte::ansi::Color>) -> Option<u64> {
         }
         vte::ansi::Color::Named(_) => None,
     }
-}
-
-fn intersect_bounds(a: Bounds<Pixels>, b: Bounds<Pixels>) -> Option<Bounds<Pixels>> {
-    let left = f32::from(a.left()).max(f32::from(b.left()));
-    let top = f32::from(a.top()).max(f32::from(b.top()));
-    let right = f32::from(a.right()).min(f32::from(b.right()));
-    let bottom = f32::from(a.bottom()).min(f32::from(b.bottom()));
-    (right > left && bottom > top)
-        .then(|| Bounds::new(point(px(left), px(top)), size(px(right - left), px(bottom - top))))
-}
-
-fn grid_i32_f32(value: i32) -> f32 {
-    let clamped =
-        i16::try_from(value).unwrap_or(if value.is_negative() { i16::MIN } else { i16::MAX });
-    f32::from(clamped)
-}
-
-/// Convert validated nonnegative clip coordinates through exact u16 chunks.
-fn cell_clip_f32(value: i32) -> f32 {
-    let value = value.clamp(0, 65_536);
-    let high = u16::try_from(value / 32_768).unwrap_or(2);
-    let low = u16::try_from(value % 32_768).unwrap_or(0);
-    f32::from(high).mul_add(32_768.0, f32::from(low))
 }
 
 /// The per-frame geometry and palette the two grid overlays share.

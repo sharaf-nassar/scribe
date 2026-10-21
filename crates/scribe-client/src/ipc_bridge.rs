@@ -39,7 +39,7 @@
 //! `KeyInput` that follows.
 
 use std::{
-    collections::{HashMap, VecDeque},
+    collections::{HashMap, HashSet, VecDeque},
     path::PathBuf,
     sync::{Arc, Mutex, MutexGuard, PoisonError},
     time::Duration,
@@ -722,6 +722,12 @@ pub async fn collect_batch(first: InboundEvent, rx: &mut InboundReceiver) -> Bat
 /// is refused loudly, never quietly swallowed.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SinkError {
+    /// The negotiated server has not supplied this session's generation yet.
+    InputNotReady,
+    /// A mobile participant controls this session; no bytes were queued.
+    SessionControlled,
+    /// Rejected before enqueueing any part of a large paste.
+    InputTooLarge,
     /// The IPC writer dropped its receiver, so nothing can be queued again.
     Closed,
     /// The queue is at [`OUTBOUND_QUEUE_FRAMES`] and refused this frame rather
@@ -732,6 +738,13 @@ pub enum SinkError {
 impl std::fmt::Display for SinkError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
+            Self::InputNotReady => {
+                f.write_str("waiting for session input state; no input was sent")
+            }
+            Self::SessionControlled => {
+                f.write_str("session input is controlled remotely; press a key to reclaim")
+            }
+            Self::InputTooLarge => f.write_str("paste exceeds the 4 MiB limit; no input was sent"),
             Self::Closed => f.write_str("IPC writer channel closed"),
             Self::Refused => f.write_str("outbound queue full; the server is not draining"),
         }
@@ -755,6 +768,7 @@ enum TearRequest {
 #[derive(Debug)]
 struct OutboundState {
     frames: VecDeque<ClientMessage>,
+    paste_bytes: usize,
     /// True from the first refusal until the writer has pulled the backlog back
     /// under half the cap. The hysteresis is what keeps status feedback from
     /// alternating between refusing and clear once per frame at the boundary.
@@ -778,11 +792,18 @@ impl OutboundState {
         if !self.receiver_alive {
             return Err(SinkError::Closed);
         }
-        if self.frames.len() >= OUTBOUND_QUEUE_FRAMES {
+        let paste_bytes = queued_paste_bytes(&message);
+        if paste_bytes > scribe_common::protocol::MAX_ATOMIC_PASTE_BYTES {
+            return Err(SinkError::InputTooLarge);
+        }
+        if self.frames.len() >= OUTBOUND_QUEUE_FRAMES
+            || self.paste_bytes.saturating_add(paste_bytes) > MAX_QUEUED_PASTE_BYTES
+        {
             self.refusing = true;
             self.tear = TearRequest::Pending;
             return Err(SinkError::Refused);
         }
+        self.paste_bytes += paste_bytes;
         self.frames.push_back(message);
         Ok(())
     }
@@ -791,10 +812,27 @@ impl OutboundState {
     /// is back under half the cap.
     fn take(&mut self) -> Option<ClientMessage> {
         let message = self.frames.pop_front()?;
-        if self.frames.len() * 2 <= OUTBOUND_QUEUE_FRAMES {
+        self.paste_bytes = self.paste_bytes.saturating_sub(queued_paste_bytes(&message));
+        if self.frames.len() * 2 <= OUTBOUND_QUEUE_FRAMES
+            && self.paste_bytes * 2 <= MAX_QUEUED_PASTE_BYTES
+        {
             self.refusing = false;
         }
         Some(message)
+    }
+}
+
+// At most two full pastes can queue, plus the writer's one in-flight frame.
+const MAX_QUEUED_PASTE_BYTES: usize = 8 * 1024 * 1024;
+
+fn is_user_input(message: &ClientMessage) -> bool {
+    matches!(message, ClientMessage::KeyInput { .. } | ClientMessage::PasteInput { .. })
+}
+
+fn queued_paste_bytes(message: &ClientMessage) -> usize {
+    match message {
+        ClientMessage::PasteInput { text, .. } => text.len(),
+        _ => 0,
     }
 }
 
@@ -848,6 +886,7 @@ pub fn outbound_channel() -> (OutboundSender, OutboundReceiver) {
     let shared = Arc::new(OutboundShared {
         state: Mutex::new(OutboundState {
             frames: VecDeque::new(),
+            paste_bytes: 0,
             refusing: false,
             tear: TearRequest::Idle,
             senders: 1,
@@ -949,14 +988,17 @@ impl OutboundReceiver {
 
     /// Returns a frame the writer had already taken to the head of the queue.
     ///
-    /// A connection that dies mid-write leaves one frame in flight, and the
-    /// tear-on-cap policy is only honest if tearing costs no input at all — so
-    /// the frame goes back rather than dying with the stream, and the next
-    /// connection writes it first. The requeue is deliberately allowed past the
-    /// cap, because the frame was counted against it once already; the real
-    /// high-water mark is therefore [`OUTBOUND_QUEUE_FRAMES`] plus one frame.
+    /// User input may have reached the peer before an error, so it is never
+    /// requeued. Other messages retain the existing reconnect policy and may
+    /// exceed the cap by the one frame already removed for writing.
     pub fn requeue(&mut self, message: ClientMessage) {
-        lock_outbound(&self.shared).frames.push_front(message);
+        if is_user_input(&message) {
+            tracing::warn!("input delivery is uncertain; the frame will not be resent");
+            return;
+        }
+        let mut state = lock_outbound(&self.shared);
+        state.paste_bytes = state.paste_bytes.saturating_add(queued_paste_bytes(&message));
+        state.frames.push_front(message);
     }
 
     /// Takes the pending tear request, if a send was refused since the last
@@ -991,6 +1033,7 @@ impl Drop for OutboundReceiver {
         let mut state = lock_outbound(&self.shared);
         state.receiver_alive = false;
         state.frames.clear();
+        state.paste_bytes = 0;
     }
 }
 
@@ -999,7 +1042,7 @@ impl Drop for OutboundReceiver {
 pub enum WriteOutcome {
     /// The frame reached the socket.
     Wrote,
-    /// The socket failed; the frame was never delivered.
+    /// The socket failed; delivery is unknown.
     Failed(String),
     /// The outbound queue hit its cap while this write was in progress, so the
     /// stream is being torn instead of waited on.
@@ -1013,8 +1056,8 @@ pub enum WriteOutcome {
 /// interrupt the write rather than wait it out. Cancelling mid-frame is safe
 /// because the caller drops the stream: the partial frame dies with the socket
 /// the server is no longer reading, and the redial starts a clean one. The
-/// caller owns the frame either way, so a torn or failed write requeues it
-/// instead of losing it.
+/// caller retains the frame, but requeue discards uncertain user input rather
+/// than risking duplicate execution on a new connection.
 pub async fn write_or_tear<W>(
     writer: &mut W,
     message: &ClientMessage,
@@ -1128,10 +1171,22 @@ pub enum PendingCreate {
 #[derive(Debug, Clone)]
 pub struct IpcSink {
     tx: OutboundSender,
+    controlled_sessions: Arc<Mutex<SessionInputState>>,
     /// `CreateSession` frames this window has enqueued and not yet seen
     /// answered, in writer order. Shared by every clone because the GPUI thread
     /// mints the request and the IPC reader consumes the answer.
     pending_creates: Arc<Mutex<PendingCreates>>,
+}
+
+#[derive(Debug, Default)]
+enum SessionInputState {
+    #[default]
+    Legacy,
+    Pending,
+    Ready {
+        sessions: HashSet<SessionId>,
+        generations: HashMap<SessionId, u64>,
+    },
 }
 
 #[derive(Debug, Default)]
@@ -1145,7 +1200,11 @@ impl IpcSink {
     /// Wraps the IPC-writer channel sender.
     #[must_use]
     pub fn new(tx: OutboundSender) -> Self {
-        Self { tx, pending_creates: Arc::new(Mutex::new(PendingCreates::default())) }
+        Self {
+            tx,
+            controlled_sessions: Arc::default(),
+            pending_creates: Arc::new(Mutex::new(PendingCreates::default())),
+        }
     }
 
     /// Enqueues encoded key bytes for `session_id`.
@@ -1159,7 +1218,83 @@ impl IpcSink {
         data: Vec<u8>,
         dismisses_attention: bool,
     ) -> Result<(), SinkError> {
-        self.enqueue(ClientMessage::KeyInput { session_id, data, dismisses_attention })
+        let state = self.controlled_sessions.lock().map_err(|_| SinkError::Closed)?;
+        let generation = match &*state {
+            SessionInputState::Legacy => None,
+            SessionInputState::Pending => return Err(SinkError::InputNotReady),
+            SessionInputState::Ready { sessions, generations } => {
+                if sessions.contains(&session_id) {
+                    return Err(SinkError::SessionControlled);
+                }
+                Some(*generations.get(&session_id).ok_or(SinkError::InputNotReady)?)
+            }
+        };
+        self.enqueue(ClientMessage::KeyInput { session_id, data, dismisses_attention, generation })
+    }
+
+    /// Replace the per-window controller inventory, shared by every sink clone.
+    pub fn set_session_controls(
+        &self,
+        sessions: impl IntoIterator<Item = SessionId>,
+        generations: HashMap<SessionId, u64>,
+    ) {
+        if let Ok(mut controlled) = self.controlled_sessions.lock() {
+            *controlled =
+                SessionInputState::Ready { sessions: sessions.into_iter().collect(), generations };
+        }
+    }
+
+    /// Opt in only after the server advertises support in Welcome.
+    pub fn negotiate_session_controls(&self, supported: bool) -> Result<(), SinkError> {
+        if supported {
+            self.enqueue(ClientMessage::SessionControlsReady)
+        } else {
+            *self.controlled_sessions.lock().map_err(|_| SinkError::Closed)? =
+                SessionInputState::Legacy;
+            Ok(())
+        }
+    }
+
+    /// A new connection is about to say Hello: nothing may type until its
+    /// Welcome answers what it supports, and nothing queued for the old
+    /// connection may ride into it.
+    pub fn reset_session_controls(&self) {
+        if let Ok(mut controlled) = self.controlled_sessions.lock() {
+            *controlled = SessionInputState::Pending;
+        }
+        self.discard_connection_input();
+    }
+
+    /// The connection ended. Input written to it is of unknown outcome and is
+    /// never replayed; the capability state stays as it was so a window that
+    /// never reconnects keeps its last answer rather than a pending one.
+    pub fn discard_connection_input(&self) {
+        let mut state = lock_outbound(&self.tx.shared);
+        state.frames.retain(|message| {
+            !is_user_input(message) && !matches!(message, ClientMessage::SessionControlsReady)
+        });
+        state.paste_bytes = 0;
+        state.refusing = state.frames.len() >= OUTBOUND_QUEUE_FRAMES;
+    }
+
+    /// A legacy sink without control negotiation keeps existing paste chunking.
+    /// A reconnecting desktop waits for its new generation inventory.
+    pub fn atomic_paste(&self, session_id: SessionId, text: &str) -> Result<bool, SinkError> {
+        let state = self.controlled_sessions.lock().map_err(|_| SinkError::Closed)?;
+        let (sessions, generations) = match &*state {
+            SessionInputState::Legacy => return Ok(false),
+            SessionInputState::Pending => return Err(SinkError::InputNotReady),
+            SessionInputState::Ready { sessions, generations } => (sessions, generations),
+        };
+        if sessions.contains(&session_id) {
+            return Err(SinkError::SessionControlled);
+        }
+        let generation = Some(*generations.get(&session_id).ok_or(SinkError::InputNotReady)?);
+        if text.len() > scribe_common::protocol::MAX_ATOMIC_PASTE_BYTES {
+            return Err(SinkError::InputTooLarge);
+        }
+        self.enqueue(ClientMessage::PasteInput { session_id, text: text.to_owned(), generation })?;
+        Ok(true)
     }
 
     /// Enqueues a resize for `session_id`, ahead of any later `KeyInput`.
@@ -1848,6 +1983,64 @@ mod tests {
                     .collect(),
             );
         }
+    }
+
+    #[tokio::test]
+    async fn atomic_paste_is_capability_gated_and_byte_bounded() {
+        let (sender, mut receiver) = outbound_channel();
+        let sink = IpcSink::new(sender);
+        let session = SessionId::new();
+        assert!(!sink.atomic_paste(session, "legacy").unwrap());
+        assert!(receiver.try_recv().is_none());
+        sink.set_session_controls([], HashMap::from([(session, 0)]));
+        let text = "x".repeat(scribe_common::protocol::MAX_ATOMIC_PASTE_BYTES);
+        assert!(sink.atomic_paste(session, &text).unwrap());
+        assert!(sink.atomic_paste(session, &text).unwrap());
+        assert_eq!(sink.atomic_paste(session, "one more byte"), Err(SinkError::Refused));
+        assert_eq!(receiver.len(), 2);
+        assert!(
+            matches!(receiver.recv().await, Some(ClientMessage::PasteInput { text: payload, .. }) if payload.len() == text.len())
+        );
+        assert!(!receiver.is_refusing());
+        assert!(sink.atomic_paste(session, "next").unwrap());
+        sink.set_session_controls([session], HashMap::from([(session, 1)]));
+        assert_eq!(sink.atomic_paste(session, "blocked"), Err(SinkError::SessionControlled));
+        sink.reset_session_controls();
+        assert_eq!(sink.atomic_paste(session, "not ready"), Err(SinkError::InputNotReady));
+        sink.negotiate_session_controls(false).unwrap();
+        assert!(!sink.atomic_paste(session, "old server").unwrap());
+        assert!(receiver.try_recv().is_none(), "old servers must not receive an unknown opt-in");
+        sink.reset_session_controls();
+        sink.negotiate_session_controls(true).unwrap();
+        assert!(matches!(receiver.recv().await, Some(ClientMessage::SessionControlsReady)));
+        assert_eq!(sink.key_input(session, b"early".to_vec(), true), Err(SinkError::InputNotReady));
+        sink.negotiate_session_controls(true).unwrap();
+        sink.reset_session_controls();
+        sink.negotiate_session_controls(false).unwrap();
+        assert!(receiver.try_recv().is_none(), "readiness is scoped to its connection");
+    }
+
+    #[tokio::test]
+    async fn session_control_blocks_every_sink_clone_without_blocking_other_panes() {
+        let (sender, mut receiver) = outbound_channel();
+        let sink = IpcSink::new(sender);
+        let cloned = sink.clone();
+        let controlled = SessionId::new();
+        let other = SessionId::new();
+        sink.set_session_controls([controlled], HashMap::from([(controlled, 1), (other, 0)]));
+        assert_eq!(
+            cloned.key_input(controlled, b"paste or key".to_vec(), true),
+            Err(SinkError::SessionControlled)
+        );
+        sink.key_input(other, b"ok".to_vec(), true).unwrap();
+        assert!(
+            matches!(receiver.recv().await, Some(ClientMessage::KeyInput { session_id, generation: Some(0), .. }) if session_id == other)
+        );
+        sink.set_session_controls([], HashMap::from([(controlled, 2), (other, 0)]));
+        cloned.key_input(controlled, b"reclaimed".to_vec(), true).unwrap();
+        assert!(
+            matches!(receiver.recv().await, Some(ClientMessage::KeyInput { session_id, generation: Some(2), .. }) if session_id == controlled)
+        );
     }
 
     fn flood(in_tx: &InboundSender, pane: SessionId, count: u32) {
@@ -2556,9 +2749,9 @@ mod tests {
         assert!(!out_rx.is_refusing(), "draining clears the refusal");
     }
 
-    // @lat: [[test#GPUI IPC Bridge#Torn connection requeues its in-flight frame]]
+    // @lat: [[test#GPUI IPC Bridge#Torn connection discards uncertain input]]
     #[tokio::test]
-    async fn tear_wakes_the_writer_and_the_in_flight_frame_survives_it() {
+    async fn tear_discards_uncertain_input_and_reconnect_clears_pending_keys() {
         let pane = SessionId::new();
         let (out_tx, mut out_rx) = outbound_channel();
         let sink = IpcSink::new(out_tx);
@@ -2578,10 +2771,19 @@ mod tests {
             .await
             .expect("the refusal must interrupt the wedged write");
 
-        // The writer requeues what it was mid-write on, so the redial resends it
-        // ahead of the backlog instead of losing it with the stream.
         out_rx.requeue(in_flight);
-        assert_key_input(&out_rx.recv().await.unwrap(), b"a");
+        assert_eq!(out_rx.len(), OUTBOUND_QUEUE_FRAMES);
+        // Connection end discards queued input but keeps the capability answer,
+        // so a window that never reconnects is not left pending forever.
+        sink.discard_connection_input();
+        assert!(out_rx.try_recv().is_none());
+        sink.key_input(pane, b"after".to_vec(), true).unwrap();
+        assert_key_input(&out_rx.recv().await.unwrap(), b"after");
+        // Preserve the existing retry policy for non-input messages.
+        sink.list_windows().unwrap();
+        let message = out_rx.recv().await.unwrap();
+        out_rx.requeue(message);
+        assert!(matches!(out_rx.recv().await, Some(ClientMessage::ListWindows)));
     }
 
     // @lat: [[test#GPUI IPC Bridge#Wedged socket tears at the cap]]
@@ -2609,10 +2811,8 @@ mod tests {
         assert!(matches!(outcome, WriteOutcome::Torn), "expected a tear, got {outcome:?}");
         filling.await.unwrap();
 
-        // What the torn write was carrying goes back to the head, so the redial
-        // sends it before the backlog it was blocking.
         out_rx.requeue(in_flight);
-        assert_key_input(&out_rx.recv().await.unwrap(), b"a");
-        assert_eq!(out_rx.len(), OUTBOUND_QUEUE_FRAMES, "the backlog survives the tear intact");
+        assert_key_input(&out_rx.recv().await.unwrap(), b"b");
+        assert_eq!(out_rx.len(), OUTBOUND_QUEUE_FRAMES - 1, "uncertain input must not reappear");
     }
 }

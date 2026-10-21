@@ -1,0 +1,129 @@
+#!/usr/bin/env python3
+"""Run the viewer against a loopback-only server fixture on a dedicated emulator.
+
+`--soak N` runs the reconnect soak instead: N real TLS reconnects, one marker
+command each, with the fixture counting PTY bytes and this driver sampling the
+app's PSS to reject monotonic growth.
+"""
+
+import argparse
+import json
+import os
+from pathlib import Path
+import re
+import signal
+import subprocess
+import threading
+import time
+
+PACKAGE = "dev.scribe.scribe_mobile"
+
+
+def adb(device, *args, timeout=15):
+    return subprocess.run(["adb", "-s", device, *args], capture_output=True, text=True,
+                          timeout=timeout)
+
+
+def total_pss_kb(device):
+    out = adb(device, "shell", "dumpsys", "meminfo", PACKAGE).stdout
+    match = re.search(r"TOTAL PSS:\s+(\d+)", out) or re.search(r"^\s*TOTAL\s+(\d+)", out, re.M)
+    return int(match.group(1)) if match else None
+
+
+def sample_pss(device, samples, stop):
+    while not stop.wait(2.0):
+        value = total_pss_kb(device)
+        if value is not None:
+            samples.append(value)
+
+
+def check_pss(samples):
+    """Late samples must not outgrow the warmed-up middle: no monotonic growth."""
+    if len(samples) < 9:
+        raise RuntimeError(f"too few PSS samples to judge growth: {samples}")
+    third = len(samples) // 3
+    warm = max(samples[third:2 * third])
+    late = max(samples[2 * third:])
+    limit = int(warm * 1.25) + 16 * 1024
+    print(f"PSS kB: first={samples[0]} warm-max={warm} late-max={late} limit={limit} n={len(samples)}")
+    if late > limit:
+        raise RuntimeError(f"app PSS kept growing across reconnects: late {late} kB > {limit} kB")
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--device", default="emulator-5554")
+    parser.add_argument("--soak", type=int, default=0, help="reconnect iterations; 0 runs the viewer test")
+    args = parser.parse_args()
+    if not args.device.startswith("emulator-"):
+        parser.error("this driver resets its test app; only an emulator is allowed")
+    root = Path(__file__).resolve().parents[2]
+    output = root / "test-output"
+    output.mkdir(exist_ok=True)
+    metadata = output / "mobile-device-peer.json"
+    metadata.unlink(missing_ok=True)
+    log = output / "mobile-device-peer.log"
+    # ADB availability precedes Android package-manager readiness.
+    boot_deadline = time.monotonic() + 120
+    while adb(args.device, "shell", "getprop", "sys.boot_completed", timeout=10).stdout.strip() != "1":
+        if time.monotonic() >= boot_deadline:
+            raise TimeoutError("Android did not finish booting")
+        time.sleep(0.25)
+    adb(args.device, "shell", "pm", "clear", PACKAGE)
+    env = dict(os.environ)
+    if args.soak:
+        env["SCRIBE_MOBILE_SOAK"] = str(args.soak)
+    with log.open("w") as server_log:
+        server = subprocess.Popen([
+            "cargo", "test", "-p", "scribe-server", "--lib", "mobile_device_fixture",
+            "--jobs", "4", "--", "--ignored",
+        ], cwd=root, stdout=server_log, stderr=subprocess.STDOUT, start_new_session=True, env=env)
+        samples, stop = [], threading.Event()
+        sampler = None
+        try:
+            deadline = time.monotonic() + 180
+            while not metadata.exists():
+                if server.poll() is not None:
+                    raise RuntimeError(f"Server fixture exited; see {log}")
+                if time.monotonic() >= deadline:
+                    raise TimeoutError(f"Server fixture did not start; see {log}")
+                time.sleep(0.1)
+            fixture = json.loads(metadata.read_text())
+            if args.soak:
+                script, timeout, extra = ("integration_test/reconnect_soak_test.dart",
+                                          f"{args.soak * 15 + 60}s", [f"--dart-define=SOAK={args.soak}"])
+                sampler = threading.Thread(target=sample_pss, args=(args.device, samples, stop), daemon=True)
+                sampler.start()
+            else:
+                script, timeout, extra = "integration_test/session_viewer_test.dart", "90s", []
+            subprocess.run([
+                "flutter", "-v", "test", script, "-d", args.device, "--reporter", "expanded",
+                "--timeout", timeout,
+                f"--dart-define=TEST_PORT={fixture['port']}",
+                f"--dart-define=TEST_FINGERPRINT={fixture['fingerprint']}",
+                f"--dart-define=TEST_SESSION={fixture['session_id']}",
+                *extra,
+            ], cwd=root / "apps/mobile", check=True, timeout=args.soak * 15 + 300)
+            if server.wait(timeout=30) != 0:
+                raise RuntimeError(f"Server-side invariants failed; see {log}")
+        finally:
+            stop.set()
+            if sampler is not None:
+                sampler.join(timeout=5)
+            if server.poll() is None:
+                os.killpg(server.pid, signal.SIGTERM)
+                try:
+                    server.wait(timeout=5)
+                except subprocess.TimeoutExpired:
+                    os.killpg(server.pid, signal.SIGKILL)
+                    server.wait(timeout=5)
+            metadata.unlink(missing_ok=True)
+    if args.soak:
+        check_pss(samples)
+        print(f"Reconnect soak passed: {args.soak} connections, one marker each, PTY bytes matched.")
+    else:
+        print("Mobile UI and authenticated server fixture passed; host PTYs were preserved.")
+
+
+if __name__ == "__main__":
+    main()

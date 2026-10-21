@@ -262,6 +262,7 @@ fn insert_local_fixtures(
         values,
         "local_welcome_new",
         &ServerMessage::Welcome {
+            session_controls: true,
             window_id: model.window_id,
             other_windows: Vec::new(),
             clipboard_gating: true,

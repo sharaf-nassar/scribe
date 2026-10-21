@@ -3,6 +3,175 @@
 Scribe tests combine server-focused functional checks with GPUI headless and
 visual end-to-end coverage for the rebuilt client.
 
+## Mobile Input Authority
+
+The per-session authority model grants a single expiring mobile lease without changing window ownership. A stale holder, stale epoch or disconnected predecessor cannot revoke, renew or inherit a later holder's rights.
+
+`crates/scribe-server/src/session_control.rs` tests explicit claims, same-holder
+renewal, transfer to another connection, expiry and owner revocation with a
+controlled monotonic clock. Desktop key input and authorized agent input now
+recheck the additional gate after acquiring the PTY write lock. A queued-input
+regression proves that an intervening claim prevents previously queued bytes
+from reaching the PTY even after a full claim/release cycle, and an agent test
+proves policy allowance cannot bypass the gate.
+Desktop capability/reclaim tests verify opt-in inventories, cross-window refusal,
+and explicit owner reclaim. Client model tests require two-step keyboard reclaim
+for only the focused controlled session and a modal grant/deny prompt that
+follows the inventory's pending mobile request; sink tests block every clone while
+leaving other panes writable. Mobile wire operations exercise the same authority;
+the Android app's input controls are covered by the isolated device fixture.
+
+Protected-paste regressions hold the PTY writer, verify the handoff barrier is
+already held, then drain a multi-chunk UTF-8 paste and require both bracket
+markers before that barrier releases. Client tests require capability opt-in,
+all-or-nothing oversize refusal and an 8 MiB queued-paste budget, plus at most one
+4 MiB in-flight frame during reconnect.
+
+## Mobile Input Transactions
+
+Mobile claims require a delivered viewport, compatible desktop participants and permitted acquisition policy. Sequenced writes cannot repeat, cross a session move or survive disconnect; expiry must not corrupt a partial request.
+
+`crates/scribe-server/src/ipc_server/tests/session_input.rs` drives production
+session RPCs over bounded streams and captures actual PTY writes. It checks
+initial-read and desktop opt-in refusals, text plus Enter, duplicate sequence
+rejection, scope changes and request-and-grant petitions. A petition appears in
+the desktop inventory, a denial reaches the requester exactly once and reopens
+claiming, and a grant creates a lease the phone adopts and types with. After release, old-generation
+desktop keys and paste are refused while current-generation keys still reach the PTY.
+A controller resize changes the Term and PTY winsize, a desktop resize during the
+override is deferred, and release restores that deferred desktop size to both.
+A warm-handoff payload serialized while a phone holds control carries no holder,
+epoch or request, and sessions restored from it start with fresh authority. Closing the phone clears
+its lease without closing either test session. A two-byte pipe forces a partial
+request header across the real lease deadline; desktop control clears and the
+remaining bytes still produce the expected Pong. A claim blocked on policy cannot
+undo an intervening lifecycle revocation. A queued clipboard reply must send empty
+contents if a mobile claim acquires authority before the PTY writer becomes free.
+
+## Mobile Connection Trust
+
+The portable client must verify a saved LAN host key before sending session data and invalidate failed streams without retrying requests. Plaintext dialing rejects non-Tailscale addresses before opening a socket.
+
+`crates/scribe-remote-core/src/client/tests.rs` uses a real local mutual-TLS peer.
+Unknown and changed pins close before any LAN preamble; a matching pin proceeds
+through approval and session welcome. Dropping a reply invalidates the connection,
+so subsequent requests cannot silently reappear on a new link. Each RPC owns its
+stream while awaiting I/O; cancellation drops it and clears cached input control.
+The phone's
+platform adapter must additionally verify its VPN route before tailnet dialing.
+
+## Mobile Session Observer
+
+The authenticated observer must expose session viewports without changing window control, attachment sets or PTY size. Legacy window mutation messages and forged attachment identifiers cannot cross into the ordinary dispatcher.
+
+`crates/scribe-server/src/ipc_server/tests/session_observer.rs` uses real live
+sessions and the production session observer over framed streams. Catalog replies
+omit launch secrets, a selected session returns a validated frame, stale IDs
+receive typed refusals, and sending `CloseWindow` closes only the observer.
+Desktop attachment sets, window shares and both sessions remain intact.
+A second test connects the real portable client through the production LAN
+handler over mutual TLS, reads a session, severs its transport and verifies the
+connection slot is released without closing either PTY.
+Preamble fixtures decode the new offer through the legacy message type on both
+the tailnet and LAN transports, verify its reserved desktop version cannot be
+mistaken for a compatible client, and decode offer-less legacy frames of both
+transports through the new type with exact-match negotiation preserved.
+The general `scribe-test` daemon does not opt into desktop session controls; its
+exhaustive dispatcher explicitly ignores that notice rather than claiming support.
+
+The explicitly ignored `mobile_device_fixture` opens a loopback-only TLS peer over
+two test PTYs for `apps/mobile/run-device-test.py`. Its test-only pin adapter accepts
+fixture phone certificates without writing user trust stores. The emulator-only
+driver clears only its own app, verifies the real Flutter fingerprint dialog,
+selects a session and reads the canonical viewport plus Android encrypted state.
+Its control phase verifies uncommitted IME text stays local, sends committed text
+plus Enter and Ctrl+C, then releases control. A raw PTY fixture checks exact input
+bytes without a shell or signal delivery. The keyboard-height layout keeps the
+original 80-column geometry. The fixture also commits a green classic Kitty
+image and a blue Unicode-placeholder image; the driver requires both decoded
+placements and samples painted pixels inside each. An explicit fit-to-phone
+narrows the host grid only while controlling; release returns it to 80 columns.
+Ordinary tests never start this listener, and no user shell or live server is used.
+
+`python3 apps/mobile/run-device-test.py --soak N` switches the same fixture to
+a reconnect soak: the app opens N real TLS connections in sequence, takes
+control, sends one marker command and releases each time. The fixture asserts
+that exactly those markers reached the PTY in order with nothing duplicated or
+lost, and the driver samples the app's PSS every two seconds and fails when the
+last third of samples outgrows the warmed-up middle by more than 25% plus 16 MiB.
+
+## Mobile Image Commit Boundary
+
+A blocked terminal-image reply must not expose updated text with an older canonical image scene. View capture needs a consistent commit boundary independent of whether the PTY can currently accept a reply.
+
+`crates/scribe-server/src/ipc_server/tests/session_graphics.rs` holds the actual
+PTY reply writer while a Kitty transmit-and-display plus text crosses the real
+reader. Once text processing advances, a snapshot under image/Term locks must
+include both the text and the definition without waiting for reply delivery.
+Quiet-session resize must clip canonical placements without waiting for another
+PTY read. A timed-out synchronized update must erase images in the same locked
+transition that flushes the buffered text erasure. A graphics query inside a
+synchronized update must not make its internal parser checkpoint visible as a
+mobile frame before the synchronization interval ends or times out. The same
+blocked-capture case must terminate promptly when the session is cancelled.
+A graphics-capable read receives the committed scene with its text; a text-only
+read of an image-bearing view is refused. Pixel pulls are bounded to the scene
+revision, definition size and chunk limit, and a freed image makes later pulls
+report a stale scene rather than returning replaced bytes.
+
+## Mobile Authoritative Frames
+
+Production server Term and attach replay comparisons establish which state ANSI replay loses. Canonical mobile frames preserve visible cells and effective modes without serializing the host parser or mutating desktop viewport state.
+
+`crates/scribe-server/tests/mobile_checkpoint.rs` drives continuous server parsing,
+uses the production `take_session_replay` primitive at an attach boundary, and
+compares the replayed client after identical subsequent bytes. It covers combining
+marks, active SGR, inactive grids, partial sequences and Kitty keyboard modes.
+Canonical MessagePack frames must preserve the source projection in every case.
+History capture must leave the server display offset, cursor and dimensions intact.
+
+## Portable Image Geometry
+
+Desktop and mobile share terminal-image layer ordering, cell-space clipping, placeholder inheritance and aspect-fit calculations. Platform adapters must preserve those results when converting native rectangles or colors.
+
+`crates/scribe-remote-core/src/image_geometry.rs` checks exact classic bounds and
+cell clips, placeholder fit and partial-cell masking, z-order and Sixel chronology,
+default placement selection, color-sensitive coordinate inheritance and invalid
+coordinate/source handling. Frame-based placeholder projection must yield one
+clipped cell per matching placeholder cell and skip foreign identities. The existing GPUI renderer pixel corpus remains the
+running-window oracle after extraction.
+
+## Mobile Portability Probe
+
+The isolated mobile probe verifies incremental Unicode parsing and production image replay assembly, and reports state the current text replay cannot preserve. It is not an end-to-end remote or physical-device test.
+
+[[tools/mobile-client-spike/core/src/lib.rs#fidelity_report]] compares continuous
+output with a replay built from the current wire fields, then feeds the same
+suffix into both models. Cases cover ANSI text, combining marks, active SGR,
+inactive primary-screen content, a split escape sequence and Kitty keyboard mode.
+The probe deliberately records representational gaps instead of claiming replay
+parity. Its snapshot projection is a bounded diagnostic fixture, not the server's
+snapshot implementation. The canonical image fixture runs through the production
+CPU scene assembler without GPUI.
+
+`tools/mobile-client-spike/app/integration_test/probe_test.dart` runs the real
+Rust bridge on Android. It keeps composing text out of the terminal, commits
+Unicode once, and reads back rendered pixels from the wide CJK glyph's spacer
+cell. That pixel check catches a background pass that erases the preceding
+glyph's right half even while the accessible transcript remains correct.
+A constrained landscape/keyboard viewport must remain scrollable without a
+layout overflow or a terminal column-count change. A bounded tap helper repeats
+the reveal after late native keyboard metrics until the control is hit-testable.
+
+`tools/mobile-client-spike/check-apks.py` checks both Android ABIs: the generated
+APK must pass 16 KiB ZIP alignment, every packaged native library must have
+16 KiB-compatible ELF load segments, and the bridge must be present without
+PTY/process-spawn dynamic imports. This is not a 16 KiB device-runtime test.
+
+Run `cargo test --manifest-path tools/mobile-client-spike/core/Cargo.toml` and
+`cargo run --manifest-path tools/mobile-client-spike/core/Cargo.toml --example fidelity`.
+iOS execution is deferred by the user; it remains unverified.
+
 ## Consolidated coverage
 
 The suite keeps one strongest oracle per behavior and sends pixel assertions through the real GPUI client instead of a harness renderer.
@@ -3798,17 +3967,17 @@ Filling the sink to [[crates/scribe-client/src/ipc_bridge.rs#OUTBOUND_QUEUE_FRAM
 
 Draining afterwards must yield the original run byte for byte, in order, with nothing extra: that is the assertion that distinguishes this policy from the inbound one, since a single evicted `KeyInput` would hand the server a truncated command line that then runs.
 
-### Torn connection requeues its in-flight frame
+### Torn connection discards uncertain input
 
 [[crates/scribe-client/src/ipc_bridge.rs#OutboundTear#wait]] stays parked while the queue is healthy and resolves as soon as a send is refused, which is what lets a refusal interrupt the wedged write rather than wait it out.
 
-The frame the writer already took is put back through [[crates/scribe-client/src/ipc_bridge.rs#OutboundReceiver#requeue]] and comes back out first, so tearing the connection at the cap costs no input at all.
+[[crates/scribe-client/src/ipc_bridge.rs#OutboundReceiver#requeue]] must discard uncertain input. Connection-end discard drops queued keys and paste while typing stays possible afterwards; non-input messages retain their existing retry policy.
 
 ### Wedged socket tears at the cap
 
 [[crates/scribe-client/src/ipc_bridge.rs#write_or_tear]] driven against a writer whose `poll_write` is permanently `Pending` returns `Torn` once the queue fills behind it, proving the refusal cancels the wedged write instead of waiting it out.
 
-The backlog is intact afterwards and the cancelled frame requeues ahead of it, which is the end-to-end statement of the policy: a client behind a server that stopped reading redials on a bounded queue and loses no keystroke.
+The cancelled input frame must not return to the queue. Reconnection drops the remaining queued input rather than risking a partial command or duplicate execution on another stream.
 
 ## GPUI Sync Frame Queue
 

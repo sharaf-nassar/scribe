@@ -1,0 +1,34 @@
+[package]
+name = "scribe-remote-core"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+description = "Portable session protocol and bounded terminal frames for Scribe"
+
+[lints]
+workspace = true
+
+[features]
+default = []
+tls = ["dep:rustls", "dep:tokio-rustls", "dep:x509-parser", "dep:sha2"]
+client = ["tls", "dep:rcgen", "tokio/net", "tokio/time"]
+
+[dependencies]
+rcgen = { workspace = true, optional = true }
+rustls = { workspace = true, optional = true }
+tokio-rustls = { workspace = true, optional = true }
+x509-parser = { workspace = true, optional = true }
+sha2 = { version = "0.10", optional = true }
+serde.workspace = true
+unicode-width.workspace = true
+rmp-serde.workspace = true
+thiserror.workspace = true
+tokio = { version = "1.50", default-features = false, features = ["io-util"] }
+
+[dev-dependencies]
+tokio = { version = "1.50", default-features = false, features = [
+  "io-util",
+  "macros",
+  "rt",
+] }

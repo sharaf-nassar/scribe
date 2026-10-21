@@ -388,6 +388,7 @@ fn assert_old_server_schema_compatibility(source_window: WindowId) -> Result<(),
     }
 
     let current = ServerMessage::Welcome {
+        session_controls: true,
         window_id: source_window,
         other_windows: Vec::new(),
         clipboard_gating: true,
@@ -630,6 +631,7 @@ async fn attach_and_assert_destination_pty(
         session_id,
         data: b"destination-only\n".to_vec(),
         dismisses_attention: false,
+        generation: None,
     })
     .await?;
     let output = peer
@@ -832,6 +834,7 @@ async fn assert_edge_move_and_agent_snapshots() -> Result<(), String> {
             session_id: fixture.source_moved_session,
             data: b"stale-source\n".to_vec(),
             dismisses_attention: false,
+            generation: None,
         })
         .await?;
     assert_no_source_pty_output(&mut fixture.source, fixture.source_moved_session).await?;

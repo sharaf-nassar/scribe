@@ -81,7 +81,8 @@ impl DevicePins for NoPins {
 /// the loop continues, so a script can drive several dials against one peer.
 pub async fn run(config: LanPeerConfig) -> std::io::Result<()> {
     let identity = borrow_identity(&config.upstream).await?;
-    let tls = Arc::new(LanTls::new(Arc::new(identity), Arc::new(NoPins)));
+    let tls =
+        Arc::new(LanTls::new(identity.cert_chain(), identity.signing_key(), Arc::new(NoPins)));
     let listener = TcpListener::bind(&config.listen).await?;
     tracing::info!(listen = %config.listen, "lan-peer listening");
     let config = Arc::new(config);

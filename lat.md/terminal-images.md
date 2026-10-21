@@ -112,9 +112,9 @@ monotonic time.
 
 Three ceilings sit outside `ImageLimits` and bound seams rather than the decode
 path: the IPC and replay chunk carrier
-[[crates/scribe-common/src/terminal_images.rs#BoundedImageBytes]] at 1,048,576
+[[crates/scribe-remote-core/src/terminal_images.rs#BoundedImageBytes]] at 1,048,576
 bytes, the client's staged live buffer at
-[[crates/scribe-client/src/terminal_image_scene.rs#MAX_BUFFERED_LIVE_RECORDS]]
+[[crates/scribe-remote-core/src/image_scene.rs#MAX_BUFFERED_LIVE_RECORDS]]
 records, and
 [[crates/scribe-server/src/terminal_image_handoff.rs#MAX_HANDOFF_IMAGE_BYTES]]
 at 134,217,728 bytes — half of the 268,435,456-byte `HandoffState` ceiling every
@@ -155,7 +155,7 @@ Nothing on the payload path logs. The image log sites that do exist carry scalar
 and enums only: the master-switch transition, and the client's per-placement
 warning naming a session id, an image id, and a typed rejection category. The
 guarantee is structural rather than a review rule.
-[[crates/scribe-common/src/terminal_images.rs#TerminalImageRejection]] has no
+[[crates/scribe-remote-core/src/terminal_images.rs#TerminalImageRejection]] has no
 string or byte field at all, `Debug` for the payload carriers prints lengths and
 capacities instead of contents, and Scribe ships no telemetry, analytics, or
 panic-hook path that could serialize an image.
@@ -183,7 +183,13 @@ handoff, and multiple viewers never synthesize duplicate PTY replies.
 
 Shared image types keep local compatibility while giving remote peers one exact bounded wire contract.
 
-[[crates/scribe-common/src/terminal_images.rs#ImageLimits]] freezes every v1
+Wire types and the platform-independent CPU scene assembler live in
+`scribe-remote-core`. The existing common/client modules re-export them, so
+names, serialized records and desktop behavior stay unchanged. Configuration-based
+capability advertisement remains in `scribe-common`; mobile must advertise only
+its implemented renderer, not infer capability from desktop settings.
+
+[[crates/scribe-remote-core/src/terminal_images.rs#ImageLimits]] freezes every v1
 security ceiling in code. Canonical definitions carry typed IDs, generation,
 checked RGBA dimensions, and byte length. Actual bytes travel only through a
 custom-deserialized `BoundedImageBytes` chunk capped at 1,048,576 bytes; the
@@ -299,7 +305,9 @@ only reads near sequence exhaustion use speculative rollback framing.
 Each production PTY read advances the seam before delivering the same effective
 bytes to the client once. The seam returns typed `Raw` or sequenced `Image`
 boundaries in source order. Recognized Sixel modes also produce an image-side
-boundary. No image fanout or PTY reply write-back is connected yet.
+boundary. Canonical mutation and image publication complete under the ingress
+image lock after the real Term feed. PTY reply writes happen after releasing
+that lock, so blocked reply I/O cannot expose new text with the previous scene.
 
 The existing Alacritty ANSI processor feeds every source byte to the real
 production `Term` exactly once. It may split one `advance` call at completed
@@ -309,8 +317,11 @@ linearly, and the normal no-image read remains one call. A boundary inside a
 VTE synchronized update is a checkpoint: VTE exposes no partial drain, so the
 server flushes its buffered callbacks through that same processor and `Term`,
 snapshots the placement cursor, then starts an internal sync interval for the
-remaining source bytes. The client receives only the original raw `CSI ?2026`
-frame, unchanged and as one delivery, so presentation remains atomic. This is
+remaining source bytes. The desktop client receives only the original raw
+`CSI ?2026` frame, unchanged and as one delivery. The seam also publishes a
+watch-backed pending flag under its image lock. Mobile capture waits until the
+real processor exits synchronization or its timeout flush commits, so an internal
+checkpoint cannot masquerade as a completed viewport. This is
 not a replay parser and does not double-feed a source byte; a Pi fullscreen
 write with two classic Kitty PNG placements proves each keeps its own moved
 cursor. Split controls create no effects until Alacritty changes state or the
@@ -341,6 +352,8 @@ fit calls `wrapline` and may scroll without a pre-existing pending wrap.
 VTE synchronized-update expiry flushes buffered callbacks through the same
 delegating handler. Timeout expiry consumes no new source bytes, so its result
 is a state/effect observation without a fabricated input range or replay.
+The reader retains the image lock through flush and canonical span publication;
+it also invalidates search/dump caches and advances the text commit cursor.
 
 The observer handle is session-owned and shared with live, attach-time, paced,
 and shared-window resize paths. `Term::resize` runs first, resizing active and
@@ -349,6 +362,13 @@ both dimensions. Only the active grid's cursor and saved cursor are publicly
 readable afterward; inactive cursor facts are marked unavailable rather than
 clamped or synthesized. Activating that grid refreshes them from the real
 `Term`. Observations remain internal and carry no cells or payloads.
+
+[[crates/scribe-server/src/ipc_server.rs#TerminalGridTarget]] carries the handles
+needed by direct, paced, shared-window and attach-time resize. Each path takes
+the image lock before the Term lock and publishes its returned grid-effect span
+before releasing them. [[crates/scribe-server/src/ipc_server.rs#publish_grid_span]]
+commits resize and sync-timeout effects through the existing canonical mutation
+API and pays replay debt even when the application emits no further PTY bytes.
 
 Canonical Kitty and Sixel replacements, image outputs, and sequence are staged
 for the complete read while all pre-read owners remain live. Only a read whose
@@ -733,12 +753,13 @@ and still replies. Silence has to be requested in a sequence we could actually
 read, otherwise a hostile stream could mute its own diagnostics by malforming
 them.
 
-[[crates/scribe-server/src/ipc_server.rs#deliver_image_commit]] is the single
-production caller. It runs immediately after the reader's ingress seam and
-before `process_metadata_events` drains the terminal's own event queue, which is
-what puts a Kitty result ahead of the DA1 reply an application requests directly
-behind its capability probe. Clients never synthesize a reply through
-`KeyInput`.
+[[crates/scribe-server/src/ipc_server.rs#publish_image_commit]] plans replies and
+commits canonical image mutations while ingress still holds the image lock.
+[[crates/scribe-server/src/ipc_server.rs#process_pty_chunk]] releases the lock,
+then writes those replies before draining the terminal metadata queue. A Kitty
+result still precedes a following DA1 reply, while a blocked PTY writer cannot
+leave text and canonical images at different commits. Clients never synthesize
+these replies through `KeyInput`.
 
 ## Sixel DA1 Advertisement
 
@@ -856,14 +877,14 @@ again; it restores no scene the disable released.
 
 Scribe's own image messages come from one static catalog keyed by the frozen rejection taxonomy, so a diagnostic cannot carry a byte an application produced.
 
-[[crates/scribe-common/src/terminal_images.rs#TerminalImageRejectionReason#localized_message]]
+[[crates/scribe-remote-core/src/terminal_images.rs#TerminalImageRejectionReason#localized_message]]
 maps each category to one `&'static str`. There is no interpolation and no
 placeholder, which is what makes the payload-free guarantee structural rather
 than a review rule: there is nowhere for pixels, base64, identifiers, or paths
 to go. Translating Scribe means translating exactly this table.
 
 A pane reads its notice through
-[[crates/scribe-client/src/terminal_image_scene.rs#CommittedImageScene#diagnostic_notice]],
+[[crates/scribe-remote-core/src/image_scene.rs#CommittedImageScene#diagnostic_notice]],
 which renders the scene's last typed rejection. The notice is additive: it never
 replaces the application's textual fallback, and the published definitions and
 placements beside it are unchanged.
@@ -957,7 +978,7 @@ cost does not grow with viewer count.
 
 A viewer assembles a whole snapshot off-screen and swaps its published scene once, at the burst's commit, so no frame can ever show half a replay.
 
-[[crates/scribe-client/src/terminal_image_scene.rs#LiveImageScene#apply_replay]]
+[[crates/scribe-remote-core/src/image_scene.rs#LiveImageScene#apply_replay]]
 builds an empty scene rather than cloning the published one — a replay is a
 whole snapshot, not a delta — and runs every record through the same quota,
 contiguity, placement, and screen-ownership checks a live burst uses. The
@@ -982,7 +1003,7 @@ snapshot already covers is dropped at drain: replaying it would resurrect
 definitions and placements the snapshot deliberately replaced.
 
 The buffer is bounded by
-[[crates/scribe-client/src/terminal_image_scene.rs#MAX_BUFFERED_LIVE_RECORDS]]
+[[crates/scribe-remote-core/src/image_scene.rs#MAX_BUFFERED_LIVE_RECORDS]]
 records and by the session's retained-CPU ceiling. The server suppresses live
 deltas to a sink that owes a replay, so in practice the buffer only absorbs the
 boundary between the two streams; overflow abandons the staged snapshot instead
@@ -1388,7 +1409,7 @@ reversed, empty, out-of-range, placeholder, and protocol-mismatched placements, 
 Docker verification proves ordered atomic live state, cleanup, text filtering, and truthful mismatch plumbing before image painting exists.
 
 `tests/e2e/fixtures/terminal-images/client-scene.json` drives production
-[[crates/scribe-client/src/terminal_image_scene.rs#LiveImageScene]] records
+[[crates/scribe-remote-core/src/image_scene.rs#LiveImageScene]] records
 through definitions, bounded chunks, placements, replacement, delete, scroll,
 erase, hard reset, interrupted generation replacement, and stale rejection.
 It also freezes placeholder-copy input and typed capability mismatch data.
@@ -1409,7 +1430,7 @@ Docker verification proves that a client applying the server's own planned burst
 bytes through the production seam, plans the burst with
 [[crates/scribe-server/src/terminal_image_replay.rs#plan_replay]], and applies
 every record through
-[[crates/scribe-client/src/terminal_image_scene.rs#LiveImageScene#apply_replay]],
+[[crates/scribe-remote-core/src/image_scene.rs#LiveImageScene#apply_replay]],
 so atomicity is an observation of the published `Arc` identity rather than an
 inference.
 
@@ -1456,7 +1477,7 @@ change zero pixels; pane close must leave zero projected GPU bytes after
 `specs/020-terminal-images/gpui-lifecycle-decision.md`.
 
 The probe applies typed scroll effects through
-[[crates/scribe-client/src/terminal_image_scene.rs#CommittedImageScene#apply_grid_effect]],
+[[crates/scribe-remote-core/src/image_scene.rs#CommittedImageScene#apply_grid_effect]],
 then hands the resulting committed scene to the renderer. This exercises the
 production common-placement logical envelope and clip for partially visible
 Kitty and Sixel rasters. First and repeated scroll captures keep the original

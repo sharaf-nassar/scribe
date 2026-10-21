@@ -25,6 +25,8 @@ mod mirror_stream;
 mod pty_guard;
 mod releases;
 mod search_cache;
+mod session_frame;
+use scribe_server::session_control;
 mod session_manager;
 mod shell_integration;
 mod state_dump;

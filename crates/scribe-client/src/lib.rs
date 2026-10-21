@@ -81,7 +81,6 @@ pub mod gpui_image_lifecycle;
 pub mod hook_setup;
 pub mod input;
 pub mod keybindings;
-pub mod kitty_placeholder;
 pub mod lan;
 pub mod lan_approval;
 pub mod lan_dial;

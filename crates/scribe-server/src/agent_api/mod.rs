@@ -502,6 +502,8 @@ fn capabilities_payload(policy: &AgentApiConfig) -> AgentPayload {
 pub struct AgentSessionTarget {
     pub term: Arc<tokio::sync::Mutex<Term<ScribeEventListener>>>,
     pub pty_write: Arc<tokio::sync::Mutex<WriteHalf<AsyncPtyFd>>>,
+    pub input_authority: crate::session_control::SharedAuthority,
+    pub input_handoff: Arc<tokio::sync::Mutex<()>>,
     pub title: Option<String>,
     pub cwd: Option<PathBuf>,
 }
@@ -567,8 +569,20 @@ where
             let Some(target) = lookup_session(*session_id).await else {
                 return (Err(not_found(*session_id)), None);
             };
-            let activity = state.activity.acquire(*session_id, caller);
+            let generation = target
+                .input_authority
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .generation();
+            let _handoff = target.input_handoff.lock().await;
             let mut writer = target.pty_write.lock().await;
+            if !crate::session_control::permits_legacy_at(&target.input_authority, generation) {
+                return (
+                    Err(action_failed("Session input is controlled by a remote participant")),
+                    None,
+                );
+            }
+            let activity = state.activity.acquire(*session_id, caller);
             let result = write_agent_input(&mut *writer, *session_id, text, *submit)
                 .await
                 .map(|()| AgentPayload::WriteInput);
@@ -950,7 +964,17 @@ mod tests {
         let writer: OwnedFd = writer.into();
         let writer = AsyncPtyFd::new(writer).expect("register test writer");
         let (_read, write) = tokio::io::split(writer);
-        (AgentSessionTarget { term, pty_write: Arc::new(Mutex::new(write)), title, cwd }, reader)
+        (
+            AgentSessionTarget {
+                term,
+                pty_write: Arc::new(Mutex::new(write)),
+                input_authority: Arc::default(),
+                input_handoff: Arc::default(),
+                title,
+                cwd,
+            },
+            reader,
+        )
     }
 
     fn read_peer(mut peer: &StdUnixStream, expected: &[u8]) {
@@ -1249,6 +1273,40 @@ mod tests {
         .await;
         assert!(matches!(response.response().result, Ok(AgentPayload::WriteInput)));
         read_peer(&peer, b"plain");
+    }
+
+    #[tokio::test]
+    async fn agent_write_cannot_bypass_mobile_input_authority() {
+        let state = AgentApiState::new(AgentApiConfig {
+            write_input: AgentPolicyMode::Allow,
+            ..AgentApiConfig::default()
+        });
+        let session_id = SessionId::new();
+        let (target, mut peer) = session_target(term_with_bytes(b"", 8, 2), None, None);
+        {
+            let _writer = target.pty_write.lock().await;
+            target
+                .input_authority
+                .lock()
+                .unwrap()
+                .claim(
+                    crate::session_control::ConnectionId(1),
+                    "phone".into(),
+                    std::time::Instant::now(),
+                )
+                .unwrap();
+        }
+        let response = dispatch(
+            &state,
+            0,
+            &write_request(29, session_id, "must not reach the PTY", true),
+            session_sources(move |_| async move { Some(target) }),
+            None::<fn(ServerMessage) -> std::future::Ready<()>>,
+        )
+        .await;
+        assert!(matches!(response.response().result, Err(AgentError::ActionFailed { .. })));
+        peer.set_read_timeout(Some(std::time::Duration::from_secs(1))).unwrap();
+        assert_eq!(peer.read(&mut [0u8; 8]).unwrap(), 0);
     }
 
     #[tokio::test]
