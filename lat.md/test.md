@@ -4430,6 +4430,10 @@ Primary and alternate have distinct service labels and each selects the other as
 
 Generated agents use `BundleProgram` and fixed `--upgrade --launchd-slot` arguments. The registration command names the active slot, ensuring the Service Management layer can only unregister and re-register its opposite.
 
+### Bundled agents run the server unthrottled
+
+Both generated agents declare `ProcessType` `Interactive`. Every shell is a child of the launchd job and inherits its type, so `Background` ran each tab's programs at scheduler priority 4 instead of 31.
+
 ### Readiness marker preserves binary identity
 
 The active-slot parser accepts new PID/slot/device/inode records and legacy PID/slot records, while rejecting partial identities so bundle replacement checks never trust ambiguous metadata.
