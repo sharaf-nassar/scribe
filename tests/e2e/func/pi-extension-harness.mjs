@@ -1,9 +1,11 @@
 #!/usr/bin/env node
 
 import assert from "node:assert/strict";
+import { appendFileSync, existsSync, readFileSync, realpathSync } from "node:fs";
 import { chmod, mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import * as nodeModule from "node:module";
 import { tmpdir } from "node:os";
-import { dirname, join, resolve } from "node:path";
+import { delimiter, dirname, join, resolve } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { randomUUID } from "node:crypto";
 
@@ -48,6 +50,19 @@ const originalEnv = {
   FAKE_HELPER_LOG: process.env.FAKE_HELPER_LOG,
   FAKE_HELPER_SLEEP_MS: process.env.FAKE_HELPER_SLEEP_MS,
 };
+
+// The extension imports pi-tui by package name, which resolves only inside Pi.
+// While `piTuiUrl` is set the name resolves to that file instead, so the
+// mirror test can hand the extension the installed package.
+let piTuiUrl;
+nodeModule.registerHooks?.({
+  resolve(specifier, context, nextResolve) {
+    if (piTuiUrl && specifier === "@earendil-works/pi-tui") {
+      return { url: piTuiUrl, shortCircuit: true };
+    }
+    return nextResolve(specifier, context);
+  },
+});
 
 let importCounter = 0;
 const { default: extensionFactory } = await import(
@@ -1061,6 +1076,201 @@ require("node:fs").appendFileSync(${JSON.stringify(cliLog)}, JSON.stringify(["de
   }
 }
 
+/** The pi-tui package of the Pi on PATH, or undefined without one. */
+function installedPiTui() {
+  for (const dir of (process.env.PATH ?? "").split(delimiter)) {
+    try {
+      const fromPi = nodeModule.createRequire(realpathSync(join(dir, "pi")));
+      return {
+        url: pathToFileURL(fromPi.resolve("@earendil-works/pi-tui")).href,
+        version: fromPi("@earendil-works/pi-tui/package.json").version,
+      };
+    } catch {
+      // Not on this PATH entry, or not a Pi that carries pi-tui.
+    }
+  }
+  return undefined;
+}
+
+// Stands in for `scribe-hook-helper --event=mirror_stream`: relays the lines
+// the test appends to MIRROR_COMMANDS as the server's viewport commands and
+// records the frames the extension streams back.
+const mirrorHelperSource = `#!/usr/bin/env node
+import { appendFileSync, readFileSync, writeFileSync } from "node:fs";
+if (!process.argv.includes("--event=mirror_stream")) {
+  for await (const _chunk of process.stdin);
+  process.exit(0);
+}
+process.stdin.on("data", (chunk) => appendFileSync(process.env.MIRROR_FRAMES, chunk));
+process.stdin.on("end", () => process.exit(0));
+writeFileSync(process.env.MIRROR_READY, "");
+let sent = 0;
+setInterval(() => {
+  let commands = "";
+  try {
+    commands = readFileSync(process.env.MIRROR_COMMANDS, "utf8");
+  } catch {}
+  if (commands.length > sent) {
+    process.stdout.write(commands.slice(sent));
+    sent = commands.length;
+  }
+}, 10);
+`;
+
+// @lat: [[test#Test Harness#Pi Extension Harness#Mirror rendering on the installed pi-tui]]
+async function testMirrorOnInstalledPiTui() {
+  const piTui = nodeModule.registerHooks ? installedPiTui() : undefined;
+  if (!piTui) {
+    console.log("pi-extension harness: no Pi on PATH, mirror rendering NOT checked");
+    return [];
+  }
+  const helper = join(tempDir, "mirror-helper.mjs");
+  const framesPath = join(tempDir, "mirror-frames.jsonl");
+  const commandsPath = join(tempDir, "mirror-commands.jsonl");
+  const readyPath = join(tempDir, "mirror-ready");
+  await writeFile(helper, mirrorHelperSource);
+  await chmod(helper, 0o755);
+  setHarnessEnv(join(tempDir, "mirror.jsonl"), 0, helper);
+  process.env.MIRROR_FRAMES = framesPath;
+  process.env.MIRROR_COMMANDS = commandsPath;
+  process.env.MIRROR_READY = readyPath;
+  const frames = () =>
+    existsSync(framesPath)
+      ? readFileSync(framesPath, "utf8").trim().split("\n").filter(Boolean).map((line) => JSON.parse(line))
+      : [];
+  const frameShowing = (text) => () => frames().some((frame) => frame.frame.includes(text));
+
+  const { Container, Markdown, Text, TuiAltScreen } = await import(piTui.url);
+  const terminal = {
+    columns: 50,
+    rows: 12,
+    output: "",
+    kittyProtocolActive: false,
+    write(data) {
+      this.output += data;
+    },
+    drainInput: async () => {},
+  };
+  for (const name of [
+    "start", "stop", "moveBy", "hideCursor", "showCursor", "clearLine", "clearFromCursor",
+    "clearScreen", "setTitle", "setProgress", "setProgramStatus",
+  ]) {
+    terminal[name] = () => {};
+  }
+  const tabShowing = (text) => () => terminal.output.includes(text);
+  const clickable = () => ({
+    render: () => ["prompt"],
+    invalidate() {},
+    handleInput() {},
+    handleMouse: () => ({ handled: true, focus: true }),
+  });
+
+  // The shape of Pi's prompt slot: a container whose one child is replaced
+  // when an extension installs its own editor.
+  const tui = new TuiAltScreen(terminal, false);
+  const history = Array.from({ length: 40 }, (_line, index) => `line ${index + 1}`).join("\n");
+  const text = new Text("alpha", 0, 0);
+  const slot = new Container();
+  const defaultEditor = clickable();
+  const customEditor = clickable();
+  slot.addChild(defaultEditor);
+  tui.addChild(new Text(history, 0, 0));
+  tui.addChild(text);
+  tui.addChild(slot);
+  const shipped = [Container, Text, Markdown].map((cls) => cls.prototype.render);
+  const shippedDoRender = TuiAltScreen.prototype.doRender;
+  // A frame input no pi-tui has yet: read and cleared by each render, the way
+  // 1.6.0 began treating `contentChanged`.
+  const inputSeen = [];
+  const consumingDoRender = function () {
+    inputSeen.push(this.futureInput);
+    this.futureInput = false;
+    return shippedDoRender.call(this);
+  };
+  const unpatched = () =>
+    TuiAltScreen.prototype.doRender === consumingDoRender &&
+    [Container, Text, Markdown].every((cls, index) => cls.prototype.render === shipped[index]);
+  TuiAltScreen.prototype.doRender = consumingDoRender;
+
+  const api = new FakeExtensionAPI();
+  const ctx = {
+    ...makeContext(),
+    mode: "tui",
+    ui: { setWidget: (_key, factory) => factory?.(tui, {}), onTerminalInput: () => () => {} },
+  };
+  piTuiUrl = piTui.url;
+  try {
+    tui.start();
+    await waitFor(tabShowing("alpha"), "pi-tui did not draw the tab");
+    const { default: factory } = await import(
+      `${pathToFileURL(extensionPath).href}?harness=${importCounter++}`
+    );
+    factory(api);
+    api.handler("session_start")({ type: "session_start", reason: "startup" }, ctx);
+    await waitFor(() => existsSync(readyPath), "the mirror stream helper was not spawned");
+    assert.ok(unpatched(), "pi-tui must run unpatched while no mirror is open");
+
+    appendFileSync(commandsPath, `${JSON.stringify({ cols: 30, rows: 8 })}\n`);
+    await waitFor(frameShowing("alpha"), "opening a mirror produced no frame");
+    assert.deepEqual(
+      { cols: frames()[0].cols, rows: frames()[0].rows },
+      { cols: 30, rows: 8 },
+      "frames are tagged with the mirror's grid",
+    );
+
+    // Eight rows at the end show lines 35 to 40; five rows back brings line 30.
+    const scrollView = tui.getPrimaryScrollView();
+    const tabScrollTop = scrollView.scrollTop;
+    appendFileSync(commandsPath, `${JSON.stringify({ scroll: 5 })}\n`);
+    await waitFor(frameShowing("line 30"), "the mirror did not scroll back");
+    assert.equal(scrollView.scrollTop, tabScrollTop, "scrolling the mirror must not move the tab");
+    appendFileSync(commandsPath, `${JSON.stringify({ scroll: -5 })}\n`);
+
+    // Dead prompt regression: the slot swaps its editor while the patches
+    // are in, and a click must reach the editor that is on screen.
+    const rendersBefore = inputSeen.length;
+    slot.clear();
+    slot.addChild(customEditor);
+    tui.requestRender();
+    await waitFor(() => inputSeen.length >= rendersBefore + 2, "the editor swap was not rendered");
+    const click = { type: "click", button: "left", x: 1, y: 0, screenX: 1, screenY: 1 };
+    assert.equal(
+      slot.handleMouse({ ...click, width: terminal.columns, height: 1 })?.target.component,
+      customEditor,
+      "a click must reach the mounted editor, not the one it replaced",
+    );
+
+    terminal.output = "";
+    inputSeen.length = 0;
+    tui.futureInput = true;
+    text.setText("bravo");
+    tui.requestRender();
+    await waitFor(tabShowing("bravo"), "the tab stopped drawing changes while mirrored");
+    await waitFor(frameShowing("bravo"), "the mirror did not draw the change");
+    assert.deepEqual(
+      inputSeen.slice(0, 2),
+      [true, true],
+      "what the mirror's render consumes must still be there for the tab's",
+    );
+
+    appendFileSync(commandsPath, `${JSON.stringify({ cols: 0, rows: 0 })}\n`);
+    await waitFor(unpatched, "closing the mirror left pi-tui patched");
+    text.setText("charlie");
+    tui.requestRender();
+    await waitFor(tabShowing("charlie"), "the tab stopped drawing after the mirror closed");
+    console.log(`pi-extension harness: mirror rendering checked on pi-tui ${piTui.version}`);
+  } finally {
+    piTuiUrl = undefined;
+    await shutdown(api);
+    tui.stop();
+    TuiAltScreen.prototype.doRender = shippedDoRender;
+    delete process.env.MIRROR_FRAMES;
+    delete process.env.MIRROR_COMMANDS;
+    delete process.env.MIRROR_READY;
+  }
+  return [];
+}
+
 // @lat: [[test#Test Harness#Pi Extension Harness#Absent environment, child suppression, and missing helper]]
 async function testAbsentEnvironmentHelperAndChildSuppression() {
   const absentLog = join(tempDir, "absent.jsonl");
@@ -1114,6 +1324,7 @@ try {
   allStarts.push(...await testAgentToolContract());
   allStarts.push(...await testTabReferencePasteMarkers());
   allStarts.push(...await testTabReferenceLinks());
+  allStarts.push(...await testMirrorOnInstalledPiTui());
   allStarts.push(...await testAbsentEnvironmentHelperAndChildSuppression());
   assertFixedArgv(allStarts);
   assertNoPermissionPrompt(allStarts);

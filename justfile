@@ -262,7 +262,8 @@ e2e-func-ai-launch-smoke:
 # runtime, which the E2E images deliberately do not carry: this is the oracle
 # for the extension half of the Pi integration (fixed argv, event order,
 # bounded queue, silent failure, no permission event, and a
-# `PI_SUBAGENT_CHILD=1` child that emits nothing).
+# `PI_SUBAGENT_CHILD=1` child that emits nothing). With a Pi on PATH it also
+# drives the tab mirror render against that Pi's own pi-tui.
 e2e-pi-extension-harness:
     node tests/e2e/func/pi-extension-harness.mjs
 

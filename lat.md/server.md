@@ -1348,15 +1348,27 @@ the frames through the helper.
 In TUI mode it spawns one `scribe-hook-helper --provider=pi
 --event=mirror_stream` for the session's life and, while a viewport is set,
 renders every frame twice. The second render reuses
-pi-tui's own compositor: `TuiAltScreen.prototype.doRender` is patched to run
+pi-tui's own compositor: `TuiAltScreen.prototype.doRender` is wrapped to run
 first against a terminal facade reporting the mirror's columns and rows, with
 the per-size render fields (`previousScreen` and its siblings, the overlay
-layouts, the image protocol) swapped to the mirror's copies and the primary
-`ScrollView`'s scroll fields swapped to the mirror's own, then restored before
-the tab's real render. Mirror first, tab second, so every side effect the tab
-depends on (the editor's wrap width, overlay hit-test bounds, scroll geometry)
-is left as the tab's render set it. The captured ANSI diff goes up the helper's
-stdin as one JSON line per frame, tagged with the grid it was drawn for.
+layouts, the image protocol) set to the mirror's copies and the primary
+`ScrollView`'s scroll fields set to the mirror's own. Mirror first, tab second,
+so every side effect the tab depends on (the editor's wrap width, overlay
+hit-test bounds, scroll geometry) is left as the tab's render set it. The
+captured ANSI diff goes up the helper's stdin as one JSON line per frame,
+tagged with the grid it was drawn for.
+
+Between the two renders every own field of the TUI is put back as the tab left
+it, not only the named ones. The named fields are what the mirror keeps from
+one of its frames to the next; anything else its render writes is either state
+for the mirror's size or an input the frame consumes, and the tab's render
+must find both untouched. pi-tui 1.6.0 added such an input, the
+`contentChanged` flag that lets a frame reuse the previous frame's component
+output: restoring only named fields let the mirror's render clear it, and the
+tab stopped drawing changes while a mirror was open. The `ScrollView` gets
+back only its named scroll fields, because the rest of its state is the
+scrollbar's hide timer, which a scroll step replaces and a field restore
+cannot bring back.
 
 The mirror follows the transcript's end until a `scroll` command arrives,
 which steps the mirror's own `ScrollView` copy, so the two views scroll
@@ -1369,11 +1381,23 @@ other every frame and re-render the whole transcript twice; with it the second
 render costs about as much as the first. Regular (non-fullscreen) mode renders
 nothing here, and the mirror keeps re-wrapping the grid itself.
 
-All of this rides on pi-tui internals and is feature-detected: the pi-tui
-classes are imported lazily, the prototype methods and the per-instance fields
-are checked before any swap, and a missing name or a throwing render disables
-the mirror render for the session and leaves the tab untouched. The patches
-are removed at `session_shutdown`, so a Pi `/reload` reinstalls them cleanly.
+All of this rides on pi-tui internals, and Pi updates on its own schedule, so
+the patches are built to keep a pi-tui release away from the tab. They are
+installed when a viewport arrives and removed when it is cleared, at
+`session_shutdown`, and when the mirror render is disabled, so a session
+nobody mirrors runs pi-tui as shipped. Each patch wraps pi-tui's method and
+calls it instead of copying its body. A copy of `Container.render` kept
+recording the click layout under a field pi-tui 1.6.0 renamed, which froze
+click routing in every Pi session and left a clicked prompt focused on an
+editor that was no longer on screen
+([the incident](../docs/solutions/runtime-errors/pi-tui-method-copy-froze-click-routing.md)).
+Removing a patch restores the method only while the wrapper is still the
+installed one; under another extension's later wrap it becomes a pass-through.
+
+The pi-tui classes are imported lazily, the prototype methods and the
+per-instance fields are checked before any swap, and a missing name or a
+throwing render disables the mirror render for the session, which leaves the
+mirror on Scribe's scaled copy.
 A server without mirror streams closes the helper's connection at once; the
 extension respawns it three times, five seconds apart, then stops asking.
 

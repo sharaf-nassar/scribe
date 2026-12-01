@@ -1987,6 +1987,32 @@ The Markdown transformer turns only bare references outside code and link syntax
 
 A failing CLI produces one notice, and shutdown restores Pi's opener.
 
+### Mirror rendering on the installed pi-tui
+
+The mirror render runs against the pi-tui of the Pi on `PATH`, the one package
+that can say whether the patches still fit it. Without a Pi the check is
+skipped and the harness prints that it was.
+
+A resolve hook points the extension's `@earendil-works/pi-tui` import at that
+package, a real `TuiAltScreen` draws to a recording terminal, and a stand-in
+for `scribe-hook-helper --event=mirror_stream` relays viewport commands and
+records the frames. See
+[[server#Server#Hook Channel#Pi Extension Adapter#Mirror rendering]] for the
+rules being pinned:
+
+- pi-tui's prototype methods are the shipped ones until a mirror opens and
+  again once it closes.
+- An open mirror receives frames tagged with its own grid, and scrolling it
+  leaves the tab's scroll position alone.
+- A click on a container whose child was replaced while the patches were in
+  reaches the new child. This is the dead-prompt regression from
+  [the incident](../docs/solutions/runtime-errors/pi-tui-method-copy-froze-click-routing.md).
+- The tab keeps drawing content changes while mirrored, the `contentChanged`
+  regression.
+- A frame input the test adds to `doRender`, read and cleared by each render,
+  is still set for the tab's render after the mirror's, so the guarantee does
+  not depend on Scribe knowing the field's name.
+
 ### Absent environment, child suppression, and missing helper
 
 No Scribe environment registers no handlers, and `PI_SUBAGENT_CHILD=1` registers

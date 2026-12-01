@@ -531,8 +531,13 @@ function tabReferencePaste(focused: () => unknown) {
 // against a terminal facade that reports the mirror's size, with the per-size
 // render state swapped around the call, so the tab's own frame is untouched.
 // Everything here rides on pi-tui internals and is feature-detected: when a
-// name is missing the patch is not installed and the mirror falls back to
-// Scribe's scaled copy.
+// name is missing the mirror falls back to Scribe's scaled copy.
+//
+// Pi updates on its own schedule, so three rules keep a pi-tui release from
+// reaching the tab through this code. pi-tui is patched only while a mirror
+// is open. A patch wraps pi-tui's method and calls it, never copies its body.
+// And every field the mirror's render writes on the TUI is put back before
+// the tab's render, whether or not this file knows its name.
 
 type Any = Record<string, unknown>;
 /** The pi-tui classes the mirror patches, loaded lazily so a pi-tui without
@@ -578,65 +583,99 @@ function freshMirrorRenderState(): Any {
   };
 }
 
+type Render = (this: Any, width: number) => string[];
+
+/** Wrap a prototype method and return the undo. The undo leaves the prototype
+ *  as it found it while the wrapper is still the installed one; if another
+ *  extension has wrapped the method since, that chain is left alone and the
+ *  wrapper passes through to pi-tui's method. */
+function wrapMethod<Method extends (this: Any, ...args: never[]) => unknown>(
+  proto: Any,
+  name: string,
+  wrap: (original: Method) => Method,
+): () => void {
+  const inherited = !Object.hasOwn(proto, name);
+  const original = proto[name] as Method;
+  let active: Method = wrap(original);
+  const installed = function (this: Any, ...args: never[]) {
+    return active.apply(this, args);
+  };
+  proto[name] = installed;
+  return () => {
+    active = original;
+    if (proto[name] !== installed) return;
+    if (inherited) delete proto[name];
+    else proto[name] = original;
+  };
+}
+
 // Text, Markdown, and pi-coding-agent's VisualLinePreview remember one
 // rendered width; two viewports would evict each other every frame and
 // re-render the whole transcript twice. Keep the last two widths beside the
 // component and treat its own cache being cleared as the invalidation signal.
 function multiWidthCache(proto: Any): () => void {
-  const original = proto.render as (this: Any, width: number) => string[];
   const side = new WeakMap<object, Map<number, { text: unknown; lines: string[] }>>();
-  proto.render = function cached(this: Any, width: number) {
-    let slots = side.get(this);
-    if (this.cachedLines === undefined) {
-      slots?.clear();
-    } else if (slots) {
-      const hit = slots.get(width);
-      if (hit && hit.text === this.text) return hit.lines;
-    }
-    const lines = original.call(this, width);
-    if (!slots) {
-      slots = new Map();
-      side.set(this, slots);
-    }
-    slots.set(width, { text: this.text, lines });
-    if (slots.size > 2) slots.delete(slots.keys().next().value as number);
-    return lines;
-  };
-  return () => {
-    proto.render = original;
-  };
+  return wrapMethod(proto, "render", (original: Render) => {
+    return function cached(this: Any, width: number) {
+      let slots = side.get(this);
+      if (this.cachedLines === undefined) {
+        slots?.clear();
+      } else if (slots) {
+        const hit = slots.get(width);
+        if (hit && hit.text === this.text) return hit.lines;
+      }
+      const lines = original.call(this, width);
+      if (!slots) {
+        slots = new Map();
+        side.set(this, slots);
+      }
+      slots.set(width, { text: this.text, lines });
+      if (slots.size > 2) slots.delete(slots.keys().next().value as number);
+      return lines;
+    };
+  });
 }
 
 // Give every child class with a one-width `cachedLines` cache the side cache
-// the first time one of its instances renders under a Container. Mirrors
-// `Container.render`, including the mouse layout it records.
-function hookContainerRender(
+// the first time one of its instances renders under a Container. The render
+// itself stays pi-tui's: `Container.render` also records the layout its
+// `handleMouse` routes clicks by, under a field pi-tui has already renamed
+// once, and a copy of the method here kept writing the old one.
+function cacheContainerChildren(
   proto: Any,
   patched: WeakSet<object>,
   restores: (() => void)[],
 ): () => void {
-  const original = proto.render as (this: Any, width: number) => string[];
-  proto.render = function hooked(this: Any, width: number) {
-    const lines: string[] = [];
-    const mouseChildren: { component: Any; height: number }[] = [];
-    for (const child of this.children as Any[]) {
-      if ("cachedLines" in child && "cachedWidth" in child) {
-        const childProto = Object.getPrototypeOf(child) as object | null;
-        if (childProto && !patched.has(childProto)) {
-          patched.add(childProto);
-          restores.push(multiWidthCache(childProto as Any));
+  return wrapMethod(proto, "render", (original: Render) => {
+    return function discovering(this: Any, width: number) {
+      for (const child of this.children as Any[]) {
+        if ("cachedLines" in child && "cachedWidth" in child) {
+          const childProto = Object.getPrototypeOf(child) as object | null;
+          if (childProto && !patched.has(childProto)) {
+            patched.add(childProto);
+            restores.push(multiWidthCache(childProto as Any));
+          }
         }
       }
-      const childLines = (child.render as (width: number) => string[]).call(child, width);
-      mouseChildren.push({ component: child, height: childLines.length });
-      for (const line of childLines) lines.push(line);
+      return original.call(this, width);
+    };
+  });
+}
+
+type Fields = Record<PropertyKey, PropertyDescriptor>;
+
+/** Put an object's own fields back as `saved` has them and drop any added
+ *  since. Accessors are left as they are. */
+function restoreFields(target: object, saved: Fields) {
+  for (const key of Reflect.ownKeys(target)) {
+    if (!Object.hasOwn(saved, key)) Reflect.deleteProperty(target, key);
+  }
+  for (const key of Reflect.ownKeys(saved)) {
+    const field = saved[key];
+    if ("value" in field && Reflect.get(target, key) !== field.value) {
+      Reflect.set(target, key, field.value);
     }
-    this.mouseLayout = { width, children: mouseChildren };
-    return lines;
-  };
-  return () => {
-    proto.render = original;
-  };
+  }
 }
 
 async function loadTuiClasses(): Promise<TuiClasses | undefined> {
@@ -683,17 +722,22 @@ class MirrorStream {
   private respawnTimer: ReturnType<typeof setTimeout> | undefined;
   private stopped = false;
   private disabled = false;
+  private classes: TuiClasses | undefined;
+  // The undo of each pi-tui patch, empty whenever no mirror is open.
   private restores: (() => void)[] = [];
   // The live TUI, for a render when the mirror opens or scrolls; the one the
   // host hands widget factories, which follows a regular/fullscreen switch.
   tui: Any | undefined;
+  private readonly helperPath: string;
 
-  constructor(private readonly helperPath: string) {}
+  constructor(helperPath: string) {
+    this.helperPath = helperPath;
+  }
 
   private starting = false;
 
   async start() {
-    if (this.stopped || this.disabled || this.starting || this.restores.length) return;
+    if (this.stopped || this.disabled || this.starting || this.classes) return;
     this.starting = true;
     const classes = await loadTuiClasses();
     this.starting = false;
@@ -702,6 +746,16 @@ class MirrorStream {
       this.disabled = true;
       return;
     }
+    this.classes = classes;
+    this.spawnHelper();
+  }
+
+  /** Patch pi-tui for the time a mirror is open. A session nobody mirrors
+   *  runs pi-tui exactly as shipped, so most sessions never depend on how
+   *  well these patches fit the installed release. */
+  private install() {
+    const classes = this.classes;
+    if (!classes || this.restores.length) return;
     const patched = new WeakSet<object>();
     for (const cls of [classes.Text, classes.Markdown]) {
       const proto = cls.prototype as Any;
@@ -709,24 +763,33 @@ class MirrorStream {
       this.restores.push(multiWidthCache(proto));
     }
     const container = classes.Container.prototype as Any;
-    this.restores.push(hookContainerRender(container, patched, this.restores));
-    const alt = classes.TuiAltScreen.prototype as Any;
-    const original = alt.doRender as (this: Any) => void;
+    this.restores.push(cacheContainerChildren(container, patched, this.restores));
     const stream = this;
-    alt.doRender = function patchedDoRender(this: Any) {
-      stream.render(this, original);
-    };
-    this.restores.push(() => {
-      alt.doRender = original;
-    });
-    this.spawnHelper();
+    this.restores.push(
+      wrapMethod(classes.TuiAltScreen.prototype as Any, "doRender", (original: () => void) => {
+        return function mirrored(this: Any) {
+          stream.render(this, original);
+        };
+      }),
+    );
+  }
+
+  private uninstall() {
+    for (const restore of this.restores.splice(0).reverse()) restore();
+  }
+
+  /** Stop rendering mirror frames for the session; the mirror then shows
+   *  Scribe's scaled copy. */
+  private disable() {
+    this.disabled = true;
+    this.uninstall();
   }
 
   stop() {
     this.stopped = true;
     if (this.respawnTimer) clearTimeout(this.respawnTimer);
     this.respawnTimer = undefined;
-    for (const restore of this.restores.splice(0).reverse()) restore();
+    this.uninstall();
     const child = this.child;
     this.child = undefined;
     if (child) {
@@ -802,12 +865,15 @@ class MirrorStream {
   private setViewport(viewport: { cols: number; rows: number } | undefined) {
     this.viewport = viewport;
     if (!viewport) {
+      this.uninstall();
       // The next mirror starts from a full redraw at the transcript's end.
       this.renderState = freshMirrorRenderState();
       this.scrollState = undefined;
       this.pendingScroll = 0;
       return;
     }
+    if (this.disabled) return;
+    this.install();
     this.requestRender();
   }
 
@@ -821,7 +887,19 @@ class MirrorStream {
 
   /** Render the mirror's frame, then the tab's, in that order so every piece
    *  of state the tab depends on (editor wrap width, overlay hit-test bounds,
-   *  scroll geometry) is left as the tab's own render set it. */
+   *  scroll geometry) is left as the tab's own render set it.
+   *
+   *  The TUI's own fields are put back wholesale in between. Only the named
+   *  ones are the mirror's to keep from one of its frames to the next;
+   *  anything else its render writes is either state for the mirror's size or
+   *  an input the frame consumes, such as pi-tui's flag that components
+   *  changed, and the tab's render must find both as it left them. A render
+   *  requested from inside the mirror's render is undone with the rest: the
+   *  one its own scroll step asks for would only redraw this frame.
+   *
+   *  The scroll view gets back just its named scroll fields. Its other state
+   *  is the scrollbar's hide timer, which a scroll step replaces and a field
+   *  restore cannot bring back. */
   private render(tui: Any, original: (this: Any) => void) {
     const viewport = this.viewport;
     if (!viewport || this.disabled || tui.stopped || !tui.altScreenActive) {
@@ -831,17 +909,15 @@ class MirrorStream {
     this.tui ??= tui;
     const scroll = (tui.getPrimaryScrollView as () => Any).call(tui);
     if (!mirrorInstanceSupported(tui, scroll)) {
-      this.disabled = true;
+      this.disable();
       original.call(tui);
       return;
     }
-    const savedTui: Any = {};
-    for (const key of MIRROR_RENDER_STATE) savedTui[key] = tui[key];
-    const savedTerminal = tui.terminal as object;
-    const savedScroll: Any = {};
-    for (const key of MIRROR_SCROLL_STATE) savedScroll[key] = scroll[key];
+    const tabTui = Object.getOwnPropertyDescriptors(tui);
+    const tabScroll: Any = {};
+    for (const key of MIRROR_SCROLL_STATE) tabScroll[key] = scroll[key];
     let out = "";
-    const facade = Object.create(savedTerminal) as Any;
+    const facade = Object.create(tui.terminal as object) as Any;
     Object.defineProperties(facade, {
       columns: { get: () => viewport.cols },
       rows: { get: () => viewport.rows },
@@ -869,11 +945,10 @@ class MirrorStream {
       for (const key of MIRROR_SCROLL_STATE) next[key] = scroll[key];
       this.scrollState = next;
     } catch {
-      this.disabled = true;
+      this.disable();
     } finally {
-      for (const key of MIRROR_RENDER_STATE) tui[key] = savedTui[key];
-      tui.terminal = savedTerminal;
-      Object.assign(scroll, savedScroll);
+      restoreFields(tui, tabTui);
+      Object.assign(scroll, tabScroll);
     }
     if (out && this.child?.stdin?.writable) {
       const frame = JSON.stringify({ cols: viewport.cols, rows: viewport.rows, frame: out });
