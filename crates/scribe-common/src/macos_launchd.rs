@@ -144,6 +144,9 @@ pub fn service_targets(identity: AppIdentity, slot: LaunchdSlot, uid: u32) -> [S
 }
 
 /// Bundled `LaunchAgent` plist for a supervised slot.
+///
+/// `ProcessType` is `Interactive` because every shell is a child of this job
+/// and inherits its type: `Background` throttled every tab's programs.
 #[must_use]
 pub fn plist_contents(identity: AppIdentity, slot: LaunchdSlot) -> String {
     let label = escape_plist_value(&label(identity, slot));
@@ -180,7 +183,7 @@ pub fn plist_contents(identity: AppIdentity, slot: LaunchdSlot) -> String {
 	</dict>
 
 	<key>ProcessType</key>
-	<string>Background</string>
+	<string>Interactive</string>
 
 	<key>ThrottleInterval</key>
 	<integer>1</integer>
@@ -691,6 +694,15 @@ mod tests {
             LaunchdSlot::Primary.inactive_unregistration_argument(),
             "--unregister-launchd-inactive-for=primary"
         );
+    }
+
+    // @lat: [[test#Test Harness#macOS launchd lifecycle#Bundled agents run the server unthrottled]]
+    #[test]
+    fn managed_plist_runs_the_server_unthrottled() {
+        for slot in [LaunchdSlot::Primary, LaunchdSlot::Alternate] {
+            let plist = plist_contents(AppIdentity::stable(), slot);
+            assert!(plist.contains("<key>ProcessType</key>\n\t<string>Interactive</string>"));
+        }
     }
 
     // @lat: [[test#Test Harness#macOS launchd lifecycle#Readiness marker preserves binary identity]]
