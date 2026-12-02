@@ -57,10 +57,25 @@ jobs:
             mesa-vulkan-drivers
           cargo install just --locked --version 1.57.0
 
+      # Created but not selected. The just recipes run plain `docker build`,
+      # which must stay on the default builder to see the images loaded below
+      # and to leave its own results in the local image store.
       - uses: docker/setup-buildx-action@v4
+        id: buildx
+        with:
+          use: false
 
       - name: Build release binaries
         run: just build-release
+
+      # `just e2e-func` and `just e2e-visual` reject an image whose
+      # `scribe.e2e.inputs` label is not this tree's input hash.
+      - name: Hash E2E image inputs
+        id: e2e-inputs
+        run: |
+          hash="$(just --evaluate e2e_image_inputs_hash)"
+          test -n "$hash"
+          echo "hash=$hash" >> "$GITHUB_OUTPUT"
 
       - name: Stage functional binaries
         run: >-
@@ -70,9 +85,13 @@ jobs:
       - name: Build functional image
         uses: docker/build-push-action@v7
         with:
+          builder: ${{ steps.buildx.outputs.name }}
           context: .
           file: docker/Dockerfile.func
+          # The file's last stage starts from scribe-test-visual, built below.
+          target: func-runtime
           build-args: BIN_DIR=target/e2e-stage/release
+          labels: scribe.e2e.inputs=${{ steps.e2e-inputs.outputs.hash }}
           load: true
           tags: scribe-test-func
           cache-from: type=gha,scope=e2e-func
@@ -86,9 +105,11 @@ jobs:
       - name: Build visual image
         uses: docker/build-push-action@v7
         with:
+          builder: ${{ steps.buildx.outputs.name }}
           context: .
           file: docker/Dockerfile.visual
           build-args: BIN_DIR=target/e2e-stage/release
+          labels: scribe.e2e.inputs=${{ steps.e2e-inputs.outputs.hash }}
           load: true
           tags: scribe-test-visual
           cache-from: type=gha,scope=e2e-visual
@@ -150,10 +171,25 @@ jobs:
             mesa-vulkan-drivers
           cargo install just --locked --version 1.57.0
 
+      # Created but not selected. The just recipes run plain `docker build`,
+      # which must stay on the default builder to see the images loaded below
+      # and to leave its own results in the local image store.
       - uses: docker/setup-buildx-action@v4
+        id: buildx
+        with:
+          use: false
 
       - name: Build release binaries
         run: just build-release
+
+      # `just e2e-func` and `just e2e-visual` reject an image whose
+      # `scribe.e2e.inputs` label is not this tree's input hash.
+      - name: Hash E2E image inputs
+        id: e2e-inputs
+        run: |
+          hash="$(just --evaluate e2e_image_inputs_hash)"
+          test -n "$hash"
+          echo "hash=$hash" >> "$GITHUB_OUTPUT"
 
       - name: Stage functional binaries
         run: >-
@@ -163,9 +199,13 @@ jobs:
       - name: Build functional image
         uses: docker/build-push-action@v7
         with:
+          builder: ${{ steps.buildx.outputs.name }}
           context: .
           file: docker/Dockerfile.func
+          # The file's last stage starts from scribe-test-visual, built below.
+          target: func-runtime
           build-args: BIN_DIR=target/e2e-stage/release
+          labels: scribe.e2e.inputs=${{ steps.e2e-inputs.outputs.hash }}
           load: true
           tags: scribe-test-func
           cache-from: type=gha,scope=e2e-func
@@ -179,9 +219,11 @@ jobs:
       - name: Build visual image
         uses: docker/build-push-action@v7
         with:
+          builder: ${{ steps.buildx.outputs.name }}
           context: .
           file: docker/Dockerfile.visual
           build-args: BIN_DIR=target/e2e-stage/release
+          labels: scribe.e2e.inputs=${{ steps.e2e-inputs.outputs.hash }}
           load: true
           tags: scribe-test-visual
           cache-from: type=gha,scope=e2e-visual

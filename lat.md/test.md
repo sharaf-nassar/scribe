@@ -2085,6 +2085,8 @@ The informational nightly job has a four-hour timeout and runs the complete `jus
 
 Rust dependencies use `Swatinem/rust-cache` with the compatible `v1-rust` prefix. Docker Buildx imports and exports GitHub Actions layers under separate `e2e-func` and `e2e-visual` scopes, loading the results as the exact `scribe-test-func` and `scribe-test-visual` tags consumed by the just recipes.
 
+The image steps match what `just docker-func` and `just docker-visual` produce. The functional step builds the `func-runtime` target, because the last stage of `docker/Dockerfile.func` starts from `scribe-test-visual`, which the job builds afterwards. Both steps stamp the `scribe.e2e.inputs` label with the hash from `just --evaluate e2e_image_inputs_hash`, which `e2e-image-current` checks before any script runs. The Buildx builder is created but not selected and each image step names it, so the plain `docker build` calls inside the recipes stay on the default builder. A container-driver builder cannot start a stage from an image in the local store and leaves its own results out of it.
+
 Failed nightly runs upload `test-output/` for 14 days, including `test-output/e2e-visual-summary.jsonl` when the visual aggregate starts. Manual nightly runs upload the same directory even on success and always write suite outcomes to the GitHub Actions step summary for acceptance evidence.
 
 Hosted validation remains external and pending after push: this unpushed implementation has no GitHub pull-request, manual, scheduled, or full hosted-nightly run to cite. Post-push acceptance must record a real warm PR duration and manual-nightly artifact/summary result before treating hosted CI timing and execution as measured.
