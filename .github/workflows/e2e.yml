@@ -100,7 +100,7 @@ jobs:
       - name: Stage visual binaries
         run: >-
           tools/e2e-stage.sh release scribe-server scribe-client
-          scribe-test scribe-hook-helper
+          scribe-test scribe-hook-helper scribe-cli
 
       - name: Build visual image
         uses: docker/build-push-action@v7
@@ -214,7 +214,7 @@ jobs:
       - name: Stage visual binaries
         run: >-
           tools/e2e-stage.sh release scribe-server scribe-client
-          scribe-test scribe-hook-helper
+          scribe-test scribe-hook-helper scribe-cli
 
       - name: Build visual image
         uses: docker/build-push-action@v7
