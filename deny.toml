@@ -80,6 +80,13 @@ ignore = [
   # still depends on, transitive via reqwest (release checks); no unsafe
   # surface of its own is reached by untrusted input.
   "RUSTSEC-2026-0441", # pin-utils
+  # Owner: Scribe maintainers. Review by 2027-03-01 or when the gpui pin moves
+  # off chrono.
+  # chrono unmaintained, no safe upgrade (the advisory names jiff and time as
+  # replacements). Transitive via the retained gpui fork and the pinned zed
+  # scheduler and zlog crates, which use it for scheduler and log timestamps;
+  # no Scribe crate uses it and none of those paths parse untrusted input.
+  "RUSTSEC-2026-0543", # chrono
 ]
 
 [bans]
