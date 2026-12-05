@@ -114,7 +114,10 @@ checks legacy move refusal before mutation, edge insertion, bidirectional swap,
 and a sole-source close, while retaining the phase-one unread transfer retry
 after a real upgrade. It reads both `world` and origin-scoped `siblings` before and after the
 edge move, and proves stale source input cannot reach the moved PTY while a
-destination `AttachSessions` can.
+destination `AttachSessions` can. The harness reads each reported tree back
+through `ListSessions` on the reporting connection before a second connection
+depends on it: the server serves connections independently and answers a move
+into a window with no stored tree with `TargetWindowUnavailable`.
 
 ## GitHub CI Tracking
 
