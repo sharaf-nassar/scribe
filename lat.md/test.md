@@ -114,7 +114,10 @@ checks legacy move refusal before mutation, edge insertion, bidirectional swap,
 and a sole-source close, while retaining the phase-one unread transfer retry
 after a real upgrade. It reads both `world` and origin-scoped `siblings` before and after the
 edge move, and proves stale source input cannot reach the moved PTY while a
-destination `AttachSessions` can.
+destination `AttachSessions` can. The harness reads each reported tree back
+through `ListSessions` on the reporting connection before a second connection
+depends on it: the server serves connections independently and answers a move
+into a window with no stored tree with `TargetWindowUnavailable`.
 
 ## GitHub CI Tracking
 
@@ -2079,15 +2082,17 @@ GitHub Actions runs a blocking pull-request smoke gate and an informational nigh
 
 `.github/workflows/e2e.yml` runs the smoke job for every `pull_request`. A manual `workflow_dispatch` choice can also select `smoke` or `nightly`; the daily schedule and manual `nightly` choice are the only triggers for the nightly job, so no trigger can start both jobs.
 
-The blocking smoke job has a 70-minute timeout and a warm-runtime target of at most 25 minutes. It builds release binaries and both Docker images, then runs `func/smoke.sh`, `func/session-exit-status.sh`, `func/cli-smoke.sh`, `visual/titlebar.sh`, `e2e-func-beads-board`, and `e2e-visual-beads-board` through Docker-only just recipes. The two board contracts are the real-`bd` interaction/lifetime matrix and running-client A2/A3 visual inventory; neither reuses a static mock capture. Two local runs on 2026-08-02 passed in 119.86 seconds cold and 18.47 seconds warm.
+The blocking smoke job has a 70-minute timeout and a warm-runtime target of at most 25 minutes. It builds release binaries and both Docker images, then runs `func/smoke.sh`, `func/session-exit-status.sh`, `func/cli-smoke.sh`, `e2e-func-workspace-transfer`, `visual/titlebar.sh`, `e2e-visual-workspace-drag-tearout`, `e2e-visual-workspace-drag-palette`, `e2e-visual-workspace-cross-window`, `e2e-visual-tab-drag-cross-region`, `e2e-func-beads-board`, and `e2e-visual-beads-board` through Docker-only just recipes. The two board contracts are the real-`bd` interaction/lifetime matrix and running-client A2/A3 visual inventory; neither reuses a static mock capture. Two local runs on 2026-08-02 passed in 119.86 seconds cold and 18.47 seconds warm.
 
 The informational nightly job has a four-hour timeout and runs the complete `just e2e` and `just e2e-all-visual` aggregates described above. Each aggregate runs even if the other fails, and the job reports a failing outcome without failing the workflow. It never retries; repeated flakes follow the quarantine-bead contract above.
 
 Rust dependencies use `Swatinem/rust-cache` with the compatible `v1-rust` prefix. Docker Buildx imports and exports GitHub Actions layers under separate `e2e-func` and `e2e-visual` scopes, loading the results as the exact `scribe-test-func` and `scribe-test-visual` tags consumed by the just recipes.
 
+The image steps match what `just docker-func` and `just docker-visual` produce. The functional step builds the `func-runtime` target, because the last stage of `docker/Dockerfile.func` starts from `scribe-test-visual`, which the job builds afterwards. Both steps stamp the `scribe.e2e.inputs` label with the hash from `just --evaluate e2e_image_inputs_hash`, which `e2e-image-current` checks before any script runs. The Buildx builder is created but not selected and each image step names it, so the plain `docker build` calls inside the recipes stay on the default builder. A container-driver builder cannot start a stage from an image in the local store and leaves its own results out of it.
+
 Failed nightly runs upload `test-output/` for 14 days, including `test-output/e2e-visual-summary.jsonl` when the visual aggregate starts. Manual nightly runs upload the same directory even on success and always write suite outcomes to the GitHub Actions step summary for acceptance evidence.
 
-Hosted validation remains external and pending after push: this unpushed implementation has no GitHub pull-request, manual, scheduled, or full hosted-nightly run to cite. Post-push acceptance must record a real warm PR duration and manual-nightly artifact/summary result before treating hosted CI timing and execution as measured.
+Hosted validation is partial. Pull-request run 47453109966 on 2026-12-05 was the first hosted smoke run to build both images and reach the tests: with a cold Rust cache it compiled the release binaries in 13 minutes, passed the four functional scripts and `visual/titlebar.sh`, and stopped at `visual/workspace-drag-tearout.sh` 18 minutes in. That script and `e2e-func-beads-board` also fail locally on `main` at `cd1897a`, so the gate cannot pass until they are repaired. The steps after the tear-out script, a warm PR duration, and a manual-nightly artifact/summary result still have no hosted run to cite, and hosted CI timing is not yet measured.
 
 `quality.yml` runs `just clippy` and `just test` on both platforms — `rust-linux` on `ubuntu-22.04` and `rust-macos` on `macos-15` — always through the justfile so CI and the local `just ready` gate cannot drift apart. Before those jobs existed neither command ran anywhere in CI, and over a thousand unit tests executed nowhere.
 

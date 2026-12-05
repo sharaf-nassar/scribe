@@ -644,6 +644,20 @@ async fn attach_and_assert_destination_pty(
     Ok(())
 }
 
+/// Report `tree` and wait until the server has stored it.
+///
+/// The server reads each connection on its own task and refuses a move into a
+/// window that has no tree yet, so a move requested on another connection
+/// would otherwise race this report.
+async fn report_tree(peer: &mut Peer, tree: WorkspaceTreeNode) -> Result<(), String> {
+    peer.send(&ClientMessage::ReportWorkspaceTree { tree }).await?;
+    let (_, stored) = peer.session_list().await?;
+    if stored.is_none() {
+        return Err(format!("window {} did not store its reported tree", peer.window_id));
+    }
+    Ok(())
+}
+
 async fn fresh_move_peer() -> Result<Peer, String> {
     // A previous handoff oracle deliberately leaves detached windows behind;
     // name this fixture's windows so it never adopts that unrelated state.
@@ -663,16 +677,16 @@ async fn move_fixture() -> Result<MoveFixture, String> {
         "while IFS= read -r line; do printf 'workspace-move:%s\\n' \"$line\"; done",
     )
     .await?;
-    source
-        .send(&ClientMessage::ReportWorkspaceTree {
-            tree: split(
-                source_retained_workspace,
-                source_retained_session,
-                source_moved_workspace,
-                source_moved_session,
-            ),
-        })
-        .await?;
+    report_tree(
+        &mut source,
+        split(
+            source_retained_workspace,
+            source_retained_session,
+            source_moved_workspace,
+            source_moved_session,
+        ),
+    )
+    .await?;
 
     let mut target = fresh_move_peer().await?;
     let target_workspace = create_workspace(&mut target, None).await?;
@@ -680,16 +694,11 @@ async fn move_fixture() -> Result<MoveFixture, String> {
     let target_retained_workspace = create_workspace(&mut target, Some(target_workspace)).await?;
     let target_retained_session =
         create_idle_session(&mut target, target_retained_workspace).await?;
-    target
-        .send(&ClientMessage::ReportWorkspaceTree {
-            tree: split(
-                target_workspace,
-                target_session,
-                target_retained_workspace,
-                target_retained_session,
-            ),
-        })
-        .await?;
+    report_tree(
+        &mut target,
+        split(target_workspace, target_session, target_retained_workspace, target_retained_session),
+    )
+    .await?;
 
     Ok(MoveFixture {
         source,
@@ -868,32 +877,26 @@ async fn assert_sole_source_reattach() -> Result<(), String> {
     let mut source = fresh_move_peer().await?;
     let source_workspace = create_workspace(&mut source, None).await?;
     let source_session = create_idle_session(&mut source, source_workspace).await?;
-    source
-        .send(&ClientMessage::ReportWorkspaceTree { tree: leaf(source_workspace, source_session) })
-        .await?;
+    report_tree(&mut source, leaf(source_workspace, source_session)).await?;
     let source_window = source.window_id;
 
     let mut target = fresh_move_peer().await?;
     let target_workspace = create_workspace(&mut target, None).await?;
     let target_session = create_idle_session(&mut target, target_workspace).await?;
-    target
-        .send(&ClientMessage::ReportWorkspaceTree { tree: leaf(target_workspace, target_session) })
-        .await?;
-    if !matches!(
-        request_workspace_move(
-            &mut source,
-            WorkspaceMove {
-                move_id: 203,
-                workspace_id: source_workspace,
-                target_window_id: target.window_id,
-                target_workspace_id: target_workspace,
-                operation: WorkspaceMoveOperation::InsertAtEdge { edge: WorkspaceTreeEdge::Left },
-            },
-        )
-        .await?,
-        WorkspaceMoveResult::Moved
-    ) {
-        return Err("sole-source reattachment was refused".to_owned());
+    report_tree(&mut target, leaf(target_workspace, target_session)).await?;
+    let result = request_workspace_move(
+        &mut source,
+        WorkspaceMove {
+            move_id: 203,
+            workspace_id: source_workspace,
+            target_window_id: target.window_id,
+            target_workspace_id: target_workspace,
+            operation: WorkspaceMoveOperation::InsertAtEdge { edge: WorkspaceTreeEdge::Left },
+        },
+    )
+    .await?;
+    if !matches!(result, WorkspaceMoveResult::Moved) {
+        return Err(format!("sole-source reattachment was refused: {result:?}"));
     }
     source
         .recv_without_session_created(|message| {
@@ -921,7 +924,7 @@ async fn reconnect_fixture() -> Result<(Peer, Fixture), String> {
     let moved_workspace = create_workspace(&mut source, Some(first_workspace)).await?;
     let moved_session = create_idle_session(&mut source, moved_workspace).await?;
     let rearranged = split(moved_workspace, moved_session, first_workspace, first_session);
-    source.send(&ClientMessage::ReportWorkspaceTree { tree: rearranged.clone() }).await?;
+    report_tree(&mut source, rearranged.clone()).await?;
     drop(source);
 
     let mut reconnected =
