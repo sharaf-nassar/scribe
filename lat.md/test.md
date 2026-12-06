@@ -2344,7 +2344,12 @@ width. Card and target coordinates come from that measurement plus the
 contract's row pitch, so a lane that collapsed to its legible header width, a
 pinned 0.85 share, and a 36px tab are all addressable by the same two helpers.
 Every gesture re-measures, because a card that changed lanes reflows the rail
-behind it. The visual suite's `board-top` reuses the same seam search through
+behind it. A pinned board is its region's top card, inset `PANE_CARD_MARGIN`
+(6px) from the region's sides, so each measurement reads the region's
+persisted pin and, when it is set, searches through
+`BEADS_PINNED_BOARD_INSET` over the narrowed width and shifts the reported
+track positions back into region coordinates; the text-scale clicks add the
+same inset. The visual suite's `board-top` reuses the same seam search through
 `find_strip`, so both suites locate the strip one way. The same `widest-run`
 probe locates the drawer's top border, A3's position-bar thumb, and the
 selected `FLOW` chip; `contract-env` exports the same generated contract
