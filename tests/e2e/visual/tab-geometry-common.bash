@@ -41,7 +41,8 @@ band_ink_width() {
 # most columns agree on: a column under an open tab gives none, and glyphs or
 # gaps give scattered rows, so the most common candidate wins (ties go deeper). Comparison is exact: the
 # card's whisper edge differs from the ground by a single channel step.
-# Reported as the old detector's "last bar row" offset from `top`.
+# Reported as the bar's height, the offset from `top` of the first row below it,
+# which is what the detector this one replaced returned.
 measure_bar_height() {
     local image="$1" top="$2" scan_h="$3" label="$4"
     local end
@@ -79,7 +80,7 @@ for x in range(10, width - 10, 6):
 if not votes:
     raise SystemExit(1)
 card_top = max(votes, key=lambda y: (votes[y], y))
-print(card_top - 6 * scale - 1)
+print(card_top - 6 * scale)
 PY
 ) || fail "$label row boundary was not measurable"
     printf '%s' "$end"
