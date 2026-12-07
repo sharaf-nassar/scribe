@@ -4939,6 +4939,19 @@ scans A2 tracks; [beads-board-oracle.py](../tests/e2e/visual/beads-board-oracle.
 layers the visual assertions over those measurements. No Flow or rail geometry
 is copied into the harness.
 
+Every asserted capture is taken by `await`, which re-captures and re-runs the
+capture's own oracle assertion until it passes or 15 seconds elapse, so the assertion is
+the wait condition rather than a fixed sleep. Software Vulkan on a hosted
+runner presents a frame later than the script's 40 to 600ms pauses allow, and
+the script failed whenever it was pinned to four CPUs or fewer. A baseline that
+had no assertion of its own waits on the layout assertion describing its state,
+and the floor-resize assertion runs straight after the drag, before the floor
+is dragged back. Whole-window frame equality cannot serve as the wait: the
+terminal cursor and the status graphs below the board never stop repainting.
+Two captures stay plain: `a2-drag-base.png`, a hover frame no oracle
+describes, and the lanes capture inside `enter_flow`, which follows
+`show_board`'s own awaited probe.
+
 The board top every later capture addresses comes from one open-board capture,
 not a closed/open diff. The layered chrome paints the board's ground in the
 window's base colour, so a diff down the window edge never sees the strip's
