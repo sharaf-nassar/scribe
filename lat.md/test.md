@@ -6146,10 +6146,10 @@ top and status bands, derives grid top/bottom/height, and routes every pointer
 target and overlay crop through those bounds. The shared
 `measure_bar_height` reports the bar's height, the first row below the bar,
 so the measured grid top is the row the overlays start on. Each of the five
-zone baselines may keep fewer unchanged pixels than its rect's shorter side:
-a zone one row or column short leaves at least that many, while an unnamed
-workspace tints with the terminal text's own hue and so cannot change the
-fully covered pixels of the prompt under it. Before its delayed standalone
+zone probes must change more than half of its code-derived rect. No exact
+count is asserted: an unnamed workspace tints with the terminal text's own hue
+and so cannot change the fully covered pixels of the prompt under it, and that
+number varied between runs. Before its delayed standalone
 pill receives a tab, it uses that pill's measured span to guard an ink-free
 post-pill titlebar patch, and crosses the native move threshold while asserting
 and restoring the X11 window position. Wire/tree oracles cover swap, all edge
