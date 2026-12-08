@@ -4346,6 +4346,10 @@ The replacement-bundle relay's `QuitAll` frame uses the bounded local transient 
 
 A helper launched by a process still owned by `Scribe.app.prev` resolves the executable in `Scribe.app`, preventing an approved fallback from registering the removed predecessor bundle's agents.
 
+### Relaunch finds the app bundle
+
+The replacement client's executable maps to its enclosing `.app` only when it sits in `Contents/MacOS`, so macOS relaunches go through LaunchServices and a development binary outside a bundle is still spawned directly.
+
 ### Deferred restart helper excludes itself
 
 The helper takes a per-install advisory lock and removes its own PID from the client process set it waits on, so duplicate approvals collapse to one restart owner and the owner cannot deadlock waiting for itself to exit.
