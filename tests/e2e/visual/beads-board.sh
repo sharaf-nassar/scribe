@@ -37,6 +37,35 @@ shot() {
     import -window "$WID" "/output/$1"
 }
 
+# Seconds a screenshot assertion may wait for the frame it describes.
+AWAIT_S=15
+
+# Capture $1 and run the assertion that follows, again and again until it
+# passes. Software Vulkan on a small runner can present a frame later than any
+# fixed sleep allows, so the assertion itself is the wait condition.
+await() {
+    local name=$1 log=/tmp/beads-await.log deadline
+    shift
+    deadline=$((SECONDS + AWAIT_S))
+    while :; do
+        shot "$name"
+        if "$@" >"$log" 2>&1; then
+            cat "$log"
+            return 0
+        fi
+        [ "$SECONDS" -lt "$deadline" ] || break
+        sleep 0.1
+    done
+    cat "$log" >&2
+    return 1
+}
+
+a2_layout() {
+    local image=$1
+    shift
+    python3 "$ORACLE" a2-layout "$CONTRACT" "/output/$image" "$BOARD_TOP" "$@"
+}
+
 inject() {
     scribe-test share-inject --control "$CONTROL" "$1"
     sleep "${2:-0.28}"
@@ -364,8 +393,8 @@ show_board() {
         park_pointer 0.2
         open_badge
         inject "$(board_message "$WORKSPACE" "$fixture")" 0.05
-        shot beads-show-probe.png
-        if python3 "$ORACLE" tracks "$CONTRACT" /output/beads-show-probe.png "$BOARD_TOP" >/dev/null 2>&1; then
+        if AWAIT_S=3 await beads-show-probe.png \
+            python3 "$ORACLE" tracks "$CONTRACT" /output/beads-show-probe.png "$BOARD_TOP" >/dev/null 2>&1; then
             return
         fi
     done
@@ -417,6 +446,10 @@ strip_diff() {
         -format "%[fx:round(mean*w*h)]" info:
 }
 
+strip_changed() {
+    [ "$(strip_diff "/output/$1" "/output/$2")" -ge 500 ]
+}
+
 [ -r "$CONTRACT" ] || fail "generated A2/A3 contract is not mounted"
 [ "${SCRIBE_DISABLE_ANIMATIONS:-0}" = "1" ] || fail "visual contract must run with reduced motion"
 eval "$(python3 "$IMAGE_ORACLE" contract-env "$CONTRACT")"
@@ -433,16 +466,20 @@ start_board_keeper
 trap stop_board_keeper EXIT
 inject "{\"type\":\"WorkspaceInfo\",\"workspace_id\":\"$WORKSPACE\",\"name\":\"scribe\",\"accent_color\":\"#a78bfa\",\"split_direction\":null,\"project_root\":null}"
 inject "$(board_message "$WORKSPACE" sparse)"
-park_pointer 0.2
-open_badge
-shot a2-open-probe.png
-BOARD_TOP=$(python3 "$ORACLE" board-top "$CONTRACT" /output/a2-open-probe.png) || fail "could not measure A2 board top"
+BOARD_TOP=
+for _ in 1 2 3; do
+    park_pointer 0.2
+    open_badge
+    BOARD_TOP=$(AWAIT_S=5 await a2-open-probe.png \
+        python3 "$ORACLE" board-top "$CONTRACT" /output/a2-open-probe.png 2>/dev/null) && break
+done
+[ -n "$BOARD_TOP" ] || fail "could not measure A2 board top"
 [ "$BOARD_TOP" -ge 0 ] || fail "invalid board top $BOARD_TOP"
 
 # Pin the board reservation; lane pinning below is a separate A2 state.
 UNPINNED_ROWS=$(latest_rows "$WORKSPACE")
 xdotool click 1
-for _ in $(seq 1 20); do
+for _ in $(seq 1 100); do
     PINNED_ROWS=$(latest_rows "$WORKSPACE")
     [ "$PINNED_ROWS" -lt "$UNPINNED_ROWS" ] && break
     sleep 0.15
@@ -456,10 +493,9 @@ park_pointer
 # is written in, and the board's top is re-measured on the pinned card.
 BOARD_X=6
 export BEADS_PINNED_BOARD_INSET=$BOARD_X
-shot a2-pinned-probe.png
-BOARD_TOP=$(python3 "$ORACLE" board-top "$CONTRACT" /output/a2-pinned-probe.png) || fail "could not measure the pinned A2 board top"
-shot a2-collapsed-sparse.png
-python3 "$ORACLE" a2-layout "$CONTRACT" /output/a2-collapsed-sparse.png "$BOARD_TOP" sparse --width "$((WIN_W - 2 * BOARD_X))"
+BOARD_TOP=$(await a2-pinned-probe.png \
+    python3 "$ORACLE" board-top "$CONTRACT" /output/a2-pinned-probe.png) || fail "could not measure the pinned A2 board top"
+await a2-collapsed-sparse.png a2_layout a2-collapsed-sparse.png sparse --width "$((WIN_W - 2 * BOARD_X))"
 load_tracks /output/a2-collapsed-sparse.png
 
 # Both collapsed tabs open the same exact overlay on their own hover repaint,
@@ -468,18 +504,18 @@ stop_board_keeper
 sleep 0.2
 xdotool mousemove --sync --window "$WID" "$((T3_X + T3_W / 2))" "$((BOARD_TOP + A2_HEADBAND_H + 30))"
 sleep 0.35
-shot a2-hover-blocked.png
-python3 "$ORACLE" a2-drawer "$CONTRACT" /output/a2-collapsed-sparse.png /output/a2-hover-blocked.png "$BOARD_TOP"
+await a2-hover-blocked.png \
+    python3 "$ORACLE" a2-drawer "$CONTRACT" /output/a2-collapsed-sparse.png /output/a2-hover-blocked.png "$BOARD_TOP"
 park_pointer 0.45
-shot a2-hover-blocked-closed.png
-python3 "$ORACLE" a2-drawer-closed "$CONTRACT" /output/a2-collapsed-sparse.png /output/a2-hover-blocked-closed.png "$BOARD_TOP"
+await a2-hover-blocked-closed.png \
+    python3 "$ORACLE" a2-drawer-closed "$CONTRACT" /output/a2-collapsed-sparse.png /output/a2-hover-blocked-closed.png "$BOARD_TOP"
 xdotool mousemove --sync --window "$WID" "$((T4_X + T4_W / 2))" "$((BOARD_TOP + A2_HEADBAND_H + 30))"
 sleep 0.35
-shot a2-hover-done.png
-python3 "$ORACLE" a2-drawer "$CONTRACT" /output/a2-collapsed-sparse.png /output/a2-hover-done.png "$BOARD_TOP"
+await a2-hover-done.png \
+    python3 "$ORACLE" a2-drawer "$CONTRACT" /output/a2-collapsed-sparse.png /output/a2-hover-done.png "$BOARD_TOP"
 park_pointer 0.45
-shot a2-hover-done-closed.png
-python3 "$ORACLE" a2-drawer-closed "$CONTRACT" /output/a2-collapsed-sparse.png /output/a2-hover-done-closed.png "$BOARD_TOP"
+await a2-hover-done-closed.png \
+    python3 "$ORACLE" a2-drawer-closed "$CONTRACT" /output/a2-collapsed-sparse.png /output/a2-hover-done-closed.png "$BOARD_TOP"
 set_board sparse
 start_board_keeper
 sleep 0.15
@@ -488,14 +524,13 @@ sleep 0.15
 set_board busy
 park_pointer 0.5
 inject "$(board_message "$WORKSPACE" busy)" 0.08
-shot a2-pin-done-base.png
+await a2-pin-done-base.png a2_layout a2-pin-done-base.png busy --width "$((WIN_W - 2 * BOARD_X))" >/dev/null
 load_tracks /output/a2-pin-done-base.png
 xdotool mousemove --sync --window "$WID" "$((T4_X + T4_W / 2))" "$((BOARD_TOP + A2_HEADBAND_H + 30))"
 xdotool click 1
 sleep 0.2
 park_pointer 0.1
-shot a2-pinned-done.png
-python3 "$ORACLE" a2-layout "$CONTRACT" /output/a2-pinned-done.png "$BOARD_TOP" pinned-done --width "$((WIN_W - 2 * BOARD_X))"
+await a2-pinned-done.png a2_layout a2-pinned-done.png pinned-done --width "$((WIN_W - 2 * BOARD_X))"
 load_tracks /output/a2-pinned-done.png
 xdotool mousemove --sync --window "$WID" "$((T4_X + T4_W - 8))" "$((BOARD_TOP + A2_LANES_PADDING_TOP + A2_HEAD_H / 2))"
 xdotool click 1
@@ -504,17 +539,15 @@ park_pointer 0.1
 xdotool click 1
 sleep 0.2
 inject "$(board_message "$WORKSPACE" busy)" 0.08
-shot a2-collapsed-busy.png
-python3 "$ORACLE" a2-layout "$CONTRACT" /output/a2-collapsed-busy.png "$BOARD_TOP" busy --width "$((WIN_W - 2 * BOARD_X))"
+await a2-collapsed-busy.png a2_layout a2-collapsed-busy.png busy --width "$((WIN_W - 2 * BOARD_X))"
 inject "$(board_message "$WORKSPACE" busy)" 0.05
-shot a2-pin-blocked-base.png
+await a2-pin-blocked-base.png a2_layout a2-pin-blocked-base.png busy --width "$((WIN_W - 2 * BOARD_X))" >/dev/null
 load_tracks /output/a2-pin-blocked-base.png
 xdotool mousemove --sync --window "$WID" "$((T3_X + T3_W / 2))" "$((BOARD_TOP + A2_HEADBAND_H + 30))"
 xdotool click 1
 sleep 0.2
 park_pointer 0.1
-shot a2-pinned-blocked.png
-python3 "$ORACLE" a2-layout "$CONTRACT" /output/a2-pinned-blocked.png "$BOARD_TOP" pinned-blocked --width "$((WIN_W - 2 * BOARD_X))"
+await a2-pinned-blocked.png a2_layout a2-pinned-blocked.png pinned-blocked --width "$((WIN_W - 2 * BOARD_X))"
 load_tracks /output/a2-pinned-blocked.png
 xdotool mousemove --sync --window "$WID" "$((T3_X + T3_W - 8))" "$((BOARD_TOP + A2_LANES_PADDING_TOP + A2_HEAD_H / 2))"
 xdotool click 1
@@ -525,28 +558,29 @@ sleep 0.25
 
 # Empty copy, whole-row overflow, 51px hover/focus, and three metadata columns.
 show_board empty
-shot a2-empty.png
-python3 "$ORACLE" a2-layout "$CONTRACT" /output/a2-empty.png "$BOARD_TOP" collapsed --width "$((WIN_W - 2 * BOARD_X))"
+await a2-empty.png a2_layout a2-empty.png collapsed --width "$((WIN_W - 2 * BOARD_X))"
 show_board busy
-shot a2-overflow.png
-python3 "$ORACLE" a2-layout "$CONTRACT" /output/a2-overflow.png "$BOARD_TOP" busy --width "$((WIN_W - 2 * BOARD_X))"
-python3 "$ORACLE" a2-metadata "$CONTRACT" /output/a2-overflow.png "$BOARD_TOP" 1 0
+overflow_board() {
+    a2_layout a2-overflow.png busy --width "$((WIN_W - 2 * BOARD_X))" \
+        && python3 "$ORACLE" a2-metadata "$CONTRACT" /output/a2-overflow.png "$BOARD_TOP" 1 0
+}
+await a2-overflow.png overflow_board
 load_tracks /output/a2-overflow.png
 ROW_Y=$((BOARD_TOP + A2_HEADBAND_H + A2_ROW_H / 2))
 xdotool mousemove --sync --window "$WID" "$((T0_X + T0_W / 2))" "$ROW_Y"
 sleep 0.2
-shot a2-row-hover.png
-python3 "$ORACLE" a2-row "$CONTRACT" /output/a2-overflow.png /output/a2-row-hover.png "$BOARD_TOP" 0 0 1.0
+await a2-row-hover.png \
+    python3 "$ORACLE" a2-row "$CONTRACT" /output/a2-overflow.png /output/a2-row-hover.png "$BOARD_TOP" 0 0 1.0
 park_pointer 0.15
 load_tracks /output/a2-overflow.png
 xdotool mousemove --sync --window "$WID" "$((T3_X + T3_W / 2))" "$((BOARD_TOP + A2_HEADBAND_H + 30))"
 xdotool click 1
 sleep 0.12
-shot a2-row-focus-base.png
+await a2-row-focus-base.png a2_layout a2-row-focus-base.png pinned-blocked --width "$((WIN_W - 2 * BOARD_X))" >/dev/null
 xdotool key --clearmodifiers shift+Tab
 sleep 0.25
-shot a2-row-focus.png
-python3 "$ORACLE" a2-row "$CONTRACT" /output/a2-row-focus-base.png /output/a2-row-focus.png "$BOARD_TOP" 2 2 1.0 --kind focus
+await a2-row-focus.png \
+    python3 "$ORACLE" a2-row "$CONTRACT" /output/a2-row-focus-base.png /output/a2-row-focus.png "$BOARD_TOP" 2 2 1.0 --kind focus
 load_tracks /output/a2-row-focus-base.png
 xdotool mousemove --sync --window "$WID" "$((T3_X + T3_W - 8))" "$((BOARD_TOP + A2_LANES_PADDING_TOP + A2_HEAD_H / 2))"
 xdotool click 1
@@ -558,7 +592,7 @@ sleep 0.2
 # Native drag: source dims; 320x36 ghost follows; Done accepts, Blocked rejects.
 open_badge
 inject "$(board_message "$WORKSPACE" busy)" 0.05
-shot a2-drag-ground.png
+await a2-drag-ground.png a2_layout a2-drag-ground.png busy --width "$((WIN_W - 2 * BOARD_X))" >/dev/null
 load_tracks /output/a2-drag-ground.png
 SOURCE_X=$T1_X
 SOURCE_Y=$((BOARD_TOP + A2_HEADBAND_H))
@@ -575,10 +609,10 @@ TARGET_X=$((T4_X + T4_W / 2))
 TARGET_Y=$PRESS_Y
 xdotool mousemove --sync --window "$WID" "$TARGET_X" "$TARGET_Y"
 sleep 0.18
-shot a2-drag-done-target.png
 GHOST_X=$((TARGET_X - (ARM_X - SOURCE_X)))
 GHOST_Y=$((TARGET_Y - (PRESS_Y - SOURCE_Y)))
-python3 "$ORACLE" a2-drag "$CONTRACT" /output/a2-drag-base.png /output/a2-drag-done-target.png \
+await a2-drag-done-target.png \
+    python3 "$ORACLE" a2-drag "$CONTRACT" /output/a2-drag-base.png /output/a2-drag-done-target.png \
     "$GHOST_X" "$GHOST_Y" "$SOURCE_X" "$SOURCE_Y" "$T1_W" "$A2_ROW_H" \
     "$T4_X" "$BOARD_TOP" "$T4_W" "$A2_STRIP_H" \
     "$T3_X" "$BOARD_TOP" "$T3_W" "$A2_STRIP_H"
@@ -603,35 +637,33 @@ scale_steps() {
 scale_steps "$MINUS_X" 10
 scale_steps "$PLUS_X" 2
 show_board busy
-shot a2-scale-1.0.png
+await a2-scale-1.0.png a2_layout a2-scale-1.0.png busy --width "$((WIN_W - 2 * BOARD_X))" >/dev/null
 load_tracks /output/a2-scale-1.0.png
 xdotool mousemove --sync --window "$WID" "$((T0_X + T0_W / 2))" "$((BOARD_TOP + A2_HEADBAND_H + A2_ROW_H / 2))"
 sleep 0.18
-shot a2-scale-1.0-hover.png
-python3 "$ORACLE" a2-row "$CONTRACT" /output/a2-scale-1.0.png /output/a2-scale-1.0-hover.png "$BOARD_TOP" 0 0 1.0
+await a2-scale-1.0-hover.png \
+    python3 "$ORACLE" a2-row "$CONTRACT" /output/a2-scale-1.0.png /output/a2-scale-1.0-hover.png "$BOARD_TOP" 0 0 1.0
 scale_steps "$PLUS_X" 6
 show_board busy
-shot a2-scale-1.6.png
-python3 "$ORACLE" a2-layout "$CONTRACT" /output/a2-scale-1.6.png "$BOARD_TOP" busy --width "$((WIN_W - 2 * BOARD_X))" --scale 1.6
+await a2-scale-1.6.png a2_layout a2-scale-1.6.png busy --width "$((WIN_W - 2 * BOARD_X))" --scale 1.6
 load_tracks /output/a2-scale-1.6.png
 xdotool mousemove --sync --window "$WID" "$((T0_X + T0_W / 2))" "$((BOARD_TOP + A2_HEADBAND_H + A2_ROW_H * 16 / 20 / 2))"
 sleep 0.18
-shot a2-scale-1.6-hover.png
-python3 "$ORACLE" a2-row "$CONTRACT" /output/a2-scale-1.6.png /output/a2-scale-1.6-hover.png "$BOARD_TOP" 0 0 1.6
+await a2-scale-1.6-hover.png \
+    python3 "$ORACLE" a2-row "$CONTRACT" /output/a2-scale-1.6.png /output/a2-scale-1.6-hover.png "$BOARD_TOP" 0 0 1.6
 scale_steps "$MINUS_X" 10
 show_board busy
-shot a2-scale-0.8.png
-python3 "$ORACLE" a2-layout "$CONTRACT" /output/a2-scale-0.8.png "$BOARD_TOP" busy --width "$((WIN_W - 2 * BOARD_X))" --scale 0.8
+await a2-scale-0.8.png a2_layout a2-scale-0.8.png busy --width "$((WIN_W - 2 * BOARD_X))" --scale 0.8
 load_tracks /output/a2-scale-0.8.png
 xdotool mousemove --sync --window "$WID" "$((T0_X + T0_W / 2))" "$((BOARD_TOP + A2_HEADBAND_H + A2_ROW_H * 8 / 20 / 2))"
 sleep 0.18
-shot a2-scale-0.8-hover.png
-python3 "$ORACLE" a2-row "$CONTRACT" /output/a2-scale-0.8.png /output/a2-scale-0.8-hover.png "$BOARD_TOP" 0 0 0.8
+await a2-scale-0.8-hover.png \
+    python3 "$ORACLE" a2-row "$CONTRACT" /output/a2-scale-0.8.png /output/a2-scale-0.8-hover.png "$BOARD_TOP" 0 0 0.8
 scale_steps "$PLUS_X" 2
 
 # Resize adds only whole 51px rows and leaves remainder as board ground.
 show_board busy
-shot a2-resize-before.png
+await a2-resize-before.png a2_layout a2-resize-before.png busy --width "$((WIN_W - 2 * BOARD_X))" >/dev/null
 RESIZE_DRAG=$((A2_ROW_H + 10))
 FLOOR_Y=$((BOARD_TOP + A2_STRIP_H - 1))
 xdotool mousemove --sync --window "$WID" "$((WIN_W / 2))" "$FLOOR_Y"
@@ -639,73 +671,72 @@ xdotool mousedown 1
 xdotool mousemove --sync --window "$WID" "$((WIN_W / 2))" "$((FLOOR_Y + RESIZE_DRAG))"
 xdotool mouseup 1
 sleep 0.05
-shot a2-resized.png
+await a2-resized.png \
+    python3 "$ORACLE" a2-resize "$CONTRACT" /output/a2-resize-before.png /output/a2-resized.png "$BOARD_TOP" "$RESIZE_DRAG"
 show_board busy
 xdotool mousemove --sync --window "$WID" "$((WIN_W / 2))" "$((FLOOR_Y + RESIZE_DRAG))"
 xdotool mousedown 1
 xdotool mousemove --sync --window "$WID" "$((WIN_W / 2))" "$FLOOR_Y"
 xdotool mouseup 1
 sleep 0.2
-python3 "$ORACLE" a2-resize "$CONTRACT" /output/a2-resize-before.png /output/a2-resized.png "$BOARD_TOP" "$RESIZE_DRAG"
 
 # Opened, pointer trace, state dots/wires, live halo, and focus trace.
 enter_flow flow standard
-shot a3-opened.png
+await a3-opened.png python3 "$ORACLE" flow-opened "$CONTRACT" /output/a3-opened.png "$BOARD_TOP"
 cp /output/a3-opened.png /output/a3-theme-before.png
-python3 "$ORACLE" flow-opened "$CONTRACT" /output/a3-opened.png "$BOARD_TOP"
 FLOW_CURSOR_X=$((BOARD_X + A3_LEFT_PAD + 2 * A3_RANK_PITCH + 90))
 FLOW_CURSOR_Y=$((BOARD_TOP + A3_GRAPH_TOP + (A3_GRAPH_H - (2 * A3_NODE_H + A3_ROW_GAP)) / 2 + A3_NODE_H / 2))
 xdotool mousemove --sync --window "$WID" "$FLOW_CURSOR_X" "$FLOW_CURSOR_Y"
 sleep 0.35
-shot a3-traced-pointer.png
-python3 "$ORACLE" flow-trace "$CONTRACT" /output/a3-opened.png /output/a3-traced-pointer.png "$BOARD_TOP"
+await a3-traced-pointer.png \
+    python3 "$ORACLE" flow-trace "$CONTRACT" /output/a3-opened.png /output/a3-traced-pointer.png "$BOARD_TOP"
 board_park 0.35
 SESSION=$(latest_session)
 [ -n "$SESSION" ] || fail "no session id for live Flow fixture"
 inject "{\"type\":\"IssueFocused\",\"session_id\":\"$SESSION\",\"issue_id\":\"fl-c\"}" 0.25
-shot a3-live.png
-python3 "$ORACLE" flow-live "$CONTRACT" /output/a3-opened.png /output/a3-live.png "$BOARD_TOP"
+await a3-live.png \
+    python3 "$ORACLE" flow-live "$CONTRACT" /output/a3-opened.png /output/a3-live.png "$BOARD_TOP"
 inject "{\"type\":\"IssueFocused\",\"session_id\":\"$SESSION\",\"issue_id\":null}" 0.2
 xdotool mousemove --sync --window "$WID" "$FLOW_CURSOR_X" "$FLOW_CURSOR_Y"
 xdotool click 1
 sleep 0.2
 board_park 0.35
-shot a3-traced-focus.png
-python3 "$ORACLE" flow-trace "$CONTRACT" /output/a3-opened.png /output/a3-traced-focus.png "$BOARD_TOP"
+await a3-traced-focus.png \
+    python3 "$ORACLE" flow-trace "$CONTRACT" /output/a3-opened.png /output/a3-traced-focus.png "$BOARD_TOP"
 
 # Back control keeps visible focus and pointer activation returns to Lanes.
 xdotool key --clearmodifiers Escape
 sleep 0.25
 enter_flow flow standard
-shot a3-back-focus-base.png
+await a3-back-focus-base.png python3 "$ORACLE" flow-opened "$CONTRACT" /output/a3-back-focus-base.png "$BOARD_TOP" >/dev/null
 xdotool mousemove --sync --window "$WID" "$((BOARD_X + A3_LEFT_PAD + 80))" "$((BOARD_TOP + A3_GRAPH_TOP + A3_GRAPH_H / 2))"
 xdotool click 1
 xdotool key --clearmodifiers shift+Tab
 xdotool key --clearmodifiers shift+Tab
 sleep 0.3
-shot a3-back-focus.png
-python3 "$ORACLE" focus-control "$CONTRACT" /output/a3-back-focus-base.png /output/a3-back-focus.png "$BOARD_TOP" back
+await a3-back-focus.png \
+    python3 "$ORACLE" focus-control "$CONTRACT" /output/a3-back-focus-base.png /output/a3-back-focus.png "$BOARD_TOP" back
 xdotool mousemove --sync --window "$WID" "$((BOARD_X + A3_BAND_PAD_LEFT + 24))" "$((BOARD_TOP + A3_BAND_H / 2))"
 xdotool click 1
 sleep 0.5
 board_park 0.2
-shot a3-back-returned.png
-[ "$(strip_diff /output/a3-back-focus.png /output/a3-back-returned.png)" -ge 500 ] || fail "pointer Back control did not return to Lanes"
+await a3-back-returned.png strip_changed a3-back-focus.png a3-back-returned.png \
+    || fail "pointer Back control did not return to Lanes"
 
 # The mode-pair LANES control is the second Tab stop and activates by Enter.
 enter_flow flow standard
-shot a3-lanes-focus-base.png
+await a3-lanes-focus-base.png python3 "$ORACLE" flow-opened "$CONTRACT" /output/a3-lanes-focus-base.png "$BOARD_TOP" >/dev/null
 xdotool mousemove --sync --window "$WID" "$((BOARD_X + A3_LEFT_PAD + 80))" "$((BOARD_TOP + A3_GRAPH_TOP + A3_GRAPH_H / 2))"
 xdotool click 1
 xdotool key --clearmodifiers shift+Tab
 sleep 0.3
-shot a3-lanes-focus.png
-python3 "$ORACLE" focus-control "$CONTRACT" /output/a3-lanes-focus-base.png /output/a3-lanes-focus.png "$BOARD_TOP" lanes
+await a3-lanes-focus.png \
+    python3 "$ORACLE" focus-control "$CONTRACT" /output/a3-lanes-focus-base.png /output/a3-lanes-focus.png "$BOARD_TOP" lanes
 xdotool key --clearmodifiers Return
 sleep 0.5
 board_park 0.2
-shot a3-lanes-returned.png
-[ "$(strip_diff /output/a3-lanes-focus.png /output/a3-lanes-returned.png)" -ge 500 ] || fail "keyboard LANES control did not return to Lanes"
+await a3-lanes-returned.png strip_changed a3-lanes-focus.png a3-lanes-returned.png \
+    || fail "keyboard LANES control did not return to Lanes"
 
 # Theme rewrite moves A2 and A3 semantic regions without moving geometry.
 cp /output/a2-collapsed-busy.png /output/a2-theme-before.png
@@ -716,13 +747,17 @@ printf '[appearance]\ntheme = "dracula"\nanimations = false\n' >"$CONFIG_FILE"
 wait_theme_reload
 sleep 0.5
 show_board busy
-shot a2-theme-after.png
-python3 "$ORACLE" a2-layout "$CONTRACT" /output/a2-theme-after.png "$BOARD_TOP" busy --width "$((WIN_W - 2 * BOARD_X))"
-python3 "$ORACLE" theme "$CONTRACT" /output/a2-theme-before.png /output/a2-theme-after.png "$BOARD_TOP" a2
+a2_rethemed() {
+    a2_layout a2-theme-after.png busy --width "$((WIN_W - 2 * BOARD_X))" \
+        && python3 "$ORACLE" theme "$CONTRACT" /output/a2-theme-before.png /output/a2-theme-after.png "$BOARD_TOP" a2
+}
+await a2-theme-after.png a2_rethemed
 enter_flow flow standard
-shot a3-theme-after.png
-python3 "$ORACLE" flow-opened "$CONTRACT" /output/a3-theme-after.png "$BOARD_TOP"
-python3 "$ORACLE" theme "$CONTRACT" /output/a3-theme-before.png /output/a3-theme-after.png "$BOARD_TOP" a3
+a3_rethemed() {
+    python3 "$ORACLE" flow-opened "$CONTRACT" /output/a3-theme-after.png "$BOARD_TOP" \
+        && python3 "$ORACLE" theme "$CONTRACT" /output/a3-theme-before.png /output/a3-theme-after.png "$BOARD_TOP" a3
+}
+await a3-theme-after.png a3_rethemed
 xdotool mousemove --sync --window "$WID" "$((BOARD_X + A3_BAND_PAD_LEFT + 24))" "$((BOARD_TOP + A3_BAND_H / 2))"
 xdotool click 1
 sleep 0.35
@@ -734,8 +769,7 @@ sleep 0.5
 enter_flow deep deep
 inject "{\"type\":\"IssueFocused\",\"session_id\":\"$SESSION\",\"issue_id\":\"deep-z\"}" 0.2
 board_park 0.2
-shot a3-deep-near.png
-python3 "$ORACLE" flow-overflow "$CONTRACT" /output/a3-deep-near.png "$BOARD_TOP" near
+await a3-deep-near.png python3 "$ORACLE" flow-overflow "$CONTRACT" /output/a3-deep-near.png "$BOARD_TOP" near
 DEEP_FIRST_Y=$((BOARD_TOP + A3_GRAPH_TOP + (A3_GRAPH_H - (4 * A3_NODE_H + 3 * A3_ROW_GAP)) / 2 + A3_NODE_H / 2))
 xdotool mousemove --sync --window "$WID" "$((BOARD_X + A3_LEFT_PAD + 80))" "$DEEP_FIRST_Y"
 xdotool click 1
@@ -746,8 +780,7 @@ xdotool click 5
 sleep 0.3
 xdotool mousemove --sync --window "$WID" "$((WIN_W - BOARD_X - A3_FADE_W - A3_NODE_W / 4))" "$((BOARD_TOP + A3_GRAPH_TOP + A3_GRAPH_H / 2))"
 sleep 0.25
-shot a3-deep-middle.png
-python3 "$ORACLE" flow-overflow "$CONTRACT" /output/a3-deep-middle.png "$BOARD_TOP" middle
+await a3-deep-middle.png python3 "$ORACLE" flow-overflow "$CONTRACT" /output/a3-deep-middle.png "$BOARD_TOP" middle
 xdotool mousemove --sync --window "$WID" 300 "$((BOARD_TOP + A3_GRAPH_TOP + A3_GRAPH_H / 2))"
 xdotool click 1
 for _ in $(seq 1 5); do xdotool key --clearmodifiers shift+Tab; done
@@ -755,8 +788,7 @@ sleep 0.2
 xdotool mousemove --sync --window "$WID" "$((WIN_W / 2))" "$((BOARD_TOP + A3_GRAPH_TOP + 60))"
 for _ in $(seq 1 30); do xdotool click 5; done
 sleep 0.4
-shot a3-deep-far.png
-python3 "$ORACLE" flow-overflow "$CONTRACT" /output/a3-deep-far.png "$BOARD_TOP" far
+await a3-deep-far.png python3 "$ORACLE" flow-overflow "$CONTRACT" /output/a3-deep-far.png "$BOARD_TOP" far
 for _ in $(seq 1 40); do xdotool click 4; done
 sleep 0.35
 
@@ -765,15 +797,14 @@ xdotool mousemove --sync --window "$WID" "$((BOARD_X + A3_LEFT_PAD + 80))" "$DEE
 xdotool click 1
 for _ in $(seq 1 10); do xdotool key --clearmodifiers Tab; done
 sleep 0.6
-shot a3-keyboard-far-focus.png
-python3 "$ORACLE" flow-overflow "$CONTRACT" /output/a3-keyboard-far-focus.png "$BOARD_TOP" far --skip-fades
+await a3-keyboard-far-focus.png python3 "$ORACLE" flow-overflow "$CONTRACT" /output/a3-keyboard-far-focus.png "$BOARD_TOP" far --skip-fades
 
 # Narrow full-width state, then two independent split-region boards. The
 # persisted Blocked pin auto-collapses only when the split would starve A2.
 xdotool key --clearmodifiers Escape
 sleep 0.4
 ensure_pinned_board busy
-shot a2-pre-narrow.png
+await a2-pre-narrow.png a2_layout a2-pre-narrow.png busy --width "$((WIN_W - 2 * BOARD_X))" >/dev/null
 load_tracks /output/a2-pre-narrow.png
 xdotool mousemove --sync --window "$WID" "$((T3_X + T3_W / 2))" "$((BOARD_TOP + A2_HEADBAND_H + 30))"
 sleep 0.25
@@ -784,17 +815,18 @@ sleep 0.6
 focus
 inject "$(board_message "$WORKSPACE" busy)"
 park_pointer 0.2
-shot a2-narrow.png
-python3 "$ORACLE" a2-layout "$CONTRACT" /output/a2-narrow.png "$BOARD_TOP" pinned-blocked --width "$((WIN_W - 2 * BOARD_X))"
+await a2-narrow.png a2_layout a2-narrow.png pinned-blocked --width "$((WIN_W - 2 * BOARD_X))"
 
 # Sparse active lanes at the narrow 0.8 scale retain each header inside its
 # painted seam track, including the persisted Blocked pin and Done tab.
 scale_steps "$MINUS_X" 2 sparse
 show_board sparse
 park_pointer 0.2
-shot a2-narrow-sparse-scale-0.8.png
-python3 "$ORACLE" a2-layout "$CONTRACT" /output/a2-narrow-sparse-scale-0.8.png "$BOARD_TOP" sparse-pinned-blocked --width "$((WIN_W - 2 * BOARD_X))" --scale 0.8
-python3 "$ORACLE" a2-header-ink "$CONTRACT" /output/a2-narrow-sparse-scale-0.8.png "$BOARD_TOP" --width "$((WIN_W - 2 * BOARD_X))"
+narrow_sparse() {
+    a2_layout a2-narrow-sparse-scale-0.8.png sparse-pinned-blocked --width "$((WIN_W - 2 * BOARD_X))" --scale 0.8 \
+        && python3 "$ORACLE" a2-header-ink "$CONTRACT" /output/a2-narrow-sparse-scale-0.8.png "$BOARD_TOP" --width "$((WIN_W - 2 * BOARD_X))"
+}
+await a2-narrow-sparse-scale-0.8.png narrow_sparse
 scale_steps "$PLUS_X" 2 sparse
 # The keeper re-injects its fixture every frame, so the split's busy board has
 # to be the keeper's too, or the left region keeps painting the sparse one.
@@ -826,12 +858,14 @@ if [ "$(latest_rows "$SECOND")" -gt "$PINNED_ROWS" ]; then
     inject "$(board_message "$SECOND" busy)" 0.05
 fi
 park_pointer 0.2
-shot a2-narrow-split.png
 HALF=$((WIN_W / 2))
 # Each region's board is inset inside its own half; board-relative, the right
 # one starts where the window's half does.
-python3 "$ORACLE" a2-layout "$CONTRACT" /output/a2-narrow-split.png "$BOARD_TOP" auto-collapsed --left 0 --width "$((HALF - 2 * BOARD_X))"
-python3 "$ORACLE" a2-layout "$CONTRACT" /output/a2-narrow-split.png "$BOARD_TOP" busy --left "$HALF" --width "$((HALF - 2 * BOARD_X))"
+split_boards() {
+    a2_layout a2-narrow-split.png auto-collapsed --left 0 --width "$((HALF - 2 * BOARD_X))" \
+        && a2_layout a2-narrow-split.png busy --left "$HALF" --width "$((HALF - 2 * BOARD_X))"
+}
+await a2-narrow-split.png split_boards
 
 python3 "$ORACLE" inventory "$CONTRACT" /output /output/beads-a2a3-contract-evidence.json
 

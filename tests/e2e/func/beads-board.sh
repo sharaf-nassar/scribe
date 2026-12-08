@@ -299,17 +299,37 @@ eval "$(python3 "$IMAGE_ORACLE" contract-env "$CONTRACT")"
 # where every track paints its state seam.
 STRIP_TOP=
 RAIL_TRACKS=
+# A pinned board is its region's top card, inset the client's PANE_CARD_MARGIN
+# (6px) from the region's sides; a hovered-open board floats full width.
+# Set from the region's persisted pin before every measurement.
+BOARD_INSET=0
+
+board_inset() {
+    if [ -n "$1" ] && [ "$(geometry_field pinned "$1" 2>/dev/null || true)" = true ]; then
+        echo 6
+    else
+        echo 0
+    fi
+}
+
+# rail-search reads x relative to the pinned card; hand callers region x back.
+rail_search_board() {
+    BEADS_PINNED_BOARD_INSET=$BOARD_INSET python3 "$IMAGE_ORACLE" rail-search \
+        --contract "$CONTRACT" --shot "$1" --width "$(( $2 - 2 * BOARD_INSET ))" \
+        | awk -v d="$BOARD_INSET" 'NR == 1 { print; next } { print $1 + d, $2 }'
+    return "${PIPESTATUS[0]}"
+}
 
 rail_report() {
     import -window "$WID" "$1"
-    python3 "$IMAGE_ORACLE" rail-search \
-        --contract "$CONTRACT" --shot "$1" --width "$WIN_W"
+    rail_search_board "$1" "$WIN_W"
 }
 
 # Re-measure before every gesture: a card that changed lanes reflows the rail
 # behind it, so geometry resolved for the previous gesture is already stale.
 measure_rail() {
     local report tracks
+    BOARD_INSET=$(board_inset "${PRIMARY_WORKSPACE:-}")
     report=$(rail_report "${1:-/output/beads-rail.png}") \
         || fail "the painted board exposed no A2 seam row to measure"
     STRIP_TOP=$(printf '%s\n' "$report" | head -1)
@@ -2017,8 +2037,12 @@ region_capture() {
 region_measure() {
     local report tracks
     region_capture "$1" "$2" "$3"
-    report=$(python3 "$IMAGE_ORACLE" rail-search \
-        --contract "$CONTRACT" --shot "$REGION_IMAGE" --width "$REGION_WIDTH") || return 1
+    if [ "$1" -eq 0 ]; then
+        BOARD_INSET=$(board_inset "${PRIMARY_WORKSPACE:-}")
+    else
+        BOARD_INSET=$(board_inset "${SECOND_WORKSPACE:-}")
+    fi
+    report=$(rail_search_board "$REGION_IMAGE" "$REGION_WIDTH") || return 1
     REGION_TOP=$(printf '%s\n' "$report" | head -1)
     REGION_TRACKS=$(printf '%s\n' "$report" | tail -n +2)
     tracks=$(printf '%s\n' "$REGION_TRACKS" | wc -l)
@@ -2349,8 +2373,8 @@ wait_geometry height "$PRIMARY_WORKSPACE" "$RESIZE_HEIGHT"
 # Six `+` steps is the 1.6 ceiling A2-R3 fixes. The zoom glyphs keep the
 # contract's own fixed gutter geometry at every scale, so one coordinate drives
 # all six clicks.
-RESIZE_LARGER_X=$(( A2_ZOOM_LEFT + A2_ZOOM_GLYPH_W / 2 ))
-RESIZE_SMALLER_X=$(( A2_ZOOM_LEFT + A2_ZOOM_GLYPH_W + A2_ZOOM_GAP + A2_ZOOM_GLYPH_W / 2 ))
+RESIZE_LARGER_X=$(( BOARD_INSET + A2_ZOOM_LEFT + A2_ZOOM_GLYPH_W / 2 ))
+RESIZE_SMALLER_X=$(( BOARD_INSET + A2_ZOOM_LEFT + A2_ZOOM_GLYPH_W + A2_ZOOM_GAP + A2_ZOOM_GLYPH_W / 2 ))
 RESIZE_ZOOM_Y=$(( RESIZE_STRIP_TOP + A2_ZOOM_TOP + A2_ZOOM_GLYPH_H / 2 ))
 for _ in 1 2 3 4 5 6; do
     xdotool mousemove --sync --window "$WID" "$RESIZE_LARGER_X" "$RESIZE_ZOOM_Y"
@@ -2656,8 +2680,8 @@ xdotool mouseup 1
 wait_geometry height "$SECOND_WORKSPACE" "$RESTART_HEIGHT"
 
 # Pick an exact non-default scale regardless of what a preceding phase left.
-RESTART_PLUS_X=$(( HALF + A2_ZOOM_LEFT + A2_ZOOM_GLYPH_W / 2 ))
-RESTART_MINUS_X=$(( HALF + A2_ZOOM_LEFT + A2_ZOOM_GLYPH_W + A2_ZOOM_GAP + A2_ZOOM_GLYPH_W / 2 ))
+RESTART_PLUS_X=$(( HALF + BOARD_INSET + A2_ZOOM_LEFT + A2_ZOOM_GLYPH_W / 2 ))
+RESTART_MINUS_X=$(( HALF + BOARD_INSET + A2_ZOOM_LEFT + A2_ZOOM_GLYPH_W + A2_ZOOM_GAP + A2_ZOOM_GLYPH_W / 2 ))
 RESTART_ZOOM_Y=$(( REGION_TOP + A2_ZOOM_TOP + A2_ZOOM_GLYPH_H / 2 ))
 RESTART_SCALE=$(geometry_field scale "$SECOND_WORKSPACE")
 while [ "$RESTART_SCALE" -lt 2 ]; do
@@ -2713,8 +2737,8 @@ wait_region_rail "$HALF" "$HALF" /output/beads-restart-wide.png
 
 # Mutating each restored live control proves the fresh client consumed the
 # record rather than leaving its old file untouched.
-RESTART_PLUS_X=$(( HALF + A2_ZOOM_LEFT + A2_ZOOM_GLYPH_W / 2 ))
-RESTART_MINUS_X=$(( HALF + A2_ZOOM_LEFT + A2_ZOOM_GLYPH_W + A2_ZOOM_GLYPH_W / 2 + A2_ZOOM_GAP ))
+RESTART_PLUS_X=$(( HALF + BOARD_INSET + A2_ZOOM_LEFT + A2_ZOOM_GLYPH_W / 2 ))
+RESTART_MINUS_X=$(( HALF + BOARD_INSET + A2_ZOOM_LEFT + A2_ZOOM_GLYPH_W + A2_ZOOM_GLYPH_W / 2 + A2_ZOOM_GAP ))
 RESTORED_HEIGHT=$RESTART_HEIGHT
 RESTORED_HEIGHT_AFTER=$(( RESTORED_HEIGHT + 12 ))
 xdotool mousemove --sync --window "$WID" "$(( HALF + HALF / 2 ))" \

@@ -134,8 +134,11 @@ PY
 }
 
 # An 18%-alpha zone changes nearly every pixel under its code-derived rect.
-# Baseline rows must change every pixel; other overlay probes retain their
-# broader threshold. Crop dimensions mirror zone_preview_rect's thirds.
+# A baseline rect may keep fewer unchanged pixels than its shorter side: a zone
+# one row or column short leaves at least that many, while terminal text may
+# keep its few fully covered pixels, because an unnamed workspace tints with
+# the text's own hue. Other overlay probes retain their broader threshold. Crop
+# dimensions mirror zone_preview_rect's thirds.
 assert_overlay_rect() {
     local before=$1 after=$2 x=$3 y=$4 w=$5 h=$6 label=$7 baseline=${8:-0} value area
     value=$(compare -metric AE \
@@ -144,7 +147,7 @@ assert_overlay_rect() {
     value=${value%%.*}
     area=$((w * h))
     if [ "$baseline" -eq 1 ]; then
-        [ "${value:-0}" -eq "$area" ] \
+        [ $((area - ${value:-0})) -lt $((w < h ? w : h)) ] \
             || fail "$label overlay changed ${value:-0}/$area expected pixels"
         printf '{"label":"%s","x":%d,"y":%d,"width":%d,"height":%d,"changed":%d}\n' \
             "$label" "$x" "$y" "$w" "$h" "$value" >>/output/workspace-zone-baselines.jsonl
