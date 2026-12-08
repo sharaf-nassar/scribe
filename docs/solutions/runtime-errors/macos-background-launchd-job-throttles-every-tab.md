@@ -49,8 +49,8 @@ launchd job, so it never gets the type. The bug and the fix are both invisible
 there. It takes an app bundle that registers through Service Management.
 
 **`taskpolicy -B -p <pid>`.** It exits 0 and the priority stays at 4, from
-inside the process or from outside. We found no way to lift a tab that is
-already open.
+inside the process or from outside. "After updating" below has what does work
+for a tab that is already open.
 
 **Removing the key.** With `Standard`, or with no `ProcessType` at all, a
 launchd job ran at priority 20 and the CPU loop took 3.8 to 5.0 s. That is
@@ -66,9 +66,29 @@ equal.
 On a build that still has the bug, `taskpolicy -a <program>` starts one program
 with app policy. It ran at priority 46 and its children at 31.
 
-Nothing we tried changed the type of a running process, so shells that survive
-a warm handoff from an old server should stay throttled until their tabs are
-reopened. Nobody has checked that through the real updater yet.
+## After updating
+
+Tabs that were open during the update stay throttled. The kernel copies a
+process's type to every child (`task_policy_create` in XNU's
+`osfmk/kern/task_policy.c`) and nothing can change it from outside afterwards,
+which is why `taskpolicy -B -p` did nothing. A warm handoff moves the PTYs to
+the new server, but the shells are the same processes the old `Background`
+server forked.
+
+A process can only replace itself with a new type, which is what
+`taskpolicy -a` does. To get a tab back to normal priority, open a new tab, or
+replace its shell in place with `exec taskpolicy -a "$SHELL" -l`. Programs that
+were already running in the tab have to be restarted from the new shell.
+`ps -o pri= -p $$` shows the result.
+
+The update itself needs nothing new. The updater compares the bundled plists,
+so a plist change alone makes it start a new server, and the new bundle's
+client registers the inactive slot from the new bundle. That code is the same
+in 0.2.3.
+
+This section comes from reading XNU, `taskpolicy` and the updater. Nobody has
+measured it through a signed update yet. After one, `launchctl print` on the
+active label should show `spawn type = interactive (4)`.
 
 ## Prevention
 
