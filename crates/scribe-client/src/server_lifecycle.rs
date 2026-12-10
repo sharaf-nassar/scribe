@@ -1052,9 +1052,35 @@ fn wait_for_tracked_clients_to_exit(
     Ok(())
 }
 
+/// App bundle whose `Contents/MacOS` directory holds `client_exe`.
+#[cfg(any(target_os = "macos", test))]
+fn app_bundle_of(client_exe: &Path) -> Option<&Path> {
+    let macos_dir = client_exe.parent()?;
+    let bundle = macos_dir.parent()?.parent()?;
+    (macos_dir.ends_with("Contents/MacOS") && bundle.extension()? == "app").then_some(bundle)
+}
+
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 fn spawn_replacement_client(client_exe: &Path) -> Result<(), String> {
     use std::process::Stdio;
+
+    // A spawned child inherits this process's launchd type, and the update
+    // relay descends from the server job, so LaunchServices starts the app.
+    #[cfg(target_os = "macos")]
+    if let Some(bundle) = app_bundle_of(client_exe) {
+        match std::process::Command::new("/usr/bin/open").args(["-n", "-a"]).arg(bundle).status() {
+            Ok(status) if status.success() => {
+                tracing::info!(bundle = %bundle.display(), "relaunched client through LaunchServices");
+                return Ok(());
+            }
+            result => {
+                tracing::warn!(
+                    ?result,
+                    "LaunchServices relaunch failed; spawning the client directly"
+                );
+            }
+        }
+    }
 
     let child = std::process::Command::new(client_exe)
         .stdin(Stdio::null())
@@ -1332,6 +1358,17 @@ mod tests {
             installed,
             PathBuf::from("/Applications/Scribe.app/Contents/MacOS/scribe-client")
         );
+    }
+
+    // @lat: [[test#Test Harness#Server lifecycle#Relaunch finds the app bundle]]
+    #[test]
+    fn relaunch_finds_the_app_bundle() {
+        assert_eq!(
+            app_bundle_of(Path::new("/Applications/Scribe Dev.app/Contents/MacOS/scribe-dev")),
+            Some(Path::new("/Applications/Scribe Dev.app"))
+        );
+        assert_eq!(app_bundle_of(Path::new("/repo/target/debug/scribe-client")), None);
+        assert_eq!(app_bundle_of(Path::new("/opt/scribe/Contents/MacOS/scribe-client")), None);
     }
 
     // @lat: [[test#Server lifecycle#Launchd plist pins a baseline PATH]]
