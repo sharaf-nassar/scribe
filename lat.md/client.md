@@ -3800,9 +3800,23 @@ revision within the 8 MiB budget. `apps/mobile/lib/main.dart` owns saved
 hosts, fingerprint confirmation, the session picker, polling, control and input
 actions and reconnect backoff. `apps/mobile/lib/terminal_view.dart` paints
 row runs, decorations, cursor and three image layers from decoded textures.
+A run is consecutive same-colour, same-face printable ASCII, joined across
+blanks and laid out once with ligatures, contextual alternates and kerning
+off so it matches per-cell painting exactly; other glyphs keep one layout per
+cell. Laid-out runs are cached across frames, most recently used last and
+capped at 1024, and dropped on leaving a host or opening another session.
+Equal backgrounds merge into one rectangle per run. The viewport listens to
+the latest frame directly, so a frame that changes only terminal content
+repaints the terminal without rebuilding the surrounding controls.
 `apps/mobile/lib/storage.dart` round-trips hosts, pins and the device
 credential through the platform channel implemented by
 `apps/mobile/android/app/src/main/kotlin/dev/scribe/scribe_mobile/MainActivity.kt`.
+
+The host screen's explicit search asks `MainActivity.kt` to browse
+`_scribe._tcp` with Android's `NsdManager` for three seconds and lists the
+hosts that resolved, preferring an IPv4 address. An advert is an untrusted
+hint that supplies only an address and port: malformed entries are dropped and
+connecting goes through the same fingerprint verification as manual entry.
 
 LAN dialing verifies the actual server SPKI before sending a session preamble.
 An unknown host requires fingerprint confirmation; a saved host with a changed key
@@ -3834,7 +3848,8 @@ to a named key, a Ctrl/Alt chord or literal text, and a non-empty draft keeps
 the keys for local editing. Strokes leave through one ordered queue that joins
 consecutive typed characters into one write, lets a held key repeat only as
 fast as the link delivers, and drops everything queued after a failed send or
-lost control. The strip's Paste action reads the clipboard only on that tap,
+lost control. An acknowledged stroke triggers a frame read at once instead of
+waiting out the 50 ms poll timer. The strip's Paste action reads the clipboard only on that tap,
 previews the text with a line-break warning, and sends one `Paste` after
 confirmation, behind any strokes still queued. Device learning, autocorrection and smart
 punctuation are disabled; typed text can be hidden. Pending text clears on
@@ -3845,9 +3860,12 @@ the explicit fit-to-phone action, available while controlling, resizes the host
 session, using the measured cell box at the current local font size.
 
 Graphics-capable reads carry the host's committed scene. The Rust bridge pulls
-canonical pixels once per scene revision in bounded chunks, retains at most
-8 MiB, and omits pixels for a revision the UI already decoded. Flutter decodes
-RGBA into textures, disposes them on revision change or disconnect, and paints
+canonical pixels once per image and scene revision in bounded chunks, retains
+at most 8 MiB, and sends the UI only the images it reports missing for that
+revision. If the host's definitions change during a pull, the frame is
+delivered without the images still missing and read again, so text never waits
+on pixels. Flutter decodes RGBA into textures that live as long as the
+revision, swaps them in only once the replacements are ready, and paints
 classic Kitty/Sixel placements through the shared geometry rules in three layers
 around cell backgrounds and text. Unicode-placeholder images decode their cells
 from the frame's retained combining marks and colours, one clipped paint per

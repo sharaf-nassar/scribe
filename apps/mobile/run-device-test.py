@@ -24,17 +24,19 @@ def adb(device, *args, timeout=15):
                           timeout=timeout)
 
 
-def total_pss_kb(device):
-    out = adb(device, "shell", "dumpsys", "meminfo", PACKAGE).stdout
+def total_pss_kb(out):
     match = re.search(r"TOTAL PSS:\s+(\d+)", out) or re.search(r"^\s*TOTAL\s+(\d+)", out, re.M)
     return int(match.group(1)) if match else None
 
 
-def sample_pss(device, samples, stop):
+def sample_pss(device, samples, stop, breakdown):
     while not stop.wait(2.0):
-        value = total_pss_kb(device)
+        out = adb(device, "shell", "dumpsys", "meminfo", PACKAGE).stdout
+        value = total_pss_kb(out)
         if value is not None:
             samples.append(value)
+            # Keep the latest per-category summary to explain the total.
+            breakdown[:] = [out[out.find("App Summary"):out.find("Objects")].strip()]
 
 
 def check_pss(samples):
@@ -55,6 +57,10 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--device", default="emulator-5554")
     parser.add_argument("--soak", type=int, default=0, help="reconnect iterations; 0 runs the viewer test")
+    parser.add_argument("--latency", action="store_true",
+                        help="measure key echo latency, frame times and reconnect recovery")
+    parser.add_argument("--lan", metavar="ADDRESS",
+                        help="bind the fixture to this LAN address so the phone connects over Wi-Fi")
     parser.add_argument("--profile", action="store_true",
                         help="run a profile build through flutter drive, for memory figures")
     parser.add_argument("--physical", action="store_true",
@@ -79,12 +85,16 @@ def main():
     env = dict(os.environ)
     if args.soak:
         env["SCRIBE_MOBILE_SOAK"] = str(args.soak)
+    elif args.latency:
+        env["SCRIBE_MOBILE_ECHO"] = "1"
+    if args.lan:
+        env["SCRIBE_MOBILE_BIND"] = args.lan
     with log.open("w") as server_log:
         server = subprocess.Popen([
             "cargo", "test", "-p", "scribe-server", "--lib", "mobile_device_fixture",
             "--jobs", "4", "--", "--ignored",
         ], cwd=root, stdout=server_log, stderr=subprocess.STDOUT, start_new_session=True, env=env)
-        samples, stop = [], threading.Event()
+        samples, breakdown, stop = [], [], threading.Event()
         sampler = None
         try:
             deadline = time.monotonic() + 180
@@ -97,7 +107,9 @@ def main():
             fixture = json.loads(metadata.read_text())
             tunnel = f"tcp:{fixture['port']}"
             host = []
-            if physical:
+            if args.lan:
+                host = [f"--dart-define=TEST_HOST={args.lan}"]
+            elif physical:
                 # A phone reaches the loopback fixture through an adb reverse tunnel.
                 if adb(args.device, "reverse", tunnel, tunnel).returncode != 0:
                     raise RuntimeError("adb reverse failed; is the device authorized?")
@@ -105,8 +117,11 @@ def main():
             if args.soak:
                 script, timeout, extra = ("integration_test/reconnect_soak_test.dart",
                                           f"{args.soak * 15 + 60}s", [f"--dart-define=SOAK={args.soak}"])
-                sampler = threading.Thread(target=sample_pss, args=(args.device, samples, stop), daemon=True)
+                sampler = threading.Thread(target=sample_pss, args=(args.device, samples, stop, breakdown),
+                                           daemon=True)
                 sampler.start()
+            elif args.latency:
+                script, timeout, extra = "integration_test/latency_test.dart", "240s", []
             else:
                 script, timeout, extra = "integration_test/session_viewer_test.dart", "90s", []
             # `flutter test` only builds debug; a profile build needs the driver entry.
@@ -125,7 +140,7 @@ def main():
             if server.wait(timeout=30) != 0:
                 raise RuntimeError(f"Server-side invariants failed; see {log}")
         finally:
-            if physical and metadata.exists():
+            if physical and not args.lan and metadata.exists():
                 port = json.loads(metadata.read_text())["port"]
                 adb(args.device, "reverse", "--remove", f"tcp:{port}")
             stop.set()
@@ -141,6 +156,7 @@ def main():
             metadata.unlink(missing_ok=True)
     if args.soak:
         check_pss(samples)
+        print(*breakdown)
         print(f"Reconnect soak passed: {args.soak} connections, one marker each, PTY bytes matched.")
     else:
         print("Mobile UI and authenticated server fixture passed; host PTYs were preserved.")

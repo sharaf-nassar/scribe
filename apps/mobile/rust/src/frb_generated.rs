@@ -376,6 +376,7 @@ fn wire__crate__api__simple__RemoteSession_frame_impl(
             let api_history_offset = <u32>::sse_decode(&mut deserializer);
             let api_force = <bool>::sse_decode(&mut deserializer);
             let api_known_revision = <Option<u64>>::sse_decode(&mut deserializer);
+            let api_known_keys = <Vec<String>>::sse_decode(&mut deserializer);
             deserializer.end();
             move |context| async move {
                 transform_result_sse::<_, crate::api::simple::Failure>(
@@ -402,6 +403,7 @@ fn wire__crate__api__simple__RemoteSession_frame_impl(
                             api_history_offset,
                             api_force,
                             api_known_revision,
+                            api_known_keys,
                         )
                         .await?;
                         std::result::Result::Ok(output_ok)

@@ -110,18 +110,59 @@ async fn collect_soak_input(
     collected
 }
 
+/// Echo every input byte back as terminal output until `stopped`, so the
+/// latency test can time a key stroke to its painted echo. Ctrl+B is answered
+/// with a second of scrolling coloured lines for frame timing.
+async fn echo_input(
+    slave: &mut scribe_pty::async_fd::AsyncPtyFd,
+    mut stopped: tokio::sync::oneshot::Receiver<()>,
+) {
+    let mut buffer = [0; 256];
+    loop {
+        let read = tokio::select! {
+            _ = &mut stopped => return,
+            read = tokio::io::AsyncReadExt::read(slave, &mut buffer) => read.unwrap(),
+        };
+        let Some(bytes) = buffer.get(..read) else { return };
+        if !bytes.contains(&2) {
+            slave.write_all(bytes).await.unwrap();
+            continue;
+        }
+        for line in 0..200 {
+            let text = format!("\x1b[3{}m{line:03} {}\x1b[39m\r\n", line % 8, "scroll ".repeat(10));
+            slave.write_all(text.as_bytes()).await.unwrap();
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+    }
+}
+
+/// What the application side of the fixture PTY does with phone input.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum DeviceMode {
+    /// Answer one exact control exchange.
+    Control,
+    /// Count one marker per reconnect.
+    Soak,
+    /// Echo input for latency and frame measurement.
+    Echo,
+}
+
 /// The application side of the fixture PTY: consume the two Kitty replies the
-/// seed owes, then either count soak markers or answer one control exchange.
+/// seed owes, then count soak markers, echo input or answer one control exchange.
 async fn device_application(
     mut slave: scribe_pty::async_fd::AsyncPtyFd,
-    soak: bool,
+    mode: DeviceMode,
     stopped: tokio::sync::oneshot::Receiver<()>,
 ) -> Vec<u8> {
     tokio::time::timeout(std::time::Duration::from_mins(30), async {
         assert_eq!(read_reply(&mut slave).await, b"\x1b_Gi=5;OK\x1b\\");
         assert_eq!(read_reply(&mut slave).await, b"\x1b_Gi=6;OK\x1b\\");
-        if soak {
+        if mode == DeviceMode::Soak {
             return collect_soak_input(&mut slave, stopped).await;
+        }
+        if mode == DeviceMode::Echo {
+            echo_input(&mut slave, stopped).await;
+            return Vec::new();
         }
         // Committed text with Enter, the Ctrl+C key, a latched Ctrl+D, two
         // hardware characters, a hardware arrow and a two-line paste, in order.
@@ -155,7 +196,10 @@ async fn device_listener(fixture: &TransferFixture) -> (TcpListener, LanAccept) 
             Arc::new(FixturePhones),
         )),
     };
-    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    // Loopback unless a latency run deliberately names a LAN address, so a
+    // phone can be measured over Wi-Fi instead of through an adb tunnel.
+    let bind = std::env::var("SCRIBE_MOBILE_BIND").unwrap_or_else(|_| "127.0.0.1".into());
+    let listener = TcpListener::bind((bind.as_str(), 0)).await.unwrap();
     let metadata = serde_json::json!({
         "port": listener.local_addr().unwrap().port(),
         "fingerprint": scribe_remote_core::client::hex_id(&host_id),
@@ -174,7 +218,8 @@ async fn device_listener(fixture: &TransferFixture) -> (TcpListener, LanAccept) 
 /// Serves only two in-memory PTYs on loopback, with no user shells or trust
 /// writes. `SCRIBE_MOBILE_SOAK=N` switches to the reconnect soak: the driver
 /// reconnects N times and sends one marker per connection; the fixture counts
-/// every byte that actually reached the PTY.
+/// every byte that actually reached the PTY. `SCRIBE_MOBILE_ECHO` instead echoes
+/// input across one extra connection for the latency measurement.
 #[tokio::test]
 #[ignore = "requires the Android integration-test driver"]
 async fn mobile_device_fixture() {
@@ -183,15 +228,26 @@ async fn mobile_device_fixture() {
     seed_device_session(&fixture, &mut slave).await;
     let soak: Option<usize> =
         std::env::var("SCRIBE_MOBILE_SOAK").ok().and_then(|value| value.parse().ok());
+    let mode = if soak.is_some() {
+        DeviceMode::Soak
+    } else if std::env::var_os("SCRIBE_MOBILE_ECHO").is_some() {
+        DeviceMode::Echo
+    } else {
+        DeviceMode::Control
+    };
     let (stop_input, stopped) = tokio::sync::oneshot::channel::<()>();
-    let application = tokio::spawn(device_application(slave, soak.is_some(), stopped));
+    let application = tokio::spawn(device_application(slave, mode, stopped));
     let (listener, accept) = device_listener(&fixture).await;
     // First TLS connection discovers the host key and closes; every later one
     // verifies that pin and uses the ordinary authenticated LAN handler.
-    for _ in 0..soak.map_or(2, |count| count + 1) {
+    let reconnects = if mode == DeviceMode::Echo { 2 } else { soak.unwrap_or(1) };
+    for _ in 0..=reconnects {
         let wait = std::time::Duration::from_mins(3);
         let (socket, address) =
             tokio::time::timeout(wait, listener.accept()).await.unwrap().unwrap();
+        // As the production accept loop does; without it back-to-back replies
+        // wait about 40 ms on Nagle and inflate every latency figure.
+        socket.set_nodelay(true).unwrap();
         tokio::time::timeout(wait, handle_lan_client(socket, address, accept.clone()))
             .await
             .unwrap();

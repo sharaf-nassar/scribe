@@ -222,8 +222,12 @@ async fn run<R: AsyncRead + Unpin, W: AsyncWrite + Unpin>(
     let mut cadence = tokio::time::interval(Duration::from_millis(50));
     cadence.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     loop {
-        cadence.tick().await;
         let request = next_request(reader, access, attachment).await?;
+        // Reads and pulls are paced to bound capture work. Typing is not: an
+        // input costs one small PTY write and must not wait behind a tick.
+        if !matches!(request, Request::Input { .. }) {
+            cadence.tick().await;
+        }
         let id = request.id();
         if id <= last_request {
             send(writer, &refused(id, Refusal::InvalidRequest)).await?;

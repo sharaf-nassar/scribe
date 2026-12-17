@@ -589,7 +589,10 @@ A graphics-capable client sets `images` on `Read`; the frame then carries the
 committed scene metadata for the captured screen, including the scene revision,
 definitions, placements and host cell pixel size. Canonical RGBA is pulled with
 bounded `Pixels` requests of at most 256 KiB, each validated against the
-revision, definition identity and exact byte range. The phone retains at most
+revision, definition identity and exact byte range. The revision identifies
+pixels, not layout: it moves when a committed read creates, replaces or frees
+an image definition, and stays put for text output and placements that only
+move, since a program may reuse an image id with new pixels. The phone retains at most
 8 MiB of canonical pixels per attachment; larger scenes are marked over budget
 and rendered as a truthful diagnostic rather than partially painted.
 

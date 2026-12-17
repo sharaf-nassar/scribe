@@ -66,6 +66,8 @@ class _HostScreenState extends State<HostScreen> with WidgetsBindingObserver {
   int _mods = 0;
   String? _deliveryWarning;
   bool _tailnet = false;
+  // Hosts the last local-network search found; null before any search.
+  List<({String name, SavedHost host})>? _found;
   bool _busy = false;
   bool _storageReady = false;
   bool _foreground = true;
@@ -80,7 +82,11 @@ class _HostScreenState extends State<HostScreen> with WidgetsBindingObserver {
   SavedHost? _host;
   SessionRow? _selected;
   List<SessionRow> _sessions = [];
-  DisplayFrame? _frame;
+  // The viewport listens to this, so a frame that changes only terminal
+  // content repaints the terminal without rebuilding the rest of the screen.
+  final _frameView = ValueNotifier<DisplayFrame?>(null);
+  DisplayFrame? get _frame => _frameView.value;
+  set _frame(DisplayFrame? value) => _frameView.value = value;
   SceneImages? _images;
   Dial? _dial;
   RemoteSession? _remote;
@@ -348,6 +354,7 @@ class _HostScreenState extends State<HostScreen> with WidgetsBindingObserver {
     final remote = _remote;
     if (remote == null || _busy) return;
     final generation = _generation;
+    forgetLayouts();
     setState(() {
       _busy = true;
       _selected = session;
@@ -392,40 +399,49 @@ class _HostScreenState extends State<HostScreen> with WidgetsBindingObserver {
         historyOffset: _offset,
         force: _forceFrame,
         knownRevision: _images?.revision,
+        knownKeys: _images?.keys ?? const [],
       );
       if (!mounted || generation != _generation) return;
       _forceFrame = false;
       _retries = 0;
       if (frame != null) {
         final scene = frame.scene;
-        SceneImages? images;
-        // Pixels for a revision are decoded once; later frames of the same
-        // revision reuse the retained textures without another decode.
-        if (scene != null && _images?.revision != scene.revision) {
-          images = await SceneImages.decode(scene);
-          if (!mounted || generation != _generation) {
-            images.dispose();
-            return;
-          }
+        // Each image is decoded once per revision; later frames reuse the
+        // retained textures and carry only images not held yet.
+        if (scene != null) {
+          await (_images ??= SceneImages()).add(scene);
+          if (!mounted || generation != _generation) return;
         }
-        setState(() {
-          if (images != null) {
-            _images?.dispose();
-            _images = images;
-          } else if (scene == null) {
+        final lostControl = _control?.yours == true && !frame.control.yours;
+        final status = _controlStatus(frame.control);
+        final chrome =
+            _frame == null ||
+            lostControl ||
+            _control != frame.control ||
+            _status != status ||
+            (scene == null && _images != null);
+        void apply() {
+          if (scene == null) {
             _images?.dispose();
             _images = null;
           }
           _frame = frame;
-          if (_control?.yours == true && !frame.control.yours) {
+          if (lostControl) {
             _draft.clear();
             _strokes.clear();
             _mods = 0;
             _error = 'Control ended. Take control again when ready.';
           }
           _control = frame.control;
-          _status = _controlStatus(frame.control);
-        });
+          _status = status;
+        }
+
+        // Only a change the surrounding controls show rebuilds the screen.
+        if (chrome) {
+          setState(apply);
+        } else {
+          apply();
+        }
       }
       _timer = Timer(
         const Duration(milliseconds: 50),
@@ -579,6 +595,11 @@ class _HostScreenState extends State<HostScreen> with WidgetsBindingObserver {
           } else {
             await remote.sendKey(name: first.key, modifiers: first.modifiers);
           }
+          // Read the echo now instead of waiting out the poll timer.
+          if (identical(remote, _remote)) {
+            _timer?.cancel();
+            unawaited(_poll(_generation));
+          }
         } on Failure catch (error) {
           // Later strokes are never sent after one whose delivery failed.
           if (mounted && identical(remote, _remote)) _operationFailed(error);
@@ -684,6 +705,7 @@ class _HostScreenState extends State<HostScreen> with WidgetsBindingObserver {
 
   void _leaveHost() {
     _cancelConnection();
+    forgetLayouts();
     setState(() {
       _host = null;
       _selected = null;
@@ -696,6 +718,65 @@ class _HostScreenState extends State<HostScreen> with WidgetsBindingObserver {
     });
   }
 
+  /// An explicit search of the local network. The advert only supplies an
+  /// address; connecting still verifies the host's real fingerprint.
+  Future<void> _discover() async {
+    setState(() {
+      _busy = true;
+      _error = null;
+    });
+    try {
+      final found = await platform.invokeListMethod<Map<Object?, Object?>>(
+        'discoverHosts',
+      );
+      if (!mounted) return;
+      setState(() {
+        _found = [
+          for (final item in found ?? const [])
+            // Adverts are untrusted: keep only well-formed endpoints.
+            if (item
+                case {
+                  'name': final String name,
+                  'address': final String address,
+                  'port': final int port,
+                }
+                when address.isNotEmpty &&
+                    address.length <= 253 &&
+                    port > 0 &&
+                    port < 65536)
+              (
+                name: name,
+                host: SavedHost(address: address, port: port, tailnet: false),
+              ),
+        ];
+      });
+    } on PlatformException catch (error) {
+      if (mounted) {
+        setState(() {
+          _error = error.message;
+        });
+      }
+    } on MissingPluginException {
+      if (mounted) {
+        setState(() {
+          _error = 'Local network search is not available on this platform.';
+        });
+      }
+    } finally {
+      if (mounted) {
+        setState(() {
+          _busy = false;
+        });
+      }
+    }
+  }
+
+  /// Connect to an address, reusing a saved host's pin when one matches.
+  Future<void> _connectTo(SavedHost candidate) {
+    final saved = _saved.hosts.where((item) => item.key == candidate.key);
+    return _connect(saved.isEmpty ? candidate : saved.first);
+  }
+
   Future<void> _manualConnect() async {
     final port = int.tryParse(_port.text);
     final host = _address.text.trim();
@@ -705,9 +786,7 @@ class _HostScreenState extends State<HostScreen> with WidgetsBindingObserver {
       });
       return;
     }
-    final candidate = SavedHost(address: host, port: port, tailnet: _tailnet);
-    final saved = _saved.hosts.where((item) => item.key == candidate.key);
-    await _connect(saved.isEmpty ? candidate : saved.first);
+    await _connectTo(SavedHost(address: host, port: port, tailnet: _tailnet));
   }
 
   Future<void> _forget(SavedHost host) async {
@@ -754,6 +833,7 @@ class _HostScreenState extends State<HostScreen> with WidgetsBindingObserver {
     _port.dispose();
     _filter.dispose();
     _draft.dispose();
+    _frameView.dispose();
     super.dispose();
   }
 
@@ -923,6 +1003,33 @@ class _HostScreenState extends State<HostScreen> with WidgetsBindingObserver {
         child: const Text('Connect'),
       ),
       const SizedBox(height: 8),
+      OutlinedButton(
+        key: const ValueKey('discover-hosts'),
+        onPressed: _busy || !_storageReady ? null : _discover,
+        child: const Text('Find hosts on this network'),
+      ),
+      if (_found case final found?)
+        if (found.isEmpty)
+          const Padding(
+            padding: EdgeInsets.only(top: 12),
+            child: Text(
+              'No Scribe hosts found. Check that local network access is on in the computer\'s Remote settings and that both devices share a network.',
+            ),
+          )
+        else
+          for (final item in found)
+            ListTile(
+              contentPadding: EdgeInsets.zero,
+              title: Text(
+                item.name,
+                maxLines: 1,
+                overflow: TextOverflow.ellipsis,
+              ),
+              subtitle: Text(item.host.label),
+              trailing: const Icon(Icons.chevron_right),
+              onTap: _busy ? null : () => _connectTo(item.host),
+            ),
+      const SizedBox(height: 8),
       TextButton(
         onPressed: () => showLicensePage(
           context: context,
@@ -932,9 +1039,7 @@ class _HostScreenState extends State<HostScreen> with WidgetsBindingObserver {
         child: const Text('Open-source licenses'),
       ),
       const SizedBox(height: 12),
-      const Text(
-        'Development build: session viewing and explicit text input. Approval-based control, terminal graphics and phone-sized terminal layouts are still being implemented.',
-      ),
+      const Text('Development build. Not for distribution.'),
     ],
   );
 
@@ -1149,7 +1254,10 @@ class _HostScreenState extends State<HostScreen> with WidgetsBindingObserver {
               onPressed: frame == null
                   ? null
                   : () => setState(() {
-                      _offset = (_offset + 20).clamp(0, frame.availableHistory);
+                      _offset = (_offset + 20).clamp(
+                        0,
+                        _frame?.availableHistory ?? 0,
+                      );
                     }),
               child: const Text('Older', semanticsLabel: 'Show older output'),
             ),
@@ -1216,13 +1324,16 @@ class _HostScreenState extends State<HostScreen> with WidgetsBindingObserver {
           child: LayoutBuilder(
             builder: (context, constraints) {
               _viewportArea = constraints.biggest;
-              return frame == null
-                  ? const Center(child: Text('Waiting for session state'))
-                  : SessionViewport(
-                      frame: frame,
-                      fontSize: _fontSize,
-                      images: _images,
-                    );
+              return ValueListenableBuilder(
+                valueListenable: _frameView,
+                builder: (context, frame, _) => frame == null
+                    ? const Center(child: Text('Waiting for session state'))
+                    : SessionViewport(
+                        frame: frame,
+                        fontSize: _fontSize,
+                        images: _images,
+                      ),
+              );
             },
           ),
         ),

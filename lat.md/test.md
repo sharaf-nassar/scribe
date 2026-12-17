@@ -92,7 +92,9 @@ hardware character and arrow keys, and a confirmed two-line clipboard paste,
 then releases control. It also reads the live-region and toggled semantics. A raw PTY fixture
 checks exact input bytes in order without a shell or signal delivery. The host
 tests `apps/mobile/test/keys_test.dart` and `notices_test.dart` cover the key
-lowering and the bundled license entries. The keyboard-height layout keeps the
+lowering and the bundled license entries. `painter_test.dart` renders one frame
+through the viewport and through a per-cell reference with the real font and
+requires identical text pixels, plus an edge-to-edge merged background run. The keyboard-height layout keeps the
 original 80-column geometry. The fixture also commits a green classic Kitty
 image and a blue Unicode-placeholder image; the driver requires both decoded
 placements and samples painted pixels inside each. An explicit fit-to-phone
@@ -105,10 +107,24 @@ control, sends one marker command and releases each time. The fixture asserts
 that exactly those markers reached the PTY in order with nothing duplicated or
 lost, and the driver samples the app's PSS every two seconds and fails when the
 last third of samples outgrows the warmed-up middle by more than 25% plus 16 MiB.
+It also prints Android's per-category memory summary from its last sample.
 `--profile` runs it through `flutter drive --profile` for memory figures. The
 soak sets its fields through their controllers because Flutter accepts injected
 keyboard text only in debug builds; the viewer test keeps the injected path. A
 timed-out wait reports the text on screen, since the app blocks screenshots.
+
+`--latency` sets `SCRIBE_MOBILE_ECHO`, which makes the fixture echo every input
+byte and answer Ctrl+B with a second of scrolling coloured lines over one extra
+connection. `apps/mobile/integration_test/latency_test.dart` then times sixty
+hardware key strokes from press to painted echo, summarizes frame build and
+raster times from the engine's own frame timings across the typing and the
+scroll, and times a saved host back to a painted viewport. It asserts nothing
+about the figures; they are evidence only from a profile build on a real device.
+`--lan ADDRESS` binds the fixture to that address through `SCRIBE_MOBILE_BIND`
+so the phone connects over Wi-Fi; an `adb reverse` tunnel adds tens of
+milliseconds to back-to-back exchanges and is not valid latency evidence.
+Without the flag the fixture stays loopback-only. The fixture sets
+`TCP_NODELAY` on accepted sockets as the production accept loop does.
 
 ## Mobile Image Commit Boundary
 

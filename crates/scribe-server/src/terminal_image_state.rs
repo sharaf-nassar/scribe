@@ -1428,6 +1428,8 @@ pub struct SessionTerminal {
     /// state can adopt an observed screen before a read commits, so the
     /// publication boundary keeps its own view of what the client knows.
     published_screen: TerminalScreenKind,
+    /// Committed reads that created, replaced or freed an image definition.
+    definition_changes: u64,
     pending_transfer: Option<PendingGraphicsTransfer>,
     framing_work: SessionTerminalFramingWork,
     grid_observer: TerminalGridObserverHandle,
@@ -1489,6 +1491,7 @@ impl SessionTerminal {
             sequence: TerminalOutputSequence(0),
             canonical: CanonicalImageState::new(policy_limits),
             published_screen: TerminalScreenKind::Primary,
+            definition_changes: 0,
             pending_transfer: None,
             framing_work: SessionTerminalFramingWork::default(),
             grid_observer: TerminalGridObserverHandle::new(Arc::clone(&storage_budget)),
@@ -2074,6 +2077,17 @@ impl SessionTerminal {
         let start_generation = self.generation;
         let start_screen = self.published_screen;
         let log = commit(self)?;
+        // Fetched pixels stay valid across text output and placement moves;
+        // only a read that touched a definition invalidates them.
+        let redefined = log.as_slice().iter().any(|mutation| {
+            matches!(
+                mutation,
+                CanonicalImageMutation::Define { .. } | CanonicalImageMutation::FreeImage { .. }
+            )
+        });
+        if redefined || self.generation != start_generation {
+            self.definition_changes = self.definition_changes.saturating_add(1);
+        }
         let placements = self.canonical.placements();
         let inputs = PublicationInputs {
             start_generation,
@@ -3119,10 +3133,12 @@ impl PtyTerminalImageState {
         Self { terminal: SessionTerminal::new(policy), presentation_pending, scene_revision: 0 }
     }
 
-    /// Current canonical scene identity for bounded mobile pixel pulls.
+    /// Identity of the canonical pixels a bounded mobile pull may fetch. It
+    /// moves when an image definition is created, replaced or freed, never for
+    /// plain text output or a placement that only moved.
     #[must_use]
     pub const fn scene_revision(&self) -> u64 {
-        self.scene_revision
+        self.scene_revision.saturating_add(self.terminal.definition_changes)
     }
 
     /// Image checkpoints can flush a partial Term while VTE remains synchronized.
@@ -3221,7 +3237,6 @@ impl PtyTerminalImageState {
         commit: &SessionTerminalCommit,
         payload: DefinitionPayload<'_>,
     ) -> Result<Vec<TerminalImageLiveMessage>, SessionTerminalError> {
-        self.scene_revision = self.scene_revision.saturating_add(1);
         self.terminal.commit_and_publish(commit, payload)
     }
 
@@ -3231,7 +3246,6 @@ impl PtyTerminalImageState {
         span: &ObservedTerminalGridSpan,
         payload: DefinitionPayload<'_>,
     ) -> Result<Vec<TerminalImageLiveMessage>, SessionTerminalError> {
-        self.scene_revision = self.scene_revision.saturating_add(1);
         self.terminal.commit_span_and_publish(span, payload)
     }
 
@@ -3810,6 +3824,24 @@ mod retained_publication_tests {
         });
         assert!(defined, "no definition reached the client: {messages:?}");
         assert!(chunked, "the definition carried no pixels: {messages:?}");
+    }
+
+    /// A phone keeps fetched pixels while the revision holds, so text output
+    /// must not move it and replacing an image's pixels must.
+    #[test]
+    fn scene_revision_moves_only_when_a_definition_changes() {
+        let mut images = PtyTerminalImageState::new(TerminalImageProcessPolicy::v1());
+        let publish = |state: &mut PtyTerminalImageState, bytes: &[u8]| {
+            let commit = state.process_bytes(bytes).expect("framing accepted the read");
+            let _ = state.commit_and_publish(&commit, &mut |_| None).expect("publication");
+            state.scene_revision()
+        };
+        let empty = images.scene_revision();
+        let defined = publish(&mut images, b"\x1b_Ga=T,f=24,s=1,v=1,i=7;AQID\x1b\\");
+        assert_ne!(defined, empty);
+        assert_eq!(publish(&mut images, b"plain text\r\n"), defined);
+        let replaced = publish(&mut images, b"\x1b_Ga=T,f=24,s=1,v=1,i=7;BAUG\x1b\\");
+        assert_ne!(replaced, defined);
     }
 
     /// A chunked transfer decodes on the read that completes it, so the same

@@ -1751,8 +1751,10 @@ capture a generation before waiting and recheck it under the PTY writer. Desktop
 input also carries the negotiated generation, so an intervening claim/release
 cannot revive stale bytes. Legacy callers retain a server-side generation check.
 
-One request/response at a time, paced to 20 requests per second, bounds each
-connection without enqueueing PTY bytes. Registry guards are released before
+One request/response at a time bounds each connection without enqueueing PTY
+bytes. Reads and pixel pulls are paced to 20 per second to bound capture work;
+an `Input` is dispatched as it arrives, because it costs one small PTY write
+and a tick in front of it is typing latency. Registry guards are released before
 waiting on session state; terminal locks are released before socket writes.
 The observer refuses stale attachment IDs and legacy mutating messages. Capture
 waits on a synchronization watch without holding terminal/image locks and cancels
@@ -1760,7 +1762,10 @@ on session exit or transport revocation. A five-second total capture deadline
 bounds lock waits and an update that never finishes. Image-bearing sessions
 refuse text-only reads; graphics-capable reads capture scene metadata under the
 same image lock as the text grid. Pixel pulls read bounded slices of retained
-canonical RGBA without copying whole images and refuse stale scene revisions. The Android UI drives explicit control and
+canonical RGBA without copying whole images and refuse stale scene revisions.
+[[crates/scribe-server/src/terminal_image_state.rs#PtyTerminalImageState#scene_revision]]
+counts only committed reads that touched a definition, so a phone's fetched
+pixels survive ordinary output. The Android UI drives explicit control and
 input actions; these paths are verified on an emulator only.
 
 ## Remote Control

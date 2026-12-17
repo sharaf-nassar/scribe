@@ -7,15 +7,21 @@ import 'package:flutter/services.dart';
 
 import 'src/rust/api/simple.dart';
 
-/// Decoded canonical images for one scene revision. Replacing the revision
-/// disposes every previous image; nothing is written to disk.
+/// Decoded canonical images for the current scene revision. Images arrive
+/// as they are first painted; a new revision disposes every earlier one.
+/// Nothing is written to disk.
 class SceneImages {
-  SceneImages._(this.revision, this._images);
-  final BigInt revision;
-  final Map<String, ui.Image> _images;
+  BigInt? revision;
+  final Map<String, ui.Image> _images = {};
+  bool _disposed = false;
 
-  static Future<SceneImages> decode(DisplayScene scene) async {
-    final images = <String, ui.Image>{};
+  List<String> get keys => _images.keys.toList();
+
+  /// Decode the images a scene carries. The bridge sends only the ones this
+  /// holder reported missing. Earlier textures stay paintable until the new
+  /// ones are ready, so a revision change never blanks the images.
+  Future<void> add(DisplayScene scene) async {
+    final decoded = <String, ui.Image>{};
     for (final image in scene.images) {
       final completer = Completer<ui.Image>();
       ui.decodeImageFromPixels(
@@ -25,19 +31,74 @@ class SceneImages {
         ui.PixelFormat.rgba8888,
         completer.complete,
       );
-      images[image.key] = await completer.future;
+      decoded[image.key] = await completer.future;
     }
-    return SceneImages._(scene.revision, images);
+    if (_disposed) {
+      for (final image in decoded.values) {
+        image.dispose();
+      }
+      return;
+    }
+    if (revision != scene.revision) {
+      _clear();
+      revision = scene.revision;
+    }
+    for (final entry in decoded.entries) {
+      _images.remove(entry.key)?.dispose();
+      _images[entry.key] = entry.value;
+    }
   }
 
   ui.Image? operator [](String key) => _images[key];
 
-  void dispose() {
+  void _clear() {
     for (final image in _images.values) {
       image.dispose();
     }
     _images.clear();
   }
+
+  void dispose() {
+    _disposed = true;
+    _clear();
+  }
+}
+
+/// Laid-out text reused across frames, most recently used last. Scrolling
+/// lays out only the line that entered and typing only the run that changed.
+final _layouts = <(String, int, int, double?), TextPainter>{};
+
+TextPainter _layout(String text, int color, int face, TextStyle style) {
+  final key = (text, color, face, style.fontSize);
+  final cached = _layouts.remove(key);
+  if (cached != null) return _layouts[key] = cached;
+  final painter = TextPainter(
+    text: TextSpan(
+      text: text,
+      style: style.copyWith(
+        color: Color(color),
+        fontWeight: face & 1 != 0 ? FontWeight.bold : FontWeight.normal,
+        fontStyle: face & 4 != 0 ? FontStyle.italic : FontStyle.normal,
+        // A run must look exactly like its cells painted one by one.
+        fontFeatures: const [
+          FontFeature.disable('liga'),
+          FontFeature.disable('calt'),
+          FontFeature.disable('kern'),
+        ],
+      ),
+    ),
+    textDirection: TextDirection.ltr,
+  )..layout();
+  if (_layouts.length >= 1024) _layouts.remove(_layouts.keys.first)?.dispose();
+  return _layouts[key] = painter;
+}
+
+/// Drop every retained layout, and with it the terminal text they hold.
+void forgetLayouts() {
+  for (final painter in _layouts.values) {
+    painter.dispose();
+  }
+  _layouts.clear();
 }
 
 /// Display-only surface. Local font/viewport changes never resize the host PTY.
@@ -214,6 +275,24 @@ class _FramePainter extends CustomPainter {
     }
   }
 
+  /// A single-width printable ASCII cell, which advances exactly one cell.
+  bool _plain(int index) {
+    final glyph = frame.text[index];
+    if (glyph.length != 1 || frame.styles[index] & (64 | 128) != 0) {
+      return false;
+    }
+    final unit = glyph.codeUnitAt(0);
+    return unit > 0x20 && unit < 0x7f;
+  }
+
+  /// Whether cell [next] extends the text run starting at [start]: a blank,
+  /// or plain text in the same colour and face.
+  bool _joins(int start, int next) =>
+      frame.text[next] == ' ' && frame.styles[next] & (64 | 128) == 0 ||
+      _plain(next) &&
+          frame.foreground[next] == frame.foreground[start] &&
+          frame.styles[next] & 5 == frame.styles[start] & 5;
+
   Offset at(int index) => Offset(
     (index % frame.columns) * cell.width,
     (index ~/ frame.columns) * cell.height,
@@ -224,17 +303,35 @@ class _FramePainter extends CustomPainter {
     canvas.clipRect(Offset.zero & size);
     paintImages(canvas, 0);
     // Separate passes preserve the part of a wide glyph painted over a spacer.
-    // Default backgrounds stay transparent so deep images remain visible.
-    for (var index = 0; index < frame.text.length; index++) {
-      if (frame.background[index] == 0xff101216 && frame.scene != null) {
-        continue;
+    // Default backgrounds stay transparent so deep images remain visible; the
+    // surface behind this canvas is that same colour.
+    final fill = Paint();
+    for (var row = 0; row < frame.rows; row++) {
+      final first = row * frame.columns;
+      for (var start = 0; start < frame.columns;) {
+        final color = frame.background[first + start];
+        var end = start + 1;
+        while (end < frame.columns && frame.background[first + end] == color) {
+          end++;
+        }
+        if (color != 0xff101216) {
+          canvas.drawRect(
+            Rect.fromLTWH(
+              start * cell.width,
+              row * cell.height,
+              (end - start) * cell.width,
+              cell.height,
+            ),
+            fill..color = Color(color),
+          );
+        }
+        start = end;
       }
-      canvas.drawRect(
-        at(index) & cell,
-        Paint()..color = Color(frame.background[index]),
-      );
     }
     paintImages(canvas, 1);
+    final stroke = Paint()..strokeWidth = 1;
+    // Cells before this index already had their glyph drawn as part of a run.
+    var drawn = 0;
     for (var index = 0; index < frame.text.length; index++) {
       final flags = frame.styles[index];
       if (flags & 128 != 0) continue;
@@ -243,24 +340,28 @@ class _FramePainter extends CustomPainter {
       final span = cell.width * (flags & 64 != 0 ? 2 : 1);
       final glyph = frame.text[index];
       // Kitty placeholder cells carry image identity, not visible text.
-      if (glyph != ' ' && !glyph.startsWith('\u{10eeee}')) {
-        final painter = TextPainter(
-          text: TextSpan(
-            text: frame.text[index],
-            style: style.copyWith(
-              color: color,
-              fontWeight: flags & 1 != 0 ? FontWeight.bold : FontWeight.normal,
-              fontStyle: flags & 4 != 0 ? FontStyle.italic : FontStyle.normal,
-            ),
-          ),
-          textDirection: TextDirection.ltr,
-        )..layout();
-        painter.paint(canvas, origin);
-        painter.dispose();
+      if (index >= drawn && glyph != ' ' && !glyph.startsWith('\u{10eeee}')) {
+        // One layout per run of same-style ASCII, not one per cell: a full
+        // 80x24 repaint drops from about two thousand layouts to a few dozen.
+        var end = index + 1;
+        if (_plain(index)) {
+          final rowEnd = (index ~/ frame.columns + 1) * frame.columns;
+          while (end < rowEnd && _joins(index, end)) {
+            end++;
+          }
+          while (frame.text[end - 1] == ' ') {
+            end--;
+          }
+        }
+        drawn = end;
+        _layout(
+          end == index + 1 ? glyph : frame.text.sublist(index, end).join(),
+          frame.foreground[index],
+          flags & 5,
+          style,
+        ).paint(canvas, origin);
       }
-      final paint = Paint()
-        ..color = color
-        ..strokeWidth = 1;
+      final paint = stroke..color = color;
       final y = origin.dy + cell.height - 2;
       final underline = frame.underlines[index];
       if (underline == 1 || underline == 2) {

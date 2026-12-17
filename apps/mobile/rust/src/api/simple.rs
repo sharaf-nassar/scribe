@@ -35,6 +35,7 @@ impl From<ClientError> for Failure {
             ClientError::NotTailnet => ("tailnet_route", None),
             ClientError::Timeout => ("timeout", None),
             ClientError::Closed => ("closed", None),
+            ClientError::Refused(Refusal::StaleScene) => ("stale_scene", None),
             ClientError::Refused(_) => ("refused", None),
             ClientError::Authentication(_) => ("authentication", None),
             ClientError::Identity(_) => ("credential", None),
@@ -330,13 +331,14 @@ impl RemoteSession {
         }
     }
 
-    /// `known_revision` is the scene the UI already decoded; its pixels are
-    /// omitted from the result so unchanged scenes never cross the bridge again.
+    /// `known_keys` are the images the UI already decoded for scene
+    /// `known_revision`; their pixels never cross the bridge again.
     pub async fn frame(
         &self,
         history_offset: u32,
         force: bool,
         known_revision: Option<u64>,
+        known_keys: Vec<String>,
     ) -> Result<Option<DisplayFrame>, Failure> {
         let snapshot = self
             .request(async {
@@ -351,26 +353,33 @@ impl RemoteSession {
                 return Ok(None);
             }
         }
-        let scene = match snapshot.0.images.as_ref() {
-            Some(images) => Some(self.scene(&snapshot.0, images, known_revision).await?),
-            None => None,
+        let known = known_revision.map(|revision| (revision, known_keys));
+        let (scene, complete) = match snapshot.0.images.as_ref() {
+            Some(images) => {
+                let (scene, complete) = self.scene(&snapshot.0, images, known).await?;
+                (Some(scene), complete)
+            }
+            None => (None, true),
         };
         let mut previous = self.previous_frame.lock().await;
-        *previous = Some(snapshot.clone());
+        // A scene still missing pixels is read again even if nothing changes.
+        *previous = complete.then(|| snapshot.clone());
         let mut display = display_frame(snapshot.0, &snapshot.1);
         display.scene = scene;
         Ok(Some(display))
     }
 
-    /// Fetch pixels for the frame's scene. Fetches happen once per revision,
-    /// and a stale-scene refusal drops the frame so the next poll starts over.
+    /// Fetch pixels for the frame's scene, once per image and revision. When
+    /// the host's definitions change mid-pull the scene is returned without the
+    /// images still missing and reported incomplete, so text keeps flowing and
+    /// the next read pulls again.
     #[flutter_rust_bridge::frb(ignore)]
     async fn scene(
         &self,
         frame: &Frame,
         images: &scribe_remote_core::frame::SceneImages,
-        known_revision: Option<u64>,
-    ) -> Result<DisplayScene, Failure> {
+        known: Option<(u64, Vec<String>)>,
+    ) -> Result<(DisplayScene, bool), Failure> {
         let mut cache = self.pixels.lock().await;
         if cache.revision != Some(images.revision) {
             cache.revision = Some(images.revision);
@@ -383,8 +392,9 @@ impl RemoteSession {
             over_budget: !images.within_budget,
         };
         if !images.within_budget {
-            return Ok(result);
+            return Ok((result, true));
         }
+        let mut complete = true;
         let mut retained: u64 = cache.images.values().map(|(_, _, rgba)| rgba.len() as u64).sum();
         let grid = ImageGridGeometry {
             viewport: Rect { left: 0.0, top: 0.0, width: f32::MAX / 4.0, height: f32::MAX / 4.0 },
@@ -411,9 +421,20 @@ impl RemoteSession {
                     result.over_budget = true;
                     continue;
                 }
-                let image = self.fetch_image(images.revision, definition).await?;
-                retained = retained.saturating_add(definition.rgba_bytes);
-                cache.images.insert(key.clone(), (image.width, image.height, image.rgba));
+                if !complete {
+                    continue;
+                }
+                match self.fetch_image(images.revision, definition).await {
+                    Ok(image) => {
+                        retained = retained.saturating_add(definition.rgba_bytes);
+                        cache.images.insert(key.clone(), (image.width, image.height, image.rgba));
+                    }
+                    Err(error) if error.code == "stale_scene" => {
+                        complete = false;
+                        continue;
+                    }
+                    Err(error) => return Err(error),
+                }
             }
             // A placeholder image paints once per matching cell; classic and
             // Sixel placements paint once at their anchor.
@@ -433,14 +454,14 @@ impl RemoteSession {
                 result.placements.push(display_placement(&key, placement, geometry));
             }
         }
-        if known_revision == Some(images.revision) {
-            return Ok(result);
-        }
-        // Copy only images this frame paints; the cache keeps the shared bytes.
+        // Copy only images this frame paints and the UI lacks; the cache keeps
+        // the shared bytes.
+        let held = known.filter(|(revision, _)| *revision == images.revision).unwrap_or_default().1;
         let mut used: Vec<String> =
             result.placements.iter().map(|placement| placement.key.clone()).collect();
         used.sort();
         used.dedup();
+        used.retain(|key| !held.contains(key));
         for key in used {
             if let Some((width, height, rgba)) = cache.images.get(&key) {
                 result.images.push(DisplayImage {
@@ -451,7 +472,7 @@ impl RemoteSession {
                 });
             }
         }
-        Ok(result)
+        Ok((result, complete))
     }
 
     #[flutter_rust_bridge::frb(ignore)]

@@ -33,12 +33,13 @@ abstract class RemoteSession implements RustOpaqueInterface {
 
   Future<void> detach();
 
-  /// `known_revision` is the scene the UI already decoded; its pixels are
-  /// omitted from the result so unchanged scenes never cross the bridge again.
+  /// `known_keys` are the images the UI already decoded for scene
+  /// `known_revision`; their pixels never cross the bridge again.
   Future<DisplayFrame?> frame({
     required int historyOffset,
     required bool force,
     BigInt? knownRevision,
+    required List<String> knownKeys,
   });
 
   Future<ControlState> releaseControl();

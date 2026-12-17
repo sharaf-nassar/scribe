@@ -9,6 +9,7 @@ Future<void> waitFor(
   WidgetTester tester,
   Finder finder, {
   Duration timeout = const Duration(seconds: 20),
+  Duration step = const Duration(milliseconds: 100),
 }) async {
   final deadline = DateTime.now().add(timeout);
   while (finder.evaluate().isEmpty) {
@@ -21,7 +22,7 @@ Future<void> waitFor(
           .join(' | ');
       fail('Timed out waiting for $finder. On screen: $shown');
     }
-    await tester.pump(const Duration(milliseconds: 100));
+    await tester.pump(step);
   }
 }
 

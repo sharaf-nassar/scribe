@@ -104,6 +104,7 @@ abstract class RustLibApi extends BaseApi {
     required int historyOffset,
     required bool force,
     BigInt? knownRevision,
+    required List<String> knownKeys,
   });
 
   Future<ControlState> crateApiSimpleRemoteSessionReleaseControl({
@@ -362,6 +363,7 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
     required int historyOffset,
     required bool force,
     BigInt? knownRevision,
+    required List<String> knownKeys,
   }) {
     return handler.executeNormal(
       NormalTask(
@@ -374,6 +376,7 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
           sse_encode_u_32(historyOffset, serializer);
           sse_encode_bool(force, serializer);
           sse_encode_opt_box_autoadd_u_64(knownRevision, serializer);
+          sse_encode_list_String(knownKeys, serializer);
           pdeCallFfi(
             generalizedFrbRustBinding,
             serializer,
@@ -386,7 +389,7 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
           decodeErrorData: sse_decode_failure,
         ),
         constMeta: kCrateApiSimpleRemoteSessionFrameConstMeta,
-        argValues: [that, historyOffset, force, knownRevision],
+        argValues: [that, historyOffset, force, knownRevision, knownKeys],
         apiImpl: this,
       ),
     );
@@ -395,7 +398,13 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
   TaskConstMeta get kCrateApiSimpleRemoteSessionFrameConstMeta =>
       const TaskConstMeta(
         debugName: "RemoteSession_frame",
-        argNames: ["that", "historyOffset", "force", "knownRevision"],
+        argNames: [
+          "that",
+          "historyOffset",
+          "force",
+          "knownRevision",
+          "knownKeys",
+        ],
       );
 
   @override
@@ -2042,17 +2051,19 @@ class RemoteSessionImpl extends RustOpaque implements RemoteSession {
   Future<void> detach() =>
       RustLib.instance.api.crateApiSimpleRemoteSessionDetach(that: this);
 
-  /// `known_revision` is the scene the UI already decoded; its pixels are
-  /// omitted from the result so unchanged scenes never cross the bridge again.
+  /// `known_keys` are the images the UI already decoded for scene
+  /// `known_revision`; their pixels never cross the bridge again.
   Future<DisplayFrame?> frame({
     required int historyOffset,
     required bool force,
     BigInt? knownRevision,
+    required List<String> knownKeys,
   }) => RustLib.instance.api.crateApiSimpleRemoteSessionFrame(
     that: this,
     historyOffset: historyOffset,
     force: force,
     knownRevision: knownRevision,
+    knownKeys: knownKeys,
   );
 
   Future<ControlState> releaseControl() => RustLib.instance.api

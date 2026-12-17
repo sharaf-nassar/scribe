@@ -2,7 +2,11 @@ package dev.scribe.scribe_mobile
 
 import android.net.ConnectivityManager
 import android.net.NetworkCapabilities
+import android.net.nsd.NsdManager
+import android.net.nsd.NsdServiceInfo
 import android.os.Build
+import android.os.Handler
+import android.os.Looper
 import android.security.keystore.KeyGenParameterSpec
 import android.security.keystore.KeyProperties
 import android.util.AtomicFile
@@ -12,6 +16,7 @@ import io.flutter.embedding.engine.FlutterEngine
 import io.flutter.plugin.common.MethodChannel
 import java.io.File
 import java.io.IOException
+import java.net.Inet4Address
 import java.security.GeneralSecurityException
 import java.security.KeyStore
 import java.util.concurrent.Executors
@@ -35,6 +40,8 @@ class MainActivity : FlutterActivity() {
                     val manager = getSystemService(ConnectivityManager::class.java)
                     val capabilities = manager.getNetworkCapabilities(manager.activeNetwork)
                     result.success(capabilities?.hasTransport(NetworkCapabilities.TRANSPORT_VPN) == true)
+                } else if (call.method == "discoverHosts") {
+                    discoverHosts(result)
                 } else if (call.method == "loadState" || call.method == "saveState") {
                     val bytes = call.arguments as? ByteArray
                     storageExecutor.execute {
@@ -57,6 +64,71 @@ class MainActivity : FlutterActivity() {
                     result.notImplemented()
                 }
             }
+    }
+
+    /**
+     * Browse the local network for Scribe hosts for three seconds and return
+     * what resolved. The advert is only a hint: the app still verifies the
+     * host's real fingerprint when connecting.
+     */
+    private fun discoverHosts(result: MethodChannel.Result) {
+        val manager = getSystemService(NsdManager::class.java)
+        val main = Handler(Looper.getMainLooper())
+        val found = mutableListOf<Map<String, Any>>()
+        val waiting = ArrayDeque<NsdServiceInfo>()
+        var resolving = false
+        var finished = false
+        // Android before 14 resolves one service at a time, so queue them.
+        fun resolveNext() {
+            if (resolving || finished) return
+            val next = waiting.removeFirstOrNull() ?: return
+            resolving = true
+            manager.resolveService(next, object : NsdManager.ResolveListener {
+                override fun onResolveFailed(info: NsdServiceInfo, code: Int) {
+                    main.post { resolving = false; resolveNext() }
+                }
+
+                override fun onServiceResolved(info: NsdServiceInfo) {
+                    main.post {
+                        // Prefer IPv4: a link-local IPv6 address needs a scope to dial.
+                        val modern = if (Build.VERSION.SDK_INT >= 34) info.hostAddresses else emptyList()
+                        val address = (modern.firstOrNull { it is Inet4Address } ?: info.host)?.hostAddress
+                        if (address != null && found.size < 32) {
+                            found.add(mapOf("name" to info.serviceName, "address" to address, "port" to info.port))
+                        }
+                        resolving = false
+                        resolveNext()
+                    }
+                }
+            })
+        }
+        val listener = object : NsdManager.DiscoveryListener {
+            override fun onServiceFound(info: NsdServiceInfo) {
+                main.post { waiting.add(info); resolveNext() }
+            }
+
+            override fun onStartDiscoveryFailed(type: String, code: Int) {
+                main.post {
+                    if (!finished) {
+                        finished = true
+                        result.error("discovery_unavailable", "Local network discovery is unavailable.", null)
+                    }
+                }
+            }
+
+            override fun onDiscoveryStarted(type: String) {}
+            override fun onDiscoveryStopped(type: String) {}
+            override fun onServiceLost(info: NsdServiceInfo) {}
+            override fun onStopDiscoveryFailed(type: String, code: Int) {}
+        }
+        manager.discoverServices("_scribe._tcp", NsdManager.PROTOCOL_DNS_SD, listener)
+        main.postDelayed({
+            if (!finished) {
+                finished = true
+                manager.stopServiceDiscovery(listener)
+                result.success(found)
+            }
+        }, 3000)
     }
 
     private fun key(create: Boolean): SecretKey {

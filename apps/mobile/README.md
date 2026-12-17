@@ -34,8 +34,11 @@ Input lifecycle and device verification remain release gates. This is separate f
 Third-party notices open from the host screen. After changing `rust/Cargo.lock`,
 run `python3 apps/mobile/generate-notices.py` to rebuild `assets/rust-licenses.txt`.
 
-Continuous keyboard input, approval-based control, resize ownership, LAN discovery,
-complete release compatibility and physical-device performance remain in progress.
+"Find hosts on this network" on the host screen lists Scribe hosts advertising
+on the local network; connecting still verifies the host fingerprint.
+
+Complete release compatibility, a mid-range device, a second vendor keyboard
+and validation against a live host remain open.
 Image-bearing viewports need a graphics-capable read; older text-only reads are
 refused rather than silently losing images. iOS scaffold and shared code exist, but iOS storage/build/runtime integration
 has not been verified and the user deferred iOS execution.
@@ -83,8 +86,23 @@ build and the harness attached: PSS 202 MB at launch, a flat plateau near
 290 MB from the tenth connection on, 292 MB late maximum. A debug build on the
 same phone reached 595 MB and was still rising, so debug figures say little.
 The profile plateau is about 27 MiB over the 256 MiB release target, and the
-phone is a flagship, not the mid-range device the target is written for. The
-driver never connects to a user's Scribe server.
+phone is a flagship, not the mid-range device the target is written for.
+Android's summary puts 134 MB of that under Graphics, already present on the
+idle host screen of a plain profile build (235 MB total without the harness).
+
+`--latency` times key echo, frames and reconnect recovery against an echoing
+fixture. Add `--lan ADDRESS` so the phone connects over Wi-Fi: the default
+`adb reverse` tunnel adds tens of milliseconds to back-to-back exchanges and is
+not valid latency evidence. Measured 2026-12-16 on a Pixel 8 Pro, profile
+build, over Wi-Fi with a 12 ms average round trip: key press to painted echo
+41 ms median, 55 ms at the 95th percentile and 65 ms worst, against a 100 ms
+target. Reconnect to a painted viewport took 208 ms. Over 387 frames, build
+time was 10.0 ms at the 95th percentile and 14.3 ms at the 99th; raster time
+was 5.3 ms and 7.0 ms. Before the fixes of that day the same test measured a
+253 ms echo: the host was invalidating the phone's images on every line of
+output, input waited on the 50 ms read pacing, and each frame rebuilt the whole
+screen with one text layout per cell. The driver never connects to a user's
+Scribe server.
 
 Builds currently use development signing, including local release-mode builds.
 Do not publish these artifacts. GPL/distribution review and signing ownership
