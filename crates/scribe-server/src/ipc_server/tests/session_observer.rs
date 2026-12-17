@@ -123,9 +123,11 @@ async fn device_application(
         if soak {
             return collect_soak_input(&mut slave, stopped).await;
         }
-        let mut bytes = [0; 7];
+        // Committed text with Enter, the Ctrl+C key, a latched Ctrl+D, two
+        // hardware characters, a hardware arrow and a two-line paste, in order.
+        let mut bytes = [0; 20];
         tokio::io::AsyncReadExt::read_exact(&mut slave, &mut bytes).await.unwrap();
-        assert_eq!(&bytes, b"phone\r\x03");
+        assert_eq!(&bytes, b"phone\r\x03\x04ab\x1b[Aone\ntwo");
         slave.write_all(b"\r\nMobile input accepted\r\n").await.unwrap();
         Vec::new()
     })

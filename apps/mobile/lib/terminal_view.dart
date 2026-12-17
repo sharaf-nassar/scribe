@@ -111,6 +111,8 @@ class SessionViewport extends StatelessWidget {
               padding: const EdgeInsets.only(left: 16),
               child: Text(
                 '${frame.columns} × ${frame.rows} · ${frame.historyOffset == 0 ? 'Live' : '${frame.historyOffset} rows back'}${_sceneNote(frame.scene)}',
+                semanticsLabel:
+                    '${frame.columns} columns by ${frame.rows} rows, ${frame.historyOffset == 0 ? 'live' : '${frame.historyOffset} rows back'}${_sceneNote(frame.scene)}',
               ),
             ),
             TextButton(

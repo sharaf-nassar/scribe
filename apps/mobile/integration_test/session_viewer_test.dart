@@ -2,6 +2,7 @@ import 'dart:ui' as ui;
 
 import 'package:flutter/material.dart';
 import 'package:flutter/rendering.dart';
+import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:integration_test/integration_test.dart';
 import 'package:scribe_mobile/main.dart';
@@ -113,6 +114,12 @@ void main() {
       );
       await tapVisible(tester, find.text('Take control'));
       await waitFor(tester, find.text('You control this session'));
+      // Control state is announced, not only painted.
+      final semantics = tester.ensureSemantics();
+      expect(
+        tester.getSemantics(find.text('You control this session')),
+        isSemantics(isLiveRegion: true),
+      );
       final input = find.byKey(const ValueKey('terminal-input'));
       await tester.showKeyboard(input);
       tester.testTextInput.updateEditingValue(
@@ -144,6 +151,37 @@ void main() {
         ),
       );
       await tapVisible(tester, find.text('Ctrl+C'));
+      // A latched Ctrl turns the next typed character into one chord.
+      await tapVisible(tester, find.byKey(const ValueKey('modifier-Ctrl')));
+      await tester.pump();
+      expect(
+        tester.getSemantics(find.byKey(const ValueKey('modifier-Ctrl'))),
+        isSemantics(
+          label: 'Control modifier for the next key',
+          isButton: true,
+          isToggled: true,
+        ),
+      );
+      semantics.dispose();
+      await tester.showKeyboard(input);
+      tester.testTextInput.updateEditingValue(
+        const TextEditingValue(
+          text: 'd',
+          selection: TextSelection.collapsed(offset: 1),
+        ),
+      );
+      await tester.pump();
+      expect(tester.widget<TextField>(input).controller!.text, isEmpty);
+      // Hardware keys type straight into the session while the draft is empty.
+      await tester.sendKeyEvent(LogicalKeyboardKey.keyA, character: 'a');
+      await tester.sendKeyEvent(LogicalKeyboardKey.keyB, character: 'b');
+      await tester.sendKeyEvent(LogicalKeyboardKey.arrowUp);
+      // A paste reads the clipboard on tap and is sent only once confirmed,
+      // behind the key strokes already queued.
+      await Clipboard.setData(const ClipboardData(text: 'one\ntwo'));
+      await tapVisible(tester, find.byKey(const ValueKey('paste')));
+      await waitFor(tester, find.text('Paste into this session?'));
+      await tapVisible(tester, find.byKey(const ValueKey('confirm-paste')));
       await waitFor(
         tester,
         find.byWidgetPredicate(

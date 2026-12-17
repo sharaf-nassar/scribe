@@ -69,7 +69,7 @@ class RustLib extends BaseEntrypoint<RustLibApi, RustLibApiImpl, RustLibWire> {
   String get codegenVersion => '2.13.0';
 
   @override
-  int get rustContentHash => -883290017;
+  int get rustContentHash => -1866129300;
 
   static const kDefaultExternalLibraryLoaderConfig =
       ExternalLibraryLoaderConfig(
@@ -120,6 +120,11 @@ abstract class RustLibApi extends BaseApi {
     required RemoteSession that,
     required String name,
     required int modifiers,
+  });
+
+  Future<void> crateApiSimpleRemoteSessionSendPaste({
+    required RemoteSession that,
+    required String text,
   });
 
   Future<void> crateApiSimpleRemoteSessionSendText({
@@ -510,6 +515,44 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
       );
 
   @override
+  Future<void> crateApiSimpleRemoteSessionSendPaste({
+    required RemoteSession that,
+    required String text,
+  }) {
+    return handler.executeNormal(
+      NormalTask(
+        callFfi: (port_) {
+          final serializer = SseSerializer(generalizedFrbRustBinding);
+          sse_encode_Auto_Ref_RustOpaque_flutter_rust_bridgefor_generatedRustAutoOpaqueInnerRemoteSession(
+            that,
+            serializer,
+          );
+          sse_encode_String(text, serializer);
+          pdeCallFfi(
+            generalizedFrbRustBinding,
+            serializer,
+            funcId: 11,
+            port: port_,
+          );
+        },
+        codec: SseCodec(
+          decodeSuccessData: sse_decode_unit,
+          decodeErrorData: sse_decode_failure,
+        ),
+        constMeta: kCrateApiSimpleRemoteSessionSendPasteConstMeta,
+        argValues: [that, text],
+        apiImpl: this,
+      ),
+    );
+  }
+
+  TaskConstMeta get kCrateApiSimpleRemoteSessionSendPasteConstMeta =>
+      const TaskConstMeta(
+        debugName: "RemoteSession_send_paste",
+        argNames: ["that", "text"],
+      );
+
+  @override
   Future<void> crateApiSimpleRemoteSessionSendText({
     required RemoteSession that,
     required String text,
@@ -528,7 +571,7 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
           pdeCallFfi(
             generalizedFrbRustBinding,
             serializer,
-            funcId: 11,
+            funcId: 12,
             port: port_,
           );
         },
@@ -564,7 +607,7 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
           pdeCallFfi(
             generalizedFrbRustBinding,
             serializer,
-            funcId: 12,
+            funcId: 13,
             port: port_,
           );
         },
@@ -600,7 +643,7 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
           pdeCallFfi(
             generalizedFrbRustBinding,
             serializer,
-            funcId: 13,
+            funcId: 14,
             port: port_,
           );
         },
@@ -630,7 +673,7 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
           pdeCallFfi(
             generalizedFrbRustBinding,
             serializer,
-            funcId: 14,
+            funcId: 15,
             port: port_,
           );
         },
@@ -657,7 +700,7 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
           pdeCallFfi(
             generalizedFrbRustBinding,
             serializer,
-            funcId: 15,
+            funcId: 16,
             port: port_,
           );
         },
@@ -2030,6 +2073,10 @@ class RemoteSessionImpl extends RustOpaque implements RemoteSession {
         name: name,
         modifiers: modifiers,
       );
+
+  /// An explicit paste; the host brackets it when the application asked.
+  Future<void> sendPaste({required String text}) => RustLib.instance.api
+      .crateApiSimpleRemoteSessionSendPaste(that: this, text: text);
 
   Future<void> sendText({required String text, required bool submit}) =>
       RustLib.instance.api.crateApiSimpleRemoteSessionSendText(

@@ -131,6 +131,9 @@ pub enum InputAction {
     /// One virtual keystroke. Only Pressed is accepted; the server appends a
     /// release when the application's keyboard protocol requests it.
     Key { key: crate::keyboard::KeyInput },
+    /// An explicit paste, bracketed by the host when the application asked for
+    /// that. Tabs and line breaks are the only control characters accepted.
+    Paste { text: String },
 }
 
 /// This connection's relationship to the session's input lease.

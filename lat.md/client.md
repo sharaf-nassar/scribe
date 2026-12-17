@@ -3826,7 +3826,17 @@ the same control shows the request as pending and offers cancellation; a denial
 or lapse is shown once. The native IME composer
 sends only explicitly submitted text after composition completes, with an optional
 Enter in the same transaction. A shortcut strip supplies complete virtual key
-strokes through the shared encoder. Device learning, autocorrection and smart
+strokes through the shared encoder. Its Ctrl and Alt buttons latch for one
+stroke: the next strip key, hardware key, or character typed into an empty
+draft is sent with them. Hardware keys type straight into the controlled
+session while the draft is empty; `apps/mobile/lib/keys.dart` lowers each press
+to a named key, a Ctrl/Alt chord or literal text, and a non-empty draft keeps
+the keys for local editing. Strokes leave through one ordered queue that joins
+consecutive typed characters into one write, lets a held key repeat only as
+fast as the link delivers, and drops everything queued after a failed send or
+lost control. The strip's Paste action reads the clipboard only on that tap,
+previews the text with a line-break warning, and sends one `Paste` after
+confirmation, behind any strokes still queued. Device learning, autocorrection and smart
 punctuation are disabled; typed text can be hidden. Pending text clears on
 control loss, session change and backgrounding. Uncertain input never retries;
 a warning survives reconnect until the user acknowledges inspecting the session.
@@ -3842,6 +3852,15 @@ classic Kitty/Sixel placements through the shared geometry rules in three layers
 around cell backgrounds and text. Unicode-placeholder images decode their cells
 from the frame's retained combining marks and colours, one clipped paint per
 cell. Over-budget scenes are labeled rather than painted partially.
+
+Status, error and delivery-warning text are live regions, so TalkBack announces
+control changes without reading terminal cells; strip keys carry spoken names
+and the latched modifiers report a toggled state. `apps/mobile/lib/notices.dart`
+registers the bundled font license and `assets/rust-licenses.txt` with
+Flutter's license registry, and the host screen opens the standard license
+page. `apps/mobile/generate-notices.py` rebuilds that asset from the license
+files of every crate the bridge links, grouped by identical text; rerun it
+after `rust/Cargo.lock` changes.
 
 ## Remote Control
 

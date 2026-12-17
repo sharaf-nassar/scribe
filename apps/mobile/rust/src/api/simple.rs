@@ -285,6 +285,18 @@ impl RemoteSession {
         self.input(InputAction::Text { text, submit }).await
     }
 
+    /// An explicit paste; the host brackets it when the application asked.
+    pub async fn send_paste(&self, text: String) -> Result<(), Failure> {
+        let allowed = |c: char| !c.is_control() || matches!(c, '\t' | '\n' | '\r');
+        if text.is_empty() || text.len() > 4000 || !text.chars().all(allowed) {
+            return Err(failure(
+                "invalid_text",
+                "Paste up to 4000 bytes of plain text without control characters.",
+            ));
+        }
+        self.input(InputAction::Paste { text }).await
+    }
+
     pub async fn send_key(&self, name: String, modifiers: u8) -> Result<(), Failure> {
         let token = token_from_key_name(&name).ok_or_else(|| failure("key", "Unsupported key."))?;
         let modifiers = Modifiers::from_bits(modifiers)

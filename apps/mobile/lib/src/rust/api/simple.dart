@@ -49,6 +49,9 @@ abstract class RemoteSession implements RustOpaqueInterface {
 
   Future<void> sendKey({required String name, required int modifiers});
 
+  /// An explicit paste; the host brackets it when the application asked.
+  Future<void> sendPaste({required String text});
+
   Future<void> sendText({required String text, required bool submit});
 
   Future<List<SessionRow>> sessions();

@@ -281,7 +281,9 @@ means bytes reached the PTY write path, not that a shell executed a command.
 Do not retain an exactly-once command journal or resend unacknowledged input after
 reconnect. A lost receipt is an unknown outcome, even if the peer reconnects.
 
-Pastes use the same input admission. A canceled/disconnected bracketed paste may
+Pastes use the same input admission. The implemented `Paste` action accepts
+text with tabs and line breaks as its only control characters, within the
+4 KiB ceiling, and the host adds bracketed-paste markers by terminal mode. A canceled/disconnected bracketed paste may
 have partially reached the application; do not reconnect and replay the entire
 paste. Clear local modifiers/composition submission state and report interruption.
 

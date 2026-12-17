@@ -19,14 +19,20 @@ Input lifecycle and device verification remain release gates. This is separate f
 - Cancel connections on backgrounding. Reconnect with bounded backoff after link
   failures without changing host ownership or replaying input.
 - Explicitly take/release control of one session, compose text locally, send it
-  with or without Enter, and use virtual terminal keys. Composition is never sent
-  mid-edit. Uncertain delivery stays visible and never triggers an input retry.
+  with or without Enter, and use virtual terminal keys. Ctrl and Alt latch for
+  the next key. A hardware keyboard types straight into the session while the
+  draft is empty. Paste previews the clipboard and sends it only after
+  confirmation, bracketed when the program asked for that, up to 4000 bytes.
+  Composition is never sent mid-edit. Uncertain delivery stays visible and never triggers an input retry.
 - Screen capture is disabled on Android to protect terminal data and recent-app
   previews. No terminal history is persisted on the phone.
 
 - Render classic Kitty, Unicode-placeholder and Sixel placements from bounded
   canonical pixel pulls, retaining at most 8 MiB per session. Over-budget scenes
   are labeled instead of painted partially.
+
+Third-party notices open from the host screen. After changing `rust/Cargo.lock`,
+run `python3 apps/mobile/generate-notices.py` to rebuild `assets/rust-licenses.txt`.
 
 Continuous keyboard input, approval-based control, resize ownership, LAN discovery,
 complete release compatibility and physical-device performance remain in progress.

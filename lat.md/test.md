@@ -34,7 +34,8 @@ Mobile claims require a delivered viewport, compatible desktop participants and 
 `crates/scribe-server/src/ipc_server/tests/session_input.rs` drives production
 session RPCs over bounded streams and captures actual PTY writes. It checks
 initial-read and desktop opt-in refusals, text plus Enter, duplicate sequence
-rejection, scope changes and request-and-grant petitions. A petition appears in
+rejection, a paste written unchanged or bracketed by terminal mode and refused
+when it carries an escape, scope changes and request-and-grant petitions. A petition appears in
 the desktop inventory, a denial reaches the requester exactly once and reopens
 claiming, and a grant creates a lease the phone adopts and types with. After release, old-generation
 desktop keys and paste are refused while current-generation keys still reach the PTY.
@@ -85,8 +86,12 @@ fixture phone certificates without writing user trust stores. The emulator-only
 driver clears only its own app, verifies the real Flutter fingerprint dialog,
 selects a session and reads the canonical viewport plus Android encrypted state.
 Its control phase verifies uncommitted IME text stays local, sends committed text
-plus Enter and Ctrl+C, then releases control. A raw PTY fixture checks exact input
-bytes without a shell or signal delivery. The keyboard-height layout keeps the
+plus Enter and Ctrl+C, a latched Ctrl applied to one typed character,
+hardware character and arrow keys, and a confirmed two-line clipboard paste,
+then releases control. It also reads the live-region and toggled semantics. A raw PTY fixture
+checks exact input bytes in order without a shell or signal delivery. The host
+tests `apps/mobile/test/keys_test.dart` and `notices_test.dart` cover the key
+lowering and the bundled license entries. The keyboard-height layout keeps the
 original 80-column geometry. The fixture also commits a green classic Kitty
 image and a blue Unicode-placeholder image; the driver requires both decoded
 placements and samples painted pixels inside each. An explicit fit-to-phone

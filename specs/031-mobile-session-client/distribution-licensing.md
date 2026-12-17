@@ -53,8 +53,10 @@ license text shipped as an app asset.
 
 No copyleft dependency other than Scribe's own code is present, so a
 permissive or dual-licensed distribution of the client would not be blocked by
-third-party terms. All third-party licenses require attribution in the app;
-that notice screen does not exist yet.
+third-party terms. All third-party licenses require attribution in the app.
+The host screen now opens Flutter's license page, which lists the Dart
+packages, the bundled font and every linked crate from the generated
+`apps/mobile/assets/rust-licenses.txt`.
 
 ## Channels
 
@@ -84,7 +86,7 @@ iOS (deferred by the user):
    `scribe-remote-core` and `apps/mobile`, and record the contribution policy
    that preserves that right.
 3. Establish release signing ownership and key custody; no release key exists.
-4. Add an in-app third-party notice screen generated from the inventories
-   above before any distribution beyond the developer's own devices.
+4. Done: the in-app third-party notice screen is generated from the crate
+   license files. Regenerate it whenever `apps/mobile/rust/Cargo.lock` changes.
 
 Nothing in the current tree changes license files, signing or publication.

@@ -544,6 +544,23 @@ async fn encode(action: &InputAction, target: &Target) -> Result<Vec<u8>, Refusa
             }
             bytes
         }
+        InputAction::Paste { text } => {
+            // No escape can enter, so the text cannot forge the end marker.
+            if text.chars().any(|c| c.is_control() && !matches!(c, '\t' | '\n' | '\r')) {
+                return Err(Refusal::InvalidRequest);
+            }
+            let bracketed = target
+                .term
+                .lock()
+                .await
+                .mode()
+                .contains(alacritty_terminal::term::TermMode::BRACKETED_PASTE);
+            if bracketed {
+                [b"\x1b[200~", text.as_bytes(), b"\x1b[201~"].concat()
+            } else {
+                text.as_bytes().to_vec()
+            }
+        }
         InputAction::Key { key } => {
             if key.state != scribe_remote_core::keyboard::KeyState::Pressed {
                 return Err(Refusal::InvalidRequest);

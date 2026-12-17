@@ -82,12 +82,16 @@ impl Phone {
     }
 
     async fn text(&mut self, epoch: u64, sequence: u64, text: &str, submit: bool) -> Response {
+        self.input(epoch, sequence, InputAction::Text { text: text.into(), submit }).await
+    }
+
+    async fn input(&mut self, epoch: u64, sequence: u64, action: InputAction) -> Response {
         let message = Request::Input {
             request_id: self.id(),
             attachment_id: self.attachment.clone(),
             epoch,
             sequence,
-            action: InputAction::Text { text: text.into(), submit },
+            action,
         };
         request(&mut self.socket, &message).await
     }
@@ -232,6 +236,31 @@ async fn mobile_claim_requires_replay_and_desktop_opt_in_then_writes_once() {
     assert!(matches!(duplicate, Response::Refused { reason: Refusal::RepeatedInput, .. }));
     phone.assert_pty_idle();
     assert!(!control(phone.release(epoch).await).yours());
+    finish(phone).await;
+}
+
+// @lat: [[test#Test Harness#Mobile Input Transactions]]
+#[tokio::test]
+async fn mobile_paste_is_bracketed_on_request_and_never_carries_an_escape() {
+    let mut phone = phone(64 * 1024).await;
+    opt_in(&mut phone.fixture).await;
+    let epoch = phone.ready_claim().await.epoch.unwrap();
+    let paste = |text: &str| InputAction::Paste { text: text.into() };
+    let plain = phone.input(epoch, 1, paste("one\ntwo")).await;
+    assert!(matches!(plain, Response::Input { outcome: InputOutcome::Written, .. }));
+    assert_eq!(phone.pty_bytes(7), b"one\ntwo");
+    let forged = phone.input(epoch, 2, paste("x\x1b[201~rm")).await;
+    assert!(matches!(forged, Response::Refused { reason: Refusal::InvalidRequest, .. }));
+    phone.assert_pty_idle();
+    let term = {
+        let sessions = phone.fixture.server.live_sessions.read().await;
+        Arc::clone(&sessions.get(&phone.fixture.left_session).unwrap().term)
+    };
+    let mut parser: vte::ansi::Processor = vte::ansi::Processor::new();
+    parser.advance(&mut *term.lock().await, b"\x1b[?2004h");
+    let bracketed = phone.input(epoch, 3, paste("one\ntwo")).await;
+    assert!(matches!(bracketed, Response::Input { outcome: InputOutcome::Written, .. }));
+    assert_eq!(phone.pty_bytes(19), b"\x1b[200~one\ntwo\x1b[201~");
     finish(phone).await;
 }
 

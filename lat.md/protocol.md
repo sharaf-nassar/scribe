@@ -602,7 +602,11 @@ after a denial or lapse. `SessionControls` inventories carry pending requests
 so a desktop prompt follows them, and `SessionControlDecision` answers one. Input carries the granted
 epoch and an increasing sequence; repeated sequences never reach the PTY. Committed
 text excludes control characters, may explicitly append Enter in the same write,
-and shares the 4 KiB encoded-input limit with keys. `Resize` names the held
+and shares the 4 KiB encoded-input limit with keys. A `Paste` action carries
+text whose only control characters are tabs and line breaks, so it can never
+forge the end marker; the host writes it unchanged, wrapped in the DEC 2004
+markers when the application enabled bracketed paste, within the same limit.
+`Resize` names the held
 epoch and a grid within the frame cell ceiling; `Resized` confirms the applied
 size and later frames carry it. Observers cannot resize. A key action is a complete
 virtual stroke; only `Pressed` input is accepted and the server appends a release

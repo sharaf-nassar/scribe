@@ -1,8 +1,12 @@
 import 'dart:async';
+import 'dart:convert';
 
+import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 
+import 'keys.dart';
+import 'notices.dart';
 import 'src/rust/api/simple.dart';
 import 'src/rust/frb_generated.dart';
 import 'storage.dart';
@@ -11,6 +15,7 @@ import 'terminal_view.dart';
 Future<void> main() async {
   WidgetsFlutterBinding.ensureInitialized();
   await RustLib.init();
+  LicenseRegistry.addLicense(bundledLicenses);
   runApp(const ScribeApp());
 }
 
@@ -53,6 +58,12 @@ class _HostScreenState extends State<HostScreen> with WidgetsBindingObserver {
   ControlState? _control;
   bool _hideDraft = false;
   bool _sendingInput = false;
+  // Key strokes waiting for the link, sent strictly in order.
+  final _strokes = <Stroke>[];
+  bool _draining = false;
+  Future<void> _drained = Future.value();
+  // Latched Ctrl/Alt bits, applied to the next stroke only.
+  int _mods = 0;
   String? _deliveryWarning;
   bool _tailnet = false;
   bool _busy = false;
@@ -79,6 +90,7 @@ class _HostScreenState extends State<HostScreen> with WidgetsBindingObserver {
   void initState() {
     super.initState();
     WidgetsBinding.instance.addObserver(this);
+    FocusManager.instance.addEarlyKeyEventHandler(_onKey);
     unawaited(_load());
   }
 
@@ -114,11 +126,13 @@ class _HostScreenState extends State<HostScreen> with WidgetsBindingObserver {
   }
 
   void _cancelConnection() {
-    if (_sendingInput) {
+    if (_sendingInput || _draining) {
       _deliveryWarning =
           'Input delivery to ${_selected?.title ?? 'the previous session'} is unconfirmed. Inspect that session before sending again.';
     }
     _sendingInput = false;
+    _strokes.clear();
+    _mods = 0;
     _generation++;
     _timer?.cancel();
     _dial?.cancel();
@@ -405,6 +419,8 @@ class _HostScreenState extends State<HostScreen> with WidgetsBindingObserver {
           _frame = frame;
           if (_control?.yours == true && !frame.control.yours) {
             _draft.clear();
+            _strokes.clear();
+            _mods = 0;
             _error = 'Control ended. Take control again when ready.';
           }
           _control = frame.control;
@@ -438,6 +454,8 @@ class _HostScreenState extends State<HostScreen> with WidgetsBindingObserver {
     Future<ControlState?> Function(RemoteSession remote) operation, {
     bool sendsInput = false,
   }) async {
+    // An explicit send keeps its place behind key strokes already queued.
+    if (sendsInput) await _drained;
     final remote = _remote;
     if (remote == null || _busy || !_foreground) return false;
     _timer?.cancel();
@@ -463,16 +481,7 @@ class _HostScreenState extends State<HostScreen> with WidgetsBindingObserver {
       return true;
     } on Failure catch (error) {
       if (!mounted || generation != _generation) return false;
-      if (error.code == 'input_uncertain' ||
-          {'connection', 'timeout', 'closed'}.contains(error.code)) {
-        _cancelConnection();
-      }
-      setState(() {
-        _error = error.code == 'input_uncertain' ? null : error.message;
-        if (_remote == null) {
-          _status = 'Disconnected; check the session before retrying';
-        }
-      });
+      _operationFailed(error);
       return false;
     } finally {
       if (mounted && generation == _generation) {
@@ -502,12 +511,155 @@ class _HostScreenState extends State<HostScreen> with WidgetsBindingObserver {
     if (sent && mounted && _draft.text == value.text) _draft.clear();
   }
 
-  Future<void> _sendKey(String name, {int modifiers = 0}) async {
+  void _operationFailed(Failure error) {
+    if (error.code == 'input_uncertain' ||
+        {'connection', 'timeout', 'closed'}.contains(error.code)) {
+      _cancelConnection();
+    }
+    setState(() {
+      _error = error.code == 'input_uncertain' ? null : error.message;
+      if (_remote == null) {
+        _status = 'Disconnected; check the session before retrying';
+      }
+    });
+  }
+
+  /// Hardware keys type straight into the controlled session while the draft
+  /// is empty; a non-empty draft keeps them for local editing.
+  KeyEventResult _onKey(KeyEvent event) {
+    final keyboard = HardwareKeyboard.instance;
+    if (event is KeyUpEvent ||
+        _busy ||
+        _remote == null ||
+        _control?.yours != true ||
+        _draft.text.isNotEmpty ||
+        keyboard.isMetaPressed ||
+        // A dialog or sheet on top keeps the keyboard for itself.
+        ModalRoute.of(context)?.isCurrent != true) {
+      return KeyEventResult.ignored;
+    }
+    final held =
+        _mods |
+        (keyboard.isShiftPressed ? modShift : 0) |
+        (keyboard.isAltPressed ? modAlt : 0) |
+        (keyboard.isControlPressed ? modControl : 0);
+    final stroke = terminalStroke(event.logicalKey, event.character, held);
+    if (stroke == null) return KeyEventResult.ignored;
+    // A held key repeats only as fast as the link delivers it.
+    if (event is! KeyRepeatEvent || _strokes.isEmpty) _enqueue(stroke);
+    return KeyEventResult.handled;
+  }
+
+  void _enqueue(Stroke stroke) {
     if (_control?.yours != true) return;
+    if (_mods != 0) {
+      setState(() {
+        _mods = 0;
+      });
+    }
+    if (_strokes.length < 256) _strokes.add(stroke);
+    if (!_draining) _drained = _drain();
+  }
+
+  Future<void> _drain() async {
+    _draining = true;
+    try {
+      while (_strokes.isNotEmpty) {
+        final remote = _remote;
+        if (remote == null || _control?.yours != true) break;
+        final first = _strokes.removeAt(0);
+        var text = first.key;
+        // Consecutive typed characters travel as one write.
+        while (first.literal && _strokes.isNotEmpty && _strokes.first.literal) {
+          text += _strokes.removeAt(0).key;
+        }
+        try {
+          if (first.literal) {
+            await remote.sendText(text: text, submit: false);
+          } else {
+            await remote.sendKey(name: first.key, modifiers: first.modifiers);
+          }
+        } on Failure catch (error) {
+          // Later strokes are never sent after one whose delivery failed.
+          if (mounted && identical(remote, _remote)) _operationFailed(error);
+          break;
+        }
+      }
+    } finally {
+      _strokes.clear();
+      _draining = false;
+    }
+  }
+
+  /// Reads the clipboard only on this tap and sends nothing until confirmed.
+  Future<void> _paste() async {
+    final text = (await Clipboard.getData(Clipboard.kTextPlain))?.text ?? '';
+    if (!mounted || _control?.yours != true) return;
+    final plain = text.runes.every(
+      (rune) =>
+          {9, 10, 13}.contains(rune) ||
+          (rune >= 0x20 && (rune < 0x7f || rune >= 0xa0)),
+    );
+    if (text.isEmpty || !plain || utf8.encode(text).length > 4000) {
+      setState(() {
+        _error = text.isEmpty
+            ? 'The clipboard has no text.'
+            : 'Paste supports up to 4000 bytes of plain text.';
+      });
+      return;
+    }
+    final lines = '\n'.allMatches(text).length + 1;
+    final confirmed = await showDialog<bool>(
+      context: context,
+      builder: (context) => AlertDialog(
+        title: const Text('Paste into this session?'),
+        content: SingleChildScrollView(
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              if (lines > 1)
+                Padding(
+                  padding: const EdgeInsets.only(bottom: 12),
+                  child: Text(
+                    '$lines lines. Line breaks can run commands as they arrive.',
+                  ),
+                ),
+              Text(text, style: SessionViewport.styleFor(13)),
+            ],
+          ),
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(context, false),
+            child: const Text('Cancel'),
+          ),
+          TextButton(
+            key: const ValueKey('confirm-paste'),
+            onPressed: () => Navigator.pop(context, true),
+            child: const Text('Paste'),
+          ),
+        ],
+      ),
+    );
+    if (confirmed != true || !mounted) return;
     await _operate((remote) async {
-      await remote.sendKey(name: name, modifiers: modifiers);
+      await remote.sendPaste(text: text);
       return null;
     }, sendsInput: true);
+  }
+
+  /// A latched modifier turns the next character typed into an empty draft
+  /// into one key stroke instead of draft text.
+  void _draftChanged(String text) {
+    final composing = _draft.value.composing;
+    if (_mods == 0 ||
+        text.runes.length != 1 ||
+        (composing.isValid && !composing.isCollapsed)) {
+      return;
+    }
+    final modifiers = _mods;
+    _draft.clear();
+    _enqueue((key: text, modifiers: modifiers, literal: false));
   }
 
   void _retry(String code) {
@@ -594,6 +746,7 @@ class _HostScreenState extends State<HostScreen> with WidgetsBindingObserver {
   @override
   void dispose() {
     WidgetsBinding.instance.removeObserver(this);
+    FocusManager.instance.removeEarlyKeyEventHandler(_onKey);
     _cancelConnection();
     _images?.dispose();
     _images = null;
@@ -658,7 +811,7 @@ class _HostScreenState extends State<HostScreen> with WidgetsBindingObserver {
                       horizontal: 16,
                       vertical: 8,
                     ),
-                    child: Text(_status),
+                    child: Semantics(liveRegion: true, child: Text(_status)),
                   ),
                   if (_deliveryWarning != null)
                     Padding(
@@ -666,9 +819,14 @@ class _HostScreenState extends State<HostScreen> with WidgetsBindingObserver {
                       child: Row(
                         children: [
                           Expanded(
-                            child: Text(
-                              _deliveryWarning!,
-                              style: const TextStyle(color: Color(0xffffa59c)),
+                            child: Semantics(
+                              liveRegion: true,
+                              child: Text(
+                                _deliveryWarning!,
+                                style: const TextStyle(
+                                  color: Color(0xffffa59c),
+                                ),
+                              ),
                             ),
                           ),
                           IconButton(
@@ -684,9 +842,12 @@ class _HostScreenState extends State<HostScreen> with WidgetsBindingObserver {
                   if (_error != null)
                     Padding(
                       padding: const EdgeInsets.all(16),
-                      child: Text(
-                        _error!,
-                        style: const TextStyle(color: Color(0xffffa59c)),
+                      child: Semantics(
+                        liveRegion: true,
+                        child: Text(
+                          _error!,
+                          style: const TextStyle(color: Color(0xffffa59c)),
+                        ),
                       ),
                     ),
                   if (_busy) const LinearProgressIndicator(),
@@ -761,7 +922,16 @@ class _HostScreenState extends State<HostScreen> with WidgetsBindingObserver {
         onPressed: _busy || !_storageReady ? null : _manualConnect,
         child: const Text('Connect'),
       ),
-      const SizedBox(height: 20),
+      const SizedBox(height: 8),
+      TextButton(
+        onPressed: () => showLicensePage(
+          context: context,
+          applicationName: 'Scribe',
+          applicationLegalese: 'Scribe is licensed under GPL-3.0-or-later.',
+        ),
+        child: const Text('Open-source licenses'),
+      ),
+      const SizedBox(height: 12),
       const Text(
         'Development build: session viewing and explicit text input. Approval-based control, terminal graphics and phone-sized terminal layouts are still being implemented.',
       ),
@@ -837,7 +1007,7 @@ class _HostScreenState extends State<HostScreen> with WidgetsBindingObserver {
               for (final key in [
                 ('Esc', 'escape', 0),
                 ('Tab', 'tab', 0),
-                ('Ctrl+C', 'c', 4),
+                ('Ctrl+C', 'c', modControl),
                 ('↑', 'up', 0),
                 ('↓', 'down', 0),
                 ('←', 'left', 0),
@@ -848,10 +1018,16 @@ class _HostScreenState extends State<HostScreen> with WidgetsBindingObserver {
                   style: TextButton.styleFrom(minimumSize: const Size(48, 48)),
                   onPressed: _busy
                       ? null
-                      : () => _sendKey(key.$2, modifiers: key.$3),
+                      : () => _enqueue((
+                          key: key.$2,
+                          modifiers: key.$3 | _mods,
+                          literal: false,
+                        )),
                   child: Text(
                     key.$1,
                     semanticsLabel: switch (key.$2) {
+                      'escape' => 'Escape',
+                      'c' => 'Control C',
                       'up' => 'Arrow up',
                       'down' => 'Arrow down',
                       'left' => 'Arrow left',
@@ -860,6 +1036,39 @@ class _HostScreenState extends State<HostScreen> with WidgetsBindingObserver {
                     },
                   ),
                 ),
+              for (final mod in const [
+                ('Ctrl', modControl, 'Control'),
+                ('Alt', modAlt, 'Alt'),
+              ])
+                MergeSemantics(
+                  child: Semantics(
+                    toggled: _mods & mod.$2 != 0,
+                    child: TextButton(
+                      key: ValueKey('modifier-${mod.$1}'),
+                      style: TextButton.styleFrom(
+                        minimumSize: const Size(48, 48),
+                        backgroundColor: _mods & mod.$2 != 0
+                            ? Theme.of(context).colorScheme.primary
+                            : null,
+                        foregroundColor: _mods & mod.$2 != 0
+                            ? Theme.of(context).colorScheme.surface
+                            : null,
+                      ),
+                      onPressed: () => setState(() {
+                        _mods ^= mod.$2;
+                      }),
+                      child: Text(
+                        mod.$1,
+                        semanticsLabel: '${mod.$3} modifier for the next key',
+                      ),
+                    ),
+                  ),
+                ),
+              TextButton(
+                key: const ValueKey('paste'),
+                onPressed: _busy ? null : _paste,
+                child: const Text('Paste'),
+              ),
               TextButton(
                 onPressed: _busy ? null : () => _sendText(submit: false),
                 child: const Text('Type without Enter'),
@@ -894,6 +1103,7 @@ class _HostScreenState extends State<HostScreen> with WidgetsBindingObserver {
                     ),
                   ),
                 ),
+                onChanged: _draftChanged,
                 onEditingComplete: () {},
                 onSubmitted: (_) => _sendText(submit: true),
               ),
@@ -902,7 +1112,10 @@ class _HostScreenState extends State<HostScreen> with WidgetsBindingObserver {
             OutlinedButton(
               key: const ValueKey('send-text'),
               onPressed: _busy ? null : () => _sendText(submit: true),
-              child: const Text('Send + Enter'),
+              child: const Text(
+                'Send + Enter',
+                semanticsLabel: 'Send and press Enter',
+              ),
             ),
           ],
         ),
@@ -938,13 +1151,16 @@ class _HostScreenState extends State<HostScreen> with WidgetsBindingObserver {
                   : () => setState(() {
                       _offset = (_offset + 20).clamp(0, frame.availableHistory);
                     }),
-              child: const Text('Older'),
+              child: const Text('Older', semanticsLabel: 'Show older output'),
             ),
             TextButton(
               onPressed: () => setState(() {
                 _offset = 0;
               }),
-              child: const Text('Live'),
+              child: const Text(
+                'Live',
+                semanticsLabel: 'Return to live output',
+              ),
             ),
             IconButton(
               tooltip: 'Smaller text',
