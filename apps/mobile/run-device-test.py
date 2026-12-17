@@ -46,6 +46,7 @@ def check_pss(samples):
     late = max(samples[2 * third:])
     limit = int(warm * 1.25) + 16 * 1024
     print(f"PSS kB: first={samples[0]} warm-max={warm} late-max={late} limit={limit} n={len(samples)}")
+    print("PSS series kB:", samples[::max(1, len(samples) // 16)])
     if late > limit:
         raise RuntimeError(f"app PSS kept growing across reconnects: late {late} kB > {limit} kB")
 
@@ -54,9 +55,14 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--device", default="emulator-5554")
     parser.add_argument("--soak", type=int, default=0, help="reconnect iterations; 0 runs the viewer test")
+    parser.add_argument("--profile", action="store_true",
+                        help="run a profile build through flutter drive, for memory figures")
+    parser.add_argument("--physical", action="store_true",
+                        help="allow a USB device; its Scribe mobile app state is cleared")
     args = parser.parse_args()
-    if not args.device.startswith("emulator-"):
-        parser.error("this driver resets its test app; only an emulator is allowed")
+    physical = not args.device.startswith("emulator-")
+    if physical and not args.physical:
+        parser.error("this driver resets its test app; pass --physical to allow a real device")
     root = Path(__file__).resolve().parents[2]
     output = root / "test-output"
     output.mkdir(exist_ok=True)
@@ -89,6 +95,13 @@ def main():
                     raise TimeoutError(f"Server fixture did not start; see {log}")
                 time.sleep(0.1)
             fixture = json.loads(metadata.read_text())
+            tunnel = f"tcp:{fixture['port']}"
+            host = []
+            if physical:
+                # A phone reaches the loopback fixture through an adb reverse tunnel.
+                if adb(args.device, "reverse", tunnel, tunnel).returncode != 0:
+                    raise RuntimeError("adb reverse failed; is the device authorized?")
+                host = ["--dart-define=TEST_HOST=127.0.0.1"]
             if args.soak:
                 script, timeout, extra = ("integration_test/reconnect_soak_test.dart",
                                           f"{args.soak * 15 + 60}s", [f"--dart-define=SOAK={args.soak}"])
@@ -96,17 +109,25 @@ def main():
                 sampler.start()
             else:
                 script, timeout, extra = "integration_test/session_viewer_test.dart", "90s", []
-            subprocess.run([
+            # `flutter test` only builds debug; a profile build needs the driver entry.
+            runner = ["flutter", "drive", "--profile", "--driver=test_driver/integration_test.dart",
+                      f"--target={script}", "-d", args.device] if args.profile else [
                 "flutter", "-v", "test", script, "-d", args.device, "--reporter", "expanded",
-                "--timeout", timeout,
+                "--timeout", timeout]
+            subprocess.run([
+                *runner,
                 f"--dart-define=TEST_PORT={fixture['port']}",
                 f"--dart-define=TEST_FINGERPRINT={fixture['fingerprint']}",
                 f"--dart-define=TEST_SESSION={fixture['session_id']}",
+                *host,
                 *extra,
             ], cwd=root / "apps/mobile", check=True, timeout=args.soak * 15 + 300)
             if server.wait(timeout=30) != 0:
                 raise RuntimeError(f"Server-side invariants failed; see {log}")
         finally:
+            if physical and metadata.exists():
+                port = json.loads(metadata.read_text())["port"]
+                adb(args.device, "reverse", "--remove", f"tcp:{port}")
             stop.set()
             if sampler is not None:
                 sampler.join(timeout=5)

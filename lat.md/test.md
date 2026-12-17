@@ -82,8 +82,9 @@ exhaustive dispatcher explicitly ignores that notice rather than claiming suppor
 
 The explicitly ignored `mobile_device_fixture` opens a loopback-only TLS peer over
 two test PTYs for `apps/mobile/run-device-test.py`. Its test-only pin adapter accepts
-fixture phone certificates without writing user trust stores. The emulator-only
-driver clears only its own app, verifies the real Flutter fingerprint dialog,
+fixture phone certificates without writing user trust stores. The driver runs
+on an emulator, or on a USB phone given the explicit `--physical` flag and an
+`adb reverse` tunnel to the loopback fixture. It clears only its own app, verifies the real Flutter fingerprint dialog,
 selects a session and reads the canonical viewport plus Android encrypted state.
 Its control phase verifies uncommitted IME text stays local, sends committed text
 plus Enter and Ctrl+C, a latched Ctrl applied to one typed character,
@@ -104,6 +105,10 @@ control, sends one marker command and releases each time. The fixture asserts
 that exactly those markers reached the PTY in order with nothing duplicated or
 lost, and the driver samples the app's PSS every two seconds and fails when the
 last third of samples outgrows the warmed-up middle by more than 25% plus 16 MiB.
+`--profile` runs it through `flutter drive --profile` for memory figures. The
+soak sets its fields through their controllers because Flutter accepts injected
+keyboard text only in debug builds; the viewer test keeps the injected path. A
+timed-out wait reports the text on screen, since the app blocks screenshots.
 
 ## Mobile Image Commit Boundary
 

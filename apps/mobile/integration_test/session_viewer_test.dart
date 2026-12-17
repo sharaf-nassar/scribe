@@ -27,7 +27,7 @@ void main() {
       expect(session, isNotEmpty);
       await tester.pumpWidget(const ScribeApp());
       await waitFor(tester, find.text('Choose a host'));
-      await tester.enterText(field('Hostname or IP address'), '10.0.2.2');
+      await tester.enterText(field('Hostname or IP address'), testHost);
       await tester.enterText(field('Port'), port);
       FocusManager.instance.primaryFocus?.unfocus();
       await tapVisible(tester, find.text('Connect'));

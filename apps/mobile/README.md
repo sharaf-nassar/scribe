@@ -66,8 +66,9 @@ no custom native loader or generated binding patch is used.
 
 For the full Android UI integration test, start a dedicated emulator and run
 `python3 apps/mobile/run-device-test.py --device emulator-5554` from the repository
-root. The driver rejects physical-device serials because it clears its test app's
-state. It launches an ignored, loopback-only server fixture with two in-memory
+root. The driver clears its test app's state, so a physical device needs the
+explicit `--physical` flag; the phone then reaches the fixture through an
+`adb reverse` tunnel. It launches an ignored, loopback-only server fixture with two in-memory
 PTYs, then verifies the real host fingerprint dialog, session list, viewport,
 explicit control, committed IME text, Ctrl+C, release and Android encrypted state.
 The fixture checks exact input bytes on a raw slave without executing a shell.
@@ -75,8 +76,15 @@ The fixture checks exact input bytes on a raw slave without executing a shell.
 the PTY received exactly those commands, and rejects growing process memory.
 Measured 2026-09-30 on the x86_64 API 36 emulator with a debug build and the
 integration harness attached: PSS 183 MB at launch, 323 MB plateau, 324 MB
-late maximum, no growth across the run. The plateau exceeds the 256 MiB
-release target; a release build on a physical device has not been measured. It never connects to a user's Scribe server.
+late maximum, no growth across the run. `--profile` runs the same test through
+`flutter drive --profile`, the closest build to release the harness supports.
+Measured 2026-12-16 on a Pixel 8 Pro (Android 17) over USB with a profile
+build and the harness attached: PSS 202 MB at launch, a flat plateau near
+290 MB from the tenth connection on, 292 MB late maximum. A debug build on the
+same phone reached 595 MB and was still rising, so debug figures say little.
+The profile plateau is about 27 MiB over the 256 MiB release target, and the
+phone is a flagship, not the mid-range device the target is written for. The
+driver never connects to a user's Scribe server.
 
 Builds currently use development signing, including local release-mode builds.
 Do not publish these artifacts. GPL/distribution review and signing ownership

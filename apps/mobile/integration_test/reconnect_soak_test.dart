@@ -26,15 +26,15 @@ void main() {
     final input = find.byKey(const ValueKey('terminal-input'));
     for (var index = 0; index < iterations; index++) {
       if (index == 0) {
-        await tester.enterText(field('Hostname or IP address'), '10.0.2.2');
-        await tester.enterText(field('Port'), port);
+        await setField(tester, field('Hostname or IP address'), testHost);
+        await setField(tester, field('Port'), port);
         FocusManager.instance.primaryFocus?.unfocus();
         await tapVisible(tester, find.text('Connect'));
         await waitFor(tester, find.text('Verify this Scribe host'));
         expect(find.text(fingerprint), findsOneWidget);
         await tapVisible(tester, find.text('Fingerprint matches'));
       } else {
-        await tapVisible(tester, find.textContaining('10.0.2.2:$port'));
+        await tapVisible(tester, find.textContaining('$testHost:$port'));
       }
       await waitFor(tester, find.byKey(ValueKey('session-$session')));
       await tapVisible(tester, find.byKey(ValueKey('session-$session')));
@@ -50,7 +50,7 @@ void main() {
       );
       await tapVisible(tester, find.text('Take control'));
       await waitFor(tester, find.text('You control this session'));
-      await tester.enterText(input, 'r$index');
+      await setField(tester, input, 'r$index');
       await tapVisible(tester, find.byKey(const ValueKey('send-text')));
       await waitFor(
         tester,
