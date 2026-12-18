@@ -253,6 +253,7 @@ macro_rules! unused_server_message {
             | ServerMessage::LanApprovalPending
             | ServerMessage::LanApprovalResult { .. }
             | ServerMessage::LanApprovalRequest { .. }
+            | ServerMessage::LanApprovalDismiss { .. }
             | ServerMessage::LanPeerList { .. }
             | ServerMessage::TrustedDeviceList { .. }
             | ServerMessage::TrustedNetworkList { .. }
@@ -428,6 +429,7 @@ pub async fn observe_ci_run(
             workspace_move: false,
             tab_transfer: false,
             ai_background_wait: false,
+            lan_approval_dismiss: false,
         },
     )
     .await?;
@@ -608,6 +610,7 @@ pub async fn run() -> Result<(), ScribeError> {
             tab_transfer: false,
             // The Pi-capable stand-in is a current client in every AI respect.
             ai_background_wait: pi_provider_capability(),
+            lan_approval_dismiss: false,
         },
     )
     .await?;

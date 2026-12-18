@@ -1024,6 +1024,11 @@ pub enum ClientMessage {
         /// cannot decode it and receives `Processing` in its place.
         #[serde(default)]
         ai_background_wait: bool,
+        /// [`ServerMessage::LanApprovalDismiss`] support. Missing means the
+        /// peer cannot decode it and keeps an answered prompt until dismissed
+        /// by hand.
+        #[serde(default)]
+        lan_approval_dismiss: bool,
     },
     /// Close this window and destroy all its sessions.  Sent when the user
     /// chooses "Close this window only" from the close dialog.
@@ -1815,6 +1820,15 @@ pub enum ServerMessage {
         /// `true` when an already-trusted device shares this advertised name
         /// (informational hint only).
         name_collision: bool,
+    },
+    /// Owning server → its own local clients: the approval `request_id` no
+    /// longer needs an answer, because another window answered it or its hold
+    /// timed out. Every window shown the [`ServerMessage::LanApprovalRequest`]
+    /// drops its prompt without sending a decision. Local socket only, and only
+    /// to clients that advertised `Hello.lan_approval_dismiss`.
+    LanApprovalDismiss {
+        /// The request the prompt was raised for.
+        request_id: u64,
     },
     /// Feature 014 reply to [`ClientMessage::ListLanPeers`] — LAN peers discovered
     /// via mDNS on the current network, for the connect picker. Local socket only.
@@ -3029,6 +3043,7 @@ mod tests {
             workspace_move: false,
             tab_transfer: false,
             ai_background_wait: true,
+            lan_approval_dismiss: true,
         };
         let hello_bytes = rmp_serde::to_vec_named(&hello).expect("serialize new Hello");
         let _: HelloWithoutPiProvider =
@@ -3147,6 +3162,7 @@ mod tests {
             workspace_move: false,
             tab_transfer: false,
             ai_background_wait: true,
+            lan_approval_dismiss: true,
         };
         let new_hello_bytes = rmp_serde::to_vec_named(&new_hello).expect("serialize new Hello");
         let _: HelloWithoutWorkspaceTransfer =
@@ -3225,6 +3241,7 @@ mod tests {
             workspace_move: true,
             tab_transfer: false,
             ai_background_wait: true,
+            lan_approval_dismiss: true,
         };
         let new_hello_bytes = rmp_serde::to_vec_named(&new_hello).expect("serialize new Hello");
         let _: HelloWithoutWorkspaceMove =
@@ -3306,6 +3323,7 @@ mod tests {
             workspace_move: true,
             tab_transfer: true,
             ai_background_wait: true,
+            lan_approval_dismiss: true,
         };
         let new_hello_bytes = rmp_serde::to_vec_named(&new_hello).expect("serialize new Hello");
         let _: HelloWithoutTabTransfer =

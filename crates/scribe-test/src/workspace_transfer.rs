@@ -109,6 +109,7 @@ impl Peer {
                 workspace_move,
                 tab_transfer: false,
                 ai_background_wait: false,
+                lan_approval_dismiss: false,
             },
         )
         .await?;

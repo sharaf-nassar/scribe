@@ -238,6 +238,7 @@ fn insert_local_fixtures(
             workspace_move: false,
             tab_transfer: false,
             ai_background_wait: false,
+            lan_approval_dismiss: false,
         },
     )?;
     insert_named(

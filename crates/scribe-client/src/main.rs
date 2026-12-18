@@ -5990,6 +5990,18 @@ impl TerminalView {
     /// build one. A modal already being up defers the prompt to a later tick
     /// instead of stacking two — the peer is held either way.
     fn poll_lan_approval(&mut self, cx: &mut Context<Self>) {
+        // Answered on another window, or its hold ran out: the prompt comes
+        // down unanswered, since a decision now would decide nothing. The id
+        // guard keeps this from closing a different modal.
+        let withdrawn =
+            self.shared.lan.lock().ok().and_then(|mut lan| lan.take_withdrawn_approval());
+        if withdrawn.is_some() && withdrawn == self.pending_lan_approval {
+            tracing::info!(request_id = ?withdrawn, "closing the withdrawn LAN approval prompt");
+            self.pending_lan_approval = None;
+            self.dialog = None;
+            cx.notify();
+            return;
+        }
         if self.dialog.is_some() {
             return;
         }
@@ -17629,6 +17641,7 @@ where
             // Cross-window tab moves and tab tear-out, gated the same way.
             tab_transfer: true,
             ai_background_wait: true,
+            lan_approval_dismiss: true,
         },
     )
     .await
@@ -19083,8 +19096,7 @@ fn server_message_variant(message: &ServerMessage) -> &'static str {
         ServerMessage::AgentPromptDismiss { .. } => "AgentPromptDismiss",
         ServerMessage::AgentActivity { .. } => "AgentActivity",
         ServerMessage::QuitRequested => "QuitRequested",
-        ServerMessage::UpdateAvailable { .. } => "UpdateAvailable",
-        ServerMessage::UpdateProgress { .. } => "UpdateProgress",
+        ServerMessage::UpdateAvailable { .. } | ServerMessage::UpdateProgress { .. } => "Update",
         ServerMessage::UpdateCheckResult { .. } => "UpdateCheckResult",
         ServerMessage::ReleaseList { .. } => "ReleaseList",
         ServerMessage::PromptMark { .. } => "PromptMark",
@@ -19103,6 +19115,7 @@ fn server_message_variant(message: &ServerMessage) -> &'static str {
         ServerMessage::LanApprovalPending => "LanApprovalPending",
         ServerMessage::LanApprovalResult { .. } => "LanApprovalResult",
         ServerMessage::LanApprovalRequest { .. } => "LanApprovalRequest",
+        ServerMessage::LanApprovalDismiss { .. } => "LanApprovalDismiss",
         ServerMessage::LanPeerList { .. } => "LanPeerList",
         ServerMessage::TrustedDeviceList { .. } => "TrustedDeviceList",
         ServerMessage::TrustedNetworkList { .. } => "TrustedNetworkList",
@@ -19596,6 +19609,7 @@ async fn dispatch_server_message(
         // reachable: unnamed, an approval request reaches the drop counter and
         // the peer waits for a decision that can never be made.
         lan @ (ServerMessage::LanApprovalRequest { .. }
+        | ServerMessage::LanApprovalDismiss { .. }
         | ServerMessage::LanApprovalPending
         | ServerMessage::LanApprovalResult { .. }
         | ServerMessage::LanPeerList { .. }
@@ -20478,6 +20492,9 @@ fn on_lan_message(ctx: &ReaderCtx, message: ServerMessage) {
             } else {
                 update_lan_chrome_and_status(ctx, update);
             }
+        }
+        ServerMessage::LanApprovalDismiss { request_id } => {
+            update_lan_chrome(ctx, |lan| lan.dismiss_approval(request_id));
         }
         ServerMessage::LanApprovalPending => {
             // Normally consumed by `lan_dial::handshake` before this reader

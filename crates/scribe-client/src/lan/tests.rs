@@ -32,6 +32,27 @@ fn peer(name: &str, online: bool) -> LanPeerInfo {
     }
 }
 
+// @lat: [[test#GPUI Client Headless Suites#GPUI LAN chrome#A withdrawn approval never asks again]]
+#[test]
+fn a_withdrawn_approval_drops_its_parked_prompt_or_names_the_raised_one() {
+    let mut lan = LanChrome::new();
+    // Still parked: the prompt is gone before it is ever raised.
+    lan.park_approval(request(4));
+    lan.dismiss_approval(4);
+    assert!(!lan.approval_pending());
+    assert_eq!(lan.take_withdrawn_approval(), None);
+    // Already raised: the foreground is told which prompt to close, once.
+    lan.park_approval(request(5));
+    assert_eq!(lan.take_approval().map(|dialog| dialog.request_id()), Some(5));
+    lan.dismiss_approval(5);
+    assert_eq!(lan.take_withdrawn_approval(), Some(5));
+    assert_eq!(lan.take_withdrawn_approval(), None);
+    // A withdrawal for another request leaves a parked prompt alone.
+    lan.park_approval(request(6));
+    lan.dismiss_approval(5);
+    assert!(lan.approval_pending());
+}
+
 // @lat: [[test#GPUI Client Headless Suites#GPUI LAN chrome#Approval hand-off is take-once]]
 #[test]
 fn parked_approval_is_taken_exactly_once() {

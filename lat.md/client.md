@@ -1078,6 +1078,8 @@ The feature-014 LAN surface is live in the terminal window: an unknown device's 
 
 The owning server holds an unknown device — revealing nothing — and pushes `LanApprovalRequest` to its own local client, which raises the prompt and answers it.
 
+Every local window is shown the prompt, so the server follows the request's end with `LanApprovalDismiss`, whether another window answered or the hold timed out. [[crates/scribe-client/src/lan.rs#LanChrome#dismiss_approval]] drops a prompt still parked; for one already raised it records the id, and the foreground tick closes that modal without sending a decision, guarded by the request id so a different modal is never torn down. The client advertises `Hello.lan_approval_dismiss` so only builds that can decode the withdrawal receive it.
+
  builds the ported  and *parks* it rather than rendering it, because a GPUI entity may only be built on the thread that owns the window;  takes it on the same 200 ms lifecycle tick that drains an acknowledged exit and raises it as `::LanApproval`.
 
 Wrapping the ported model in the generic modal is what gives the prompt the backdrop, Tab/Shift+Tab cycling and click activation every other dialog already has, without a second dialog implementation. Two behaviours are deliberate: Approve carries the destructive button tone because it writes a `TrustedDevice` and admits a machine that has so far been shown nothing, and Esc or a backdrop click resolves — through  — to an explicit **Decline** that is still sent, because the peer's connection is held open until the `request_id` is answered.  puts that answer on the wire through .

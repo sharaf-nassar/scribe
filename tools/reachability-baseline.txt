@@ -26,8 +26,8 @@
 
 counts modules-total 79
 counts modules-wired 79
-counts server-messages-total 81
-counts server-messages-handled 74
+counts server-messages-total 82
+counts server-messages-handled 75
 counts layout-actions-total 38
 counts layout-actions-handled 38
 

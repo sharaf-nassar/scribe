@@ -2301,6 +2301,8 @@ struct OutputQueueShared {
     pi_provider: AtomicBool,
     /// Whether this connection can deserialize `AiState::WaitingForBackground`.
     ai_background_wait: AtomicBool,
+    /// Whether this connection can deserialize `ServerMessage::LanApprovalDismiss`.
+    lan_approval_dismiss: AtomicBool,
 }
 
 /// Pack a capability set into one atomic word: the low bits are feature bits,
@@ -2438,6 +2440,15 @@ impl OutputSink {
     /// Record whether this connection can decode `AiState::WaitingForBackground`.
     pub(crate) fn set_ai_background_wait_capability(&self, supported: bool) {
         self.0.ai_background_wait.store(supported, Ordering::Relaxed);
+    }
+
+    /// Record whether this connection can decode `ServerMessage::LanApprovalDismiss`.
+    pub(crate) fn set_lan_approval_dismiss_capability(&self, supported: bool) {
+        self.0.lan_approval_dismiss.store(supported, Ordering::Relaxed);
+    }
+
+    fn supports_lan_approval_dismiss(&self) -> bool {
+        self.0.lan_approval_dismiss.load(Ordering::Relaxed)
     }
 
     /// Downgrade `msg` to what this connection can decode, or `None` to withhold it.
@@ -2753,6 +2764,7 @@ where
         image_capabilities: std::sync::atomic::AtomicU32::new(0),
         pi_provider: AtomicBool::new(false),
         ai_background_wait: AtomicBool::new(false),
+        lan_approval_dismiss: AtomicBool::new(false),
     });
     let drain = tokio::spawn(output_queue_drain(Arc::clone(&shared), write_half, live_sessions));
     (OutputSink(shared), drain)
@@ -4311,7 +4323,11 @@ where
     push_lan_approval_request(&accept.server, request_id, &request).await;
 
     // Hold with NO data until the owning user decides or the hold times out.
-    match ticket.wait(APPROVAL_TIMEOUT).await {
+    // Either way the request is over, so every window still showing its prompt
+    // is told to drop it: one answer must not leave the others asking.
+    let outcome = ticket.wait(APPROVAL_TIMEOUT).await;
+    push_lan_approval_dismiss(&accept.server, request_id).await;
+    match outcome {
         ApprovalOutcome::Approved => {
             persist_trusted_device(&accept.control, &request).await;
             // Decision-axis audit line, paired with the `lan: accepted …` line the
@@ -4519,17 +4535,7 @@ async fn push_lan_approval_request(
         network_label: request.network_label.clone(),
         name_collision: request.name_collision,
     };
-    // Snapshot the locally-controlled windows' writers from the share registry
-    // under one read lock, then send with no lock held.
-    let local_writers: Vec<SharedWriter> = {
-        let shares = server.window_shares.read().await;
-        shares
-            .values()
-            .filter_map(WindowShare::controller_participant)
-            .filter(|p| matches!(p.identity, ControllerIdentity::Local))
-            .map(|p| Arc::clone(&p.writer))
-            .collect()
-    };
+    let local_writers = local_window_writers(server).await;
     if local_writers.is_empty() {
         debug!(request_id, "no local client to show the LAN approval prompt; awaiting timeout");
         return;
@@ -4537,6 +4543,30 @@ async fn push_lan_approval_request(
     for writer in &local_writers {
         send_message(writer, &msg).await;
     }
+}
+
+/// Withdraw a LAN approval prompt from every local window that can decode the
+/// withdrawal, once its request was answered or timed out. A window from an
+/// older build is skipped rather than sent a frame it cannot read.
+async fn push_lan_approval_dismiss(server: &IpcServerState, request_id: u64) {
+    let msg = ServerMessage::LanApprovalDismiss { request_id };
+    for writer in &local_window_writers(server).await {
+        if writer.lock().await.queue().supports_lan_approval_dismiss() {
+            send_message(writer, &msg).await;
+        }
+    }
+}
+
+/// The locally-controlled windows' writers, snapshotted from the share
+/// registry under one read lock so sends happen with no lock held.
+async fn local_window_writers(server: &IpcServerState) -> Vec<SharedWriter> {
+    let shares = server.window_shares.read().await;
+    shares
+        .values()
+        .filter_map(WindowShare::controller_participant)
+        .filter(|p| matches!(p.identity, ControllerIdentity::Local))
+        .map(|p| Arc::clone(&p.writer))
+        .collect()
 }
 
 /// Enable TCP keepalive on an accepted remote stream so a peer that vanishes
@@ -5208,6 +5238,7 @@ async fn claim_hello_window(
         workspace_move,
         tab_transfer,
         ai_background_wait,
+        lan_approval_dismiss,
         ..
     } = hello
     else {
@@ -5220,7 +5251,11 @@ async fn claim_hello_window(
         return None;
     }
     record_pi_provider_capability(conn.writer, pi_provider).await;
-    conn.writer.lock().await.queue().set_ai_background_wait_capability(ai_background_wait);
+    {
+        let writer = conn.writer.lock().await;
+        writer.queue().set_ai_background_wait_capability(ai_background_wait);
+        writer.queue().set_lan_approval_dismiss_capability(lan_approval_dismiss);
+    }
     let claim = HelloClaim {
         requested_window_id: window_id,
         clipboard_gating,
@@ -15850,6 +15885,7 @@ mod tests {
             image_capabilities: std::sync::atomic::AtomicU32::new(0),
             pi_provider: AtomicBool::new(false),
             ai_background_wait: AtomicBool::new(false),
+            lan_approval_dismiss: AtomicBool::new(false),
         }))
     }
 

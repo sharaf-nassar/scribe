@@ -655,3 +655,22 @@ async fn session_observer_is_read_only_and_never_claims_a_window() {
     let grid = term.lock().await;
     assert_eq!((grid.columns(), grid.screen_lines()), (80, 24));
 }
+
+// @lat: [[test#Test Harness#LAN Approval Withdrawal]]
+#[tokio::test]
+async fn an_ended_lan_approval_is_withdrawn_only_from_windows_that_can_decode_it() {
+    let mut fixture = transfer_fixture([None, None]).await;
+    // A window from an older build never advertised the capability: nothing is
+    // sent, so the first frame it reads is the later withdrawal.
+    push_lan_approval_dismiss(&fixture.server, 7).await;
+    fixture.writer.lock().await.queue().set_lan_approval_dismiss_capability(true);
+    push_lan_approval_dismiss(&fixture.server, 8).await;
+    let notice: ServerMessage = tokio::time::timeout(
+        std::time::Duration::from_secs(5),
+        read_message(&mut fixture.client_read),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert!(matches!(notice, ServerMessage::LanApprovalDismiss { request_id: 8 }));
+}

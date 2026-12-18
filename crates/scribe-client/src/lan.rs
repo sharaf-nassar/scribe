@@ -80,6 +80,9 @@ pub struct LanChrome {
     /// one is held: the server bounds how many approvals may be pending, and a
     /// second request replaces the first rather than stacking modals.
     pending_approval: Option<LanApprovalDialog>,
+    /// A request the server withdrew after its prompt left the parking slot;
+    /// the foreground closes that prompt on its next tick without answering.
+    withdrawn_approval: Option<u64>,
     /// Peers from the last `LanPeerList`, in the order the server returned them.
     peers: Vec<LanPeerInfo>,
     /// This machine's own LAN environment, once probed.
@@ -109,6 +112,23 @@ impl LanChrome {
     #[must_use]
     pub fn take_approval(&mut self) -> Option<LanApprovalDialog> {
         self.pending_approval.take()
+    }
+
+    /// The server no longer needs an answer for `request_id`: another window
+    /// answered it or its hold timed out. A still-parked prompt is dropped
+    /// here; one already raised is left for the foreground, which owns it.
+    pub fn dismiss_approval(&mut self, request_id: u64) {
+        if self.pending_approval.as_ref().is_some_and(|dialog| dialog.request_id() == request_id) {
+            self.pending_approval = None;
+        } else {
+            self.withdrawn_approval = Some(request_id);
+        }
+    }
+
+    /// Take the id of a raised prompt the server withdrew, if any.
+    #[must_use]
+    pub fn take_withdrawn_approval(&mut self) -> Option<u64> {
+        self.withdrawn_approval.take()
     }
 
     /// Whether a prompt is parked and not yet raised.

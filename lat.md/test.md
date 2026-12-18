@@ -49,6 +49,16 @@ remaining bytes still produce the expected Pong. A claim blocked on policy canno
 undo an intervening lifecycle revocation. A queued clipboard reply must send empty
 contents if a mobile claim acquires authority before the PTY writer becomes free.
 
+## LAN Approval Withdrawal
+
+One answer to a LAN device approval must clear the prompt from every local window, without sending an older window a frame it cannot decode.
+
+`an_ended_lan_approval_is_withdrawn_only_from_windows_that_can_decode_it` in
+`crates/scribe-server/src/ipc_server/tests/session_observer.rs` pushes two
+withdrawals at a registered local window: the one sent before the window
+advertised `Hello.lan_approval_dismiss` never arrives, so the first frame it
+reads is the one sent after.
+
 ## Mobile Connection Trust
 
 The portable client must verify a saved LAN host key before sending session data and invalidate failed streams without retrying requests. Plaintext dialing rejects non-Tailscale addresses before opening a socket.
@@ -6205,6 +6215,10 @@ The suite is the headless half of a hand-off that spans two threads, so the take
 #### Approval hand-off is take-once
 
 A parked prompt is returned once and then gone, so the foreground tick cannot raise the same `request_id` twice.
+
+#### A withdrawn approval never asks again
+
+A `LanApprovalDismiss` drops a prompt still parked and names a raised one exactly once for the foreground to close; a withdrawal for a different `request_id` leaves a parked prompt alone.
 
 #### A second request replaces an unraised one
 

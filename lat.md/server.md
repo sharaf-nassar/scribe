@@ -1910,6 +1910,8 @@ When the gate passes,  binds one listener per physical-LAN address and spawns a 
 
  is the trust decision (contract step 4): a  `Known` device proceeds immediately; an unknown device reserves a bounded, counted hold from  (cap , per-hold  so unapproved dialers cannot occupy admission indefinitely), sends  (`LanApprovalPending`), and raises the prompt on the owning machine's own local clients via . The owning user's `LanApprovalDecision` resolves the hold ( returns an ); on approve  writes the  pin () and the connection proceeds — revealing NO window or session data until then (SEC-001).
 
+Once the hold ends, by a decision or by its timeout, [[crates/scribe-server/src/ipc_server.rs#push_lan_approval_dismiss]] withdraws the prompt from every local window that advertised `Hello.lan_approval_dismiss`, so one answer does not leave the other windows asking. A window from an older build is skipped rather than sent a frame it cannot decode. A dialer that leaves while held is not noticed until the timeout.
+
 ### LAN Trust Management
 
 The trusted-device and trusted-network stores are managed through local-only dispatch handlers the connecting client and Settings call on their OWN server; the GUI never touches the trust stores or the remote TLS stream directly.

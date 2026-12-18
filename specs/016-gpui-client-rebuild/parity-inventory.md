@@ -171,7 +171,7 @@ are missing. Three of them — `HookEvent`, `MirrorStreamAttach` and
 because the hook ingress and the mirror-stream bridge are a separate binary by
 design; they are the only out-of-client rows in the whole inventory.
 
-## Server messages (81 variants, 74 reachable)
+## Server messages (82 variants, 75 reachable)
 
 Every `ServerMessage` variant from `crates/scribe-common/src/protocol.rs` must
 be handled without loss, including additive sharing and LAN variants.
@@ -256,6 +256,7 @@ erase a replacement.
 | `RemoteEnv` | remote settings | scripted-E2E | `main.rs::on_remote_message` → `remote_chrome::RemoteChrome::set_env`; also parsed in `settings/server_action.rs` for the Remote page's Tailscale note | required |
 | `LanApprovalPending` | cancelable connecting-side waiting-for-approval overlay | visual-E2E | `lan_dial.rs::handshake` during the preamble; `main.rs::on_lan_message` on the live reader | required |
 | `LanApprovalResult` | terminal LAN dial acceptance/refusal outcome | visual-E2E | `lan_dial.rs::handshake` during the preamble; `main.rs::on_lan_message` on the live reader | required |
+| `LanApprovalDismiss` | withdraws an approval overlay answered on another window or timed out | unit | `main.rs::on_lan_message` → `lan.rs::LanChrome::dismiss_approval` → `main.rs::TerminalView::poll_lan_approval` | required |
 | `LanApprovalRequest` | owner-side device fingerprint approval overlay | visual-E2E | `main.rs::on_lan_message` → `lan.rs::LanChrome::park_approval` → `main.rs::TerminalView::poll_lan_approval` | required |
 | `LanPeerList` | Local network entries merged into remote connect picker | visual-E2E | `main.rs::on_lan_message` → `lan.rs::LanChrome::set_peers` | required |
 | `TrustedDeviceList` | Remote settings trusted-device rows | scripted-E2E | `settings/server_action.rs::parse_trusted_devices_response`, rendered by `SettingsWindow::trusted_device_rows` — settings-window row (in-app since bead .82) | required |
@@ -279,7 +280,7 @@ erase a replacement.
 | `BeadsEpicGraph` | workspace Beads Flow epic dependency graph reply | unit | `main.rs::dispatch_workspace_message` → `beads_board.rs::BeadsBoards::apply_epic_graph` → `beads_board.rs::flow_strip` | required |
 | `IssueFocused` | local unshared Flow live-agent issue binding | unit | `main.rs::dispatch_workspace_message` → `beads_board.rs::BeadsBoards::set_focused_issue` → `beads_flow.rs::node_dot` | required |
 
-**Reachability:** 74 of 81 rows name a live-path symbol; 7 are unwired and 0
+**Reachability:** 75 of 82 rows name a live-path symbol; 7 are unwired and 0
 are missing. (The audit's original figures at `f56ef95` were 18 reachable, 11
 unwired and 30 missing.)
 
@@ -503,19 +504,19 @@ with them. They are the launch gate's metric — not the unit-test count.
 | Table | Rows | Reachable | Unwired | Missing |
 | --- | --- | --- | --- | --- |
 | Client messages | 66 | 60 | 6 | 0 |
-| Server messages | 81 | 74 | 7 | 0 |
+| Server messages | 82 | 75 | 7 | 0 |
 | Input and keybinding actions | 56 | 56 | 0 | 0 |
 | Rendering and window | 6 | 6 | 0 | 0 |
 | Spec behaviour requirements | 28 | 28 | 0 | 0 |
 | Removed configuration keys | 9 | 9 | 0 | 0 |
-| **Total** | **246** | **233** | **13** | **0** |
+| **Total** | **247** | **234** | **13** | **0** |
 
 Excluding the nine removed-configuration-key rows (satisfied by *absence* of
-behaviour), the user-facing parity surface is **237 rows, of which 224 are
-reachable (95%)** and 13 are not. **3 of those 237** rows — `HookEvent`,
+behaviour), the user-facing parity surface is **238 rows, of which 225 are
+reachable (95%)** and 13 are not. **3 of those 238** rows — `HookEvent`,
 `MirrorStreamAttach` and `MirrorFrame`, whose named symbols are
 `scribe-hook-helper`'s — are out-of-client by design, so
-the in-client figure is **221 of 237**.
+the in-client figure is **222 of 238**.
 
 At the `f56ef95` audit baseline the same surface was 164 rows with 51 reachable
 (31%), against a roll-up total of 173 rows and 60 reachable; the sixth
