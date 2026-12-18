@@ -41,6 +41,7 @@ async fn mutual_tls_verifies_host_before_session_data_and_never_replays_failed_r
                 version: SESSION_VERSION,
                 connection_id: "test".into(),
                 control_available: false,
+                layout: false,
             },
             PREAMBLE_LIMIT,
         )
@@ -81,6 +82,7 @@ async fn cancelling_input_discards_the_stream_and_cached_control() {
         next_request: 1,
         attachment: Some("attachment".into()),
         control_available: true,
+        layout_available: false,
         next_input: 0,
         control: ControlStatus {
             holder: Some("phone".into()),

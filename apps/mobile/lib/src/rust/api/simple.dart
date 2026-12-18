@@ -7,7 +7,7 @@ import '../frb_generated.dart';
 
 import 'package:flutter_rust_bridge/flutter_rust_bridge_for_generated.dart';
 
-// These functions are ignored because they are not marked as `pub`: `cancellation`, `connect`, `display_control`, `display_frame`, `display_placement`, `failure`, `fetch_image`, `image_key`, `indexed_color`, `input`, `parse_pin`, `request`, `resolve_color`, `scene`
+// These functions are ignored because they are not marked as `pub`: `cancellation`, `connect`, `display_control`, `display_frame`, `display_placement`, `failure`, `fetch_image`, `image_key`, `indexed_color`, `input`, `parse_accent`, `parse_pin`, `request`, `resolve_color`, `scene`, `window_view`
 // These types are ignored because they are neither used by any `pub` functions nor (for structs and enums) marked `#[frb(unignore)]`: `PixelCache`
 // These function are ignored because they are on traits that is not defined in current crate (put an empty `#[frb]` on it to unignore): `fmt`, `fmt`
 // These functions are ignored (category: IgnoreBecauseExplicitAttribute): `from`
@@ -42,6 +42,15 @@ abstract class RemoteSession implements RustOpaqueInterface {
     required List<String> knownKeys,
   });
 
+  /// Whether this host describes its windows. An older one only lists
+  /// sessions, and must never be sent the newer requests.
+  bool layoutAvailable();
+
+  /// The screens of `session_ids` that changed since they were last
+  /// returned. Sessions no longer asked for are forgotten, so asking again
+  /// later returns them afresh.
+  Future<List<PanePreview>> previews({required List<String> sessionIds});
+
   Future<ControlState> releaseControl();
 
   /// Resize only the controlled session on the host; releasing control
@@ -58,6 +67,10 @@ abstract class RemoteSession implements RustOpaqueInterface {
   Future<List<SessionRow>> sessions();
 
   Future<ControlState> takeControl();
+
+  /// The host's windows, or `None` when nothing changed since the last
+  /// call. `force` returns them regardless.
+  Future<List<WindowView>?> windows({required bool force});
 }
 
 class ConnectionOptions {
@@ -381,6 +394,69 @@ class Failure implements FrbException {
           fingerprint == other.fingerprint;
 }
 
+/// A session's current screen, for a picker. Text only.
+class PanePreview {
+  final String sessionId;
+  final DisplayFrame frame;
+
+  const PanePreview({required this.sessionId, required this.frame});
+
+  @override
+  int get hashCode => sessionId.hashCode ^ frame.hashCode;
+
+  @override
+  bool operator ==(Object other) =>
+      identical(this, other) ||
+      other is PanePreview &&
+          runtimeType == other.runtimeType &&
+          sessionId == other.sessionId &&
+          frame == other.frame;
+}
+
+/// One pane of a tab, placed in fractions of its workspace's content area.
+class PaneView {
+  final String sessionId;
+  final int columns;
+  final int rows;
+  final double left;
+  final double top;
+  final double width;
+  final double height;
+
+  const PaneView({
+    required this.sessionId,
+    required this.columns,
+    required this.rows,
+    required this.left,
+    required this.top,
+    required this.width,
+    required this.height,
+  });
+
+  @override
+  int get hashCode =>
+      sessionId.hashCode ^
+      columns.hashCode ^
+      rows.hashCode ^
+      left.hashCode ^
+      top.hashCode ^
+      width.hashCode ^
+      height.hashCode;
+
+  @override
+  bool operator ==(Object other) =>
+      identical(this, other) ||
+      other is PaneView &&
+          runtimeType == other.runtimeType &&
+          sessionId == other.sessionId &&
+          columns == other.columns &&
+          rows == other.rows &&
+          left == other.left &&
+          top == other.top &&
+          width == other.width &&
+          height == other.height;
+}
+
 class SessionRow {
   final String id;
   final String title;
@@ -414,4 +490,103 @@ class SessionRow {
           workspace == other.workspace &&
           cwd == other.cwd &&
           state == other.state;
+}
+
+class TabView {
+  final List<PaneView> panes;
+
+  const TabView({required this.panes});
+
+  @override
+  int get hashCode => panes.hashCode;
+
+  @override
+  bool operator ==(Object other) =>
+      identical(this, other) ||
+      other is TabView &&
+          runtimeType == other.runtimeType &&
+          panes == other.panes;
+}
+
+/// One host window as rectangles, ready to draw at any size.
+class WindowView {
+  final String id;
+
+  /// Width over height, estimated from the panes' grids.
+  final double aspect;
+  final List<WorkspaceView> workspaces;
+
+  const WindowView({
+    required this.id,
+    required this.aspect,
+    required this.workspaces,
+  });
+
+  @override
+  int get hashCode => id.hashCode ^ aspect.hashCode ^ workspaces.hashCode;
+
+  @override
+  bool operator ==(Object other) =>
+      identical(this, other) ||
+      other is WindowView &&
+          runtimeType == other.runtimeType &&
+          id == other.id &&
+          aspect == other.aspect &&
+          workspaces == other.workspaces;
+}
+
+/// One workspace, placed in fractions of its window.
+class WorkspaceView {
+  final String id;
+  final String? name;
+
+  /// The host's colour for this workspace as opaque ARGB, when it has one.
+  final int? accent;
+  final double left;
+  final double top;
+  final double width;
+  final double height;
+  final List<TabView> tabs;
+
+  /// The tab showing on the host.
+  final int activeTab;
+
+  const WorkspaceView({
+    required this.id,
+    this.name,
+    this.accent,
+    required this.left,
+    required this.top,
+    required this.width,
+    required this.height,
+    required this.tabs,
+    required this.activeTab,
+  });
+
+  @override
+  int get hashCode =>
+      id.hashCode ^
+      name.hashCode ^
+      accent.hashCode ^
+      left.hashCode ^
+      top.hashCode ^
+      width.hashCode ^
+      height.hashCode ^
+      tabs.hashCode ^
+      activeTab.hashCode;
+
+  @override
+  bool operator ==(Object other) =>
+      identical(this, other) ||
+      other is WorkspaceView &&
+          runtimeType == other.runtimeType &&
+          id == other.id &&
+          name == other.name &&
+          accent == other.accent &&
+          left == other.left &&
+          top == other.top &&
+          width == other.width &&
+          height == other.height &&
+          tabs == other.tabs &&
+          activeTab == other.activeTab;
 }

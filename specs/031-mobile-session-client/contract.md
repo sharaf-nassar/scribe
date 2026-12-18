@@ -9,7 +9,11 @@ See [product/architecture](spec.md) and [research](research.md).
 ## Implemented boundary
 
 The current profile uses `List`, `Attach`, `Read`, `Detach`, `Claim`, `Release`,
-`Input` and `Ping` over one authenticated connection. `Read` pulls authoritative
+`Input` and `Ping` over one authenticated connection. A host whose welcome
+carries `layout: true` also answers `Layout` (each window's workspaces, tabs
+and panes, read-only) and `Previews` (the current screen of up to twelve
+sessions, text only, with no attachment). The flag is additive: the profile
+version stays 1, older hosts omit it and are never sent either request. `Read` pulls authoritative
 row-run frames; it does not install a desktop sink or replay ANSI on the phone.
 Viewport reads and accepted input renew a 15-second lease. Request-and-grant
 policy returns `ApprovalRequired` until its approval workflow is implemented.

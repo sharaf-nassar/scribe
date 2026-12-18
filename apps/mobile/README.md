@@ -14,8 +14,12 @@ Input lifecycle and device verification remain release gates. This is separate f
   saved hosts are encrypted with Android Keystore AES-GCM in no-backup storage.
 - Require an active OS VPN and a Tailscale-range destination for plaintext tailnet
   dialing. The user must enable Tailscale and include Scribe in its app routing.
-- Three screens: computers, one computer's sessions, one session. The session
-  list refreshes while connected and puts sessions waiting on a person first.
+- Four screens: computers, one computer's windows, one window, one session.
+  Windows are pictured as the computer lays them out, each pane showing its
+  session's current screen, under the sessions waiting on a person. A window
+  opens alone to switch between each workspace's tabs and pick a pane; the
+  search field turns the pictures into a flat list. A host too old to
+  describe its windows gets the list only.
 - Attach as an observer and view bounded canonical frames. Drag to scroll back
   and to pan a wide session, pinch to change local text size, fit the whole
   width with one tap, and long-press to select and copy the screen's text.
@@ -134,6 +138,14 @@ harness attached the soak therefore plateaus near 355 MB once it types,
 against the 256 MiB target. Whether those buffers can be avoided or released
 is open. Screen transitions slide and never fade, which keeps a transition
 from needing a full-screen offscreen buffer.
+
+Measured 2026-12-18 with the window picker in place, same phone and network:
+key press to painted echo 41 ms median, 54 ms at the 95th percentile and
+87 ms worst. From tapping a saved computer to a painted session now passes
+through the windows screen and one window and took 455 ms. Build time was
+7.9 ms at the 95th percentile and 11.1 ms at the 99th, raster time 5.1 ms and
+5.8 ms. The 20-reconnect soak plateaued near 350 MB with 202 MB of graphics,
+unchanged, so drawing the previews did not move memory.
 
 Builds currently use development signing, including local release-mode builds.
 Do not publish these artifacts. GPL/distribution review and signing ownership

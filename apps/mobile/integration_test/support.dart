@@ -76,10 +76,31 @@ Future<void> addFixtureHost(
   await tapVisible(tester, key('trust-host'));
 }
 
-/// Open [session] from the list and take control of it.
+/// Pick the fixture's window from its picture, then [session]'s pane in it.
+Future<void> openSession(
+  WidgetTester tester,
+  String session, {
+  Duration step = const Duration(milliseconds: 100),
+}) async {
+  // A screen being left is still sliding away, so take what is in front.
+  final window = find
+      .byWidgetPredicate(
+        (widget) => switch (widget.key) {
+          ValueKey<String>(:final value) => value.startsWith('window-'),
+          _ => false,
+        },
+      )
+      .hitTestable();
+  await waitFor(tester, window, step: step);
+  await tester.tap(window.first);
+  final pane = key('pane-$session').hitTestable();
+  await waitFor(tester, pane, step: step);
+  await tester.tap(pane);
+}
+
+/// Open [session] through its window and take control of it.
 Future<void> openAndControl(WidgetTester tester, String session) async {
-  await waitFor(tester, key('session-$session'));
-  await tapVisible(tester, key('session-$session'));
+  await openSession(tester, session);
   await waitFor(tester, find.text('Viewing'));
   await waitFor(
     tester,
@@ -102,11 +123,15 @@ Future<void> releaseControl(WidgetTester tester) async {
   await waitFor(tester, find.text('Viewing'));
 }
 
-/// Leave the session, then the computer, back to the first screen.
-Future<void> backToComputers(WidgetTester tester) async {
+/// Leave the session, its window, then the computer, back to the first
+/// screen.
+Future<void> backToComputers(WidgetTester tester, String session) async {
   // The screen underneath keeps its own back button, so take the top one.
   // A sheet that is still closing covers it for a moment.
   final back = find.byTooltip('Back').hitTestable();
+  await waitFor(tester, back);
+  await tester.tap(back);
+  await waitFor(tester, key('pane-$session').hitTestable());
   await waitFor(tester, back);
   await tester.tap(back);
   await waitFor(tester, key('session-filter').hitTestable());

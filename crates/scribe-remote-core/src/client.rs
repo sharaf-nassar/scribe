@@ -118,6 +118,7 @@ pub struct Observer {
     attachment: Option<String>,
     control: ControlStatus,
     control_available: bool,
+    layout_available: bool,
     next_input: u64,
 }
 
@@ -186,7 +187,8 @@ impl Observer {
         let reply = tokio::time::timeout(IO_TIMEOUT, framing::read(&mut stream, PREAMBLE_LIMIT))
             .await
             .map_err(|_| ClientError::Timeout)??;
-        let Response::Welcome { version: SESSION_VERSION, control_available, .. } = reply else {
+        let Response::Welcome { version: SESSION_VERSION, control_available, layout, .. } = reply
+        else {
             return Err(ClientError::Incompatible);
         };
         Ok(Self {
@@ -195,6 +197,7 @@ impl Observer {
             attachment: None,
             control: ControlStatus::default(),
             control_available,
+            layout_available: layout,
             next_input: 0,
         })
     }
@@ -290,6 +293,45 @@ impl Observer {
         let response = self.exchange(Request::List { request_id: self.next_request }).await?;
         match response {
             Response::Sessions { sessions, .. } if sessions.len() <= 256 => Ok(sessions),
+            _ => self.protocol_error(),
+        }
+    }
+
+    /// Whether this host describes its windows; older hosts only list sessions.
+    #[must_use]
+    pub const fn layout_available(&self) -> bool {
+        self.layout_available
+    }
+
+    /// The host's windows, each validated before it is returned.
+    pub async fn layout(&mut self) -> Result<Vec<crate::layout::Window>, ClientError> {
+        let response = self.exchange(Request::Layout { request_id: self.next_request }).await?;
+        match response {
+            Response::Layout { windows, .. }
+                if windows.len() <= crate::layout::MAX_WINDOWS
+                    && windows.iter().all(crate::layout::Window::valid) =>
+            {
+                Ok(windows)
+            }
+            _ => self.protocol_error(),
+        }
+    }
+
+    /// The current screens of `session_ids`, for sessions still running.
+    pub async fn previews(
+        &mut self,
+        session_ids: Vec<String>,
+    ) -> Result<Vec<crate::session::Preview>, ClientError> {
+        let asked = session_ids.len();
+        let response =
+            self.exchange(Request::Previews { request_id: self.next_request, session_ids }).await?;
+        match response {
+            Response::Previews { previews, .. }
+                if previews.len() <= asked
+                    && previews.iter().all(|preview| preview.frame.validate().is_ok()) =>
+            {
+                Ok(previews)
+            }
             _ => self.protocol_error(),
         }
     }

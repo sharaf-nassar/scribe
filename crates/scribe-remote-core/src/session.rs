@@ -64,6 +64,27 @@ pub enum Request {
         columns: u16,
         rows: u16,
     },
+    /// How the host's windows are divided into workspaces, tabs and panes.
+    /// Sent only to a host whose welcome announced `layout`.
+    Layout {
+        request_id: u64,
+    },
+    /// The current screen of up to [`MAX_PREVIEWS`] sessions, without
+    /// attaching to any of them. Text only: images are never included.
+    Previews {
+        request_id: u64,
+        session_ids: Vec<String>,
+    },
+}
+
+/// Most sessions one [`Request::Previews`] may name.
+pub const MAX_PREVIEWS: usize = 12;
+
+/// One session's screen for a picker. A session that ended is simply absent.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Preview {
+    pub session_id: String,
+    pub frame: Frame,
 }
 
 impl Request {
@@ -79,7 +100,9 @@ impl Request {
             | Self::Claim { request_id, .. }
             | Self::Release { request_id, .. }
             | Self::Input { request_id, .. }
-            | Self::Resize { request_id, .. } => *request_id,
+            | Self::Resize { request_id, .. }
+            | Self::Layout { request_id }
+            | Self::Previews { request_id, .. } => *request_id,
         }
     }
 }
@@ -190,6 +213,10 @@ pub enum Response {
         connection_id: String,
         /// Whether host acquisition policy permits explicit free claims.
         control_available: bool,
+        /// Whether the host answers [`Request::Layout`] and
+        /// [`Request::Previews`]. Absent from hosts that predate them.
+        #[serde(default)]
+        layout: bool,
     },
     Sessions {
         request_id: u64,
@@ -236,6 +263,14 @@ pub enum Response {
     Pong {
         request_id: u64,
     },
+    Layout {
+        request_id: u64,
+        windows: Vec<crate::layout::Window>,
+    },
+    Previews {
+        request_id: u64,
+        previews: Vec<Preview>,
+    },
     Refused {
         request_id: u64,
         reason: Refusal,
@@ -254,6 +289,8 @@ impl Response {
             | Self::Resized { request_id, .. }
             | Self::Pixels { request_id, .. }
             | Self::Pong { request_id }
+            | Self::Layout { request_id, .. }
+            | Self::Previews { request_id, .. }
             | Self::Refused { request_id, .. }
             | Self::Control { request_id, .. }
             | Self::Input { request_id, .. } => Some(*request_id),

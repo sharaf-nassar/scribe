@@ -85,6 +85,9 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   DisplayScene dco_decode_box_autoadd_display_scene(dynamic raw);
 
   @protected
+  int dco_decode_box_autoadd_u_32(dynamic raw);
+
+  @protected
   BigInt dco_decode_box_autoadd_u_64(dynamic raw);
 
   @protected
@@ -124,6 +127,12 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   List<DisplayPlacement> dco_decode_list_display_placement(dynamic raw);
 
   @protected
+  List<PanePreview> dco_decode_list_pane_preview(dynamic raw);
+
+  @protected
+  List<PaneView> dco_decode_list_pane_view(dynamic raw);
+
+  @protected
   Uint16List dco_decode_list_prim_u_16_strict(dynamic raw);
 
   @protected
@@ -134,6 +143,15 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
 
   @protected
   List<SessionRow> dco_decode_list_session_row(dynamic raw);
+
+  @protected
+  List<TabView> dco_decode_list_tab_view(dynamic raw);
+
+  @protected
+  List<WindowView> dco_decode_list_window_view(dynamic raw);
+
+  @protected
+  List<WorkspaceView> dco_decode_list_workspace_view(dynamic raw);
 
   @protected
   String? dco_decode_opt_String(dynamic raw);
@@ -148,10 +166,25 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   DisplayScene? dco_decode_opt_box_autoadd_display_scene(dynamic raw);
 
   @protected
+  int? dco_decode_opt_box_autoadd_u_32(dynamic raw);
+
+  @protected
   BigInt? dco_decode_opt_box_autoadd_u_64(dynamic raw);
 
   @protected
+  List<WindowView>? dco_decode_opt_list_window_view(dynamic raw);
+
+  @protected
+  PanePreview dco_decode_pane_preview(dynamic raw);
+
+  @protected
+  PaneView dco_decode_pane_view(dynamic raw);
+
+  @protected
   SessionRow dco_decode_session_row(dynamic raw);
+
+  @protected
+  TabView dco_decode_tab_view(dynamic raw);
 
   @protected
   int dco_decode_u_16(dynamic raw);
@@ -170,6 +203,12 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
 
   @protected
   BigInt dco_decode_usize(dynamic raw);
+
+  @protected
+  WindowView dco_decode_window_view(dynamic raw);
+
+  @protected
+  WorkspaceView dco_decode_workspace_view(dynamic raw);
 
   @protected
   Dial
@@ -232,6 +271,9 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   );
 
   @protected
+  int sse_decode_box_autoadd_u_32(SseDeserializer deserializer);
+
+  @protected
   BigInt sse_decode_box_autoadd_u_64(SseDeserializer deserializer);
 
   @protected
@@ -275,6 +317,12 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   );
 
   @protected
+  List<PanePreview> sse_decode_list_pane_preview(SseDeserializer deserializer);
+
+  @protected
+  List<PaneView> sse_decode_list_pane_view(SseDeserializer deserializer);
+
+  @protected
   Uint16List sse_decode_list_prim_u_16_strict(SseDeserializer deserializer);
 
   @protected
@@ -285,6 +333,17 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
 
   @protected
   List<SessionRow> sse_decode_list_session_row(SseDeserializer deserializer);
+
+  @protected
+  List<TabView> sse_decode_list_tab_view(SseDeserializer deserializer);
+
+  @protected
+  List<WindowView> sse_decode_list_window_view(SseDeserializer deserializer);
+
+  @protected
+  List<WorkspaceView> sse_decode_list_workspace_view(
+    SseDeserializer deserializer,
+  );
 
   @protected
   String? sse_decode_opt_String(SseDeserializer deserializer);
@@ -305,10 +364,27 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   );
 
   @protected
+  int? sse_decode_opt_box_autoadd_u_32(SseDeserializer deserializer);
+
+  @protected
   BigInt? sse_decode_opt_box_autoadd_u_64(SseDeserializer deserializer);
 
   @protected
+  List<WindowView>? sse_decode_opt_list_window_view(
+    SseDeserializer deserializer,
+  );
+
+  @protected
+  PanePreview sse_decode_pane_preview(SseDeserializer deserializer);
+
+  @protected
+  PaneView sse_decode_pane_view(SseDeserializer deserializer);
+
+  @protected
   SessionRow sse_decode_session_row(SseDeserializer deserializer);
+
+  @protected
+  TabView sse_decode_tab_view(SseDeserializer deserializer);
 
   @protected
   int sse_decode_u_16(SseDeserializer deserializer);
@@ -327,6 +403,12 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
 
   @protected
   BigInt sse_decode_usize(SseDeserializer deserializer);
+
+  @protected
+  WindowView sse_decode_window_view(SseDeserializer deserializer);
+
+  @protected
+  WorkspaceView sse_decode_workspace_view(SseDeserializer deserializer);
 
   @protected
   int sse_decode_i_32(SseDeserializer deserializer);
@@ -404,6 +486,9 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   );
 
   @protected
+  void sse_encode_box_autoadd_u_32(int self, SseSerializer serializer);
+
+  @protected
   void sse_encode_box_autoadd_u_64(BigInt self, SseSerializer serializer);
 
   @protected
@@ -455,6 +540,15 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   );
 
   @protected
+  void sse_encode_list_pane_preview(
+    List<PanePreview> self,
+    SseSerializer serializer,
+  );
+
+  @protected
+  void sse_encode_list_pane_view(List<PaneView> self, SseSerializer serializer);
+
+  @protected
   void sse_encode_list_prim_u_16_strict(
     Uint16List self,
     SseSerializer serializer,
@@ -475,6 +569,21 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   @protected
   void sse_encode_list_session_row(
     List<SessionRow> self,
+    SseSerializer serializer,
+  );
+
+  @protected
+  void sse_encode_list_tab_view(List<TabView> self, SseSerializer serializer);
+
+  @protected
+  void sse_encode_list_window_view(
+    List<WindowView> self,
+    SseSerializer serializer,
+  );
+
+  @protected
+  void sse_encode_list_workspace_view(
+    List<WorkspaceView> self,
     SseSerializer serializer,
   );
 
@@ -500,10 +609,28 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   );
 
   @protected
+  void sse_encode_opt_box_autoadd_u_32(int? self, SseSerializer serializer);
+
+  @protected
   void sse_encode_opt_box_autoadd_u_64(BigInt? self, SseSerializer serializer);
 
   @protected
+  void sse_encode_opt_list_window_view(
+    List<WindowView>? self,
+    SseSerializer serializer,
+  );
+
+  @protected
+  void sse_encode_pane_preview(PanePreview self, SseSerializer serializer);
+
+  @protected
+  void sse_encode_pane_view(PaneView self, SseSerializer serializer);
+
+  @protected
   void sse_encode_session_row(SessionRow self, SseSerializer serializer);
+
+  @protected
+  void sse_encode_tab_view(TabView self, SseSerializer serializer);
 
   @protected
   void sse_encode_u_16(int self, SseSerializer serializer);
@@ -522,6 +649,12 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
 
   @protected
   void sse_encode_usize(BigInt self, SseSerializer serializer);
+
+  @protected
+  void sse_encode_window_view(WindowView self, SseSerializer serializer);
+
+  @protected
+  void sse_encode_workspace_view(WorkspaceView self, SseSerializer serializer);
 
   @protected
   void sse_encode_i_32(int self, SseSerializer serializer);

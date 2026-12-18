@@ -90,7 +90,9 @@ Integration test harness with PTY capture, IPC helpers, and assertion utilities.
 The Android-first client shares Flutter UI and portable Rust logic with a future iOS app. Session access is independent of desktop window ownership and runs over the existing authenticated LAN and Tailscale listeners.
 
 The server side is [[crates/scribe-server/src/ipc_server/session_access.rs]]
-(catalog, attach, bounded frame pull, pixel pull, detach) and
+(catalog, attach, bounded frame pull, pixel pull, detach),
+[[crates/scribe-server/src/ipc_server/session_layout.rs]] (window layout and
+screen previews for the picker) and
 [[crates/scribe-server/src/ipc_server/mobile_control.rs]] (claims, requests,
 input, resize, desktop decisions), both reached only after transport
 authorization and never through the window dispatcher.
@@ -101,7 +103,7 @@ frames from the real Term. `apps/mobile/` is the Flutter application:
 `apps/mobile/rust/src/api/simple.rs` is the generated-binding boundary that owns
 connections, frame deduplication and the bounded pixel cache;
 `apps/mobile/lib/connection.dart` owns hosts, sessions, control and input flow
-behind three screens; `apps/mobile/lib/terminal_view.dart` paints frames and
+behind its screens; `apps/mobile/lib/terminal_view.dart` paints frames and
 decoded images and handles terminal touch;
 `apps/mobile/lib/storage.dart` persists hosts and device identity through
 `MainActivity.kt`, which wraps them with Android Keystore AES-GCM, checks the

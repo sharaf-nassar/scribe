@@ -9,6 +9,7 @@ import 'package:scribe_mobile/main.dart';
 import 'package:scribe_mobile/src/rust/frb_generated.dart';
 import 'package:scribe_mobile/storage.dart';
 import 'package:scribe_mobile/terminal_view.dart';
+import 'package:scribe_mobile/window_map.dart';
 
 import 'support.dart';
 
@@ -30,8 +31,18 @@ void main() {
       addTearDown(tester.testTextInput.unregister);
       await tester.pumpWidget(const ScribeApp());
       await addFixtureHost(tester, port, fingerprint);
-      await waitFor(tester, key('session-$session'));
-      await tapVisible(tester, key('session-$session'));
+      // The computer's one window is pictured with both of its sessions,
+      // side by side as the fixture lays them out, each showing its screen.
+      await waitFor(
+        tester,
+        find.byWidgetPredicate(
+          (widget) =>
+              widget is WindowMap &&
+              widget.window.workspaces.length == 2 &&
+              widget.previews.containsKey(session),
+        ),
+      );
+      await openSession(tester, session);
       await waitFor(tester, find.text('Viewing'));
       await waitFor(tester, find.byType(SessionViewport));
       final viewport = tester.widget<SessionViewport>(

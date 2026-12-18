@@ -578,6 +578,21 @@ graphics-capable reads add the committed image scene under the same lock.
 The initial pull protocol permits one bounded response at a time and caps capture
 cadence, so a slow observer cannot backpressure a PTY.
 
+`Welcome.layout` (absent, so false, from older hosts) announces two further
+requests. `Layout` returns
+[[crates/scribe-remote-core/src/layout.rs#Window]] values: a tree of
+workspaces split side by side or stacked, each with ordered tabs and the
+host's active tab, each tab a tree of panes carrying a session id and its
+grid and cell size. [[crates/scribe-remote-core/src/layout.rs#Window#valid]]
+bounds depth and pane count before
+[[crates/scribe-remote-core/src/layout.rs#Window#place]] turns the trees into
+fractional rectangles and an aspect estimated from the panes' grids. A split
+ratio that is not a number lays out down the middle. `Previews` names up to
+twelve sessions and returns a validated
+[[crates/scribe-remote-core/src/frame.rs#Frame]] for each one still running,
+never with images. A client must not send either to a host that did not
+announce them: an unknown request ends the connection.
+
 [[crates/scribe-remote-core/src/bootstrap.rs#Preamble]] retains the existing
 `RemoteHandshake`/`LanHello` names and adds an optional session-version offer.
 An offering client uses reserved desktop version zero; old servers ignore the

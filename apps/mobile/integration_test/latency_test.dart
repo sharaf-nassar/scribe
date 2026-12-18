@@ -77,14 +77,11 @@ void main() {
     await tester.pump(const Duration(seconds: 2));
     binding.removeTimingsCallback(record);
     await releaseControl(tester);
-    await backToComputers(tester);
+    await backToComputers(tester, session);
     // Recovery: a saved host back to a painted viewport of the same session.
     final recovery = Stopwatch()..start();
     await tester.tap(find.textContaining('$testHost:$port'));
-    final row = find.byKey(ValueKey('session-$session'));
-    // The list being left is still sliding away, so take the one in front.
-    await waitFor(tester, row.hitTestable(), step: fast);
-    await tester.tap(row.hitTestable());
+    await openSession(tester, session, step: fast);
     await waitFor(tester, find.byType(SessionViewport), step: fast);
     final recovered = recovery.elapsedMilliseconds;
     echoes.sort();

@@ -55,7 +55,8 @@ agent's dot breathes unless the system asks for reduced motion.
 
 ## Screens
 
-The app is three screens, one below the other. The stack follows the
+The app is four screens, one below the other: computers, a computer's
+windows, one window, one session. The stack follows the
 connection: a session that ends or a computer that is left takes its screen
 with it, and the system back gesture is the same as the back button.
 Screens slide in from the right and out to the left in 260 ms and never
@@ -78,13 +79,41 @@ An unknown computer's fingerprint is shown in a sheet that cannot be
 dismissed by accident, in groups of four characters, four groups to a line.
 Declining returns to this screen.
 
-### Sessions
+### Windows
 
-Refreshed every two seconds while connected. Sessions whose agent is waiting
-for approval, waiting for input or in error come first under "Needs you"; the
-rest are grouped by workspace. Each row shows the title, the working directory
-shortened with `~`, and the agent state. Sessions that share a title also show
-a short id. A search field filters by title, workspace and directory.
+This screen replaced the flat session list on 2026-12-18, which reversed the
+spec's "window layout reconstruction does not appear in the navigation": on a
+phone the layout is the quickest way to recognise a session.
+
+Sessions waiting on a person come first as rows under "Needs you", each
+opening directly. Below them every window is pictured as the computer lays it
+out: workspaces by their split ratios, each with its colour, name and a tick
+per tab, and the panes of its active tab showing what is on their screens. A
+pane's screen is drawn from the session's real cells, as characters where a
+cell is at least 2.2 dp wide and otherwise as one bar per run of text in that
+run's colour, so even a thumbnail keeps the screen's shape. A waiting pane is
+ringed in the attention colour. A card names its window by its workspaces and
+says how many tabs it holds and how many need a person, which is also what a
+screen reader hears. The whole card is one target.
+
+Typing in the search field swaps the pictures for a flat list of matching
+sessions grouped by workspace. A computer too old to describe its windows
+gets that list and a line saying an update would show them.
+
+### Window
+
+One window as large as the phone allows. Over each workspace is a strip of
+its tabs by name, the shown one underlined in the workspace's colour; a tab
+shows its most urgent agent state as a dot. Tapping a tab changes what the
+phone shows and nothing on the computer, which keeps looking separate from
+controlling. Each pane carries its session's title and state and opens that
+session when tapped. Under the picture the shown panes repeat as ordinary
+rows, grouped by workspace and tab, so there is always a full-size target and
+a way in that does not depend on seeing the picture.
+
+Going back from a session returns to its window, and a window that closes on
+the computer takes its screen with it. Pictures refresh every two seconds and
+only for the panes on screen; they stop while a session is open.
 
 ### Terminal
 
@@ -148,6 +177,6 @@ the size it will use and that the computer's size returns on release.
 
 ## Not in this design
 
-Push notifications, a last-output preview per session, in-terminal text
-selection handles, user-defined key rows and gesture remapping, a two-pane
+Push notifications, images inside previews, switching the computer's own
+active tab from the phone, in-terminal text selection handles, user-defined key rows and gesture remapping, a two-pane
 tablet layout, and iOS.

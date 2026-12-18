@@ -215,6 +215,7 @@ async fn run<R: AsyncRead + Unpin, W: AsyncWrite + Unpin>(
             version: SESSION_VERSION,
             connection_id: SessionId::new().to_full_string(),
             control_available: true,
+            layout: true,
         },
     )
     .await?;
@@ -311,6 +312,9 @@ async fn dispatch(
             Response::Sessions { request_id, sessions: catalog(server).await }
         }
         Request::Ping { request_id } => Response::Pong { request_id },
+        picker @ (Request::Layout { .. } | Request::Previews { .. }) => {
+            super::session_layout::dispatch(picker, server).await
+        }
         Request::Attach { request_id, session_id } => {
             attach(request_id, &session_id, attachment, server).await
         }
@@ -399,7 +403,7 @@ async fn attach(
     Response::Attached { request_id, attachment_id: id, session_id: session.to_full_string() }
 }
 
-fn display(value: &str, limit: usize) -> String {
+pub(super) fn display(value: &str, limit: usize) -> String {
     value.chars().filter(|character| !character.is_control()).take(limit).collect()
 }
 

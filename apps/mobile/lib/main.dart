@@ -8,10 +8,10 @@ import 'package:flutter/services.dart';
 import 'connection.dart';
 import 'hosts_screen.dart';
 import 'notices.dart';
-import 'sessions_screen.dart';
 import 'src/rust/frb_generated.dart';
 import 'terminal_screen.dart';
 import 'theme.dart';
+import 'windows_screen.dart';
 
 Future<void> main() async {
   WidgetsFlutterBinding.ensureInitialized();
@@ -21,9 +21,10 @@ Future<void> main() async {
   runApp(const ScribeApp());
 }
 
-/// Three screens, one below the other: computers, one computer's sessions,
-/// one session. The stack follows the connection, so a session that ends or
-/// a host that is left takes its screen with it.
+/// Screens one below the other: computers, one computer's windows, one
+/// window, one session. The stack follows the connection, so a session that
+/// ends, a window that closes or a host that is left takes its screen with
+/// it.
 class ScribeApp extends StatefulWidget {
   const ScribeApp({super.key, this.connection});
 
@@ -35,10 +36,10 @@ class ScribeApp extends StatefulWidget {
 }
 
 class _ScribeAppState extends State<ScribeApp> {
-  static const _levels = ['/', 'sessions', 'terminal'];
   final _navigator = GlobalKey<NavigatorState>();
   late final Connection _link;
-  int _depth = 0;
+  // The screens above the first one, bottom to top, each with its route.
+  final _stack = <(String, Route<void>)>[];
 
   @override
   void initState() {
@@ -58,6 +59,18 @@ class _ScribeAppState extends State<ScribeApp> {
     }
   }
 
+  /// The screen the user left by going back, undone in the connection.
+  void _left(String screen) {
+    switch (screen) {
+      case 'terminal':
+        unawaited(_link.backToSessions());
+      case 'window':
+        _link.showWindow(null);
+      default:
+        _link.leaveHost();
+    }
+  }
+
   void _follow() {
     final navigator = _navigator.currentState;
     if (navigator == null) return;
@@ -67,37 +80,41 @@ class _ScribeAppState extends State<ScribeApp> {
       SchedulerBinding.instance.addPostFrameCallback((_) => _follow());
       return;
     }
-    final want = _link.host == null
-        ? 0
-        : _link.selected == null
-        ? 1
-        : 2;
-    while (_depth < want) {
-      final level = ++_depth;
-      unawaited(
-        navigator
-            .push(
-              MaterialPageRoute<void>(
-                settings: RouteSettings(name: _levels[level]),
-                builder: (context) =>
-                    level == 1 ? SessionsScreen(_link) : TerminalScreen(_link),
-              ),
-            )
-            .then((_) {
-              // Still counted, so the user went back; the connection follows.
-              if (_depth < level) return;
-              _depth = level - 1;
-              if (level == 2) {
-                unawaited(_link.backToSessions());
-              } else {
-                _link.leaveHost();
-              }
-            }),
-      );
+    final want = [
+      if (_link.host != null) 'windows',
+      if (_link.host != null && _link.window != null) 'window',
+      if (_link.host != null && _link.selected != null) 'terminal',
+    ];
+    var shared = 0;
+    while (shared < want.length &&
+        shared < _stack.length &&
+        want[shared] == _stack[shared].$1) {
+      shared++;
     }
-    if (_depth > want) {
-      _depth = want;
-      navigator.popUntil((route) => route.settings.name == _levels[want]);
+    if (_stack.length > shared) {
+      final keep = shared == 0 ? '/' : _stack[shared - 1].$1;
+      _stack.length = shared;
+      navigator.popUntil((route) => route.settings.name == keep);
+    }
+    for (final screen in want.skip(shared)) {
+      final route = MaterialPageRoute<void>(
+        settings: RouteSettings(name: screen),
+        builder: (context) => switch (screen) {
+          'windows' => WindowsScreen(_link),
+          'window' => WindowScreen(_link),
+          _ => TerminalScreen(_link),
+        },
+      );
+      _stack.add((screen, route));
+      unawaited(
+        navigator.push(route).then((_) {
+          // Still on top of the count, so the user went back; the
+          // connection follows.
+          if (_stack.isEmpty || !identical(_stack.last.$2, route)) return;
+          _stack.removeLast();
+          _left(screen);
+        }),
+      );
     }
   }
 

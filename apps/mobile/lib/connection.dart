@@ -34,6 +34,17 @@ class Connection extends ChangeNotifier with WidgetsBindingObserver {
   SavedHost? host;
   SessionRow? selected;
   List<SessionRow> sessions = [];
+
+  /// The host's windows as it lays them out; empty on a host too old to say.
+  List<WindowView> windows = [];
+
+  /// The window being looked into, by id.
+  String? window;
+
+  /// Current screens of the sessions some screen asked to see, by session
+  /// id. Listen to [previewsChanged]; the map itself is replaced in place.
+  final previews = <String, DisplayFrame>{};
+  final previewsChanged = ValueNotifier(0);
   // Hosts the last local-network search found; null before any search.
   List<FoundHost>? found;
   bool searching = false;
@@ -55,6 +66,11 @@ class Connection extends ChangeNotifier with WidgetsBindingObserver {
   /// Lets a test show connected screens without a host to connect to.
   @visibleForTesting
   bool staged = false;
+
+  /// Whether the host describes its windows. An older one only lists
+  /// sessions, and the picker falls back to that list.
+  bool get layoutAvailable =>
+      _remote?.layoutAvailable() ?? (staged && windows.isNotEmpty);
 
   /// Whether a dropped link is waiting out its backoff before redialling.
   bool get retrying => _retrying;
@@ -88,6 +104,11 @@ class Connection extends ChangeNotifier with WidgetsBindingObserver {
   RemoteSession? _remote;
   Timer? _timer;
   Timer? _listTimer;
+  // Which sessions each screen wants previews of, and whether a refresh is
+  // running or owed.
+  final _wanted = <Object, Set<String>>{};
+  bool _watching = false;
+  bool _watchAgain = false;
 
   void _set(VoidCallback change) {
     if (_disposed) return;
@@ -191,6 +212,9 @@ class Connection extends ChangeNotifier with WidgetsBindingObserver {
       if (!resume) {
         _dropFrame();
         sessions = [];
+        windows = [];
+        window = null;
+        previews.clear();
         _offset = 0;
         _retries = 0;
       }
@@ -228,16 +252,21 @@ class Connection extends ChangeNotifier with WidgetsBindingObserver {
       }
       _remote = remote;
       final rows = await remote.sessions();
+      final layout = remote.layoutAvailable()
+          ? await remote.windows(force: true)
+          : null;
       if (_disposed || generation != _generation) return;
       await saved.remember(target);
       if (_disposed || generation != _generation) return;
       _set(() {
         sessions = rows;
+        windows = layout ?? [];
+        if (!windows.any((item) => item.id == window)) window = null;
         status = 'Connected';
         busy = false;
         _retries = 0;
       });
-      _watchSessions(remote);
+      _watchSessions(remote, soon: true);
       if (reopen != null) {
         final matching = rows.where((session) => session.id == reopen.id);
         if (matching.isEmpty) {
@@ -302,28 +331,18 @@ class Connection extends ChangeNotifier with WidgetsBindingObserver {
     _remote = null;
   }
 
-  /// Keep the session list and agent states current while the link is up.
-  void _watchSessions(RemoteSession remote) {
+  /// Keep the session list, the window layout and the previews some screen
+  /// asked for current while the link is up.
+  void _watchSessions(RemoteSession remote, {bool soon = false}) {
     _listTimer?.cancel();
-    _listTimer = Timer(const Duration(seconds: 2), () async {
-      if (!identical(remote, _remote) || !_foreground) return;
-      if (!busy) {
+    _listTimer = Timer(
+      soon ? Duration.zero : const Duration(seconds: 2),
+      () async {
+        if (!identical(remote, _remote) || !_foreground) return;
+        _watching = true;
+        _watchAgain = false;
         try {
-          final rows = await remote.sessions();
-          if (!identical(remote, _remote)) return;
-          final current = selected;
-          final unchanged = listEquals(rows, sessions);
-          if (!unchanged) {
-            _set(() {
-              sessions = rows;
-              if (current != null) {
-                selected = rows.firstWhere(
-                  (row) => row.id == current.id,
-                  orElse: () => current,
-                );
-              }
-            });
-          }
+          if (!busy) await _refresh(remote);
         } on Failure catch (failure) {
           if (!identical(remote, _remote)) return;
           _cancelConnection();
@@ -333,11 +352,73 @@ class Connection extends ChangeNotifier with WidgetsBindingObserver {
           });
           _retry(failure.code);
           return;
+        } finally {
+          _watching = false;
         }
-      }
-      if (identical(remote, _remote)) _watchSessions(remote);
-    });
+        if (identical(remote, _remote)) {
+          _watchSessions(remote, soon: _watchAgain);
+        }
+      },
+    );
   }
+
+  Future<void> _refresh(RemoteSession remote) async {
+    final rows = await remote.sessions();
+    if (!identical(remote, _remote)) return;
+    final current = selected;
+    if (!listEquals(rows, sessions)) {
+      _set(() {
+        sessions = rows;
+        if (current != null) {
+          selected = rows.firstWhere(
+            (row) => row.id == current.id,
+            orElse: () => current,
+          );
+        }
+      });
+    }
+    // An open session needs neither the layout nor anyone's preview.
+    if (current != null || !remote.layoutAvailable()) return;
+    final layout = await remote.windows(force: false);
+    if (!identical(remote, _remote)) return;
+    if (layout != null) {
+      _set(() {
+        windows = layout;
+        if (!layout.any((item) => item.id == window)) window = null;
+      });
+    }
+    final wanted = {for (final ids in _wanted.values) ...ids};
+    previews.removeWhere((id, _) => !wanted.contains(id));
+    if (wanted.isEmpty) return;
+    final changed = await remote.previews(sessionIds: wanted.take(48).toList());
+    if (!identical(remote, _remote) || changed.isEmpty) return;
+    for (final preview in changed) {
+      previews[preview.sessionId] = preview.frame;
+    }
+    previewsChanged.value++;
+  }
+
+  /// A screen says which sessions it is showing previews of. Asking for new
+  /// ones fetches them now instead of on the next tick.
+  void want(Object screen, Set<String> ids) {
+    final before = _wanted[screen];
+    if (ids.isEmpty) {
+      _wanted.remove(screen);
+      return;
+    }
+    _wanted[screen] = ids;
+    if (before != null && before.containsAll(ids)) return;
+    final remote = _remote;
+    if (remote == null) return;
+    if (_watching) {
+      _watchAgain = true;
+    } else {
+      _watchSessions(remote, soon: true);
+    }
+  }
+
+  /// Look into one window, or back out to all of them with null.
+  void showWindow(String? id) => _set(() => window = id);
 
   Future<void> open(SessionRow session) async {
     final remote = _remote;
@@ -347,6 +428,8 @@ class Connection extends ChangeNotifier with WidgetsBindingObserver {
     _set(() {
       busy = true;
       selected = session;
+      // Going back from a session lands in its window.
+      window ??= windowOf(session.id);
       _dropFrame();
       _offset = 0;
       error = null;
@@ -369,6 +452,20 @@ class Connection extends ChangeNotifier with WidgetsBindingObserver {
         _retry(failure.code);
       }
     }
+  }
+
+  /// The id of the window showing [sessionId] in any of its tabs.
+  String? windowOf(String sessionId) {
+    for (final item in windows) {
+      for (final workspace in item.workspaces) {
+        for (final tab in workspace.tabs) {
+          if (tab.panes.any((pane) => pane.sessionId == sessionId)) {
+            return item.id;
+          }
+        }
+      }
+    }
+    return null;
   }
 
   Future<void> _poll(int generation) async {
@@ -744,6 +841,9 @@ class Connection extends ChangeNotifier with WidgetsBindingObserver {
       selected = null;
       _dropFrame();
       sessions = [];
+      windows = [];
+      window = null;
+      previews.clear();
       error = null;
       status = 'Choose a computer';
     });
@@ -831,6 +931,7 @@ class Connection extends ChangeNotifier with WidgetsBindingObserver {
     images?.dispose();
     images = null;
     frameView.dispose();
+    previewsChanged.dispose();
     super.dispose();
   }
 }

@@ -40,7 +40,7 @@ void main() {
       await waitFor(tester, key('toggle-keyboard').hitTestable());
       await releaseControl(tester);
       // Going back detaches and leaves without a further connection.
-      await backToComputers(tester);
+      await backToComputers(tester, session);
     }
     await tester.pumpWidget(const SizedBox.shrink());
     await tester.pump();

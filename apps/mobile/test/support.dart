@@ -174,3 +174,131 @@ const sampleSessions = [
     state: 'IdlePrompt',
   ),
 ];
+
+PaneView _pane(
+  int session, {
+  double left = 0,
+  double top = 0,
+  double width = 1,
+  double height = 1,
+  int columns = 132,
+  int rows = 41,
+}) => PaneView(
+  sessionId: sampleSessions[session].id,
+  columns: columns,
+  rows: rows,
+  left: left,
+  top: top,
+  width: width,
+  height: height,
+);
+
+/// Two windows: one split between two workspaces, with a tab whose panes are
+/// split three ways, and one holding a single shell.
+final sampleWindows = [
+  WindowView(
+    id: 'window-a',
+    aspect: 1.7,
+    workspaces: [
+      WorkspaceView(
+        id: 'ws-scribe',
+        name: 'scribe',
+        accent: 0xffa78bfa,
+        left: 0,
+        top: 0,
+        width: .62,
+        height: 1,
+        activeTab: 0,
+        tabs: [
+          TabView(
+            panes: [
+              _pane(0, width: .58, columns: 76),
+              _pane(
+                3,
+                left: .58,
+                width: .42,
+                height: .5,
+                columns: 55,
+                rows: 20,
+              ),
+              _pane(
+                4,
+                left: .58,
+                top: .5,
+                width: .42,
+                height: .5,
+                columns: 55,
+                rows: 20,
+              ),
+            ],
+          ),
+          TabView(panes: [_pane(2)]),
+        ],
+      ),
+      WorkspaceView(
+        id: 'ws-quill',
+        name: 'quill',
+        accent: 0xff5fc48c,
+        left: .62,
+        top: 0,
+        width: .38,
+        height: 1,
+        activeTab: 0,
+        tabs: [
+          TabView(panes: [_pane(1, columns: 80)]),
+          TabView(panes: [_pane(6, columns: 80)]),
+        ],
+      ),
+    ],
+  ),
+  WindowView(
+    id: 'window-b',
+    aspect: 1.5,
+    workspaces: [
+      WorkspaceView(
+        id: 'ws-quill-2',
+        name: 'quill',
+        accent: 0xff5fc48c,
+        left: 0,
+        top: 0,
+        width: 1,
+        height: 1,
+        activeTab: 0,
+        tabs: [
+          TabView(panes: [_pane(5, columns: 100, rows: 30)]),
+        ],
+      ),
+    ],
+  ),
+];
+
+const shellScreen = [
+  r'{q}~/work/scribe {g}main{w} $ just test',
+  '   Compiling scribe-server v0.31.0',
+  '   Compiling scribe-client v0.31.0',
+  '{g}    Finished{w} `test` profile in 48.21s',
+  '     Running unittests src/lib.rs',
+  '',
+  'running 457 tests',
+  '{g}test result: ok.{w} 457 passed; 0 failed',
+  '',
+  r'{q}~/work/scribe {g}main{w} $ ',
+];
+
+/// A screen for every sample session, sized to the pane showing it.
+Map<String, DisplayFrame> samplePreviews() => {
+  for (final window in sampleWindows)
+    for (final workspace in window.workspaces)
+      for (final tab in workspace.tabs)
+        for (final pane in tab.panes)
+          pane.sessionId: frameOf(
+            sampleSessions
+                        .firstWhere((item) => item.id == pane.sessionId)
+                        .state ==
+                    null
+                ? shellScreen
+                : agentScreen,
+            columns: pane.columns,
+            rows: pane.rows,
+          ),
+};

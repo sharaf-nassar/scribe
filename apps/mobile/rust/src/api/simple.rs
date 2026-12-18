@@ -126,11 +126,58 @@ pub struct DisplayFrame {
     pub available_history: u32,
 }
 
+/// One pane of a tab, placed in fractions of its workspace's content area.
+pub struct PaneView {
+    pub session_id: String,
+    pub columns: u16,
+    pub rows: u16,
+    pub left: f64,
+    pub top: f64,
+    pub width: f64,
+    pub height: f64,
+}
+
+pub struct TabView {
+    pub panes: Vec<PaneView>,
+}
+
+/// One workspace, placed in fractions of its window.
+pub struct WorkspaceView {
+    pub id: String,
+    pub name: Option<String>,
+    /// The host's colour for this workspace as opaque ARGB, when it has one.
+    pub accent: Option<u32>,
+    pub left: f64,
+    pub top: f64,
+    pub width: f64,
+    pub height: f64,
+    pub tabs: Vec<TabView>,
+    /// The tab showing on the host.
+    pub active_tab: u32,
+}
+
+/// One host window as rectangles, ready to draw at any size.
+pub struct WindowView {
+    pub id: String,
+    /// Width over height, estimated from the panes' grids.
+    pub aspect: f64,
+    pub workspaces: Vec<WorkspaceView>,
+}
+
+/// A session's current screen, for a picker. Text only.
+pub struct PanePreview {
+    pub session_id: String,
+    pub frame: DisplayFrame,
+}
+
 #[flutter_rust_bridge::frb(opaque)]
 pub struct RemoteSession {
     observer: Mutex<Observer>,
     previous_frame: Mutex<Option<(Frame, ControlStatus)>>,
     pixels: Mutex<PixelCache>,
+    layout_available: bool,
+    previous_windows: Mutex<Option<Vec<scribe_remote_core::layout::Window>>>,
+    previews: Mutex<std::collections::HashMap<String, Frame>>,
     cancelled: watch::Sender<bool>,
 }
 
@@ -216,9 +263,12 @@ async fn connect(options: ConnectionOptions) -> Result<RemoteSession, Failure> {
     .map_err(Failure::from)?;
     let (cancelled, _) = watch::channel(false);
     Ok(RemoteSession {
+        layout_available: observer.layout_available(),
         observer: Mutex::new(observer),
         previous_frame: Mutex::new(None),
         pixels: Mutex::new(PixelCache::default()),
+        previous_windows: Mutex::new(None),
+        previews: Mutex::new(std::collections::HashMap::new()),
         cancelled,
     })
 }
@@ -244,6 +294,50 @@ impl RemoteSession {
                 state: item.ai_state,
             })
             .collect())
+    }
+
+    /// Whether this host describes its windows. An older one only lists
+    /// sessions, and must never be sent the newer requests.
+    #[flutter_rust_bridge::frb(sync)]
+    pub fn layout_available(&self) -> bool {
+        self.layout_available
+    }
+
+    /// The host's windows, or `None` when nothing changed since the last
+    /// call. `force` returns them regardless.
+    pub async fn windows(&self, force: bool) -> Result<Option<Vec<WindowView>>, Failure> {
+        let windows = self.request(async { self.observer.lock().await.layout().await }).await?;
+        let mut previous = self.previous_windows.lock().await;
+        if !force && previous.as_ref() == Some(&windows) {
+            return Ok(None);
+        }
+        let views = windows.iter().map(window_view).collect();
+        *previous = Some(windows);
+        Ok(Some(views))
+    }
+
+    /// The screens of `session_ids` that changed since they were last
+    /// returned. Sessions no longer asked for are forgotten, so asking again
+    /// later returns them afresh.
+    pub async fn previews(&self, session_ids: Vec<String>) -> Result<Vec<PanePreview>, Failure> {
+        let mut changed = Vec::new();
+        let mut cache = self.previews.lock().await;
+        cache.retain(|id, _| session_ids.contains(id));
+        for chunk in session_ids.chunks(scribe_remote_core::session::MAX_PREVIEWS) {
+            let ids = chunk.to_vec();
+            let previews =
+                self.request(async { self.observer.lock().await.previews(ids).await }).await?;
+            for preview in previews {
+                if cache.get(&preview.session_id) != Some(&preview.frame) {
+                    cache.insert(preview.session_id.clone(), preview.frame.clone());
+                    changed.push(PanePreview {
+                        session_id: preview.session_id,
+                        frame: display_frame(preview.frame, &ControlStatus::default()),
+                    });
+                }
+            }
+        }
+        Ok(changed)
     }
 
     pub async fn attach(&self, session_id: String) -> Result<(), Failure> {
@@ -593,6 +687,52 @@ fn parse_pin(value: &str) -> Result<[u8; 32], Failure> {
             u8::from_str_radix(hex, 16).map_err(|_| failure("pin", "Invalid host fingerprint."))?;
     }
     Ok(bytes)
+}
+
+fn window_view(window: &scribe_remote_core::layout::Window) -> WindowView {
+    let placed = window.place();
+    WindowView {
+        id: placed.window_id,
+        aspect: f64::from(placed.aspect),
+        workspaces: placed
+            .workspaces
+            .into_iter()
+            .map(|workspace| WorkspaceView {
+                id: workspace.workspace_id,
+                name: workspace.name,
+                accent: parse_accent(&workspace.accent),
+                left: f64::from(workspace.area.left),
+                top: f64::from(workspace.area.top),
+                width: f64::from(workspace.area.width),
+                height: f64::from(workspace.area.height),
+                active_tab: u32::try_from(workspace.active_tab).unwrap_or(0),
+                tabs: workspace
+                    .tabs
+                    .into_iter()
+                    .map(|panes| TabView {
+                        panes: panes
+                            .into_iter()
+                            .map(|placed| PaneView {
+                                session_id: placed.pane.session_id,
+                                columns: placed.pane.columns,
+                                rows: placed.pane.rows,
+                                left: f64::from(placed.area.left),
+                                top: f64::from(placed.area.top),
+                                width: f64::from(placed.area.width),
+                                height: f64::from(placed.area.height),
+                            })
+                            .collect(),
+                    })
+                    .collect(),
+            })
+            .collect(),
+    }
+}
+
+/// `#rrggbb` as opaque ARGB.
+fn parse_accent(value: &str) -> Option<u32> {
+    let hex = value.strip_prefix('#').filter(|hex| hex.len() == 6)?;
+    u32::from_str_radix(hex, 16).ok().map(|rgb| 0xff00_0000 | rgb)
 }
 
 fn display_control(control: &ControlStatus) -> ControlState {

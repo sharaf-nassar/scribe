@@ -656,6 +656,122 @@ async fn session_observer_is_read_only_and_never_claims_a_window() {
     assert_eq!((grid.columns(), grid.screen_lines()), (80, 24));
 }
 
+/// A phone connected to the fixture after its one window was rearranged
+/// into a single workspace: a tab whose session ended, then the active tab,
+/// which stacks both live sessions. Returns the phone and the ended id.
+async fn picker_phone(fixture: &TransferFixture) -> (DuplexStream, SessionId) {
+    use scribe_common::protocol::{LayoutDirection, PaneTreeNode};
+    let server = fixture.server.clone();
+    let ended = SessionId::new();
+    server.workspace_manager.write().await.set_window_tree(
+        fixture.source_window,
+        WorkspaceTreeNode::Leaf {
+            workspace_id: fixture.left_workspace,
+            session_ids: vec![ended, fixture.left_session],
+            pane_trees: vec![
+                None,
+                Some(PaneTreeNode::Split {
+                    direction: LayoutDirection::Vertical,
+                    ratio: 0.3,
+                    first: Box::new(PaneTreeNode::Leaf { session_id: fixture.left_session }),
+                    second: Box::new(PaneTreeNode::Leaf { session_id: fixture.right_session }),
+                }),
+            ],
+            active_tab_index: 1,
+        },
+    );
+    let (mut phone, host) = tokio::io::duplex(256 * 1024);
+    let (read, write) = tokio::io::split(host);
+    let (revoke, severed) = tokio::sync::oneshot::channel();
+    tokio::spawn(async move {
+        // The observer serves until the phone goes away.
+        let _revoke = revoke;
+        session_access::serve(
+            read,
+            write,
+            &server,
+            severed,
+            session_access::ObserverIdentity {
+                connection: crate::session_control::ConnectionId(101),
+                label: "phone",
+            },
+        )
+        .await;
+    });
+    assert!(matches!(response(&mut phone).await, Response::Welcome { layout: true, .. }));
+    (phone, ended)
+}
+
+// @lat: [[test#Test Harness#Mobile Window Layout]]
+#[tokio::test]
+async fn the_observer_sees_each_windows_tabs_and_panes() {
+    use scribe_remote_core::layout::{Axis, PaneNode, WorkspaceNode};
+    let fixture = transfer_fixture([None, None]).await;
+    let (mut phone, _ended) = picker_phone(&fixture).await;
+    let Response::Layout { windows, .. } =
+        request(&mut phone, &Request::Layout { request_id: 1 }).await
+    else {
+        panic!("missing layout")
+    };
+    let [window] = windows.as_slice() else { panic!("one window, got {windows:?}") };
+    assert_eq!(window.window_id, fixture.source_window.to_full_string());
+    assert!(window.valid());
+    let WorkspaceNode::Workspace(workspace) = &window.root else { panic!("one workspace") };
+    // The ended tab is gone, and the active tab is still the active one.
+    assert_eq!((workspace.tabs.len(), workspace.active_tab), (1, 0));
+    let PaneNode::Split { axis: Axis::Stacked, ratio, first, second } = &workspace.tabs[0] else {
+        panic!("stacked panes, got {:?}", workspace.tabs)
+    };
+    assert!((ratio - 0.3).abs() < f32::EPSILON);
+    let (PaneNode::Pane(top), PaneNode::Pane(bottom)) = (first.as_ref(), second.as_ref()) else {
+        panic!("two panes")
+    };
+    assert_eq!(top.session_id, fixture.left_session.to_full_string());
+    assert_eq!(bottom.session_id, fixture.right_session.to_full_string());
+    assert_eq!((bottom.columns, bottom.rows), (80, 24));
+}
+
+// @lat: [[test#Test Harness#Mobile Window Layout]]
+#[tokio::test]
+async fn the_observer_previews_screens_without_attaching() {
+    let fixture = transfer_fixture([None, None]).await;
+    let (mut phone, ended) = picker_phone(&fixture).await;
+    // Unknown and ended sessions are left out, and a session asked for twice
+    // is answered once.
+    let Response::Previews { previews, .. } = request(
+        &mut phone,
+        &Request::Previews {
+            request_id: 1,
+            session_ids: vec![
+                fixture.right_session.to_full_string(),
+                "not-a-session".into(),
+                ended.to_full_string(),
+                fixture.right_session.to_full_string(),
+            ],
+        },
+    )
+    .await
+    else {
+        panic!("missing previews")
+    };
+    let [preview] = previews.as_slice() else { panic!("one preview, got {}", previews.len()) };
+    assert_eq!(preview.session_id, fixture.right_session.to_full_string());
+    preview.frame.validate().unwrap();
+    assert_eq!((preview.frame.columns, preview.frame.rows), (80, 24));
+    assert!(preview.frame.images.is_none());
+    // Looking never attaches: a read still needs its own attachment.
+    let read = Request::Read {
+        request_id: 2,
+        attachment_id: "none".into(),
+        history_offset: 0,
+        images: false,
+    };
+    assert!(matches!(
+        request(&mut phone, &read).await,
+        Response::Refused { reason: Refusal::StaleAttachment, .. }
+    ));
+}
+
 // @lat: [[test#Test Harness#LAN Approval Withdrawal]]
 #[tokio::test]
 async fn an_ended_lan_approval_is_withdrawn_only_from_windows_that_can_decode_it() {

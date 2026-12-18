@@ -115,6 +115,11 @@ distinct, the watching bar, fit-width, a dimmed disconnected frame, the key
 row with its arm, lock and clear modifier cycle, and a small phone at large
 text. With `SCRIBE_SHOTS=<dir>` it also writes a picture of each, which is how
 the look is reviewed while the app blocks device screenshots.
+It also covers the pictured windows: the card's summary and
+spoken label, the search field swapping pictures for a list, the list-only
+fallback for a host that cannot describe its windows, a window's active tabs
+and their panes, a tab chosen on the phone leaving the other workspace and
+the host's own active tab alone, and a closed window taking its screen away.
 `painter_test.dart` renders one frame
 through the viewport and through a per-cell reference with the real font and
 requires identical text pixels, plus an edge-to-edge merged background run. The keyboard-height layout keeps the
@@ -153,6 +158,22 @@ so the phone connects over Wi-Fi; an `adb reverse` tunnel adds tens of
 milliseconds to back-to-back exchanges and is not valid latency evidence.
 Without the flag the fixture stays loopback-only. The fixture sets
 `TCP_NODELAY` on accepted sockets as the production accept loop does.
+
+## Mobile Window Layout
+
+The picker must see each window as its client laid it out, without ended sessions, and must be able to look at screens without attaching.
+
+`the_observer_sees_each_windows_tabs_and_panes` and
+`the_observer_previews_screens_without_attaching` in
+`crates/scribe-server/src/ipc_server/tests/session_observer.rs` rearrange the
+fixture's window into one workspace whose first tab's session has ended and
+whose active tab stacks both live sessions. The layout drops the ended tab,
+keeps the active tab active, and carries the split's axis, ratio and each
+pane's grid. Previews answer a live session once however often it is named,
+leave out unknown and ended ones, carry no images, and leave a later read
+still needing its own attachment. `crates/scribe-remote-core/src/layout.rs`
+tests placement by split ratio inside workspaces and tabs, the estimated
+aspect, and rejection of a layout that is too deep or names a missing tab.
 
 ## Mobile Image Commit Boundary
 

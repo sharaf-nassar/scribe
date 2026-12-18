@@ -1,5 +1,6 @@
 mod mobile_control;
 mod session_access;
+mod session_layout;
 
 use scribe_remote_core::bootstrap::{Hello as RemoteHello, Preamble};
 use std::borrow::Cow;

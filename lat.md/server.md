@@ -1702,6 +1702,18 @@ session-version negotiation, connection-cap admission and sever registration.
 It never enters the window dispatcher, subscribes a desktop sink or resizes a PTY.
 A sever signal cancels capture and blocked writes as well as idle reads.
 
+[[crates/scribe-server/src/ipc_server/session_layout.rs#dispatch]] answers the
+two picker requests the welcome's `layout` flag announces. `Layout` describes
+every window holding a live session from the tree its own client last
+reported: workspaces with their names and accents, each workspace's tabs with
+the host's active one, and each tab's panes with their split ratios and
+current grids. Ended sessions are dropped and the splits around them close up,
+with the active tab re-indexed among the survivors; a window that never
+reported a tree lists its sessions one tab each. `Previews` captures the
+current screen of up to twelve named sessions with the same capture a read
+uses, text only, with no attachment and no effect on control. A session that
+ended or cannot be captured within a second is left out.
+
 Desktop window connections opt into full session-control inventories with
 `SessionControlsReady`. Only opted-in participants receive them. An explicit
 `ReclaimSession` requires current window membership and an eligible local owner
