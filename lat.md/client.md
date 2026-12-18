@@ -1082,7 +1082,7 @@ Every local window is shown the prompt, so the server follows the request's end 
 
  builds the ported  and *parks* it rather than rendering it, because a GPUI entity may only be built on the thread that owns the window;  takes it on the same 200 ms lifecycle tick that drains an acknowledged exit and raises it as `::LanApproval`.
 
-Wrapping the ported model in the generic modal is what gives the prompt the backdrop, Tab/Shift+Tab cycling and click activation every other dialog already has, without a second dialog implementation. Two behaviours are deliberate: Approve carries the destructive button tone because it writes a `TrustedDevice` and admits a machine that has so far been shown nothing, and Esc or a backdrop click resolves — through  — to an explicit **Decline** that is still sent, because the peer's connection is held open until the `request_id` is answered.  puts that answer on the wire through .
+Wrapping the ported model in the generic modal is what gives the prompt the backdrop, Tab/Shift+Tab cycling and click activation every other dialog already has, without a second dialog implementation. Two behaviours are deliberate: Approve carries the destructive button tone because it writes a `TrustedDevice` and admits a machine that has so far been shown nothing, and Esc resolves — through  — to an explicit **Decline** that is still sent, because the peer's connection is held open until the `request_id` is answered. A click on the dimmed area outside the box, which dismisses every other modal, does nothing here ([[crates/scribe-client/src/dialog.rs#DialogView#backdrop_click]]): the prompt appears unasked on every window, so the click that merely brings one forward must not refuse the device.  puts that answer on the wire through .
 
 ### Startup probe: environment and peers
 
@@ -3137,7 +3137,7 @@ The GPUI rebuild ports the winit client's five GPU-painted modals into display-i
 
 Each modal is one variant of  —  (quit / kill / cancel, warning about active sessions),  (install-available live-reload plus the restart-required helper cold-restart, built by  / ),  (the spec-011 risky-paste gate),  (the OSC 52 four-button policy prompt), and  (the spec-009 OSC 8 out-of-allowlist prompt). Every model lowers to a  (title, body lines, tone-tagged buttons, focused index) so parity is asserted without a live window, and keeps the winit **safe default focus** — Cancel / Later / Deny once — so  on an unexpected prompt never performs the risky action.
 
- renders any spec onto a dimmed backdrop and a rounded, drop-shadowed box with a centred title, body, separator rule, and a button row whose accent / warm-red-destructive / subtle tones come from  resolved against a theme-derived .  /  cycle focus,  activates the focused button,  activates a clicked button, and  (Esc / backdrop) resolves to the safe  action — each emitting a tagged  on  for the shell to route. The paste gate reuses  and renders the parked  in caret notation so a control sequence in the preview can never drive the terminal (FR-005), returning it verbatim via  for byte-identical delivery.
+ renders any spec onto a dimmed backdrop and a rounded, drop-shadowed box with a centred title, body, separator rule, and a button row whose accent / warm-red-destructive / subtle tones come from  resolved against a theme-derived .  /  cycle focus,  activates the focused button,  activates a clicked button, and  (Esc, and a backdrop click on every modal but the device approval) resolves to the safe  action — each emitting a tagged  on  for the shell to route. The paste gate reuses  and renders the parked  in caret notation so a control sequence in the preview can never drive the terminal (FR-005), returning it verbatim via  for byte-identical delivery.
 
 While a modal exists, [[crates/scribe-client/src/main.rs#TerminalView#ensure_focus]] moves GPUI keyboard focus onto its [[crates/scribe-client/src/dialog.rs#DialogView]] handle. Root dispatch applies the compositor guard, then [[crates/scribe-client/src/main.rs#TerminalView#handle_overlay_key]], before plain Tab may enter [[crates/scribe-client/src/main.rs#TerminalView#focus_next_titlebar_control]]. Tab and Shift+Tab therefore cycle only modal buttons; ordinary titlebar traversal resumes once the modal closes.
 
@@ -3180,6 +3180,10 @@ Verifies  followed by  emits the newly focused button's  on .
 ### Dialog view click and dismissal resolve
 
 Verifies  emits the clicked button's outcome regardless of focus, and that  emits the safe cancel outcome for an Esc or backdrop click.
+
+### A backdrop click leaves the device approval open
+
+Verifies a click outside the box answers nothing on the LAN device-approval prompt, that Esc still declines it, and that other modals keep dismissing on a backdrop click.
 
 ## App State
 

@@ -1057,9 +1057,19 @@ impl DialogView {
         cx.emit(DialogEvent::Chosen(self.dialog.confirm()));
     }
 
-    /// Dismiss with the safe action (Esc / backdrop click).
+    /// Dismiss with the safe action (Esc, and most backdrop clicks).
     pub fn dismiss(&mut self, cx: &mut Context<Self>) {
         cx.emit(DialogEvent::Chosen(self.dialog.cancel()));
+    }
+
+    /// A click on the dimmed area outside the box. It dismisses with the safe
+    /// action, except on the device-approval prompt: that one appears on every
+    /// window unasked, so the click that merely brings a window forward must
+    /// not refuse the waiting device. It stays until a button or Esc answers.
+    pub fn backdrop_click(&mut self, cx: &mut Context<Self>) {
+        if !matches!(self.dialog, AnyDialog::LanApproval(_)) {
+            self.dismiss(cx);
+        }
     }
 
     /// Activate the button at `idx` (mouse click).
@@ -1139,7 +1149,7 @@ impl Render for DialogView {
             buttons.push(self.render_button(index, button, index == spec.focused, cx));
         }
 
-        // Backdrop: a click outside the box dismisses with the safe action.
+        // Backdrop: a click outside the box goes to `backdrop_click`.
         div()
             .track_focus(&self.focus_handle)
             .absolute()
@@ -1150,7 +1160,7 @@ impl Render for DialogView {
             .bg(colors.backdrop)
             .on_mouse_down(
                 gpui::MouseButton::Left,
-                cx.listener(|this, _, _win, ctx| this.dismiss(ctx)),
+                cx.listener(|this, _, _win, ctx| this.backdrop_click(ctx)),
             )
             .child(
                 div()

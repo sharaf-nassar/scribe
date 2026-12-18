@@ -367,6 +367,39 @@ fn dialog_view_confirms_the_focused_button(cx: &mut TestAppContext) {
     );
 }
 
+// @lat: [[client#GPUI Dialogs#A backdrop click leaves the device approval open]]
+#[gpui::test]
+fn a_backdrop_click_leaves_the_device_approval_open(cx: &mut TestAppContext) {
+    let approval = || {
+        AnyDialog::LanApproval(crate::lan_approval::LanApprovalDialog::new(
+            7,
+            "Scribe mobile".to_owned(),
+            "coffee pansy nacho".to_owned(),
+            "Home".to_owned(),
+            false,
+        ))
+    };
+    // The click that brings a window forward lands here and must answer nothing.
+    let (view, log) = dialog_view(cx, approval());
+    view.update(cx, DialogView::backdrop_click);
+    assert!(log.lock().unwrap().is_empty());
+    // Esc is still a deliberate refusal.
+    view.update(cx, DialogView::dismiss);
+    assert_eq!(
+        log.lock().unwrap().as_slice(),
+        &[DialogEvent::Chosen(DialogOutcome::LanApproval(
+            crate::lan_approval::LanApprovalAction::Decline
+        ))]
+    );
+    // Other modals keep dismissing on a backdrop click.
+    let (close, close_log) = dialog_view(cx, AnyDialog::Close(CloseDialog::new(1)));
+    close.update(cx, DialogView::backdrop_click);
+    assert_eq!(
+        close_log.lock().unwrap().as_slice(),
+        &[DialogEvent::Chosen(DialogOutcome::Close(CloseAction::Cancel))]
+    );
+}
+
 // @lat: [[client#GPUI Dialogs#Dialog view click and dismissal resolve]]
 #[gpui::test]
 fn dialog_view_click_and_dismiss_resolve(cx: &mut TestAppContext) {
