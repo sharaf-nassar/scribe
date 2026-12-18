@@ -1,0 +1,836 @@
+import 'dart:async';
+import 'dart:convert';
+
+import 'package:flutter/foundation.dart';
+import 'package:flutter/services.dart';
+import 'package:flutter/widgets.dart';
+
+import 'keys.dart';
+import 'src/rust/api/simple.dart';
+import 'storage.dart';
+import 'terminal_view.dart';
+
+/// A host an explicit local-network search found, before it is trusted.
+typedef FoundHost = ({String name, SavedHost host});
+
+/// Owns the one live link: saved hosts, the dial, the session list, the
+/// attached session's frames, control and the ordered input queue. Screens
+/// listen to it and never talk to the bridge themselves.
+class Connection extends ChangeNotifier with WidgetsBindingObserver {
+  Connection() {
+    WidgetsBinding.instance.addObserver(this);
+  }
+
+  final saved = SavedState();
+
+  /// Asks the user to compare an unknown host's fingerprint. Declining, or
+  /// having nobody to ask, never trusts the host.
+  Future<bool> Function(SavedHost host, String fingerprint)? confirmHost;
+
+  ControlState? control;
+  String? deliveryWarning;
+  String? error;
+  String status = 'Loading saved computers';
+  SavedHost? host;
+  SessionRow? selected;
+  List<SessionRow> sessions = [];
+  // Hosts the last local-network search found; null before any search.
+  List<FoundHost>? found;
+  bool searching = false;
+  bool busy = false;
+  bool storageReady = false;
+  SceneImages? images;
+
+  /// Terminal text size, kept while moving between sessions.
+  double fontSize = 13;
+
+  /// The viewport listens to this, so a frame that changes only terminal
+  /// content repaints the terminal without rebuilding the rest of the screen.
+  final frameView = ValueNotifier<DisplayFrame?>(null);
+  DisplayFrame? get frame => frameView.value;
+
+  /// Whether a link to [host] is up right now.
+  bool get online => _remote != null || staged;
+
+  /// Lets a test show connected screens without a host to connect to.
+  @visibleForTesting
+  bool staged = false;
+
+  /// Whether a dropped link is waiting out its backoff before redialling.
+  bool get retrying => _retrying;
+
+  bool get controlling => online && control?.yours == true;
+
+  /// Latched Ctrl/Alt bits. An armed bit applies to the next stroke only; a
+  /// locked one stays until tapped off.
+  int get mods => _mods;
+  int get lockedMods => _locked;
+
+  /// Rows scrolled back from live output.
+  int get offset => _offset;
+
+  bool _sendingInput = false;
+  // Key strokes waiting for the link, sent strictly in order.
+  final _strokes = <Stroke>[];
+  bool _draining = false;
+  Future<void> _drained = Future.value();
+  int _mods = 0;
+  int _locked = 0;
+  bool _foreground = true;
+  bool _polling = false;
+  bool _forceFrame = true;
+  bool _retrying = false;
+  bool _disposed = false;
+  int _generation = 0;
+  int _offset = 0;
+  int _retries = 0;
+  Dial? _dial;
+  RemoteSession? _remote;
+  Timer? _timer;
+  Timer? _listTimer;
+
+  void _set(VoidCallback change) {
+    if (_disposed) return;
+    change();
+    notifyListeners();
+  }
+
+  set _frame(DisplayFrame? value) => frameView.value = value;
+
+  Future<void> load() async {
+    try {
+      await saved.load();
+      _set(() {
+        storageReady = true;
+        status = 'Choose a computer';
+      });
+    } on PlatformException catch (failure) {
+      _set(() => error = failure.message);
+    } on FormatException catch (failure) {
+      _set(() => error = failure.message);
+    } on MissingPluginException {
+      _set(
+        () => error =
+            'Secure device storage is not implemented on this platform yet.',
+      );
+    }
+  }
+
+  void _cancelConnection() {
+    if (_sendingInput || _draining) {
+      deliveryWarning =
+          'Input to ${selected?.title ?? 'the previous session'} may not have arrived. Check that session before sending again.';
+    }
+    _sendingInput = false;
+    _strokes.clear();
+    _mods = 0;
+    _locked = 0;
+    _generation++;
+    _timer?.cancel();
+    _listTimer?.cancel();
+    _retrying = false;
+    _dial?.cancel();
+    _dial?.dispose();
+    _dial = null;
+    _remote?.close();
+    _remote?.dispose();
+    _remote = null;
+    _polling = false;
+    busy = false;
+    control = null;
+  }
+
+  void _dropFrame() {
+    _frame = null;
+    images?.dispose();
+    images = null;
+  }
+
+  @override
+  void didChangeAppLifecycleState(AppLifecycleState state) {
+    if (state == AppLifecycleState.hidden ||
+        state == AppLifecycleState.paused ||
+        state == AppLifecycleState.detached) {
+      _foreground = false;
+      _cancelConnection();
+      _set(() => status = 'Disconnected while in the background');
+    } else if (state == AppLifecycleState.resumed) {
+      final wasBackground = !_foreground;
+      _foreground = true;
+      if (wasBackground && host != null && storageReady) {
+        unawaited(connect(host!, resume: true));
+      }
+    }
+  }
+
+  Future<Credential> _credential() async {
+    if (saved.credential != null) return saved.credential!;
+    final credential = await newCredential();
+    saved.credential = credential;
+    var stored = false;
+    try {
+      await saved.save();
+      stored = true;
+    } finally {
+      if (!stored) saved.credential = null;
+    }
+    return credential;
+  }
+
+  Future<void> connect(SavedHost target, {bool resume = false}) async {
+    if (!storageReady || !_foreground || _disposed) return;
+    final reopen = resume ? selected : null;
+    _cancelConnection();
+    final generation = _generation;
+    _set(() {
+      busy = true;
+      error = null;
+      host = target;
+      selected = reopen;
+      status = 'Connecting to ${target.label}';
+      if (!resume) {
+        _dropFrame();
+        sessions = [];
+        _offset = 0;
+        _retries = 0;
+      }
+    });
+    try {
+      if (target.tailnet &&
+          await platform.invokeMethod<bool>('vpnActive') != true) {
+        throw PlatformException(
+          code: 'vpn',
+          message: 'Turn on Tailscale and include Scribe in its VPN routing.',
+        );
+      }
+      final credential = target.tailnet ? null : await _credential();
+      if (_disposed || generation != _generation || !_foreground) return;
+      final dial = Dial();
+      _dial = dial;
+      _set(() {
+        status = target.tailnet
+            ? 'Authenticating'
+            : 'Authenticating. Approve this phone on ${target.label} if it asks.';
+      });
+      final remote = await dial.connect(
+        options: ConnectionOptions(
+          host: target.address,
+          port: target.port,
+          tailnet: target.tailnet,
+          credential: credential,
+          fingerprint: target.pin,
+        ),
+      );
+      if (_disposed || generation != _generation || !_foreground) {
+        remote.close();
+        remote.dispose();
+        return;
+      }
+      _remote = remote;
+      final rows = await remote.sessions();
+      if (_disposed || generation != _generation) return;
+      await saved.remember(target);
+      if (_disposed || generation != _generation) return;
+      _set(() {
+        sessions = rows;
+        status = 'Connected';
+        busy = false;
+        _retries = 0;
+      });
+      _watchSessions(remote);
+      if (reopen != null) {
+        final matching = rows.where((session) => session.id == reopen.id);
+        if (matching.isEmpty) {
+          _set(() {
+            selected = null;
+            _dropFrame();
+            error = 'That session has ended. Choose another one.';
+          });
+        } else {
+          await open(matching.first);
+        }
+      }
+    } on Failure catch (failure) {
+      if (_disposed || generation != _generation) return;
+      _closeRemote();
+      if (failure.code == 'verify_host' && failure.fingerprint != null) {
+        _set(() {
+          busy = false;
+          status = 'Check this computer\'s identity';
+        });
+        final trusted =
+            await confirmHost?.call(target, failure.fingerprint!) ?? false;
+        if (_disposed || generation != _generation || !_foreground) return;
+        if (trusted) {
+          await connect(target.withPin(failure.fingerprint!), resume: resume);
+        } else {
+          leaveHost();
+        }
+      } else {
+        _set(() {
+          error = failure.message;
+          status = 'Disconnected';
+        });
+        if (resume) _retry(failure.code);
+      }
+    } on PlatformException catch (failure) {
+      if (!_disposed && generation == _generation) {
+        _closeRemote();
+        _set(() {
+          error = failure.message;
+          status = 'Connection unavailable';
+        });
+      }
+    } on FormatException catch (failure) {
+      if (!_disposed && generation == _generation) {
+        _closeRemote();
+        _set(() => error = failure.message);
+      }
+    } finally {
+      if (!_disposed && generation == _generation) {
+        _dial?.dispose();
+        _dial = null;
+        _set(() => busy = false);
+      }
+    }
+  }
+
+  void _closeRemote() {
+    _listTimer?.cancel();
+    _remote?.close();
+    _remote?.dispose();
+    _remote = null;
+  }
+
+  /// Keep the session list and agent states current while the link is up.
+  void _watchSessions(RemoteSession remote) {
+    _listTimer?.cancel();
+    _listTimer = Timer(const Duration(seconds: 2), () async {
+      if (!identical(remote, _remote) || !_foreground) return;
+      if (!busy) {
+        try {
+          final rows = await remote.sessions();
+          if (!identical(remote, _remote)) return;
+          final current = selected;
+          final unchanged = listEquals(rows, sessions);
+          if (!unchanged) {
+            _set(() {
+              sessions = rows;
+              if (current != null) {
+                selected = rows.firstWhere(
+                  (row) => row.id == current.id,
+                  orElse: () => current,
+                );
+              }
+            });
+          }
+        } on Failure catch (failure) {
+          if (!identical(remote, _remote)) return;
+          _cancelConnection();
+          _set(() {
+            error = failure.message;
+            status = 'Disconnected';
+          });
+          _retry(failure.code);
+          return;
+        }
+      }
+      if (identical(remote, _remote)) _watchSessions(remote);
+    });
+  }
+
+  Future<void> open(SessionRow session) async {
+    final remote = _remote;
+    if (remote == null || busy) return;
+    final generation = _generation;
+    forgetLayouts();
+    _set(() {
+      busy = true;
+      selected = session;
+      _dropFrame();
+      _offset = 0;
+      error = null;
+      status = 'Opening session';
+    });
+    try {
+      await remote.attach(sessionId: session.id);
+      if (!_disposed && generation == _generation) {
+        _forceFrame = true;
+        _set(() => busy = false);
+        await _poll(generation);
+      }
+    } on Failure catch (failure) {
+      if (!_disposed && generation == _generation) {
+        _cancelConnection();
+        _set(() {
+          error = failure.message;
+          status = 'Disconnected';
+        });
+        _retry(failure.code);
+      }
+    }
+  }
+
+  Future<void> _poll(int generation) async {
+    final remote = _remote;
+    if (_polling ||
+        remote == null ||
+        selected == null ||
+        !_foreground ||
+        generation != _generation) {
+      return;
+    }
+    _polling = true;
+    try {
+      final next = await remote.frame(
+        historyOffset: _offset,
+        force: _forceFrame,
+        knownRevision: images?.revision,
+        knownKeys: images?.keys ?? const [],
+      );
+      if (_disposed || generation != _generation) return;
+      _forceFrame = false;
+      _retries = 0;
+      if (next != null) {
+        final scene = next.scene;
+        // Each image is decoded once per revision; later frames reuse the
+        // retained textures and carry only images not held yet.
+        if (scene != null) {
+          await (images ??= SceneImages()).add(scene);
+          if (_disposed || generation != _generation) return;
+        }
+        final lostControl = control?.yours == true && !next.control.yours;
+        final label = controlStatus(next.control);
+        final chrome =
+            frame == null ||
+            lostControl ||
+            control != next.control ||
+            status != label ||
+            frame!.columns != next.columns ||
+            frame!.rows != next.rows ||
+            (scene == null && images != null);
+        void apply() {
+          if (scene == null) {
+            images?.dispose();
+            images = null;
+          }
+          _frame = next;
+          if (lostControl) {
+            _strokes.clear();
+            _mods = 0;
+            _locked = 0;
+            error = 'Control ended. Take control again when you are ready.';
+          }
+          control = next.control;
+          status = label;
+        }
+
+        // Only a change the surrounding controls show rebuilds the screen.
+        if (chrome) {
+          _set(apply);
+        } else {
+          apply();
+        }
+      }
+      _timer = Timer(
+        const Duration(milliseconds: 50),
+        () => unawaited(_poll(generation)),
+      );
+    } on Failure catch (failure) {
+      if (_disposed || generation != _generation) return;
+      _cancelConnection();
+      _set(() {
+        error = failure.message;
+        status = 'Disconnected';
+      });
+      _retry(failure.code);
+    } finally {
+      if (generation == _generation) _polling = false;
+    }
+  }
+
+  static String controlStatus(ControlState control) {
+    if (control.yours) return 'You control this session';
+    if (control.pending) return 'Waiting for approval on the computer';
+    return 'Viewing';
+  }
+
+  Future<bool> _operate(
+    Future<ControlState?> Function(RemoteSession remote) operation, {
+    bool sendsInput = false,
+  }) async {
+    // An explicit send keeps its place behind key strokes already queued.
+    if (sendsInput) await _drained;
+    final remote = _remote;
+    if (remote == null || busy || !_foreground) return false;
+    _timer?.cancel();
+    // Ignore an older viewport completing after this control operation.
+    final generation = ++_generation;
+    _forceFrame = true;
+    _polling = false;
+    _set(() {
+      busy = true;
+      _sendingInput = sendsInput;
+      error = null;
+    });
+    try {
+      final next = await operation(remote);
+      if (_disposed || generation != _generation) return false;
+      if (next != null) {
+        _set(() {
+          control = next;
+          status = controlStatus(next);
+        });
+      }
+      return true;
+    } on Failure catch (failure) {
+      if (_disposed || generation != _generation) return false;
+      _operationFailed(failure);
+      return false;
+    } finally {
+      if (!_disposed && generation == _generation) {
+        _set(() {
+          busy = false;
+          _sendingInput = false;
+        });
+        unawaited(_poll(generation));
+      }
+    }
+  }
+
+  /// Take control, or give it back, or withdraw a request still waiting.
+  Future<void> toggleControl() => _operate(
+    (remote) => control?.yours == true || control?.pending == true
+        ? remote.releaseControl()
+        : remote.takeControl(),
+  );
+
+  /// Resize only the controlled session. Releasing control restores the
+  /// computer's own size.
+  Future<void> resize(int columns, int rows) => _operate((remote) async {
+    await remote.resize(columns: columns, rows: rows);
+    return null;
+  });
+
+  /// Send composed text as one write, behind any strokes still queued. Text
+  /// with line breaks travels as a paste so the program sees one block.
+  Future<bool> sendText(String text, {required bool submit}) async {
+    if (control?.yours != true || (text.isEmpty && !submit)) return false;
+    return _operate((remote) async {
+      if (text.contains('\n')) {
+        await remote.sendPaste(text: text);
+        if (submit) await remote.sendKey(name: 'enter', modifiers: 0);
+      } else {
+        await remote.sendText(text: text, submit: submit);
+      }
+      return null;
+    }, sendsInput: true);
+  }
+
+  /// Why [text] cannot be pasted, or null when it can.
+  static String? pasteProblem(String text) {
+    final plain = text.runes.every(
+      (rune) =>
+          {9, 10, 13}.contains(rune) ||
+          (rune >= 0x20 && (rune < 0x7f || rune >= 0xa0)),
+    );
+    if (text.isEmpty) return 'The clipboard has no text.';
+    if (!plain || utf8.encode(text).length > 4000) {
+      return 'Paste supports up to 4000 bytes of plain text.';
+    }
+    return null;
+  }
+
+  Future<bool> sendPaste(String text) async {
+    if (control?.yours != true) return false;
+    return _operate((remote) async {
+      await remote.sendPaste(text: text);
+      return null;
+    }, sendsInput: true);
+  }
+
+  void report(String? message) => _set(() => error = message);
+
+  void acknowledgeDelivery() => _set(() => deliveryWarning = null);
+
+  void _operationFailed(Failure failure) {
+    if (failure.code == 'input_uncertain' ||
+        {'connection', 'timeout', 'closed'}.contains(failure.code)) {
+      _cancelConnection();
+    }
+    _set(() {
+      error = failure.code == 'input_uncertain' ? null : failure.message;
+      if (_remote == null) status = 'Disconnected';
+    });
+  }
+
+  /// Arm a modifier for the next stroke; a second tap locks it, a third
+  /// clears it.
+  void toggleModifier(int bit) => _set(() {
+    if (_locked & bit != 0) {
+      _locked &= ~bit;
+      _mods &= ~bit;
+    } else if (_mods & bit != 0) {
+      _locked |= bit;
+    } else {
+      _mods |= bit;
+    }
+  });
+
+  /// A named key from the key row or a menu, with any latched modifiers.
+  /// A [repeat] from a held key is dropped while earlier strokes are still
+  /// in flight, so it repeats only as fast as the link delivers.
+  void press(String name, [int modifiers = 0, bool repeat = false]) {
+    if (repeat && _strokes.isNotEmpty) return;
+    enqueue((key: name, modifiers: modifiers | _mods, literal: false));
+  }
+
+  /// Text the on-screen keyboard committed. A latched modifier turns one
+  /// character into a chord instead.
+  void type(String text) {
+    if (text.isEmpty) return;
+    if (_mods != 0 && text.runes.length == 1) {
+      enqueue((key: text, modifiers: _mods, literal: false));
+    } else {
+      enqueue((key: text, modifiers: 0, literal: true));
+    }
+  }
+
+  /// Hardware key presses, lowered by `keys.dart`. Returns whether the key
+  /// was taken for the session.
+  bool hardwareKey(KeyEvent event) {
+    final keyboard = HardwareKeyboard.instance;
+    if (event is KeyUpEvent || busy || !controlling || keyboard.isMetaPressed) {
+      return false;
+    }
+    final held =
+        _mods |
+        (keyboard.isShiftPressed ? modShift : 0) |
+        (keyboard.isAltPressed ? modAlt : 0) |
+        (keyboard.isControlPressed ? modControl : 0);
+    final stroke = terminalStroke(event.logicalKey, event.character, held);
+    if (stroke == null) return false;
+    // A held key repeats only as fast as the link delivers it.
+    if (event is! KeyRepeatEvent || _strokes.isEmpty) enqueue(stroke);
+    return true;
+  }
+
+  void enqueue(Stroke stroke) {
+    if (!controlling) return;
+    if (_mods != _locked) _set(() => _mods = _locked);
+    // Typing always answers the live screen, never a page of history.
+    if (_offset != 0) scrollTo(0);
+    if (_strokes.length < 256) _strokes.add(stroke);
+    if (!_draining) _drained = _drain();
+  }
+
+  Future<void> _drain() async {
+    _draining = true;
+    try {
+      while (_strokes.isNotEmpty) {
+        final remote = _remote;
+        if (remote == null || control?.yours != true) break;
+        final first = _strokes.removeAt(0);
+        var text = first.key;
+        // Consecutive typed characters travel as one write.
+        while (first.literal && _strokes.isNotEmpty && _strokes.first.literal) {
+          text += _strokes.removeAt(0).key;
+        }
+        try {
+          if (first.literal) {
+            await remote.sendText(text: text, submit: false);
+          } else {
+            await remote.sendKey(name: first.key, modifiers: first.modifiers);
+          }
+          // Read the echo now instead of waiting out the poll timer.
+          if (identical(remote, _remote)) _pollNow();
+        } on Failure catch (failure) {
+          // Later strokes are never sent after one whose delivery failed.
+          if (!_disposed && identical(remote, _remote)) {
+            _operationFailed(failure);
+          }
+          break;
+        }
+      }
+    } finally {
+      _strokes.clear();
+      _draining = false;
+    }
+  }
+
+  void _pollNow() {
+    _timer?.cancel();
+    unawaited(_poll(_generation));
+  }
+
+  /// Show output [rows] back from live. Local only: nothing is sent to the
+  /// session.
+  void scrollTo(int rows) {
+    final next = rows.clamp(0, frame?.availableHistory ?? 0);
+    if (next == _offset) return;
+    _offset = next;
+    notifyListeners();
+    _pollNow();
+  }
+
+  void _retry(String code) {
+    if (!_foreground ||
+        host == null ||
+        _retries >= 5 ||
+        !{'connection', 'timeout', 'closed'}.contains(code)) {
+      return;
+    }
+    final delay = Duration(milliseconds: 500 * (1 << _retries++));
+    _set(() => _retrying = true);
+    _timer = Timer(delay, () {
+      _retrying = false;
+      if (!_disposed && _foreground && host != null) {
+        unawaited(connect(host!, resume: true));
+      }
+    });
+  }
+
+  /// Redial after a drop, reopening the session that was on screen.
+  Future<void> reconnect() async {
+    final target = host;
+    if (target == null) return;
+    _retries = 0;
+    await connect(target, resume: true);
+  }
+
+  /// Leave the open session and return to the list. The session itself keeps
+  /// running on the computer.
+  Future<void> backToSessions() async {
+    final remote = _remote;
+    final target = host;
+    final held = control?.yours == true || control?.pending == true;
+    _timer?.cancel();
+    final generation = ++_generation;
+    _polling = false;
+    _strokes.clear();
+    _mods = 0;
+    _locked = 0;
+    forgetLayouts();
+    _set(() {
+      selected = null;
+      control = null;
+      _dropFrame();
+      _offset = 0;
+      error = null;
+      status = remote == null ? 'Disconnected' : 'Connected';
+    });
+    if (remote == null) {
+      if (target != null) await connect(target);
+      return;
+    }
+    try {
+      if (held) await remote.releaseControl();
+      await remote.detach();
+      final rows = await remote.sessions();
+      if (!_disposed && generation == _generation) _set(() => sessions = rows);
+    } on Failure {
+      // A link that cannot detach cleanly is replaced, never reused.
+      if (!_disposed && generation == _generation && target != null) {
+        await connect(target);
+      }
+    }
+  }
+
+  void leaveHost() {
+    _cancelConnection();
+    forgetLayouts();
+    _set(() {
+      host = null;
+      selected = null;
+      _dropFrame();
+      sessions = [];
+      error = null;
+      status = 'Choose a computer';
+    });
+  }
+
+  /// An explicit search of the local network. The advert only supplies an
+  /// address; connecting still verifies the host's real fingerprint.
+  Future<void> discover() async {
+    if (searching) return;
+    _set(() => searching = true);
+    try {
+      final adverts = await platform.invokeListMethod<Map<Object?, Object?>>(
+        'discoverHosts',
+      );
+      _set(() {
+        found = [
+          for (final item in adverts ?? const [])
+            // Adverts are untrusted: keep only well-formed endpoints.
+            if (item
+                case {
+                  'name': final String name,
+                  'address': final String address,
+                  'port': final int port,
+                }
+                when address.isNotEmpty &&
+                    address.length <= 253 &&
+                    port > 0 &&
+                    port < 65536)
+              (
+                name: name,
+                host: SavedHost(
+                  address: address,
+                  port: port,
+                  tailnet: false,
+                  name: SavedHost.cleanName(name),
+                ),
+              ),
+        ];
+      });
+    } on PlatformException catch (failure) {
+      _set(() => error = failure.message);
+    } on MissingPluginException {
+      _set(() => found = const []);
+    } finally {
+      _set(() => searching = false);
+    }
+  }
+
+  /// Connect to an address, reusing a saved host's pin when one matches.
+  Future<void> connectTo(SavedHost candidate) {
+    final known = saved.hosts.where((item) => item.key == candidate.key);
+    return connect(known.isEmpty ? candidate : known.first);
+  }
+
+  /// The endpoint a typed address and port name, or null when they do not
+  /// name one.
+  static SavedHost? parseHost(String address, String portText, bool tailnet) {
+    final port = int.tryParse(portText.trim());
+    final name = address.trim();
+    if (name.isEmpty || port == null || port < 1 || port > 65535) return null;
+    return SavedHost(address: name, port: port, tailnet: tailnet);
+  }
+
+  Future<void> forget(SavedHost target) => _store(() => saved.forget(target));
+
+  Future<void> rename(SavedHost target, String name) =>
+      _store(() => saved.remember(target.withName(SavedHost.cleanName(name))));
+
+  Future<void> _store(Future<void> Function() change) async {
+    try {
+      await change();
+      _set(() {});
+    } on PlatformException catch (failure) {
+      _set(() => error = failure.message);
+    } on FormatException catch (failure) {
+      _set(() => error = failure.message);
+    }
+  }
+
+  @override
+  void dispose() {
+    WidgetsBinding.instance.removeObserver(this);
+    _cancelConnection();
+    _disposed = true;
+    images?.dispose();
+    images = null;
+    frameView.dispose();
+    super.dispose();
+  }
+}

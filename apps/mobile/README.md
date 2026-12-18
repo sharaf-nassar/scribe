@@ -14,16 +14,23 @@ Input lifecycle and device verification remain release gates. This is separate f
   saved hosts are encrypted with Android Keystore AES-GCM in no-backup storage.
 - Require an active OS VPN and a Tailscale-range destination for plaintext tailnet
   dialing. The user must enable Tailscale and include Scribe in its app routing.
-- Browse host sessions, attach as an observer, view bounded canonical frames,
-  request history viewports, change local font size, and explicitly select/copy text.
+- Three screens: computers, one computer's sessions, one session. The session
+  list refreshes while connected and puts sessions waiting on a person first.
+- Attach as an observer and view bounded canonical frames. Drag to scroll back
+  and to pan a wide session, pinch to change local text size, fit the whole
+  width with one tap, and long-press to select and copy the screen's text.
 - Cancel connections on backgrounding. Reconnect with bounded backoff after link
   failures without changing host ownership or replaying input.
-- Explicitly take/release control of one session, compose text locally, send it
-  with or without Enter, and use virtual terminal keys. Ctrl and Alt latch for
-  the next key. A hardware keyboard types straight into the session while the
-  draft is empty. Paste previews the clipboard and sends it only after
-  confirmation, bracketed when the program asked for that, up to 4000 bytes.
-  Composition is never sent mid-edit. Uncertain delivery stays visible and never triggers an input retry.
+- Explicitly take/release control of one session and type straight into it.
+  A key row above the keyboard adds Esc, Tab, arrows and Ctrl and Alt, which
+  arm for the next key on one tap and lock on a second. A sheet of further
+  keys covers Ctrl chords, navigation keys, F1 to F12 and shell symbols. A
+  hardware keyboard types straight into the session. Compose is a separate
+  multi-line field with autocorrect and dictation, sent only on Insert or
+  Send. Paste previews the clipboard and sends it only after confirmation,
+  bracketed when the program asked for that, up to 4000 bytes. Text a
+  keyboard is still composing is never sent. Uncertain delivery stays
+  visible and never triggers an input retry.
 - Screen capture is disabled on Android to protect terminal data and recent-app
   previews. No terminal history is persisted on the phone.
 
@@ -31,11 +38,16 @@ Input lifecycle and device verification remain release gates. This is separate f
   canonical pixel pulls, retaining at most 8 MiB per session. Over-budget scenes
   are labeled instead of painted partially.
 
-Third-party notices open from the host screen. After changing `rust/Cargo.lock`,
+Third-party notices open from the first screen's menu. After changing `rust/Cargo.lock`,
 run `python3 apps/mobile/generate-notices.py` to rebuild `assets/rust-licenses.txt`.
 
-"Find hosts on this network" on the host screen lists Scribe hosts advertising
-on the local network; connecting still verifies the host fingerprint.
+The first screen lists Scribe hosts advertising on the local network, searched
+when it opens and on pull to refresh; connecting still verifies the host
+fingerprint.
+
+The look and interaction design is `specs/031-mobile-session-client/design.md`.
+`SCRIBE_SHOTS=<dir> flutter test test/screens_test.dart` writes a picture of
+every staged screen, since the app blocks device screenshots.
 
 Complete release compatibility, a mid-range device, a second vendor keyboard
 and validation against a live host remain open.
@@ -72,8 +84,8 @@ For the full Android UI integration test, start a dedicated emulator and run
 root. The driver clears its test app's state, so a physical device needs the
 explicit `--physical` flag; the phone then reaches the fixture through an
 `adb reverse` tunnel. It launches an ignored, loopback-only server fixture with two in-memory
-PTYs, then verifies the real host fingerprint dialog, session list, viewport,
-explicit control, committed IME text, Ctrl+C, release and Android encrypted state.
+PTYs, then verifies the real host fingerprint sheet, session list, viewport,
+explicit control, directly typed text, Ctrl+C, release and Android encrypted state.
 The fixture checks exact input bytes on a raw slave without executing a shell.
 `--soak 100` runs one hundred real reconnects with one command each, verifies
 the PTY received exactly those commands, and rejects growing process memory.
@@ -103,6 +115,25 @@ was 5.3 ms and 7.0 ms. Before the fixes of that day the same test measured a
 output, input waited on the 50 ms read pacing, and each frame rebuilt the whole
 screen with one text layout per cell. The driver never connects to a user's
 Scribe server.
+
+Measured again 2026-12-17 on the same phone and network after the interface
+was rebuilt: key press to painted echo 40 ms median, 51 ms at the 95th
+percentile and 69 ms worst; reconnect to a painted viewport 211 ms; over 408
+frames, build time 8.2 ms at the 95th percentile and 10.6 ms at the 99th,
+raster time 5.2 ms and 5.6 ms. A plain profile build idles on the first
+screen at 241 MB with 134 MB of graphics, as before.
+
+Memory with a keyboard on screen is higher than the figures above, which
+never raised one: the earlier soak filled its text field through the
+controller. The first time any on-screen keyboard appears, window-buffer
+memory (Android's "EGL mtrack") grows by 64 MB, four full-screen buffers on
+this display, and does not come back when the keyboard hides. A stage-by-stage
+probe showed nothing else moving it, and focusing the plain session search
+field alone reproduces it, so it is not the terminal or the key row. With the
+harness attached the soak therefore plateaus near 355 MB once it types,
+against the 256 MiB target. Whether those buffers can be avoided or released
+is open. Screen transitions slide and never fade, which keeps a transition
+from needing a full-screen offscreen buffer.
 
 Builds currently use development signing, including local release-mode builds.
 Do not publish these artifacts. GPL/distribution review and signing ownership

@@ -322,6 +322,10 @@ This is an Operate surface for a developer checking or controlling existing
 work from a phone. The principal flow is host, session, terminal. Window layout
 reconstruction does not appear in the navigation.
 
+The visual direction was chosen on 2026-12-17 and is recorded, with the
+implemented interaction details, in `design.md`. The paragraph below is the
+earlier open question.
+
 Two visual directions remain available for a later visual review: a restrained
 terminal instrument using shared Scribe fonts and theme-aware terminal colors,
 or a more conventional platform utility using native navigation and control

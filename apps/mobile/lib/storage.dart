@@ -12,20 +12,46 @@ class SavedHost {
     required this.port,
     required this.tailnet,
     this.pin,
+    this.name,
   });
   final String address;
   final int port;
   final bool tailnet;
   final String? pin;
+
+  /// What the user calls this computer. Display only, never a trust key.
+  final String? name;
   String get key => '${tailnet ? 'tailnet' : 'lan'}:$address:$port';
-  String get label => '$address:$port';
-  SavedHost withPin(String value) =>
-      SavedHost(address: address, port: port, tailnet: tailnet, pin: value);
+  String get label => name ?? address;
+  String get endpoint => '$address:$port';
+  SavedHost withPin(String value) => SavedHost(
+    address: address,
+    port: port,
+    tailnet: tailnet,
+    pin: value,
+    name: name,
+  );
+  SavedHost withName(String? value) => SavedHost(
+    address: address,
+    port: port,
+    tailnet: tailnet,
+    pin: pin,
+    name: value,
+  );
+
+  /// A display name trimmed to what a row can show, or null when empty.
+  static String? cleanName(String value) {
+    final name = value.replaceAll(RegExp(r'\s+'), ' ').trim();
+    if (name.isEmpty) return null;
+    return name.length > 64 ? name.substring(0, 64) : name;
+  }
+
   Map<String, Object?> toJson() => {
     'address': address,
     'port': port,
     'tailnet': tailnet,
     'pin': pin,
+    if (name != null) 'name': name,
   };
 
   factory SavedHost.fromJson(Map<String, dynamic> value) {
@@ -33,6 +59,7 @@ class SavedHost {
     final port = value['port'];
     final tailnet = value['tailnet'];
     final pin = value['pin'];
+    final name = value['name'];
     if (address is! String ||
         address.isEmpty ||
         address.length > 253 ||
@@ -41,7 +68,9 @@ class SavedHost {
         port > 65535 ||
         tailnet is! bool ||
         (pin != null &&
-            (pin is! String || !RegExp(r'^[0-9a-f]{64}$').hasMatch(pin)))) {
+            (pin is! String || !RegExp(r'^[0-9a-f]{64}$').hasMatch(pin))) ||
+        (name != null &&
+            (name is! String || name.isEmpty || name.length > 64))) {
       throw const FormatException('Saved host data is invalid.');
     }
     return SavedHost(
@@ -49,6 +78,7 @@ class SavedHost {
       port: port,
       tailnet: tailnet,
       pin: pin as String?,
+      name: name as String?,
     );
   }
 }

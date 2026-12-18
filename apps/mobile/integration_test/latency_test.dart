@@ -29,27 +29,8 @@ void main() {
     // Paint the app's own frames as a normal launch would, not only on pumps.
     binding.framePolicy = LiveTestWidgetsFlutterBindingFramePolicy.fullyLive;
     await tester.pumpWidget(const ScribeApp());
-    await waitFor(tester, find.text('Choose a host'));
-    await setField(tester, field('Hostname or IP address'), testHost);
-    await setField(tester, field('Port'), port);
-    await tapVisible(tester, find.text('Connect'));
-    await waitFor(tester, find.text('Verify this Scribe host'));
-    expect(find.text(fingerprint), findsOneWidget);
-    await tapVisible(tester, find.text('Fingerprint matches'));
-    await waitFor(tester, find.byKey(ValueKey('session-$session')));
-    await tapVisible(tester, find.byKey(ValueKey('session-$session')));
-    await waitFor(tester, find.text('Viewing only'));
-    await waitFor(
-      tester,
-      find.byWidgetPredicate(
-        (widget) =>
-            widget is TextButton &&
-            widget.key == const ValueKey('session-control') &&
-            widget.onPressed != null,
-      ),
-    );
-    await tapVisible(tester, find.text('Take control'));
-    await waitFor(tester, find.text('You control this session'));
+    await addFixtureHost(tester, port, fingerprint);
+    await openAndControl(tester, session);
     Finder shows(String text) => find.byWidgetPredicate(
       (widget) =>
           widget is SessionViewport &&
@@ -95,16 +76,15 @@ void main() {
     await waitFor(tester, shows('199 scroll'), step: fast);
     await tester.pump(const Duration(seconds: 2));
     binding.removeTimingsCallback(record);
-    await tapVisible(tester, find.text('Release control'));
-    await waitFor(tester, find.text('Viewing only'));
-    await tapVisible(tester, find.byTooltip('Disconnect'));
-    await waitFor(tester, find.text('Choose a host'));
+    await releaseControl(tester);
+    await backToComputers(tester);
     // Recovery: a saved host back to a painted viewport of the same session.
     final recovery = Stopwatch()..start();
     await tester.tap(find.textContaining('$testHost:$port'));
     final row = find.byKey(ValueKey('session-$session'));
+    // The list being left is still sliding away, so take the one in front.
     await waitFor(tester, row.hitTestable(), step: fast);
-    await tester.tap(row);
+    await tester.tap(row.hitTestable());
     await waitFor(tester, find.byType(SessionViewport), step: fast);
     final recovered = recovery.elapsedMilliseconds;
     echoes.sort();

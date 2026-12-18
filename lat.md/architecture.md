@@ -100,8 +100,9 @@ lease, generation, pending request and geometry override;
 frames from the real Term. `apps/mobile/` is the Flutter application:
 `apps/mobile/rust/src/api/simple.rs` is the generated-binding boundary that owns
 connections, frame deduplication and the bounded pixel cache;
-`apps/mobile/lib/main.dart` owns hosts, sessions, control and input flow;
-`apps/mobile/lib/terminal_view.dart` paints frames and decoded images;
+`apps/mobile/lib/connection.dart` owns hosts, sessions, control and input flow
+behind three screens; `apps/mobile/lib/terminal_view.dart` paints frames and
+decoded images and handles terminal touch;
 `apps/mobile/lib/storage.dart` persists hosts and device identity through
 `MainActivity.kt`, which wraps them with Android Keystore AES-GCM, checks the
 active VPN and disables screen capture. See [[client#Mobile Session Client]],

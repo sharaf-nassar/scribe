@@ -5,6 +5,7 @@
         android:allowBackup="false"
         android:fullBackupContent="false"
         android:label="Scribe"
+        android:enableOnBackInvokedCallback="true"
         android:name="${applicationName}"
         android:icon="@mipmap/ic_launcher">
         <activity

@@ -11,6 +11,7 @@ void main() {
       final entries = await bundledLicenses().toList();
       final packages = entries.expand((entry) => entry.packages).toSet();
       expect(packages, contains('JetBrains Mono'));
+      expect(packages, contains('IBM Plex Sans'));
       expect(packages.where((name) => name.startsWith('rustls ')), isNotEmpty);
       expect(packages.length, greaterThan(140));
       String text(LicenseEntry entry) =>

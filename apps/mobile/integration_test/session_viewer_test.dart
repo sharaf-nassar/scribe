@@ -25,18 +25,15 @@ void main() {
       expect(port, isNotEmpty);
       expect(fingerprint.length, 64);
       expect(session, isNotEmpty);
+      // A stub keyboard: the test plays the part of the on-screen one.
+      tester.testTextInput.register();
+      addTearDown(tester.testTextInput.unregister);
       await tester.pumpWidget(const ScribeApp());
-      await waitFor(tester, find.text('Choose a host'));
-      await tester.enterText(field('Hostname or IP address'), testHost);
-      await tester.enterText(field('Port'), port);
-      FocusManager.instance.primaryFocus?.unfocus();
-      await tapVisible(tester, find.text('Connect'));
-      await waitFor(tester, find.text('Verify this Scribe host'));
-      expect(find.text(fingerprint), findsOneWidget);
-      await tapVisible(tester, find.text('Fingerprint matches'));
-      await waitFor(tester, find.byKey(ValueKey('session-$session')));
-      await tapVisible(tester, find.byKey(ValueKey('session-$session')));
-      await waitFor(tester, find.text('Viewing only'));
+      await addFixtureHost(tester, port, fingerprint);
+      await waitFor(tester, key('session-$session'));
+      await tapVisible(tester, key('session-$session'));
+      await waitFor(tester, find.text('Viewing'));
+      await waitFor(tester, find.byType(SessionViewport));
       final viewport = tester.widget<SessionViewport>(
         find.byType(SessionViewport),
       );
@@ -107,81 +104,76 @@ void main() {
         tester,
         find.byWidgetPredicate(
           (widget) =>
-              widget is TextButton &&
+              widget is FilledButton &&
               widget.key == const ValueKey('session-control') &&
               widget.onPressed != null,
         ),
       );
       await tapVisible(tester, find.text('Take control'));
-      await waitFor(tester, find.text('You control this session'));
+      await waitFor(tester, key('you-control'));
       // Control state is announced, not only painted.
       final semantics = tester.ensureSemantics();
       expect(
-        tester.getSemantics(find.text('You control this session')),
-        isSemantics(isLiveRegion: true),
+        tester.getSemantics(key('you-control')),
+        isSemantics(label: 'You control this session', isLiveRegion: true),
       );
-      final input = find.byKey(const ValueKey('terminal-input'));
-      await tester.showKeyboard(input);
-      tester.testTextInput.updateEditingValue(
-        const TextEditingValue(
-          text: 'phone',
-          selection: TextSelection.collapsed(offset: 5),
-          composing: TextRange(start: 0, end: 5),
-        ),
-      );
+      // Taking control raises the keyboard, wired straight to the session.
+      expect(tester.testTextInput.isVisible, isTrue);
+      final padding = tester.testTextInput.editingState!['text'] as String;
+      void keyboard(String typed, {int composing = 0}) {
+        final text = '$padding$typed';
+        tester.testTextInput.updateEditingValue(
+          TextEditingValue(
+            text: text,
+            selection: TextSelection.collapsed(offset: text.length),
+            composing: composing == 0
+                ? TextRange.empty
+                : TextRange(start: text.length - composing, end: text.length),
+          ),
+        );
+      }
+
+      // Text still being composed is not sent; committing it is.
+      keyboard('phone', composing: 5);
       await tester.pump();
-      await tapVisible(tester, find.byKey(const ValueKey('send-text')));
-      await waitFor(tester, find.text('Finish composing text before sending.'));
-      tester.testTextInput.updateEditingValue(
-        const TextEditingValue(
-          text: 'phone',
-          selection: TextSelection.collapsed(offset: 5),
-        ),
-      );
+      keyboard('phone');
+      await tester.testTextInput.receiveAction(TextInputAction.newline);
       await tester.pump();
-      await tapVisible(tester, find.byKey(const ValueKey('send-text')));
-      await waitFor(
-        tester,
-        find.byWidgetPredicate(
-          (widget) =>
-              widget is TextField &&
-              widget.key == const ValueKey('terminal-input') &&
-              widget.controller!.text.isEmpty &&
-              !widget.readOnly,
-        ),
-      );
-      await tapVisible(tester, find.text('Ctrl+C'));
+      // Ctrl+C is one tap away in the sheet of extra keys.
+      await tapVisible(tester, key('more-keys'));
+      await waitFor(tester, find.text('^C'));
+      await tapVisible(tester, find.text('^C'));
+      // A tap outside the sheet closes it.
+      await tester.tapAt(const Offset(200, 60));
+      await tester.pumpAndSettle();
       // A latched Ctrl turns the next typed character into one chord.
-      await tapVisible(tester, find.byKey(const ValueKey('modifier-Ctrl')));
+      await tapVisible(tester, key('modifier-ctrl'));
       await tester.pump();
       expect(
-        tester.getSemantics(find.byKey(const ValueKey('modifier-Ctrl'))),
+        tester.getSemantics(key('modifier-ctrl')),
         isSemantics(
           label: 'Control modifier for the next key',
           isButton: true,
+          hasToggledState: true,
           isToggled: true,
+          hasTapAction: true,
         ),
       );
       semantics.dispose();
-      await tester.showKeyboard(input);
-      tester.testTextInput.updateEditingValue(
-        const TextEditingValue(
-          text: 'd',
-          selection: TextSelection.collapsed(offset: 1),
-        ),
-      );
+      keyboard('phoned');
       await tester.pump();
-      expect(tester.widget<TextField>(input).controller!.text, isEmpty);
-      // Hardware keys type straight into the session while the draft is empty.
+      // Hardware keys type straight into the session.
       await tester.sendKeyEvent(LogicalKeyboardKey.keyA, character: 'a');
       await tester.sendKeyEvent(LogicalKeyboardKey.keyB, character: 'b');
       await tester.sendKeyEvent(LogicalKeyboardKey.arrowUp);
       // A paste reads the clipboard on tap and is sent only once confirmed,
       // behind the key strokes already queued.
       await Clipboard.setData(const ClipboardData(text: 'one\ntwo'));
-      await tapVisible(tester, find.byKey(const ValueKey('paste')));
+      await tapVisible(tester, key('more-keys'));
+      await waitFor(tester, key('paste'));
+      await tapVisible(tester, key('paste'));
       await waitFor(tester, find.text('Paste into this session?'));
-      await tapVisible(tester, find.byKey(const ValueKey('confirm-paste')));
+      await tapVisible(tester, key('confirm-paste'));
       await waitFor(
         tester,
         find.byWidgetPredicate(
@@ -194,8 +186,6 @@ void main() {
       addTearDown(() => tester.binding.setSurfaceSize(null));
       await tester.binding.setSurfaceSize(const Size(800, 150));
       await tester.pumpAndSettle();
-      await tester.ensureVisible(input);
-      await tester.pump();
       expect(tester.takeException(), isNull);
       expect(
         tester
@@ -205,10 +195,12 @@ void main() {
         80,
       );
       await tester.binding.setSurfaceSize(null);
-      FocusManager.instance.primaryFocus?.unfocus();
-      // Only an explicit fit resizes the host, and only for the controlled
+      await tester.pumpAndSettle();
+      // Only an explicit resize changes the host, and only for the controlled
       // session; releasing control hands the desktop size back.
-      await tapVisible(tester, find.byKey(const ValueKey('fit-to-phone')));
+      await tapVisible(tester, key('session-menu'));
+      await waitFor(tester, key('fit-to-phone'));
+      await tapVisible(tester, key('fit-to-phone'));
       await waitFor(
         tester,
         find.byWidgetPredicate(
@@ -218,15 +210,15 @@ void main() {
               widget.frame.columns >= 20,
         ),
       );
-      await tapVisible(tester, find.text('Release control'));
-      await waitFor(tester, find.text('Viewing only'));
+      await releaseControl(tester);
       await waitFor(
         tester,
         find.byWidgetPredicate(
           (widget) => widget is SessionViewport && widget.frame.columns == 80,
         ),
       );
-      expect(input, findsNothing);
+      expect(key('modifier-ctrl'), findsNothing);
+      expect(tester.testTextInput.isVisible, isFalse);
       // This reads the actual Android encrypted state, not a platform mock.
       final saved = SavedState();
       await saved.load();

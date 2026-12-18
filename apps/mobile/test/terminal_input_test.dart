@@ -1,0 +1,72 @@
+import 'package:flutter/services.dart';
+import 'package:flutter_test/flutter_test.dart';
+import 'package:scribe_mobile/terminal_input.dart';
+
+void main() {
+  testWidgets('the keyboard reaches the session as it is typed', (
+    tester,
+  ) async {
+    final events = <String>[];
+    final keyboard = TerminalKeyboard(
+      onText: (text) => events.add('text $text'),
+      onKey: (key) => events.add('key $key'),
+      onComposing: (text) {
+        if (text.isNotEmpty) events.add('composing $text');
+      },
+    );
+    addTearDown(keyboard.hide);
+    keyboard.show();
+    expect(tester.testTextInput.isVisible, isTrue);
+    // The hidden buffer opens as padding, so Backspace always has a target.
+    final padding = tester.testTextInput.editingState!['text'] as String;
+    expect(padding.length, greaterThan(8));
+    void edit(String text, {TextRange composing = TextRange.empty, int? at}) {
+      tester.testTextInput.updateEditingValue(
+        TextEditingValue(
+          text: text,
+          selection: TextSelection.collapsed(offset: at ?? text.length),
+          composing: composing,
+        ),
+      );
+    }
+
+    edit('${padding}l');
+    edit('${padding}ls');
+    expect(events, ['text l', 'text s']);
+    events.clear();
+    // Text still being composed stays on the phone until it is committed.
+    edit(
+      '${padding}lsni',
+      composing: TextRange(start: padding.length + 2, end: padding.length + 4),
+    );
+    expect(events, ['composing ni']);
+    events.clear();
+    edit('${padding}ls\u4f60');
+    expect(events, ['text \u4f60']);
+    events.clear();
+    // One deletion per character removed, an emoji counting once.
+    edit('${padding}ls');
+    edit('${padding}ls\u{1f600}');
+    edit('${padding}l');
+    expect(events, [
+      'key backspace',
+      'text \u{1f600}',
+      'key backspace',
+      'key backspace',
+    ]);
+    events.clear();
+    // Enter arrives as an action or as a line break, never as text.
+    await tester.testTextInput.receiveAction(TextInputAction.newline);
+    edit('${padding}l\nx');
+    expect(events, ['key enter', 'key enter', 'text x']);
+    events.clear();
+    // Moving the keyboard's cursor moves the terminal's instead.
+    edit('${padding}l\nx', at: padding.length + 1);
+    expect(events, ['key left', 'key left']);
+    events.clear();
+    // Deleting into the padding still deletes, and the padding is restored.
+    edit(padding.substring(0, 2));
+    expect(events.where((event) => event == 'key backspace').length, 65);
+    expect(tester.testTextInput.editingState!['text'], padding);
+  });
+}

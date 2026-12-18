@@ -46,6 +46,71 @@ Future<void> setField(WidgetTester tester, Finder finder, String text) async {
   await tester.pump();
 }
 
-Finder field(String label) => find.byWidgetPredicate(
-  (widget) => widget is TextField && widget.decoration?.labelText == label,
-);
+Finder key(String name) => find.byKey(ValueKey(name));
+
+/// Add the fixture host by address and accept its fingerprint, which must be
+/// the one the fixture announced.
+Future<void> addFixtureHost(
+  WidgetTester tester,
+  String port,
+  String fingerprint,
+) async {
+  // The button is live once the encrypted saved state has loaded.
+  await waitFor(
+    tester,
+    find.byWidgetPredicate(
+      (widget) =>
+          widget is FilledButton &&
+          widget.key == const ValueKey('add-host') &&
+          widget.onPressed != null,
+    ),
+  );
+  await tapVisible(tester, key('add-host'));
+  await waitFor(tester, key('host-address'));
+  await setField(tester, key('host-address'), testHost);
+  await setField(tester, key('host-port'), port);
+  await tapVisible(tester, find.text('Connect'));
+  await waitFor(tester, find.text('Is this your computer?'));
+  final shown = tester.widget<Text>(key('fingerprint')).data!;
+  expect(shown.replaceAll(RegExp(r'\s'), ''), fingerprint);
+  await tapVisible(tester, key('trust-host'));
+}
+
+/// Open [session] from the list and take control of it.
+Future<void> openAndControl(WidgetTester tester, String session) async {
+  await waitFor(tester, key('session-$session'));
+  await tapVisible(tester, key('session-$session'));
+  await waitFor(tester, find.text('Viewing'));
+  await waitFor(
+    tester,
+    find.byWidgetPredicate(
+      (widget) =>
+          widget is FilledButton &&
+          widget.key == const ValueKey('session-control') &&
+          widget.onPressed != null,
+    ),
+  );
+  await tapVisible(tester, find.text('Take control'));
+  await waitFor(tester, key('you-control'));
+}
+
+/// Give control back through the session menu.
+Future<void> releaseControl(WidgetTester tester) async {
+  await tapVisible(tester, key('session-menu'));
+  await waitFor(tester, key('release-control'));
+  await tapVisible(tester, key('release-control'));
+  await waitFor(tester, find.text('Viewing'));
+}
+
+/// Leave the session, then the computer, back to the first screen.
+Future<void> backToComputers(WidgetTester tester) async {
+  // The screen underneath keeps its own back button, so take the top one.
+  // A sheet that is still closing covers it for a moment.
+  final back = find.byTooltip('Back').hitTestable();
+  await waitFor(tester, back);
+  await tester.tap(back);
+  await waitFor(tester, key('session-filter').hitTestable());
+  await waitFor(tester, back);
+  await tester.tap(back);
+  await waitFor(tester, find.text('Add a computer').hitTestable());
+}

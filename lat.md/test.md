@@ -94,20 +94,33 @@ The explicitly ignored `mobile_device_fixture` opens a loopback-only TLS peer ov
 two test PTYs for `apps/mobile/run-device-test.py`. Its test-only pin adapter accepts
 fixture phone certificates without writing user trust stores. The driver runs
 on an emulator, or on a USB phone given the explicit `--physical` flag and an
-`adb reverse` tunnel to the loopback fixture. It clears only its own app, verifies the real Flutter fingerprint dialog,
+`adb reverse` tunnel to the loopback fixture. It clears only its own app, adds the fixture by address, verifies the real Flutter fingerprint sheet,
 selects a session and reads the canonical viewport plus Android encrypted state.
-Its control phase verifies uncommitted IME text stays local, sends committed text
-plus Enter and Ctrl+C, a latched Ctrl applied to one typed character,
+Its control phase plays the on-screen keyboard through a stub: uncommitted IME text stays local, committed text
+plus Enter go straight to the session, Ctrl+C comes from the sheet of extra keys, a latched Ctrl is applied to one typed character,
 hardware character and arrow keys, and a confirmed two-line clipboard paste,
 then releases control. It also reads the live-region and toggled semantics. A raw PTY fixture
 checks exact input bytes in order without a shell or signal delivery. The host
 tests `apps/mobile/test/keys_test.dart` and `notices_test.dart` cover the key
-lowering and the bundled license entries. `painter_test.dart` renders one frame
+lowering and the bundled license entries. `terminal_input_test.dart` drives the
+direct keyboard: committed text, one Backspace per removed character, Enter
+from an action or a line break, composing text held back, a cursor move turned
+into arrow keys and the padding restored after it is consumed.
+`viewport_test.dart` checks that a drag walks a tall screen before asking for
+history, that a sideways drag pans without asking for anything, that "Live"
+returns, and that only a real pinch changes text size. `screens_test.dart`
+stages every screen without a host: saved and newly found computers, first
+run, sessions that need a person listed first with duplicate titles kept
+distinct, the watching bar, fit-width, a dimmed disconnected frame, the key
+row with its arm, lock and clear modifier cycle, and a small phone at large
+text. With `SCRIBE_SHOTS=<dir>` it also writes a picture of each, which is how
+the look is reviewed while the app blocks device screenshots.
+`painter_test.dart` renders one frame
 through the viewport and through a per-cell reference with the real font and
 requires identical text pixels, plus an edge-to-edge merged background run. The keyboard-height layout keeps the
 original 80-column geometry. The fixture also commits a green classic Kitty
 image and a blue Unicode-placeholder image; the driver requires both decoded
-placements and samples painted pixels inside each. An explicit fit-to-phone
+placements and samples painted pixels inside each. The explicit resize in the session menu
 narrows the host grid only while controlling; release returns it to 80 columns.
 Ordinary tests never start this listener, and no user shell or live server is used.
 
@@ -119,8 +132,13 @@ lost, and the driver samples the app's PSS every two seconds and fails when the
 last third of samples outgrows the warmed-up middle by more than 25% plus 16 MiB.
 It also prints Android's per-category memory summary from its last sample.
 `--profile` runs it through `flutter drive --profile` for memory figures. The
-soak sets its fields through their controllers because Flutter accepts injected
-keyboard text only in debug builds; the viewer test keeps the injected path. A
+soak sends its marker through the Compose sheet, setting the field through its
+controller, because Flutter accepts injected keyboard text only in debug
+builds; the viewer test keeps the injected path. Going back from the session
+must not open a further connection, which the fixture's exact count checks.
+Because typing now raises the real keyboard on a phone, the soak's memory
+figures include the 64 MB of window buffers Android adds the first time any
+keyboard appears; `apps/mobile/README.md` records how that was isolated. A
 timed-out wait reports the text on screen, since the app blocks screenshots.
 
 `--latency` sets `SCRIBE_MOBILE_ECHO`, which makes the fixture echo every input

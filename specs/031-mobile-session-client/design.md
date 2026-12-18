@@ -1,0 +1,153 @@
+# Mobile client design: Console
+
+Status: implemented in `apps/mobile/lib/` on 2026-12-17. This is the visual
+and interaction design `spec.md` left open under "Mobile interaction design".
+Where the two disagree, this file is newer.
+
+## Direction
+
+Console is the "terminal instrument" direction the spec recommended. The phone
+should feel like the same product as the desktop settings window: one
+near-black ground, hairlines instead of cards, and colour used only to report
+state. The terminal is always the loudest thing on screen.
+
+Two other directions were mocked up and rejected on 2026-12-17: an
+all-monospace one that styled the chrome as a terminal interface (dense, long
+labels got tight) and a layered, card-based one with a mint accent (more
+colour competing with terminal output).
+
+## Tokens
+
+Defined once in `apps/mobile/lib/theme.dart`. Screens never use a raw colour or
+font size.
+
+| Role | Value | Use |
+|------|-------|-----|
+| ground | `#0c0d0f` | the one surface, including behind the terminal |
+| raised | `#17181c` | sheets and the small floating controls only |
+| hairline | 6% white | the rule between rows and regions |
+| edge | 12% white | outlines of fields, buttons and sheets' controls |
+| text | `#edeef1` | primary text and the filled primary button |
+| dim | `#9aa0a8` | body text, icons, key labels |
+| quiet | `#7d838d` | secondary text and idle state (4.6:1 on ground) |
+| live | `#6e8bff` | this phone's control, the cursor, focus, a latched key |
+| attention | `#e9b44c` | a session waiting on a person |
+| ok | `#5fc48c` | connected, an agent working |
+| error | `#ff7a70` | failure and destructive actions |
+
+Type: IBM Plex Sans (400, 500) for the interface and JetBrains Mono for
+anything the machine produced: addresses, paths, sizes, fingerprints, key
+labels and the terminal. Sizes are 28 display, 16 title, 15 body, 13 caption,
+12 tag and data, 11 tracked capitals for section labels. Interface text
+follows the system text scale; terminal text and key labels do not, so
+accessibility scaling never changes how much of a session fits.
+
+Geometry: 4 dp corner radius, 8 dp on the top of a sheet, a 4/8 dp spacing
+rhythm, 20 dp screen gutters, rows at least 64 dp tall and every control at
+least 48 dp, except the key row, whose keys are 48 dp tall and share the
+screen width like a keyboard's.
+
+Icons are twelve line glyphs drawn on a 24 grid with one 1.6 stroke
+(`GlyphIcon`), not the platform's filled icon font.
+
+State is always a dot and a word (`StateMark`), never colour alone. A working
+agent's dot breathes unless the system asks for reduced motion.
+
+## Screens
+
+The app is three screens, one below the other. The stack follows the
+connection: a session that ends or a computer that is left takes its screen
+with it, and the system back gesture is the same as the back button.
+Screens slide in from the right and out to the left in 260 ms and never
+fade, which needs no full-screen offscreen buffer on a high-resolution
+display; reduced motion removes the slide. The cost is that the system back
+gesture has no animated preview between screens.
+
+### Computers
+
+Saved computers first, each with its name, endpoint, connection method and a
+dot that is solid when the local network is advertising it right now. Below
+them, computers found on the network that are not saved yet. The search runs
+when the screen opens and on pull-to-refresh, which departs from the spec's
+"discover is an explicit action": it costs one multicast query and trusts
+nothing it finds. Adding by address is a sheet behind the one primary button.
+A row's menu renames or forgets the computer. First run explains how to turn
+on remote access on the computer.
+
+An unknown computer's fingerprint is shown in a sheet that cannot be
+dismissed by accident, in groups of four characters, four groups to a line.
+Declining returns to this screen.
+
+### Sessions
+
+Refreshed every two seconds while connected. Sessions whose agent is waiting
+for approval, waiting for input or in error come first under "Needs you"; the
+rest are grouped by workspace. Each row shows the title, the working directory
+shortened with `~`, and the agent state. Sessions that share a title also show
+a short id. A search field filters by title, workspace and directory.
+
+### Terminal
+
+A two-line header (title; computer, size and state), the terminal edge to
+edge, and one region at the bottom that changes with the phone's role:
+
+- Watching: a bar that says so and offers "Take control". It also carries a
+  pending request, another controller's name, a refusal, and a lost
+  connection with "Reconnect".
+- In control: the key row, above the keyboard when it is open.
+
+Touch on the terminal is always local and never resizes the session:
+
+| Gesture | Effect |
+|---------|--------|
+| drag up or down | scroll, first within a screen taller than the view, then into history, a row at a time with momentum |
+| drag sideways | pan a screen wider than the view; a thin bar shows the position |
+| pinch | text size in half-point steps, after a dead zone that ignores a clumsy two-finger touch |
+| tap | raise the keyboard (in control only) |
+| long press | open the screen's text for selection and copying |
+
+On a screen too short for everything, such as a phone on its side with the
+keyboard up, the header gives way and only the terminal and the key row
+remain. The first screen's title and the session search scroll with their
+lists for the same reason.
+
+A drag locks to its dominant direction. Scrolled back, a "Live" control
+returns to the newest output, and so does typing. A lost connection dims the
+last frame instead of leaving it looking live. The header's fit control
+shrinks text until every column shows, and restores the previous size on a
+second tap.
+
+## Input
+
+Taking control raises the keyboard and typing goes straight to the session;
+there is no draft field. The keyboard is opened as a password-style field,
+the one type keyboards neither predict, correct nor learn from. It edits a
+hidden padded buffer and only the difference is forwarded: characters as
+text, deletions as Backspace, Enter as Enter, and a move of the keyboard's
+own cursor as arrow keys. Text a keyboard is still composing is shown above
+the key row and sent when committed.
+
+Key row: `esc tab ctrl alt ← ↓ ↑ →`, more, keyboard. Keys that type fire on
+touch-down with a haptic tick and arrows repeat while held; the two that open
+or close something act when the finger lifts, because a new sheet cancels a
+touch that is still down. A modifier tap arms it for the next key, a second
+tap locks it (shown by a bar under the label) and a third clears it. "More"
+opens a sheet half the screen high and undimmed, so the terminal stays
+visible while its keys are tapped: Ctrl chords, navigation keys, F1 to F12
+and shell symbols, under Compose and Paste. Copying, resizing and releasing
+control live in the header's menu.
+
+Compose is a multi-line field with autocorrect and dictation for prompts to
+agents. Nothing leaves the phone until Insert (as typed) or Send (with Enter).
+Text with line breaks is sent as a paste.
+
+Paste still previews the clipboard and warns about line breaks before sending.
+
+Resizing the session to the phone stays an explicit menu action that states
+the size it will use and that the computer's size returns on release.
+
+## Not in this design
+
+Push notifications, a last-output preview per session, in-terminal text
+selection handles, user-defined key rows and gesture remapping, a two-pane
+tablet layout, and iOS.

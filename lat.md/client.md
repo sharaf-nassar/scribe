@@ -3798,9 +3798,19 @@ the desktop. Old local servers retain the legacy byte path.
 it owns the cancellable dial and session, maps shared errors to stable failure
 codes, deduplicates unchanged frames and control state, projects placements
 through the shared geometry module and caches canonical pixels per scene
-revision within the 8 MiB budget. `apps/mobile/lib/main.dart` owns saved
-hosts, fingerprint confirmation, the session picker, polling, control and input
-actions and reconnect backoff. `apps/mobile/lib/terminal_view.dart` paints
+revision within the 8 MiB budget. `apps/mobile/lib/connection.dart` is the one
+owner of the live link: saved hosts, the dial, the session list, frame
+polling, control, the ordered input queue and reconnect backoff. Screens
+listen to it and never call the bridge. `apps/mobile/lib/main.dart` keeps a
+three-screen stack in step with it (`hosts_screen.dart`,
+`sessions_screen.dart`, `terminal_screen.dart`), so a session that ends or a
+host that is left takes its screen with it and the back gesture is the same
+as the back button. Screens slide and never fade, so a transition needs no
+full-screen offscreen buffer. Leaving a session releases control and detaches on the
+same link; only a link that cannot detach is replaced. The look is the
+Console design in `specs/031-mobile-session-client/design.md`, with every
+colour and type role defined once in `apps/mobile/lib/theme.dart`.
+`apps/mobile/lib/terminal_view.dart` paints
 row runs, decorations, cursor and three image layers from decoded textures.
 A run is consecutive same-colour, same-face printable ASCII, joined across
 blanks and laid out once with ligatures, contextual alternates and kerning
@@ -3814,9 +3824,12 @@ repaints the terminal without rebuilding the surrounding controls.
 credential through the platform channel implemented by
 `apps/mobile/android/app/src/main/kotlin/dev/scribe/scribe_mobile/MainActivity.kt`.
 
-The host screen's explicit search asks `MainActivity.kt` to browse
-`_scribe._tcp` with Android's `NsdManager` for three seconds and lists the
-hosts that resolved, preferring an IPv4 address. An advert is an untrusted
+The first screen lists saved computers and, below them, the ones the local
+network is advertising. Opening it or pulling to refresh asks `MainActivity.kt`
+to browse `_scribe._tcp` with Android's `NsdManager` for three seconds and
+lists the hosts that resolved, preferring an IPv4 address. A saved computer
+being advertised shows a solid dot; one found for the first time contributes
+its advertised name as a display label only. An advert is an untrusted
 hint that supplies only an address and port: malformed entries are dropped and
 connecting goes through the same fingerprint verification as manual entry.
 
@@ -3833,33 +3846,48 @@ Backgrounding cancels an in-flight dial and closes the observer. Foreground
 reconnect uses bounded backoff and returns only to viewing, never window takeover.
 One frame request is outstanding at a time, and unchanged Rust frames and control
 state do not cross the UI boundary or trigger a repaint. Control operations ignore
-older viewport callbacks and force the next frame across the cache boundary. Local font and scroll actions never
-send PTY resize or input frames. Copy is user-initiated; terminal content is not
+older viewport callbacks and force the next frame across the cache boundary.
+While connected the session list is read again every two seconds, which is
+what keeps agent states current; sessions waiting on a person are listed
+first. Touch on the terminal is local: a drag pans a wide screen or walks back
+a row at a time, first through a screen taller than the view and then into
+host history, a pinch changes text size past a small dead zone, and fit-width
+shrinks text until every column shows. None of it sends PTY resize or input
+frames. Copy is user-initiated; terminal content is not
 stored on disk. Android screen capture is disabled. iOS execution is deferred.
 
 Take/release controls apply to the selected session. Under request-and-grant
 the same control shows the request as pending and offers cancellation; a denial
-or lapse is shown once. The native IME composer
-sends only explicitly submitted text after composition completes, with an optional
-Enter in the same transaction. A shortcut strip supplies complete virtual key
-strokes through the shared encoder. Its Ctrl and Alt buttons latch for one
-stroke: the next strip key, hardware key, or character typed into an empty
-draft is sent with them. Hardware keys type straight into the controlled
-session while the draft is empty; `apps/mobile/lib/keys.dart` lowers each press
-to a named key, a Ctrl/Alt chord or literal text, and a non-empty draft keeps
-the keys for local editing. Strokes leave through one ordered queue that joins
+or lapse is shown once. Taking control raises the keyboard and typing goes
+straight to the session with no draft field.
+`apps/mobile/lib/terminal_input.dart` opens the keyboard as a password-style
+field, which keyboards neither predict, correct nor learn from, over a hidden
+padded buffer, and forwards only the difference from the last committed
+buffer: characters as text, deletions as Backspace, a line break or the
+keyboard's action as Enter, and a move of the keyboard's own cursor as arrow
+keys. Text still being composed stays local and is shown above the key row
+until committed. The key row supplies Esc, Tab, arrows that repeat while held
+and latching Ctrl and Alt: one tap arms a modifier for the next stroke from
+any source, a second locks it and a third clears it. A sheet of further keys
+stays open, undimmed, while its keys are tapped, and leads to Compose, a
+multi-line field with autocorrect and dictation whose text leaves the phone
+only on Insert or Send; text with line breaks is sent as a paste. Hardware
+keys type straight into the controlled session unless a sheet is on top;
+`apps/mobile/lib/keys.dart` lowers each press to a named key, a Ctrl/Alt chord
+or literal text. Strokes leave through one ordered queue that joins
 consecutive typed characters into one write, lets a held key repeat only as
 fast as the link delivers, and drops everything queued after a failed send or
 lost control. An acknowledged stroke triggers a frame read at once instead of
-waiting out the 50 ms poll timer. The strip's Paste action reads the clipboard only on that tap,
+waiting out the 50 ms poll timer. Paste reads the clipboard only on that tap,
 previews the text with a line-break warning, and sends one `Paste` after
-confirmation, behind any strokes still queued. Device learning, autocorrection and smart
-punctuation are disabled; typed text can be hidden. Pending text clears on
-control loss, session change and backgrounding. Uncertain input never retries;
+confirmation, behind any strokes still queued. Queued strokes and latched
+modifiers clear on control loss, session change and backgrounding, and the
+keyboard closes with the control that let it type. Uncertain input never retries;
 a warning survives reconnect until the user acknowledges inspecting the session.
-Small keyboard-visible layouts scroll rather than changing PTY geometry. Only
-the explicit fit-to-phone action, available while controlling, resizes the host
-session, using the measured cell box at the current local font size.
+A keyboard-shortened view follows the cursor rather than changing PTY geometry. Only
+the explicit resize action in the session menu, available while controlling,
+resizes the host session, to the cells the phone shows at the current text
+size with the keyboard away, and says so before it does.
 
 Graphics-capable reads carry the host's committed scene. The Rust bridge pulls
 canonical pixels once per image and scene revision in bounded chunks, retains
@@ -3874,10 +3902,11 @@ from the frame's retained combining marks and colours, one clipped paint per
 cell. Over-budget scenes are labeled rather than painted partially.
 
 Status, error and delivery-warning text are live regions, so TalkBack announces
-control changes without reading terminal cells; strip keys carry spoken names
-and the latched modifiers report a toggled state. `apps/mobile/lib/notices.dart`
+control changes without reading terminal cells; row keys carry spoken names,
+the latched modifiers report a toggled state, and every state is a dot plus a
+word so colour is never the only signal. `apps/mobile/lib/notices.dart`
 registers the bundled font license and `assets/rust-licenses.txt` with
-Flutter's license registry, and the host screen opens the standard license
+Flutter's license registry, and the first screen's menu opens the standard license
 page. `apps/mobile/generate-notices.py` rebuilds that asset from the license
 files of every crate the bridge links, grouped by identical text; rerun it
 after `rust/Cargo.lock` changes.

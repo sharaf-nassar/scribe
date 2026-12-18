@@ -6,6 +6,7 @@ import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 
 import 'src/rust/api/simple.dart';
+import 'theme.dart';
 
 /// Decoded canonical images for the current scene revision. Images arrive
 /// as they are first painted; a new revision disposes every earlier one.
@@ -101,27 +102,50 @@ void forgetLayouts() {
   _layouts.clear();
 }
 
-/// Display-only surface. Local font/viewport changes never resize the host PTY.
-class SessionViewport extends StatelessWidget {
+/// The frame's text as plain lines, for copying and for screen readers.
+String transcriptOf(DisplayFrame frame) => List.generate(
+  frame.rows,
+  (row) => List.generate(frame.columns, (column) {
+    final index = row * frame.columns + column;
+    if (frame.styles[index] & 128 != 0) return '';
+    final glyph = frame.text[index];
+    return glyph.startsWith('\u{10eeee}') ? ' ' : glyph;
+  }).join().trimRight(),
+).join('\n');
+
+/// The terminal surface and its touch handling. Dragging pans a wide screen
+/// and walks back through history, pinching changes the local text size.
+/// None of it resizes the host PTY or sends input.
+class SessionViewport extends StatefulWidget {
   const SessionViewport({
     super.key,
     required this.frame,
     required this.fontSize,
     this.images,
+    this.controlling = false,
+    this.offset = 0,
+    this.onHistory,
+    this.onFontSize,
+    this.onTap,
+    this.onLongPress,
   });
   final DisplayFrame frame;
   final double fontSize;
   final SceneImages? images;
 
-  String get transcript => List.generate(
-    frame.rows,
-    (row) => List.generate(frame.columns, (column) {
-      final index = row * frame.columns + column;
-      if (frame.styles[index] & 128 != 0) return '';
-      final glyph = frame.text[index];
-      return glyph.startsWith('\u{10eeee}') ? ' ' : glyph;
-    }).join().trimRight(),
-  ).join('\n');
+  /// A solid cursor marks a session this phone is typing into.
+  final bool controlling;
+
+  /// History rows the owner last asked the host for.
+  final int offset;
+  final ValueChanged<int>? onHistory;
+  final ValueChanged<double>? onFontSize;
+  final VoidCallback? onTap;
+  final VoidCallback? onLongPress;
+
+  static const minFontSize = 5.0, maxFontSize = 28.0;
+
+  String get transcript => transcriptOf(frame);
 
   /// The monospace cell box for one font size; shared with fit-to-phone sizing.
   static TextStyle styleFor(double fontSize) =>
@@ -137,102 +161,379 @@ class SessionViewport extends StatelessWidget {
     return cell;
   }
 
+  /// The largest text size that shows [columns] across [width].
+  static double fitFontSize(int columns, double width) {
+    final unit = cellFor(100).width / 100;
+    final size = width / (columns * unit);
+    return ((size * 10).floor() / 10).clamp(minFontSize, maxFontSize);
+  }
+
+  @override
+  State<SessionViewport> createState() => _SessionViewportState();
+}
+
+class _SessionViewportState extends State<SessionViewport>
+    with SingleTickerProviderStateMixin {
+  late final _fling = AnimationController.unbounded(vsync: this)
+    ..addListener(_flingTick);
+  Simulation? _flingX, _flingY;
+  double _flungX = 0, _flungY = 0;
+  Size _view = Size.zero;
+  Size _cell = Size.zero;
+  // Rows scrolled back from live: first within a screen taller than the
+  // view, then into the host's history.
+  int _scroll = 0;
+  double? _anchor;
+  double _dragY = 0;
+  double _panX = 0;
+  double _startSize = 0;
+  bool _zooming = false;
+  Axis? _axis;
+  Offset _travel = Offset.zero;
+
+  double get _gridWidth => widget.frame.columns * _cell.width;
+  double get _gridHeight => widget.frame.rows * _cell.height;
+  double get _maxPanX => math.max(0, _gridWidth - _view.width);
+
+  /// Top of the live window in a screen taller than the view: the bottom of
+  /// the screen, unless the cursor sits above that. While scrolled back it
+  /// stays where scrolling began, so a history frame without a cursor does
+  /// not shift the rows already on screen.
+  double get _liveTop {
+    final maxTop = math.max(0.0, _gridHeight - _view.height);
+    if (_scroll > 0 && _anchor != null) return math.min(_anchor!, maxTop);
+    final frame = widget.frame;
+    if (!frame.cursorVisible || frame.cursorRow * _cell.height >= maxTop) {
+      return maxTop;
+    }
+    return math.max(0, (frame.cursorRow + 1) * _cell.height - _view.height);
+  }
+
+  int get _localRows =>
+      _cell.height == 0 ? 0 : (_liveTop / _cell.height).ceil();
+  int get _maxScroll => _localRows + widget.frame.availableHistory;
+  int get _history => math.max(0, _scroll - _localRows);
+  double get _top => math.max(0, _liveTop - _scroll * _cell.height);
+
+  @override
+  void didUpdateWidget(SessionViewport old) {
+    super.didUpdateWidget(old);
+    // Typing or "Live" elsewhere moved the history position.
+    if (widget.offset != old.offset && widget.offset != _history) {
+      _scroll = widget.offset == 0 ? 0 : _localRows + widget.offset;
+    }
+    final frame = widget.frame;
+    if (widget.controlling &&
+        frame.cursorVisible &&
+        frame.cursorColumn != old.frame.cursorColumn &&
+        _cell.width > 0) {
+      // Keep the cursor on screen while typing across a wide session.
+      final left = frame.cursorColumn * _cell.width;
+      if (left < _panX) {
+        _panX = math.max(0, left - _cell.width * 4);
+      } else if (left + _cell.width > _panX + _view.width) {
+        _panX = math.min(_maxPanX, left + _cell.width * 5 - _view.width);
+      }
+    }
+  }
+
+  void _scrollBy(int rows) {
+    if (_scroll == 0) _anchor = _liveTop;
+    final next = (_scroll + rows).clamp(0, _maxScroll);
+    if (next == _scroll) return;
+    final before = _history;
+    setState(() => _scroll = next);
+    if (_history != before) widget.onHistory?.call(_history);
+  }
+
+  void _dragBy(Offset delta) {
+    if (_axis != Axis.vertical && delta.dx != 0) {
+      final next = (_panX - delta.dx).clamp(0.0, _maxPanX);
+      if (next != _panX) setState(() => _panX = next);
+    }
+    if (_axis != Axis.horizontal && _cell.height > 0) {
+      _dragY += delta.dy;
+      final rows = (_dragY / _cell.height).truncate();
+      if (rows != 0) {
+        _dragY -= rows * _cell.height;
+        _scrollBy(rows);
+      }
+    }
+  }
+
+  void _flingTick() {
+    final seconds = _fling.lastElapsedDuration == null
+        ? 0.0
+        : _fling.lastElapsedDuration!.inMicroseconds / 1e6;
+    final x = _flingX?.x(seconds) ?? 0, y = _flingY?.x(seconds) ?? 0;
+    final step = Offset(x - _flungX, y - _flungY);
+    _dragBy(step);
+    _flungX = x;
+    _flungY = y;
+    // Momentum has nowhere to go once the edge it heads for is reached.
+    if (step.dy > 0 && _scroll == _maxScroll ||
+        step.dy < 0 && _scroll == 0 ||
+        step.dx > 0 && _panX == 0 ||
+        step.dx < 0 && _panX == _maxPanX) {
+      _fling.stop();
+    }
+  }
+
+  void _onScaleStart(ScaleStartDetails details) {
+    _fling.stop();
+    _startSize = widget.fontSize;
+    _zooming = false;
+    _axis = null;
+    _travel = Offset.zero;
+    _dragY = 0;
+  }
+
+  void _onScaleUpdate(ScaleUpdateDetails details) {
+    if (details.pointerCount >= 2) {
+      // A small dead zone keeps a clumsy two-finger touch from resizing text.
+      if (!_zooming && (details.scale - 1).abs() < 0.08) return;
+      _zooming = true;
+      final size = ((_startSize * details.scale * 2).round() / 2).clamp(
+        SessionViewport.minFontSize,
+        SessionViewport.maxFontSize,
+      );
+      if (size != widget.fontSize) widget.onFontSize?.call(size);
+      return;
+    }
+    if (_zooming) return;
+    _travel += details.focalPointDelta;
+    // Lock to the dominant direction so reading history never drifts sideways.
+    _axis ??= _travel.distance < 8
+        ? null
+        : _travel.dx.abs() > _travel.dy.abs()
+        ? Axis.horizontal
+        : Axis.vertical;
+    if (_axis != null) _dragBy(details.focalPointDelta);
+  }
+
+  void _onScaleEnd(ScaleEndDetails details) {
+    if (_zooming || _axis == null) return;
+    final velocity = details.velocity.pixelsPerSecond;
+    final speed = _axis == Axis.vertical ? velocity.dy : velocity.dx;
+    if (speed.abs() < 300 || MediaQuery.disableAnimationsOf(context)) return;
+    _flungX = _flungY = 0;
+    _flingX = _axis == Axis.horizontal
+        ? ClampingScrollSimulation(position: 0, velocity: velocity.dx)
+        : null;
+    _flingY = _axis == Axis.vertical
+        ? ClampingScrollSimulation(position: 0, velocity: velocity.dy)
+        : null;
+    _fling.animateWith(_flingX ?? _flingY!);
+  }
+
+  @override
+  void dispose() {
+    _fling.dispose();
+    super.dispose();
+  }
+
   @override
   Widget build(BuildContext context) {
-    final style = styleFor(fontSize);
-    final cell = cellFor(fontSize);
-    return Column(
-      children: [
-        Expanded(
-          child: Semantics(
-            label: 'Terminal viewport\n$transcript',
-            child: ExcludeSemantics(
-              child: SingleChildScrollView(
-                child: SingleChildScrollView(
-                  scrollDirection: Axis.horizontal,
-                  child: RepaintBoundary(
-                    key: const ValueKey('terminal-pixels'),
-                    child: CustomPaint(
-                      size: Size(
-                        frame.columns * cell.width,
-                        frame.rows * cell.height,
-                      ),
-                      painter: _FramePainter(frame, cell, style, images),
-                    ),
-                  ),
-                ),
-              ),
-            ),
-          ),
-        ),
-        Row(
-          mainAxisAlignment: MainAxisAlignment.spaceBetween,
+    final frame = widget.frame;
+    final style = SessionViewport.styleFor(widget.fontSize);
+    _cell = SessionViewport.cellFor(widget.fontSize);
+    return LayoutBuilder(
+      builder: (context, constraints) {
+        _view = constraints.biggest;
+        _panX = _panX.clamp(0.0, _maxPanX);
+        _scroll = _scroll.clamp(0, _maxScroll);
+        final back = _scroll > 0;
+        return Stack(
           children: [
-            Padding(
-              padding: const EdgeInsets.only(left: 16),
-              child: Text(
-                '${frame.columns} × ${frame.rows} · ${frame.historyOffset == 0 ? 'Live' : '${frame.historyOffset} rows back'}${_sceneNote(frame.scene)}',
-                semanticsLabel:
-                    '${frame.columns} columns by ${frame.rows} rows, ${frame.historyOffset == 0 ? 'live' : '${frame.historyOffset} rows back'}${_sceneNote(frame.scene)}',
-              ),
-            ),
-            TextButton(
-              onPressed: () => showModalBottomSheet<void>(
-                context: context,
-                isScrollControlled: true,
-                builder: (context) => SafeArea(
-                  child: Padding(
-                    padding: const EdgeInsets.all(16),
-                    child: SizedBox(
-                      height: MediaQuery.sizeOf(context).height * .65,
-                      child: Column(
-                        children: [
-                          Row(
-                            mainAxisAlignment: MainAxisAlignment.spaceBetween,
-                            children: [
-                              const Text(
-                                'Screen text',
-                                style: TextStyle(fontSize: 20),
+            Positioned.fill(
+              child: GestureDetector(
+                behavior: HitTestBehavior.opaque,
+                onTap: widget.onTap,
+                onLongPress: widget.onLongPress,
+                onScaleStart: _onScaleStart,
+                onScaleUpdate: _onScaleUpdate,
+                onScaleEnd: _onScaleEnd,
+                child: Semantics(
+                  label: 'Terminal viewport\n${widget.transcript}',
+                  child: ExcludeSemantics(
+                    child: ClipRect(
+                      child: OverflowBox(
+                        alignment: Alignment.topLeft,
+                        minWidth: _gridWidth,
+                        maxWidth: _gridWidth,
+                        minHeight: _gridHeight,
+                        maxHeight: _gridHeight,
+                        child: Transform.translate(
+                          offset: Offset(-_panX, -_top),
+                          child: RepaintBoundary(
+                            key: const ValueKey('terminal-pixels'),
+                            child: CustomPaint(
+                              size: Size(_gridWidth, _gridHeight),
+                              painter: _FramePainter(
+                                frame,
+                                _cell,
+                                style,
+                                widget.images,
+                                widget.controlling,
                               ),
-                              TextButton(
-                                onPressed: () => Clipboard.setData(
-                                  ClipboardData(text: transcript),
-                                ),
-                                child: const Text('Copy all'),
-                              ),
-                            ],
-                          ),
-                          Expanded(
-                            child: SingleChildScrollView(
-                              child: SelectableText(transcript, style: style),
                             ),
                           ),
-                        ],
+                        ),
                       ),
                     ),
                   ),
                 ),
               ),
-              child: const Text('Select / copy'),
             ),
+            // How much of a wide screen is showing, and where.
+            if (_maxPanX > 0)
+              Positioned(
+                left: 8,
+                right: 8,
+                bottom: 2,
+                height: 2,
+                child: IgnorePointer(
+                  child: CustomPaint(
+                    painter: _PanPainter(
+                      _panX / _gridWidth,
+                      _view.width / _gridWidth,
+                    ),
+                  ),
+                ),
+              ),
+            if (back)
+              Positioned(
+                right: 12,
+                bottom: 12,
+                child: _LivePill(
+                  rows: _scroll,
+                  onPressed: () {
+                    _fling.stop();
+                    _scrollBy(-_scroll);
+                  },
+                ),
+              ),
           ],
-        ),
-      ],
+        );
+      },
     );
   }
 }
 
-String _sceneNote(DisplayScene? scene) {
-  if (scene == null) return '';
-  return scene.overBudget ? ' · images exceed the 8 MiB phone budget' : '';
+class _PanPainter extends CustomPainter {
+  _PanPainter(this.start, this.extent);
+  final double start, extent;
+
+  @override
+  void paint(Canvas canvas, Size size) {
+    canvas.drawRect(Offset.zero & size, Paint()..color = Shade.hairline);
+    canvas.drawRect(
+      Rect.fromLTWH(start * size.width, 0, extent * size.width, size.height),
+      Paint()..color = Shade.quiet,
+    );
+  }
+
+  @override
+  bool shouldRepaint(covariant _PanPainter oldDelegate) =>
+      oldDelegate.start != start || oldDelegate.extent != extent;
+}
+
+class _LivePill extends StatelessWidget {
+  const _LivePill({required this.rows, required this.onPressed});
+  final int rows;
+  final VoidCallback onPressed;
+
+  @override
+  Widget build(BuildContext context) => Semantics(
+    button: true,
+    label: 'Return to live output, $rows rows back',
+    excludeSemantics: true,
+    child: GestureDetector(
+      key: const ValueKey('to-live'),
+      behavior: HitTestBehavior.opaque,
+      onTap: onPressed,
+      // The visible pill is smaller than its 48 dp touch area.
+      child: Container(
+        constraints: const BoxConstraints(minWidth: 48, minHeight: 48),
+        alignment: Alignment.bottomRight,
+        child: Container(
+          height: 32,
+          padding: const EdgeInsets.symmetric(horizontal: 10),
+          decoration: BoxDecoration(
+            color: Shade.raised,
+            border: Border.all(color: Shade.edge),
+            borderRadius: BorderRadius.circular(4),
+          ),
+          child: Row(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              const GlyphIcon(Glyph.down, size: 14, color: Shade.text),
+              const SizedBox(width: 6),
+              Text('Live', style: Face.tag.copyWith(color: Shade.text)),
+            ],
+          ),
+        ),
+      ),
+    ),
+  );
+}
+
+/// The screen's text in a sheet where it can be selected and copied.
+Future<void> showTranscript(BuildContext context, DisplayFrame frame) {
+  final text = transcriptOf(frame);
+  return showModalBottomSheet<void>(
+    context: context,
+    isScrollControlled: true,
+    useSafeArea: true,
+    builder: (context) => SafeArea(
+      child: SizedBox(
+        height: MediaQuery.sizeOf(context).height * .7,
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.stretch,
+          children: [
+            Padding(
+              padding: const EdgeInsets.fromLTRB(20, 8, 8, 0),
+              child: Row(
+                children: [
+                  const Expanded(child: Text('Screen text', style: Face.title)),
+                  TextButton(
+                    onPressed: () {
+                      Clipboard.setData(ClipboardData(text: text));
+                      Navigator.pop(context);
+                    },
+                    child: const Text('Copy all'),
+                  ),
+                ],
+              ),
+            ),
+            const Divider(height: 1, thickness: 1),
+            Expanded(
+              child: SingleChildScrollView(
+                padding: const EdgeInsets.all(20),
+                child: SingleChildScrollView(
+                  scrollDirection: Axis.horizontal,
+                  child: SelectableText(
+                    text,
+                    style: SessionViewport.styleFor(12)
+                        .copyWith(color: Shade.text),
+                  ),
+                ),
+              ),
+            ),
+          ],
+        ),
+      ),
+    ),
+  );
 }
 
 class _FramePainter extends CustomPainter {
-  _FramePainter(this.frame, this.cell, this.style, this.images);
+  _FramePainter(this.frame, this.cell, this.style, this.images, this.solid);
   final DisplayFrame frame;
   final Size cell;
   final TextStyle style;
   final SceneImages? images;
+  final bool solid;
 
   void paintImages(Canvas canvas, int layer) {
     final scene = frame.scene;
@@ -403,18 +704,34 @@ class _FramePainter extends CustomPainter {
     }
     paintImages(canvas, 2);
     if (frame.cursorVisible) {
-      canvas.drawRect(
-        Rect.fromLTWH(
-          frame.cursorColumn * cell.width,
-          frame.cursorRow * cell.height,
-          cell.width,
-          cell.height,
-        ),
-        Paint()
-          ..color = const Color(0xff9dcdb6)
-          ..style = PaintingStyle.stroke
-          ..strokeWidth = 1,
+      final box = Rect.fromLTWH(
+        frame.cursorColumn * cell.width,
+        frame.cursorRow * cell.height,
+        cell.width,
+        cell.height,
       );
+      if (solid) {
+        // A filled block with its glyph cut out in the ground colour.
+        canvas.drawRect(box, Paint()..color = Shade.live);
+        final index = frame.cursorRow * frame.columns + frame.cursorColumn;
+        final glyph = index < frame.text.length ? frame.text[index] : ' ';
+        if (glyph != ' ' && !glyph.startsWith('\u{10eeee}')) {
+          _layout(
+            glyph,
+            Shade.ground.toARGB32(),
+            frame.styles[index] & 5,
+            style,
+          ).paint(canvas, box.topLeft);
+        }
+      } else {
+        canvas.drawRect(
+          box.deflate(.5),
+          Paint()
+            ..color = Shade.live
+            ..style = PaintingStyle.stroke
+            ..strokeWidth = 1,
+        );
+      }
     }
   }
 
@@ -423,5 +740,6 @@ class _FramePainter extends CustomPainter {
       oldDelegate.frame != frame ||
       oldDelegate.cell != cell ||
       oldDelegate.style != style ||
-      oldDelegate.images != images;
+      oldDelegate.images != images ||
+      oldDelegate.solid != solid;
 }

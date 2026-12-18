@@ -22,51 +22,25 @@ void main() {
     const iterations = int.fromEnvironment('SOAK', defaultValue: 0);
     expect(iterations, greaterThan(0));
     await tester.pumpWidget(const ScribeApp());
-    await waitFor(tester, find.text('Choose a host'));
-    final input = find.byKey(const ValueKey('terminal-input'));
     for (var index = 0; index < iterations; index++) {
       if (index == 0) {
-        await setField(tester, field('Hostname or IP address'), testHost);
-        await setField(tester, field('Port'), port);
-        FocusManager.instance.primaryFocus?.unfocus();
-        await tapVisible(tester, find.text('Connect'));
-        await waitFor(tester, find.text('Verify this Scribe host'));
-        expect(find.text(fingerprint), findsOneWidget);
-        await tapVisible(tester, find.text('Fingerprint matches'));
+        await addFixtureHost(tester, port, fingerprint);
       } else {
         await tapVisible(tester, find.textContaining('$testHost:$port'));
       }
-      await waitFor(tester, find.byKey(ValueKey('session-$session')));
-      await tapVisible(tester, find.byKey(ValueKey('session-$session')));
-      await waitFor(tester, find.text('Viewing only'));
-      await waitFor(
-        tester,
-        find.byWidgetPredicate(
-          (widget) =>
-              widget is TextButton &&
-              widget.key == const ValueKey('session-control') &&
-              widget.onPressed != null,
-        ),
-      );
-      await tapVisible(tester, find.text('Take control'));
-      await waitFor(tester, find.text('You control this session'));
-      await setField(tester, input, 'r$index');
-      await tapVisible(tester, find.byKey(const ValueKey('send-text')));
-      await waitFor(
-        tester,
-        find.byWidgetPredicate(
-          (widget) =>
-              widget is TextField &&
-              widget.key == const ValueKey('terminal-input') &&
-              widget.controller!.text.isEmpty &&
-              !widget.readOnly,
-        ),
-      );
-      await tapVisible(tester, find.text('Release control'));
-      await waitFor(tester, find.text('Viewing only'));
-      // Disconnect returns to the host list without a further connection.
-      await tapVisible(tester, find.byTooltip('Disconnect'));
-      await waitFor(tester, find.text('Choose a host'));
+      await openAndControl(tester, session);
+      // One marker per connection, sent through the compose sheet because a
+      // profile build cannot inject keyboard text.
+      await tapVisible(tester, key('more-keys'));
+      await waitFor(tester, key('compose'));
+      await tapVisible(tester, key('compose'));
+      await waitFor(tester, key('compose-input'));
+      await setField(tester, key('compose-input'), 'r$index');
+      await tapVisible(tester, key('compose-send'));
+      await waitFor(tester, key('toggle-keyboard').hitTestable());
+      await releaseControl(tester);
+      // Going back detaches and leaves without a further connection.
+      await backToComputers(tester);
     }
     await tester.pumpWidget(const SizedBox.shrink());
     await tester.pump();
