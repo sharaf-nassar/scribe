@@ -89,7 +89,10 @@ a higher version code to be offered, downloaded and handed to the platform
 byte for byte; the same or a lower code to be no update; a development build
 never to ask; a failed check to be silent at launch and explained when the
 user asked; and a download shorter or longer than the manifest said never to
-reach the installer. It also moves the stand-in's latest release on between
+reach the installer. With the clock moved, it requires returning to the app to
+read the manifest again only once the last reading is a day old, a failed
+check to be retried on the next return, and neither to clear a notice that is
+showing. It also moves the stand-in's latest release on between
 the manifest and the APK and requires the APK to come from the release the
 manifest was read from, and requires Android's refusal to be shown while a
 cancelled prompt is not. `screens_test.dart` stages the offer, its progress,

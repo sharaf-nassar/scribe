@@ -3966,7 +3966,11 @@ latest-release address ([[architecture#Build Tooling#Mobile Release]]). A
 higher code than its own is an update, which the first screen offers above the
 computers; nothing is downloaded until the offer is tapped. The check at
 launch is silent unless it finds one, and the same check from the menu says
-what it found.
+what it found. A phone keeps an app alive for days, so launch alone would
+leave a release unnoticed that long: the updater also watches the app's
+lifecycle and reads the manifest again when the user returns to it, once the
+last reading is a day old. A check that failed left no reading, so the next
+return tries again, and these checks never disturb a notice already showing.
 
 The APK is fetched from the release the manifest redirect named, not from the
 stable address again, so a release published between the two requests cannot

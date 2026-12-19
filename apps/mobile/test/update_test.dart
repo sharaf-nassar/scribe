@@ -1,6 +1,7 @@
 import 'dart:io';
 
 import 'package:flutter/services.dart';
+import 'package:flutter/widgets.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:scribe_mobile/storage.dart';
 import 'package:scribe_mobile/update.dart';
@@ -13,6 +14,7 @@ class _Releases {
   String manifest = '';
   List<int> apk = const [];
   var apkRequests = 0;
+  var manifestRequests = 0;
   var latest = 'v9';
   var moveOn = false;
 
@@ -31,6 +33,7 @@ class _Releases {
         return;
       }
       if (path == '/v9/scribe-mobile.json') {
+        releases.manifestRequests++;
         response.write(releases.manifest);
         // A release published right after the manifest was read.
         if (releases.moveOn) releases.latest = 'v10';
@@ -85,8 +88,15 @@ void main() {
     await releases.stop();
   });
 
+  // The clock the updater reads, which a test moves.
+  var clock = DateTime(2026, 12, 18, 9);
+
   Updater updater({bool enabled = true}) {
-    final value = Updater(base: releases.base, enabled: enabled);
+    final value = Updater(
+      base: releases.base,
+      enabled: enabled,
+      now: () => clock,
+    );
     addTearDown(value.dispose);
     return value;
   }
@@ -149,6 +159,54 @@ void main() {
     expect(releases.latest, 'v10');
     await update.install();
     expect(handed, [1, 2, 3, 4, 5]);
+  });
+
+  test('coming back to the app looks again once a day', () async {
+    releases.manifest = '{"version":"0.2.5","version_code":2005,"size":5}';
+    final update = updater();
+    await update.load();
+    expect(releases.manifestRequests, 1);
+
+    // Back within the day: the reading from launch still stands.
+    clock = clock.add(const Duration(hours: 23));
+    await update.checkIfDue();
+    expect(releases.manifestRequests, 1);
+
+    // A day on, a release has come out; returning to the app finds it.
+    releases.manifest = '{"version":"0.2.6","version_code":2006,"size":5}';
+    clock = clock.add(const Duration(hours: 1));
+    TestWidgetsFlutterBinding.instance.handleAppLifecycleStateChanged(
+      AppLifecycleState.resumed,
+    );
+    for (var i = 0; i < 100 && update.available == null; i++) {
+      await Future<void>.delayed(const Duration(milliseconds: 20));
+    }
+    expect(update.available?.version, '0.2.6');
+    expect(releases.manifestRequests, 2);
+    // Quietly: nobody asked, so there is nothing to say but the offer.
+    expect(update.message, isNull);
+  });
+
+  test('a check that failed is tried again on the next return', () async {
+    releases.manifest = 'oops';
+    final update = updater();
+    await update.load();
+    releases.manifest = '{"version":"0.2.6","version_code":2006,"size":5}';
+    await update.checkIfDue();
+    expect(update.available?.version, '0.2.6');
+  });
+
+  test("the app's own check leaves a showing notice alone", () async {
+    releases
+      ..manifest = '{"version":"0.2.6","version_code":2006,"size":5}'
+      ..apk = [1, 2, 3];
+    final update = updater();
+    await update.load();
+    await update.install();
+    expect(update.message, 'The update did not download completely.');
+    clock = clock.add(const Duration(days: 2));
+    await update.checkIfDue();
+    expect(update.message, 'The update did not download completely.');
   });
 
   test('the same or an older release is not an update', () async {

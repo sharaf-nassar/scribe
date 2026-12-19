@@ -210,10 +210,11 @@ somewhere other than one machine.
 
 A released app updates itself. At launch it reads the manifest from the
 latest release; if that names a higher version code than its own, the first
-screen offers the update, and one tap downloads and installs it. "Check for
-updates" in that screen's menu runs the same check on request. Nothing is
-downloaded before the tap, and the launch check sends GitHub nothing but the
-request itself.
+screen offers the update, and one tap downloads and installs it. Because a
+phone keeps an app alive for days, it also looks again when the user comes
+back to it, once the last reading is a day old. "Check for updates" in that
+screen's menu runs the same check on request. Nothing is downloaded before
+the tap, and a check sends GitHub nothing but the request itself.
 
 Android does the trusting: it replaces an app only with an APK signed by the
 same key, so the app checks only that the download is the size the manifest

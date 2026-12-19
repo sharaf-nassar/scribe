@@ -3,8 +3,8 @@ import 'dart:convert';
 import 'dart:io';
 import 'dart:typed_data';
 
-import 'package:flutter/foundation.dart';
 import 'package:flutter/services.dart';
+import 'package:flutter/widgets.dart';
 
 import 'storage.dart';
 
@@ -68,10 +68,25 @@ class Release {
 ///
 /// Android itself decides whether the file is genuine: it installs an update
 /// only if the same key signed it as signed the app already here.
-class Updater extends ChangeNotifier {
-  Updater({this.base = updateBase, this.enabled = updatesEnabled});
+class Updater extends ChangeNotifier with WidgetsBindingObserver {
+  Updater({
+    this.base = updateBase,
+    this.enabled = updatesEnabled,
+    this.now = DateTime.now,
+  });
   final String base;
   final bool enabled;
+
+  /// The clock, which tests move.
+  final DateTime Function() now;
+
+  /// How long a reading of the manifest stands before coming back to the
+  /// app looks again. A phone keeps an app alive for days, so launch alone
+  /// would leave a release unnoticed that long.
+  static const recheckAfter = Duration(days: 1);
+
+  /// When the manifest was last read, whatever it said.
+  DateTime? _readAt;
 
   /// This app's version, once [load] has asked the platform.
   String? installed;
@@ -122,17 +137,32 @@ class Updater extends ChangeNotifier {
     } on MissingPluginException {
       return;
     }
+    WidgetsBinding.instance.addObserver(this);
+    await check();
+  }
+
+  @override
+  void didChangeAppLifecycleState(AppLifecycleState state) {
+    if (state == AppLifecycleState.resumed) unawaited(checkIfDue());
+  }
+
+  /// Look again if the last reading has gone stale. A check that failed left
+  /// no reading, so the next return to the app tries again.
+  Future<void> checkIfDue() async {
+    final read = _readAt;
+    if (read != null && now().difference(read) < recheckAfter) return;
     await check();
   }
 
   /// Look for a newer release. A check the user asked for says what it
-  /// found; the one at launch stays quiet unless there is an update.
+  /// found; the app's own checks stay quiet unless there is an update, and
+  /// leave any notice already showing alone.
   Future<void> check({bool manual = false}) async {
     final own = _installedCode;
     if (!enabled || own == null || busy) return;
     _set(() {
       _checking = true;
-      message = null;
+      if (manual) message = null;
     });
     String? outcome;
     Release? found;
@@ -155,6 +185,7 @@ class Updater extends ChangeNotifier {
         if (bytes.length > 4096) throw const FormatException('too long');
       }
       final release = Release.parse(utf8.decode(bytes.takeBytes()));
+      _readAt = now();
       // The stable address redirects to the release it names today. The APK
       // is fetched from that same release, so a release published between
       // the two requests cannot pair this manifest with another's file.
@@ -185,8 +216,8 @@ class Updater extends ChangeNotifier {
         available = found;
         _apk = apk;
       }
-      // The check at launch is nobody's question, so only an update speaks.
-      message = manual ? outcome : null;
+      // The app's own check is nobody's question, so only an update speaks.
+      if (manual) message = outcome;
     });
   }
 
@@ -263,6 +294,7 @@ class Updater extends ChangeNotifier {
 
   @override
   void dispose() {
+    WidgetsBinding.instance.removeObserver(this);
     _disposed = true;
     super.dispose();
   }
