@@ -147,8 +147,11 @@ pub enum ButtonTone {
     Normal,
     /// Themed accent highlight (Quit Scribe, Update Now).
     Accent,
-    /// Warm-red destructive treatment (Kill Window, Open Anyway, Allow).
+    /// Warm-red destructive treatment (Kill Window, Open Anyway, Allow), and
+    /// the refusing answer where a prompt colours both of its answers.
     Danger,
+    /// Green treatment for the granting answer of such a prompt (Approve).
+    Affirm,
 }
 
 /// One rendered button: its label and its emphasis.
@@ -755,18 +758,17 @@ impl DisallowedSchemeDialog {
 ///
 /// The model owns the parity-critical parts — the Decline-default focus, the
 /// word-wrapped "who wants control" / fingerprint / name-collision copy — so all
-/// that is added here is the button emphasis: Approve carries the destructive
-/// tone because it writes a `TrustedDevice` and admits a machine that has so far
-/// been shown nothing (SEC-001/002), exactly like "Allow" on the clipboard
-/// prompt.
+/// that is added here is the button emphasis: the two answers are told apart
+/// by colour, Decline red and Approve green. Decline keeps the default focus,
+/// so Enter on an unexpected prompt still admits nothing (SEC-001/002).
 fn lan_approval_spec(dialog: &LanApprovalDialog) -> DialogSpec {
     let [decline, approve] = LanApprovalDialog::button_labels();
     DialogSpec {
         title: LanApprovalDialog::title().to_owned(),
         body: dialog.body_lines(),
         buttons: vec![
-            DialogButton::new(decline, ButtonTone::Normal),
-            DialogButton::new(approve, ButtonTone::Danger),
+            DialogButton::new(decline, ButtonTone::Danger),
+            DialogButton::new(approve, ButtonTone::Affirm),
         ],
         focused: dialog.focused_index(),
     }
@@ -969,11 +971,16 @@ pub struct DialogColors {
     pub danger_fg: Rgba,
     /// Focused/hovered destructive button background.
     pub danger_bg: Rgba,
+    /// Granting-answer green: idle text, and the focused/hovered background.
+    pub affirm: Rgba,
 }
 
 /// Warm red used for the destructive-action treatment (matches the winit
 /// dialogs' `danger_red`).
 const DANGER_RED: Rgba = Rgba { r: 0.85, g: 0.25, b: 0.25, a: 1.0 };
+
+/// Green for a granting answer, matched to [`DANGER_RED`] in weight.
+const AFFIRM_GREEN: Rgba = Rgba { r: 0.30, g: 0.72, b: 0.45, a: 1.0 };
 
 impl From<&ChromeColors> for DialogColors {
     fn from(chrome: &ChromeColors) -> Self {
@@ -995,6 +1002,7 @@ impl From<&ChromeColors> for DialogColors {
             accent_bg: srgba(chrome.accent),
             danger_fg: DANGER_RED,
             danger_bg: DANGER_RED,
+            affirm: AFFIRM_GREEN,
         }
     }
 }
@@ -1118,6 +1126,8 @@ fn button_colors(tone: ButtonTone, active: bool, colors: &DialogColors) -> (Rgba
     match (tone, active) {
         (ButtonTone::Accent, true) => (colors.button_active_fg, colors.accent_bg),
         (ButtonTone::Danger, true) => (colors.button_active_fg, colors.danger_bg),
+        (ButtonTone::Affirm, true) => (colors.button_active_fg, colors.affirm),
+        (ButtonTone::Affirm, false) => (colors.affirm, colors.button_bg),
         (ButtonTone::Normal, true) => (colors.button_active_fg, colors.button_active_bg),
         (ButtonTone::Danger, false) => (colors.danger_fg, colors.button_bg),
         (_, false) => (colors.button_fg, colors.button_bg),

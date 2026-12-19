@@ -367,6 +367,22 @@ fn dialog_view_confirms_the_focused_button(cx: &mut TestAppContext) {
     );
 }
 
+// @lat: [[client#GPUI Dialogs#Device approval answers are coloured]]
+#[test]
+fn device_approval_colours_decline_red_and_approve_green() {
+    let dialog = AnyDialog::LanApproval(crate::lan_approval::LanApprovalDialog::new(
+        7,
+        "Scribe mobile".to_owned(),
+        "coffee pansy nacho".to_owned(),
+        "Home".to_owned(),
+        false,
+    ));
+    assert_eq!(labels(&dialog), vec!["Decline", "Approve"]);
+    assert_eq!(tones(&dialog), vec![ButtonTone::Danger, ButtonTone::Affirm]);
+    // Colour does not move the safe default: Enter still declines.
+    assert_eq!(dialog.spec().focused, 0);
+}
+
 // @lat: [[client#GPUI Dialogs#A backdrop click leaves the device approval open]]
 #[gpui::test]
 fn a_backdrop_click_leaves_the_device_approval_open(cx: &mut TestAppContext) {
