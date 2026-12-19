@@ -222,7 +222,10 @@ building. Two checks then stand between the build and
 pass.
 
 The signer check reads every signer back with `apksigner` and requires the
-release certificate's SHA-256 alone. It exists because
+release certificate's SHA-256 alone. It reads only the digests, because the
+label before them changed between build-tools 36 and 37, and it fails outright
+when it can read none, so the pull-request build catches the next such change
+rather than the release. It exists because
 `apps/mobile/android/app/build.gradle.kts` signs a release build with the
 debug key when `SCRIBE_ANDROID_KEYSTORE` is unset, which keeps development
 builds working and would otherwise publish an APK no later release could

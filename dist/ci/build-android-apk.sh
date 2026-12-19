@@ -52,10 +52,17 @@ BUILT="build/app/outputs/flutter-apk/app-release.apk"
 rm -f "$OUTPUT" "$MANIFEST"
 
 # Every signer, so a second one cannot ride along behind the right first one.
+# The label before each digest differs between apksigner versions ("Signer #1"
+# in build-tools 36, "V2 Signer:" in 37), so only the digest is read, and one
+# certificate listed under several signing schemes counts once.
 SDK="${ANDROID_HOME:-${ANDROID_SDK_ROOT:?ANDROID_HOME must be set}}"
 APKSIGNER="$(find "${SDK}/build-tools" -name apksigner | sort -V | tail -1)"
 SIGNERS="$("$APKSIGNER" verify --print-certs "$BUILT" \
-    | sed -n 's/^Signer #[0-9]* certificate SHA-256 digest: //p')"
+    | sed -n 's/^.*certificate SHA-256 digest: //p' | sort -u)"
+if [[ -z "$SIGNERS" ]]; then
+    echo "error: could not read the APK's signer from $("$APKSIGNER" version)" >&2
+    exit 1
+fi
 if [[ -z "$DEV_BUILD" && "$SIGNERS" != "$RELEASE_CERT_SHA256" ]]; then
     echo "error: the APK is signed by '${SIGNERS}', not the release key alone" >&2
     exit 1
