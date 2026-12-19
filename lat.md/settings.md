@@ -294,6 +294,15 @@ back to the persisted record. The record alone was not enough: it carries an
 origin only on platforms that expose one, and a window that has never moved has
 no saved position at all.
 
+Every entry point has to read that rect root-relative. The chord and the
+status-bar gear used GPUI's cached `window.bounds()` instead, whose origin on
+X11 is raw `ConfigureNotify` data and, under a reparenting window manager such
+as Mutter, frame-relative: a window anywhere reported an origin of about
+(14, 49), so Settings centred over the primary monitor's corner and opened on
+a different screen from a window on the second monitor. Both now take
+[[crates/scribe-client/src/main.rs#TerminalView#root_window_bounds]], the
+same root-relative reading the palette row's anchor and geometry capture use.
+
 Raising counts as opening. A second chord raises the existing settings window
 rather than stacking a duplicate, and
 [[crates/scribe-client/src/settings/window.rs#recenter_settings_window]] moves

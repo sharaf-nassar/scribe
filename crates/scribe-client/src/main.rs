@@ -13294,7 +13294,14 @@ impl TerminalView {
         // One dispatcher for chords and palette rows alike; the palette chord
         // is normally claimed earlier by `handle_overlay_key`, and reaching it
         // here simply opens the overlay.
-        self.dispatch_key_action(action, settings_anchor_from_bounds(window.bounds()), cx);
+        // Where the window really is, not GPUI's cached origin: under a
+        // reparenting window manager that one is frame-relative, which centred
+        // Settings over the primary monitor's corner whichever screen this
+        // window was on. Asked only for the one action that needs it.
+        let anchor = matches!(action, KeyAction::OpenSettings)
+            .then(|| settings_anchor_from_bounds(self.root_window_bounds(window)))
+            .flatten();
+        self.dispatch_key_action(action, anchor, cx);
         true
     }
 
@@ -14163,8 +14170,9 @@ impl TerminalView {
         });
         let settings_view = cx.entity().downgrade();
         let on_settings = Box::new(move |window: &mut Window, app: &mut App| {
-            let anchor = settings_anchor_from_bounds(window.bounds());
             if let Err(error) = settings_view.update(app, |view, ctx| {
+                // The root-relative rect, as the chord uses.
+                let anchor = settings_anchor_from_bounds(view.root_window_bounds(window));
                 view.open_or_focus_settings(anchor, ctx);
             }) {
                 tracing::debug!(?error, "settings gear activation dropped with its view");
