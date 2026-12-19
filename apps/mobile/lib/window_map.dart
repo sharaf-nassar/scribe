@@ -7,26 +7,31 @@ import 'terminal_view.dart';
 import 'theme.dart';
 import 'widgets.dart';
 
-/// What a window is called on the phone: its workspaces' names, or failing
-/// that the title of its first session.
-String windowTitle(WindowView window, Map<String, SessionRow> sessions) {
-  final names = <String>[];
-  for (final workspace in window.workspaces) {
-    final name = workspace.name;
-    if (name != null && name.isNotEmpty && !names.contains(name)) {
-      names.add(name);
-    }
+/// What a workspace is called on the phone: its name, or failing that the
+/// title of its first tab.
+String workspaceTitle(
+  WorkspaceView workspace,
+  Map<String, SessionRow> sessions,
+) {
+  final name = workspace.name;
+  if (name != null && name.isNotEmpty) return name;
+  return workspace.tabs.isEmpty
+      ? 'Workspace'
+      : tabTitle(workspace.tabs.first, sessions);
+}
+
+/// The most urgent agent state anywhere in [workspace].
+String? workspaceState(
+  WorkspaceView workspace,
+  Map<String, SessionRow> sessions,
+) {
+  String? working;
+  for (final tab in workspace.tabs) {
+    final state = tabState(tab, sessions);
+    if (needsYou(state)) return state;
+    working ??= state;
   }
-  if (names.isNotEmpty) return names.join(' · ');
-  for (final workspace in window.workspaces) {
-    for (final tab in workspace.tabs) {
-      for (final pane in tab.panes) {
-        final title = sessions[pane.sessionId]?.title;
-        if (title != null) return title;
-      }
-    }
-  }
-  return 'Window';
+  return working;
 }
 
 /// A tab is named for its first pane, with a count when it holds more.
@@ -47,25 +52,24 @@ String? tabState(TabView tab, Map<String, SessionRow> sessions) {
   return working;
 }
 
-/// One host window drawn as the host lays it out: workspaces side by side,
-/// a strip of tabs over each, and the chosen tab's panes showing what is on
-/// their screens.
+/// One workspace drawn the way the desktop draws it: on a lighter ground,
+/// its bar of tabs over the pane cards of the tab that is showing, whose tab
+/// card opens into them. Each pane shows what is on its session's screen.
 ///
-/// Compact, it is a picture for a list and takes no touches of its own.
-/// Detailed, tabs switch what is shown here (never on the host) and a pane
-/// opens its session.
-class WindowMap extends StatelessWidget {
-  const WindowMap({
+/// A tab switches what is shown here, never on the host; a pane opens its
+/// session.
+class WorkspaceMap extends StatelessWidget {
+  const WorkspaceMap({
     super.key,
-    required this.window,
+    required this.workspace,
     required this.sessions,
     required this.previews,
     required this.repaint,
-    this.selectedTabs = const {},
-    this.onTab,
-    this.onPane,
+    required this.shownTabs,
+    required this.onTab,
+    required this.onPane,
   });
-  final WindowView window;
+  final WorkspaceView workspace;
   final Map<String, SessionRow> sessions;
   final Map<String, DisplayFrame> previews;
 
@@ -74,231 +78,225 @@ class WindowMap extends StatelessWidget {
 
   /// The tab showing in each workspace, by workspace id; the host's own
   /// active tab where none is chosen.
-  final Map<String, int> selectedTabs;
-  final void Function(WorkspaceView workspace, int tab)? onTab;
-  final ValueChanged<String>? onPane;
+  final Map<String, int> shownTabs;
+  final ValueChanged<int> onTab;
+  final ValueChanged<String> onPane;
 
-  bool get detailed => onPane != null;
+  static const barHeight = 40.0;
+  static const _margin = 4.0;
 
-  /// The tab of [workspace] this map shows.
-  static int shownTab(WorkspaceView workspace, Map<String, int> selected) =>
-      (selected[workspace.id] ?? workspace.activeTab).clamp(
+  /// The tab of [workspace] a map shows.
+  static int shownTab(WorkspaceView workspace, Map<String, int> shown) =>
+      (shown[workspace.id] ?? workspace.activeTab).clamp(
         0,
         math.max(0, workspace.tabs.length - 1),
       );
 
-  @override
-  Widget build(BuildContext context) => DecoratedBox(
-    decoration: BoxDecoration(
-      // The gaps between workspaces and panes show this through as rules.
-      color: const Color(0xff34363b),
-      border: Border.all(color: Shade.edge),
-      borderRadius: BorderRadius.circular(4),
-    ),
-    child: ClipRRect(
-      borderRadius: BorderRadius.circular(3),
-      child: LayoutBuilder(
-        builder: (context, box) => Stack(
-          children: [
-            for (final workspace in window.workspaces)
-              Positioned(
-                left: workspace.left * box.maxWidth,
-                top: workspace.top * box.maxHeight,
-                width: workspace.width * box.maxWidth,
-                height: workspace.height * box.maxHeight,
-                child: Padding(
-                  padding: EdgeInsets.only(
-                    left: workspace.left > 0 ? 1 : 0,
-                    top: workspace.top > 0 ? 1 : 0,
-                  ),
-                  child: _Workspace(this, workspace),
-                ),
-              ),
-          ],
-        ),
-      ),
-    ),
-  );
-}
-
-class _Workspace extends StatelessWidget {
-  const _Workspace(this.map, this.workspace);
-  final WindowMap map;
-  final WorkspaceView workspace;
+  /// How tall to draw [workspace] at [width]: its own proportions within a
+  /// window of [aspect], pulled toward a shape a phone shows usefully.
+  static double heightFor(
+    WorkspaceView workspace,
+    double aspect,
+    double width,
+  ) {
+    final own = aspect * workspace.width / math.max(workspace.height, .01);
+    return barHeight + width / own.clamp(1.2, 2.2);
+  }
 
   @override
   Widget build(BuildContext context) {
-    final shown = WindowMap.shownTab(workspace, map.selectedTabs);
-    final accent = workspace.accent == null
-        ? Shade.quiet
-        : Color(workspace.accent!);
+    final shown = shownTab(workspace, shownTabs);
     final panes = workspace.tabs.isEmpty
         ? const <PaneView>[]
         : workspace.tabs[shown].panes;
-    return ColoredBox(
-      color: Shade.ground,
-      child: Column(
-        crossAxisAlignment: CrossAxisAlignment.stretch,
-        children: [
-          if (map.detailed)
-            _TabStrip(map, workspace, shown, accent)
-          else
-            _TabTicks(workspace, shown, accent),
-          Expanded(
-            child: LayoutBuilder(
-              builder: (context, box) => Stack(
-                children: [
-                  for (final pane in panes)
-                    Positioned(
-                      left: pane.left * box.maxWidth,
-                      top: pane.top * box.maxHeight,
-                      width: pane.width * box.maxWidth,
-                      height: pane.height * box.maxHeight,
-                      child: Padding(
-                        padding: EdgeInsets.only(
-                          left: pane.left > 0 ? 1 : 0,
-                          top: pane.top > 0 ? 1 : 0,
+    return DecoratedBox(
+      decoration: BoxDecoration(
+        color: Shade.windowGround,
+        border: Border.all(color: Shade.edge),
+        borderRadius: BorderRadius.circular(6),
+      ),
+      child: ClipRRect(
+        borderRadius: BorderRadius.circular(5),
+        child: Stack(
+          children: [
+            Positioned.fill(
+              top: barHeight,
+              child: Padding(
+                padding: const EdgeInsets.fromLTRB(
+                  _margin,
+                  0,
+                  _margin,
+                  _margin,
+                ),
+                child: LayoutBuilder(
+                  builder: (context, box) => Stack(
+                    children: [
+                      for (final pane in panes)
+                        Positioned(
+                          left: pane.left * box.maxWidth,
+                          top: pane.top * box.maxHeight,
+                          width: pane.width * box.maxWidth,
+                          height: pane.height * box.maxHeight,
+                          child: Padding(
+                            padding: EdgeInsets.only(
+                              left: pane.left > 0 ? _margin : 0,
+                              top: pane.top > 0 ? _margin : 0,
+                            ),
+                            // A lone pane is already named by its tab.
+                            child: _Pane(this, pane, named: panes.length > 1),
+                          ),
                         ),
-                        child: _Pane(map, pane),
-                      ),
-                    ),
-                ],
+                    ],
+                  ),
+                ),
               ),
             ),
-          ),
-        ],
+            // Painted after the panes and one pixel taller than the bar, so
+            // the open tab's card covers the pane's top edge and the two
+            // read as one outlined surface.
+            Positioned(
+              left: 0,
+              right: 0,
+              top: 0,
+              height: barHeight + 1,
+              child: _TabBar(this, shown),
+            ),
+          ],
+        ),
       ),
     );
   }
 }
 
-/// The compact strip: the workspace's colour and name, and a tick per tab.
-class _TabTicks extends StatelessWidget {
-  const _TabTicks(this.workspace, this.shown, this.accent);
-  final WorkspaceView workspace;
+/// A workspace's tabs as the desktop lays them out: dividing the bar between
+/// them, each up to a maximum width. Tabs that cannot all fit at a width a
+/// finger can hit scroll sideways.
+class _TabBar extends StatelessWidget {
+  const _TabBar(this.map, this.shown);
+  final WorkspaceMap map;
   final int shown;
-  final Color accent;
+
+  static const _minTab = 104.0, _maxTab = 200.0, _inset = 6.0;
 
   @override
-  Widget build(BuildContext context) => Container(
-    height: 18,
-    padding: const EdgeInsets.symmetric(horizontal: 6),
-    decoration: const BoxDecoration(
-      border: Border(bottom: BorderSide(color: Shade.hairline)),
-    ),
-    child: Row(
-      children: [
-        Container(width: 5, height: 5, color: accent),
-        const SizedBox(width: 5),
-        Expanded(
-          child: Text(
-            workspace.name ?? '',
-            maxLines: 1,
-            overflow: TextOverflow.ellipsis,
-            textScaler: TextScaler.noScaling,
-            style: Face.tag.copyWith(fontSize: 10, height: 1.1),
-          ),
-        ),
-        for (var index = 0; index < math.min(workspace.tabs.length, 8); index++)
-          Container(
-            width: 9,
-            height: 2,
-            margin: const EdgeInsets.only(left: 3),
-            color: index == shown ? Shade.text : Shade.edge,
-          ),
-      ],
-    ),
-  );
-}
-
-/// The detailed strip: every tab by name, the shown one underlined in the
-/// workspace's colour.
-class _TabStrip extends StatelessWidget {
-  const _TabStrip(this.map, this.workspace, this.shown, this.accent);
-  final WindowMap map;
-  final WorkspaceView workspace;
-  final int shown;
-  final Color accent;
-
-  static const height = 44.0;
-
-  @override
-  Widget build(BuildContext context) => Container(
-    height: height,
-    decoration: const BoxDecoration(
-      border: Border(bottom: BorderSide(color: Shade.hairline)),
-    ),
-    child: ListView(
-      scrollDirection: Axis.horizontal,
-      children: [
-        for (final (index, tab) in workspace.tabs.indexed)
-          _Tab(
-            key: ValueKey('tab-${workspace.id}-$index'),
-            title: tabTitle(tab, map.sessions),
-            state: tabState(tab, map.sessions),
-            selected: index == shown,
-            accent: accent,
-            onTap: () => map.onTab?.call(workspace, index),
-          ),
-      ],
-    ),
-  );
+  Widget build(BuildContext context) {
+    final workspace = map.workspace;
+    final accent = workspace.accent == null
+        ? Shade.quiet
+        : Color(workspace.accent!);
+    return Padding(
+      padding: const EdgeInsets.symmetric(horizontal: _inset),
+      child: LayoutBuilder(
+        builder: (context, box) {
+          final count = math.max(1, workspace.tabs.length);
+          final width = (box.maxWidth / count).clamp(_minTab, _maxTab);
+          final tabs = [
+            for (final (index, tab) in workspace.tabs.indexed)
+              _Tab(
+                key: ValueKey('tab-${workspace.id}-$index'),
+                width: width,
+                title: tabTitle(tab, map.sessions),
+                state: tabState(tab, map.sessions),
+                shown: index == shown,
+                // A mark separates two resting tabs, never a card.
+                divided:
+                    index != shown &&
+                    index + 1 != shown &&
+                    index + 1 < workspace.tabs.length,
+                accent: accent,
+                onTap: () => map.onTab(index),
+              ),
+          ];
+          return width * count > box.maxWidth + .5
+              ? ListView(scrollDirection: Axis.horizontal, children: tabs)
+              : Row(children: tabs);
+        },
+      ),
+    );
+  }
 }
 
 class _Tab extends StatelessWidget {
   const _Tab({
     super.key,
+    required this.width,
     required this.title,
     required this.state,
-    required this.selected,
+    required this.shown,
+    required this.divided,
     required this.accent,
     required this.onTap,
   });
+  final double width;
   final String title;
   final String? state;
-  final bool selected;
+  final bool shown;
+  final bool divided;
   final Color accent;
   final VoidCallback onTap;
+
+  /// The strip shows above a card's rounded top, as on the desktop.
+  static const _topGap = 5.0;
 
   @override
   Widget build(BuildContext context) {
     final mark = agentState(state);
     return Semantics(
       button: true,
-      selected: selected,
+      selected: shown,
       label: mark == null ? 'Tab $title' : 'Tab $title, ${mark.label}',
       onTap: onTap,
       excludeSemantics: true,
-      child: InkWell(
+      child: GestureDetector(
+        behavior: HitTestBehavior.opaque,
         onTap: onTap,
-        child: Container(
-          constraints: const BoxConstraints(minWidth: 48, maxWidth: 148),
-          padding: const EdgeInsets.symmetric(horizontal: 12),
-          decoration: BoxDecoration(
-            border: Border(
-              bottom: BorderSide(
-                color: selected ? accent : Colors.transparent,
-                width: 2,
-              ),
-            ),
-          ),
-          child: Row(
-            mainAxisSize: MainAxisSize.min,
+        child: SizedBox(
+          width: width,
+          child: Stack(
             children: [
-              if (mark != null) ...[
-                StatusDot(toneColor(mark.tone), pulse: state == 'Processing'),
-                const SizedBox(width: 6),
-              ],
-              Flexible(
-                child: Text(
-                  title,
-                  maxLines: 1,
-                  overflow: TextOverflow.ellipsis,
-                  style: Face.tag.copyWith(
-                    color: selected ? Shade.text : Shade.quiet,
+              if (shown)
+                Positioned.fill(
+                  top: _topGap,
+                  child: CustomPaint(painter: _TabCardPainter(accent)),
+                ),
+              Positioned.fill(
+                top: _topGap,
+                child: Padding(
+                  padding: const EdgeInsets.symmetric(horizontal: 8),
+                  child: Row(
+                    children: [
+                      if (mark != null) ...[
+                        StatusDot(
+                          toneColor(mark.tone),
+                          pulse: state == 'Processing',
+                        ),
+                        const SizedBox(width: 5),
+                      ],
+                      Expanded(
+                        child: Text(
+                          title,
+                          maxLines: 1,
+                          softWrap: false,
+                          overflow: TextOverflow.fade,
+                          textScaler: TextScaler.noScaling,
+                          style: Face.tag.copyWith(
+                            fontSize: 12,
+                            color: shown ? Shade.text : Shade.quiet,
+                          ),
+                        ),
+                      ),
+                    ],
                   ),
                 ),
               ),
+              if (divided)
+                const Positioned(
+                  right: 0,
+                  top: 17,
+                  width: 1,
+                  height: 12,
+                  child: ColoredBox(color: Shade.edge),
+                ),
             ],
           ),
         ),
@@ -307,89 +305,154 @@ class _Tab extends StatelessWidget {
   }
 }
 
+/// The open tab's card: pane fill under rounded top corners, outlined on
+/// its top and sides only so it runs into the pane below, with the
+/// workspace's colour as a tick along its top edge.
+class _TabCardPainter extends CustomPainter {
+  _TabCardPainter(this.accent);
+  final Color accent;
+
+  @override
+  void paint(Canvas canvas, Size size) {
+    const radius = Radius.circular(5);
+    canvas.drawRRect(
+      RRect.fromRectAndCorners(
+        Offset.zero & size,
+        topLeft: radius,
+        topRight: radius,
+      ),
+      Paint()..color = Shade.pane,
+    );
+    canvas.drawPath(
+      Path()
+        ..moveTo(.5, size.height)
+        ..lineTo(.5, 5)
+        ..arcToPoint(const Offset(5, .5), radius: radius)
+        ..lineTo(size.width - 5, .5)
+        ..arcToPoint(Offset(size.width - .5, 5), radius: radius)
+        ..lineTo(size.width - .5, size.height),
+      Paint()
+        ..color = _paneEdge
+        ..style = PaintingStyle.stroke
+        ..strokeWidth = 1,
+    );
+    canvas.drawRect(
+      Rect.fromLTWH(8, 0, math.max(0, size.width - 16), 2),
+      Paint()..color = accent,
+    );
+  }
+
+  @override
+  bool shouldRepaint(covariant _TabCardPainter oldDelegate) =>
+      oldDelegate.accent != accent;
+}
+
+/// The outline a pane card and its open tab share.
+const _paneEdge = Color(0xff34363b);
+
 class _Pane extends StatelessWidget {
-  const _Pane(this.map, this.pane);
-  final WindowMap map;
+  const _Pane(this.map, this.pane, {required this.named});
+  final WorkspaceMap map;
   final PaneView pane;
+  final bool named;
 
   @override
   Widget build(BuildContext context) {
     final session = map.sessions[pane.sessionId];
     final mark = agentState(session?.state);
     final waiting = needsYou(session?.state);
-    final picture = Stack(
-      fit: StackFit.expand,
-      children: [
-        RepaintBoundary(
-          child: ListenableBuilder(
-            listenable: map.repaint,
-            builder: (context, _) => CustomPaint(
-              painter: PreviewPainter(map.previews[pane.sessionId]),
-            ),
-          ),
-        ),
-        // A waiting pane is ringed, so it is found without reading labels.
-        if (waiting)
-          DecoratedBox(
-            decoration: BoxDecoration(
-              border: Border.all(
-                color: toneColor(mark!.tone),
-                width: map.detailed ? 1.5 : 1,
-              ),
-            ),
-          ),
-        if (map.detailed)
-          Align(
-            alignment: Alignment.bottomLeft,
-            child: Container(
-              margin: const EdgeInsets.all(4),
-              padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 3),
-              color: const Color(0xe617181c),
-              child: Row(
-                mainAxisSize: MainAxisSize.min,
-                children: [
-                  if (mark != null) ...[
-                    StatusDot(
-                      toneColor(mark.tone),
-                      pulse: session?.state == 'Processing',
-                    ),
-                    const SizedBox(width: 5),
-                  ],
-                  Flexible(
-                    child: Text(
-                      session?.title ?? 'Session',
-                      maxLines: 1,
-                      overflow: TextOverflow.ellipsis,
-                      style: Face.tag.copyWith(fontSize: 11, color: Shade.text),
-                    ),
-                  ),
-                ],
-              ),
-            ),
-          )
-        else if (mark != null && mark.tone != Tone.quiet)
-          Align(
-            alignment: Alignment.topRight,
-            child: Padding(
-              padding: const EdgeInsets.all(4),
-              child: StatusDot(
-                toneColor(mark.tone),
-                pulse: session?.state == 'Processing',
-              ),
-            ),
-          ),
-      ],
-    );
-    if (!map.detailed) return picture;
+    void open() => map.onPane(pane.sessionId);
     return Semantics(
       button: true,
       label: ['Open ${session?.title ?? 'session'}', ?mark?.label].join(', '),
-      onTap: () => map.onPane?.call(pane.sessionId),
+      onTap: open,
       excludeSemantics: true,
-      child: InkWell(
+      child: GestureDetector(
         key: ValueKey('pane-${pane.sessionId}'),
-        onTap: () => map.onPane?.call(pane.sessionId),
-        child: picture,
+        behavior: HitTestBehavior.opaque,
+        onTap: open,
+        child: DecoratedBox(
+          // A waiting pane is ringed, so it is found without reading labels.
+          decoration: BoxDecoration(
+            color: Shade.pane,
+            border: Border.all(
+              color: waiting ? toneColor(mark!.tone) : _paneEdge,
+              width: waiting ? 1.5 : 1,
+            ),
+            borderRadius: BorderRadius.circular(5),
+          ),
+          child: ClipRRect(
+            borderRadius: BorderRadius.circular(4),
+            child: LayoutBuilder(
+              builder: (context, box) => Stack(
+                fit: StackFit.expand,
+                children: [
+                  Padding(
+                    padding: const EdgeInsets.all(3),
+                    child: RepaintBoundary(
+                      child: ListenableBuilder(
+                        listenable: map.repaint,
+                        builder: (context, _) => CustomPaint(
+                          painter: PreviewPainter(map.previews[pane.sessionId]),
+                        ),
+                      ),
+                    ),
+                  ),
+                  // Named where there is room; a small pane keeps its dot.
+                  if (!named)
+                    const SizedBox.shrink()
+                  else if (box.maxWidth >= 96 && box.maxHeight >= 48)
+                    Align(
+                      alignment: Alignment.bottomLeft,
+                      child: Container(
+                        margin: const EdgeInsets.all(4),
+                        padding: const EdgeInsets.symmetric(
+                          horizontal: 6,
+                          vertical: 3,
+                        ),
+                        color: const Color(0xe617181c),
+                        child: Row(
+                          mainAxisSize: MainAxisSize.min,
+                          children: [
+                            if (mark != null) ...[
+                              StatusDot(
+                                toneColor(mark.tone),
+                                pulse: session?.state == 'Processing',
+                              ),
+                              const SizedBox(width: 5),
+                            ],
+                            Flexible(
+                              child: Text(
+                                session?.title ?? 'Session',
+                                maxLines: 1,
+                                overflow: TextOverflow.ellipsis,
+                                textScaler: TextScaler.noScaling,
+                                style: Face.tag.copyWith(
+                                  fontSize: 11,
+                                  color: Shade.text,
+                                ),
+                              ),
+                            ),
+                          ],
+                        ),
+                      ),
+                    )
+                  else if (mark != null && mark.tone != Tone.quiet)
+                    Align(
+                      alignment: Alignment.topRight,
+                      child: Padding(
+                        padding: const EdgeInsets.all(4),
+                        child: StatusDot(
+                          toneColor(mark.tone),
+                          pulse: session?.state == 'Processing',
+                        ),
+                      ),
+                    ),
+                ],
+              ),
+            ),
+          ),
+        ),
       ),
     );
   }

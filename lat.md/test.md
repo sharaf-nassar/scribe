@@ -115,11 +115,14 @@ distinct, the watching bar, fit-width, a dimmed disconnected frame, the key
 row with its arm, lock and clear modifier cycle, and a small phone at large
 text. With `SCRIBE_SHOTS=<dir>` it also writes a picture of each, which is how
 the look is reviewed while the app blocks device screenshots.
-It also covers the pictured windows: the card's summary and
-spoken label, the search field swapping pictures for a list, the list-only
-fallback for a host that cannot describe its windows, a window's active tabs
-and their panes, a tab chosen on the phone leaving the other workspace and
-the host's own active tab alone, and a closed window taking its screen away.
+It also covers the windows screen: a window's workspaces as
+entries with only the first drawn, an entry's spoken label, a tab switched on
+the phone leaving the host's own active tab alone, another workspace chosen
+and the first one's chosen tab kept on return, the search field swapping
+windows for a list, the list-only fallback for a host that cannot describe
+its windows, and a nine-workspace window that shows nine entries and one
+picture exactly as wide as the phone, with an over-full tab bar scrolling to
+its last tab.
 `painter_test.dart` renders one frame
 through the viewport and through a per-cell reference with the real font and
 requires identical text pixels, plus an edge-to-edge merged background run. The keyboard-height layout keeps the
@@ -128,6 +131,11 @@ image and a blue Unicode-placeholder image; the driver requires both decoded
 placements and samples painted pixels inside each. The explicit resize in the session menu
 narrows the host grid only while controlling; release returns it to 80 columns.
 Ordinary tests never start this listener, and no user shell or live server is used.
+
+The driver passes `--no-uninstall` to `flutter test` and `--keep-app-running`
+to `flutter drive`, because both otherwise uninstall the app when they finish
+and an uninstall takes its home-screen icon with it; it force-stops the app
+itself instead.
 
 `python3 apps/mobile/run-device-test.py --soak N` switches the same fixture to
 a reconnect soak: the app opens N real TLS connections in sequence, takes

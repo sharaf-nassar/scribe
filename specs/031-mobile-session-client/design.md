@@ -55,8 +55,8 @@ agent's dot breathes unless the system asks for reduced motion.
 
 ## Screens
 
-The app is four screens, one below the other: computers, a computer's
-windows, one window, one session. The stack follows the
+The app is three screens, one below the other: computers, a computer's
+windows, one session. The stack follows the
 connection: a session that ends or a computer that is left takes its screen
 with it, and the system back gesture is the same as the back button.
 Screens slide in from the right and out to the left in 260 ms and never
@@ -86,34 +86,48 @@ spec's "window layout reconstruction does not appear in the navigation": on a
 phone the layout is the quickest way to recognise a session.
 
 Sessions waiting on a person come first as rows under "Needs you", each
-opening directly. Below them every window is pictured as the computer lays it
-out: workspaces by their split ratios, each with its colour, name and a tick
-per tab, and the panes of its active tab showing what is on their screens. A
-pane's screen is drawn from the session's real cells, as characters where a
-cell is at least 2.2 dp wide and otherwise as one bar per run of text in that
-run's colour, so even a thumbnail keeps the screen's shape. A waiting pane is
-ringed in the attention colour. A card names its window by its workspaces and
-says how many tabs it holds and how many need a person, which is also what a
-screen reader hears. The whole card is one target.
+opening directly. Below them each window is a short section: a heading with
+how many tabs it holds and how many need a person, then its workspaces as
+entries, then a picture of the one workspace that is chosen.
 
-Typing in the search field swaps the pictures for a flat list of matching
+An entry carries the workspace's colour and name, its number of tabs and its
+most urgent agent state as a dot. Entries wrap onto as many lines as they
+need, so every workspace of a window is visible and one tap away however
+many there are. The chosen entry is outlined in the workspace's colour; a
+window starts on its first workspace.
+
+The picture is the chosen workspace as the desktop draws it, in the
+desktop's own two chrome tones and as wide as the phone: a bar of its tabs
+over the pane cards of the tab that is showing. Tabs share the bar between
+104 and 200 dp each, and a bar with more than fit scrolls sideways. The
+showing tab is a card in the pane's fill with rounded top corners, outlined
+on its top and sides and running into the pane below, with a tick in the
+workspace's colour along its top; resting tabs sit flat with a dim title and
+a mark between them. A tab shows its most urgent agent state as a dot.
+
+A pane's screen is drawn from the session's real cells, as characters where
+a cell is at least 2.2 dp wide, which a full-width workspace usually allows,
+and otherwise as one bar per run of text in that run's colour. A waiting
+pane is ringed in the attention colour. Panes that share a tab each carry
+their session's title; a lone pane is already named by its tab.
+
+A tab switches which tab its workspace shows and a pane opens its session.
+Choosing a workspace or a tab changes what the phone shows and nothing on
+the computer, which keeps looking separate from controlling. The choices
+last while the computer stays connected.
+
+Two earlier shapes were tried and dropped the same day. Drawing every
+workspace of a window at once, as the desktop does, left no room to read or
+touch anything in a real window of nine workspaces; drawing it wider and
+scrolling sideways hid most of it. A separate screen for one window became
+unnecessary once a workspace had the full width.
+
+Typing in the search field swaps the windows for a flat list of matching
 sessions grouped by workspace. A computer too old to describe its windows
 gets that list and a line saying an update would show them.
 
-### Window
-
-One window as large as the phone allows. Over each workspace is a strip of
-its tabs by name, the shown one underlined in the workspace's colour; a tab
-shows its most urgent agent state as a dot. Tapping a tab changes what the
-phone shows and nothing on the computer, which keeps looking separate from
-controlling. Each pane carries its session's title and state and opens that
-session when tapped. Under the picture the shown panes repeat as ordinary
-rows, grouped by workspace and tab, so there is always a full-size target and
-a way in that does not depend on seeing the picture.
-
-Going back from a session returns to its window, and a window that closes on
-the computer takes its screen with it. Pictures refresh every two seconds and
-only for the panes on screen; they stop while a session is open.
+Pictures refresh every two seconds and only for the panes on screen, one tab
+of one workspace per window; they stop while a session is open.
 
 ### Terminal
 

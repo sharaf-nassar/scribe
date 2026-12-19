@@ -16,6 +16,12 @@ abstract final class Shade {
   static const attention = Color(0xffe9b44c);
   static const ok = Color(0xff5fc48c);
   static const error = Color(0xffff7a70);
+
+  /// The desktop's two chrome surfaces, as its default theme paints them:
+  /// the pane fill terminals sit on, and the lighter ground behind panes
+  /// and tab bars.
+  static const pane = Color(0xff101216);
+  static const windowGround = Color(0xff1d1f23);
 }
 
 const uiFont = 'IBMPlexSans';

@@ -22,9 +22,8 @@ Future<void> main() async {
 }
 
 /// Screens one below the other: computers, one computer's windows, one
-/// window, one session. The stack follows the connection, so a session that
-/// ends, a window that closes or a host that is left takes its screen with
-/// it.
+/// session. The stack follows the connection, so a session that ends or a
+/// host that is left takes its screen with it.
 class ScribeApp extends StatefulWidget {
   const ScribeApp({super.key, this.connection});
 
@@ -64,8 +63,6 @@ class _ScribeAppState extends State<ScribeApp> {
     switch (screen) {
       case 'terminal':
         unawaited(_link.backToSessions());
-      case 'window':
-        _link.showWindow(null);
       default:
         _link.leaveHost();
     }
@@ -82,7 +79,6 @@ class _ScribeAppState extends State<ScribeApp> {
     }
     final want = [
       if (_link.host != null) 'windows',
-      if (_link.host != null && _link.window != null) 'window',
       if (_link.host != null && _link.selected != null) 'terminal',
     ];
     var shared = 0;
@@ -101,7 +97,6 @@ class _ScribeAppState extends State<ScribeApp> {
         settings: RouteSettings(name: screen),
         builder: (context) => switch (screen) {
           'windows' => WindowsScreen(_link),
-          'window' => WindowScreen(_link),
           _ => TerminalScreen(_link),
         },
       );

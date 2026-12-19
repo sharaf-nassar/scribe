@@ -38,8 +38,14 @@ class Connection extends ChangeNotifier with WidgetsBindingObserver {
   /// The host's windows as it lays them out; empty on a host too old to say.
   List<WindowView> windows = [];
 
-  /// The window being looked into, by id.
-  String? window;
+  /// The workspace this phone shows of each window, by window id. A window
+  /// not listed shows its first.
+  final shownWorkspaces = <String, String>{};
+
+  /// The tab this phone shows in each workspace, by workspace id. A
+  /// workspace not listed shows the tab that is active on the host. Choosing
+  /// one here never changes the host.
+  final shownTabs = <String, int>{};
 
   /// Current screens of the sessions some screen asked to see, by session
   /// id. Listen to [previewsChanged]; the map itself is replaced in place.
@@ -213,7 +219,8 @@ class Connection extends ChangeNotifier with WidgetsBindingObserver {
         _dropFrame();
         sessions = [];
         windows = [];
-        window = null;
+        shownWorkspaces.clear();
+        shownTabs.clear();
         previews.clear();
         _offset = 0;
         _retries = 0;
@@ -261,7 +268,6 @@ class Connection extends ChangeNotifier with WidgetsBindingObserver {
       _set(() {
         sessions = rows;
         windows = layout ?? [];
-        if (!windows.any((item) => item.id == window)) window = null;
         status = 'Connected';
         busy = false;
         _retries = 0;
@@ -382,10 +388,7 @@ class Connection extends ChangeNotifier with WidgetsBindingObserver {
     final layout = await remote.windows(force: false);
     if (!identical(remote, _remote)) return;
     if (layout != null) {
-      _set(() {
-        windows = layout;
-        if (!layout.any((item) => item.id == window)) window = null;
-      });
+      _set(() => windows = layout);
     }
     final wanted = {for (final ids in _wanted.values) ...ids};
     previews.removeWhere((id, _) => !wanted.contains(id));
@@ -417,8 +420,13 @@ class Connection extends ChangeNotifier with WidgetsBindingObserver {
     }
   }
 
-  /// Look into one window, or back out to all of them with null.
-  void showWindow(String? id) => _set(() => window = id);
+  /// Show another of a window's workspaces on this phone.
+  void showWorkspace(String window, String workspace) =>
+      _set(() => shownWorkspaces[window] = workspace);
+
+  /// Show another of a workspace's tabs on this phone.
+  void showTab(String workspace, int tab) =>
+      _set(() => shownTabs[workspace] = tab);
 
   Future<void> open(SessionRow session) async {
     final remote = _remote;
@@ -428,8 +436,6 @@ class Connection extends ChangeNotifier with WidgetsBindingObserver {
     _set(() {
       busy = true;
       selected = session;
-      // Going back from a session lands in its window.
-      window ??= windowOf(session.id);
       _dropFrame();
       _offset = 0;
       error = null;
@@ -452,20 +458,6 @@ class Connection extends ChangeNotifier with WidgetsBindingObserver {
         _retry(failure.code);
       }
     }
-  }
-
-  /// The id of the window showing [sessionId] in any of its tabs.
-  String? windowOf(String sessionId) {
-    for (final item in windows) {
-      for (final workspace in item.workspaces) {
-        for (final tab in workspace.tabs) {
-          if (tab.panes.any((pane) => pane.sessionId == sessionId)) {
-            return item.id;
-          }
-        }
-      }
-    }
-    return null;
   }
 
   Future<void> _poll(int generation) async {
@@ -842,7 +834,8 @@ class Connection extends ChangeNotifier with WidgetsBindingObserver {
       _dropFrame();
       sessions = [];
       windows = [];
-      window = null;
+      shownWorkspaces.clear();
+      shownTabs.clear();
       previews.clear();
       error = null;
       status = 'Choose a computer';

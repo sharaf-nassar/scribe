@@ -1,5 +1,3 @@
-import 'dart:math' as math;
-
 import 'package:flutter/material.dart';
 
 import 'connection.dart';
@@ -66,13 +64,32 @@ Iterable<PaneView> panesOf(WindowView window) sync* {
   }
 }
 
-/// How tall a window's picture is at [width]. Very wide and very tall
-/// windows are pulled toward a shape a phone can show usefully.
-double mapHeight(WindowView window, double width, {double extra = 0}) =>
-    width / window.aspect.clamp(1.15, 2.3) + extra;
+/// The workspace of [window] this phone is showing: the one chosen, or the
+/// window's first.
+WorkspaceView? shownWorkspace(WindowView window, Map<String, String> shown) {
+  if (window.workspaces.isEmpty) return null;
+  final chosen = shown[window.id];
+  return window.workspaces.firstWhere(
+    (item) => item.id == chosen,
+    orElse: () => window.workspaces.first,
+  );
+}
 
-/// One computer's windows, drawn as the computer lays them out, under the
-/// sessions that are waiting on a person. Typing in the search field turns
+/// The panes [window] is showing: the shown tab of its shown workspace.
+List<PaneView> shownPanes(
+  WindowView window,
+  Map<String, String> workspaces,
+  Map<String, int> tabs,
+) {
+  final workspace = shownWorkspace(window, workspaces);
+  if (workspace == null || workspace.tabs.isEmpty) return const [];
+  return workspace.tabs[WorkspaceMap.shownTab(workspace, tabs)].panes;
+}
+
+/// One computer's windows under the sessions that are waiting on a person.
+/// A window lists its workspaces as entries and draws only the chosen one
+/// beneath them, full width, however many workspaces it holds. In that
+/// picture a tab switches what is shown and a pane opens its session. Typing in the search field turns
 /// the screen into a flat list of matching sessions, which is also all a
 /// computer too old to describe its windows can offer.
 class WindowsScreen extends StatefulWidget {
@@ -169,8 +186,13 @@ class _WindowsScreenState extends State<WindowsScreen> {
         for (final (index, item) in waiting.indexed)
           SessionTile(_link, item, first: index == 0),
       ],
-      SectionLabel(_link.windows.length == 1 ? 'Window' : 'Windows'),
-      for (final window in _link.windows) _WindowCard(_link, window, sessions),
+      for (final (index, window) in _link.windows.indexed)
+        _WindowCard(
+          _link,
+          window,
+          sessions,
+          label: _link.windows.length == 1 ? 'Window' : 'Window ${index + 1}',
+        ),
       if (loose.isNotEmpty) ...[
         const SectionLabel('Not in a window'),
         for (final (index, item) in loose.indexed)
@@ -222,18 +244,17 @@ class _WindowsScreenState extends State<WindowsScreen> {
       final dialing = !online && (_link.busy || _link.retrying);
       final query = _filter.text.trim().toLowerCase();
       final pictured = query.isEmpty && _link.windows.isNotEmpty;
-      // The pictures show each window's active tab, so those are the
+      // Each window draws one tab of one workspace, so those are the only
       // screens to keep fresh.
       _link.want(this, {
         if (pictured)
           for (final window in _link.windows)
-            for (final workspace in window.workspaces)
-              if (workspace.tabs.isNotEmpty)
-                for (final pane
-                    in workspace
-                        .tabs[WindowMap.shownTab(workspace, const {})]
-                        .panes)
-                  pane.sessionId,
+            for (final pane in shownPanes(
+              window,
+              _link.shownWorkspaces,
+              _link.shownTabs,
+            ))
+              pane.sessionId,
       });
       return Scaffold(
         body: SafeArea(
@@ -324,8 +345,7 @@ class _WindowsScreenState extends State<WindowsScreen> {
   );
 }
 
-/// What a window holds, in words: for the card's corner and for a screen
-/// reader, which cannot see the picture.
+/// What a window holds, in words.
 String windowSummary(WindowView window, Map<String, SessionRow> sessions) {
   final tabs = window.workspaces.fold(0, (sum, item) => sum + item.tabs.length);
   final waiting = panesOf(window)
@@ -338,183 +358,164 @@ String windowSummary(WindowView window, Map<String, SessionRow> sessions) {
 }
 
 class _WindowCard extends StatelessWidget {
-  const _WindowCard(this.connection, this.window, this.sessions);
+  const _WindowCard(
+    this.connection,
+    this.window,
+    this.sessions, {
+    required this.label,
+  });
   final Connection connection;
   final WindowView window;
   final Map<String, SessionRow> sessions;
+  final String label;
+
+  void _open(String sessionId) {
+    final item = sessions[sessionId];
+    if (item != null && !connection.busy) connection.open(item);
+  }
 
   @override
   Widget build(BuildContext context) {
-    final title = windowTitle(window, sessions);
-    final summary = windowSummary(window, sessions);
     final waiting = panesOf(window)
         .any((pane) => needsYou(sessions[pane.sessionId]?.state));
+    final shown = shownWorkspace(window, connection.shownWorkspaces);
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      children: [
+        SectionLabel(
+          label,
+          trailing: Padding(
+            padding: const EdgeInsets.only(right: 12),
+            child: Text(
+              windowSummary(window, sessions),
+              style: Face.tag.copyWith(
+                color: waiting ? Shade.attention : Shade.quiet,
+              ),
+            ),
+          ),
+        ),
+        Padding(
+          padding: const EdgeInsets.fromLTRB(16, 4, 16, 10),
+          child: Wrap(
+            spacing: 8,
+            runSpacing: 8,
+            children: [
+              for (final workspace in window.workspaces)
+                WorkspaceEntry(
+                  key: ValueKey('workspace-${workspace.id}'),
+                  workspace: workspace,
+                  sessions: sessions,
+                  selected: workspace.id == shown?.id,
+                  onTap: () =>
+                      connection.showWorkspace(window.id, workspace.id),
+                ),
+            ],
+          ),
+        ),
+        if (shown != null)
+          Padding(
+            padding: const EdgeInsets.symmetric(horizontal: 12),
+            child: LayoutBuilder(
+              builder: (context, box) => SizedBox(
+                height: WorkspaceMap.heightFor(
+                  shown,
+                  window.aspect,
+                  box.maxWidth,
+                ),
+                child: WorkspaceMap(
+                  workspace: shown,
+                  sessions: sessions,
+                  previews: connection.previews,
+                  repaint: connection.previewsChanged,
+                  shownTabs: connection.shownTabs,
+                  onTab: (tab) => connection.showTab(shown.id, tab),
+                  onPane: _open,
+                ),
+              ),
+            ),
+          ),
+        const SizedBox(height: 8),
+      ],
+    );
+  }
+}
+
+/// One workspace of a window as a row of its own: its colour and name, how
+/// many tabs it holds, and its most urgent agent state. The chosen one is
+/// outlined in the workspace's colour.
+class WorkspaceEntry extends StatelessWidget {
+  const WorkspaceEntry({
+    super.key,
+    required this.workspace,
+    required this.sessions,
+    required this.selected,
+    required this.onTap,
+  });
+  final WorkspaceView workspace;
+  final Map<String, SessionRow> sessions;
+  final bool selected;
+  final VoidCallback onTap;
+
+  @override
+  Widget build(BuildContext context) {
+    final accent = workspace.accent == null
+        ? Shade.quiet
+        : Color(workspace.accent!);
+    final title = workspaceTitle(workspace, sessions);
+    final state = workspaceState(workspace, sessions);
+    final mark = agentState(state);
+    final tabs = workspace.tabs.length;
     return Semantics(
       button: true,
-      label: 'Window $title, $summary',
-      onTap: () => connection.showWindow(window.id),
+      selected: selected,
+      label: [
+        'Workspace $title',
+        tabs == 1 ? '1 tab' : '$tabs tabs',
+        ?mark?.label,
+      ].join(', '),
+      onTap: onTap,
       excludeSemantics: true,
       child: InkWell(
-        key: ValueKey('window-${window.id}'),
-        onTap: () => connection.showWindow(window.id),
-        child: Padding(
-          padding: const EdgeInsets.fromLTRB(20, 8, 20, 16),
-          child: Column(
-            crossAxisAlignment: CrossAxisAlignment.stretch,
+        onTap: onTap,
+        borderRadius: BorderRadius.circular(4),
+        child: Container(
+          height: 44,
+          constraints: const BoxConstraints(minWidth: 64, maxWidth: 220),
+          padding: const EdgeInsets.symmetric(horizontal: 12),
+          decoration: BoxDecoration(
+            color: selected ? Shade.windowGround : null,
+            border: Border.all(
+              color: selected ? accent : Shade.edge,
+              width: selected ? 1.5 : 1,
+            ),
+            borderRadius: BorderRadius.circular(4),
+          ),
+          child: Row(
+            mainAxisSize: MainAxisSize.min,
             children: [
-              Row(
-                children: [
-                  Expanded(
-                    child: Text(
-                      title,
-                      maxLines: 1,
-                      overflow: TextOverflow.ellipsis,
-                      style: Face.title,
-                    ),
-                  ),
-                  const SizedBox(width: 12),
-                  Text(
-                    summary,
-                    style: Face.tag.copyWith(
-                      color: waiting ? Shade.attention : Shade.quiet,
-                    ),
-                  ),
-                ],
-              ),
-              const SizedBox(height: 10),
-              LayoutBuilder(
-                builder: (context, box) => SizedBox(
-                  height: mapHeight(window, box.maxWidth),
-                  child: WindowMap(
-                    window: window,
-                    sessions: sessions,
-                    previews: connection.previews,
-                    repaint: connection.previewsChanged,
+              Container(width: 6, height: 6, color: accent),
+              const SizedBox(width: 8),
+              Flexible(
+                child: Text(
+                  title,
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                  style: Face.title.copyWith(
+                    fontSize: 14,
+                    color: selected ? Shade.text : Shade.dim,
                   ),
                 ),
               ),
+              const SizedBox(width: 8),
+              Text('$tabs', style: Face.data),
+              if (mark != null && mark.tone != Tone.quiet) ...[
+                const SizedBox(width: 8),
+                StatusDot(toneColor(mark.tone), pulse: state == 'Processing'),
+              ],
             ],
           ),
         ),
       ),
     );
   }
-}
-
-/// One window, as large as the phone allows: switch between each
-/// workspace's tabs, then open a pane. Switching tabs here changes only what
-/// the phone shows, never the computer.
-class WindowScreen extends StatefulWidget {
-  const WindowScreen(this.connection, {super.key});
-  final Connection connection;
-
-  @override
-  State<WindowScreen> createState() => _WindowScreenState();
-}
-
-class _WindowScreenState extends State<WindowScreen> {
-  // The tab chosen here for each workspace; the host's own until one is.
-  final _tabs = <String, int>{};
-  Connection get _link => widget.connection;
-
-  @override
-  void dispose() {
-    _link.want(this, const {});
-    super.dispose();
-  }
-
-  void _open(String sessionId) {
-    final matches = _link.sessions.where((item) => item.id == sessionId);
-    if (matches.isNotEmpty && !_link.busy) _link.open(matches.first);
-  }
-
-  @override
-  Widget build(BuildContext context) => ListenableBuilder(
-    listenable: _link,
-    builder: (context, _) {
-      final sessions = {for (final item in _link.sessions) item.id: item};
-      final found = _link.windows.where((item) => item.id == _link.window);
-      final window = found.isEmpty ? null : found.first;
-      final shown = <(WorkspaceView, TabView)>[
-        if (window != null)
-          for (final workspace in window.workspaces)
-            if (workspace.tabs.isNotEmpty)
-              (workspace, workspace.tabs[WindowMap.shownTab(workspace, _tabs)]),
-      ];
-      _link.want(this, {
-        for (final (_, tab) in shown)
-          for (final pane in tab.panes) pane.sessionId,
-      });
-      return Scaffold(
-        body: SafeArea(
-          child: Column(
-            crossAxisAlignment: CrossAxisAlignment.stretch,
-            children: [
-              ScreenHeader(
-                title: window == null ? '' : windowTitle(window, sessions),
-                onBack: () => _link.showWindow(null),
-                detail: DataText(
-                  [
-                    _link.host?.label ?? '',
-                    if (window != null) windowSummary(window, sessions),
-                  ].join(' · '),
-                ),
-              ),
-              Activity(_link.busy),
-              if (_link.error != null)
-                Notice(
-                  _link.error!,
-                  action: 'Dismiss',
-                  onAction: () => _link.report(null),
-                ),
-              if (window != null)
-                Expanded(
-                  child: ListView(
-                    padding: const EdgeInsets.only(bottom: 24),
-                    children: [
-                      Padding(
-                        padding: const EdgeInsets.fromLTRB(12, 12, 12, 0),
-                        child: LayoutBuilder(
-                          builder: (context, box) => SizedBox(
-                            // Room for the tab strips, and never so short
-                            // that a pane is hard to hit.
-                            height: math.max(
-                              300,
-                              mapHeight(window, box.maxWidth, extra: 44),
-                            ),
-                            child: WindowMap(
-                              window: window,
-                              sessions: sessions,
-                              previews: _link.previews,
-                              repaint: _link.previewsChanged,
-                              selectedTabs: _tabs,
-                              onTab: (workspace, tab) =>
-                                  setState(() => _tabs[workspace.id] = tab),
-                              onPane: _open,
-                            ),
-                          ),
-                        ),
-                      ),
-                      // The same panes as rows: full-size targets, and the
-                      // way in for anyone who cannot use the picture.
-                      for (final (workspace, tab) in shown) ...[
-                        SectionLabel(
-                          [
-                            ?workspace.name,
-                            tabTitle(tab, sessions),
-                          ].join(' · '),
-                        ),
-                        for (final (index, pane) in tab.panes.indexed)
-                          if (sessions[pane.sessionId] case final item?)
-                            SessionTile(_link, item, first: index == 0),
-                      ],
-                    ],
-                  ),
-                ),
-            ],
-          ),
-        ),
-      );
-    },
-  );
 }

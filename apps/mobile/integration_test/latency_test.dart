@@ -77,7 +77,7 @@ void main() {
     await tester.pump(const Duration(seconds: 2));
     binding.removeTimingsCallback(record);
     await releaseControl(tester);
-    await backToComputers(tester, session);
+    await backToComputers(tester);
     // Recovery: a saved host back to a painted viewport of the same session.
     final recovery = Stopwatch()..start();
     await tester.tap(find.textContaining('$testHost:$port'));

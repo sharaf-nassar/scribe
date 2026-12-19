@@ -302,3 +302,84 @@ Map<String, DisplayFrame> samplePreviews() => {
             rows: pane.rows,
           ),
 };
+
+/// A window like a real working one: nine workspaces in a three by three
+/// grid, between one and six tabs each.
+({WindowView window, List<SessionRow> sessions}) denseWindow() {
+  const names = [
+    'nasha-lab',
+    'roasted',
+    'quill',
+    'cue',
+    'proper-pi-extensions',
+    'writer',
+    'scribe',
+    'glu',
+    'temet',
+  ];
+  const tabs = [5, 2, 3, 1, 1, 1, 2, 2, 6];
+  const states = [
+    'WaitingForInput',
+    null,
+    'Processing',
+    'IdlePrompt',
+    null,
+    'WaitingForBackground',
+  ];
+  const accents = [0xffa78bfa, 0xff5fc48c, 0xffe9b44c, 0xff6e8bff];
+  final sessions = <SessionRow>[];
+  final workspaces = <WorkspaceView>[];
+  for (final (index, name) in names.indexed) {
+    final ids = <String>[];
+    for (var tab = 0; tab < tabs[index]; tab++) {
+      final id = 'dense-$index-$tab';
+      final state = states[(index + tab) % states.length];
+      ids.add(id);
+      sessions.add(
+        SessionRow(
+          id: id,
+          title: state == null ? '~/work/$name' : 'π - $name task ${tab + 1}',
+          workspace: name,
+          cwd: '/home/mamba/work/$name',
+          state: state,
+        ),
+      );
+    }
+    workspaces.add(
+      WorkspaceView(
+        id: 'dense-ws-$index',
+        name: name,
+        accent: accents[index % accents.length],
+        left: (index % 3) / 3,
+        top: (index ~/ 3) / 3,
+        width: 1 / 3,
+        height: 1 / 3,
+        activeTab: 0,
+        tabs: [
+          for (final id in ids)
+            TabView(
+              panes: [
+                PaneView(
+                  sessionId: id,
+                  columns: 104,
+                  rows: 22,
+                  left: 0,
+                  top: 0,
+                  width: 1,
+                  height: 1,
+                ),
+              ],
+            ),
+        ],
+      ),
+    );
+  }
+  return (
+    window: WindowView(
+      id: 'window-dense',
+      aspect: 1.78,
+      workspaces: workspaces,
+    ),
+    sessions: sessions,
+  );
+}

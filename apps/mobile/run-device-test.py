@@ -125,10 +125,13 @@ def main():
             else:
                 script, timeout, extra = "integration_test/session_viewer_test.dart", "90s", []
             # `flutter test` only builds debug; a profile build needs the driver entry.
-            runner = ["flutter", "drive", "--profile", "--driver=test_driver/integration_test.dart",
+            # Both tools uninstall the app when they finish unless told not to,
+            # and an uninstall takes its home-screen icon with it.
+            runner = ["flutter", "drive", "--profile", "--keep-app-running",
+                      "--driver=test_driver/integration_test.dart",
                       f"--target={script}", "-d", args.device] if args.profile else [
                 "flutter", "-v", "test", script, "-d", args.device, "--reporter", "expanded",
-                "--timeout", timeout]
+                "--no-uninstall", "--timeout", timeout]
             subprocess.run([
                 *runner,
                 f"--dart-define=TEST_PORT={fixture['port']}",
@@ -140,6 +143,7 @@ def main():
             if server.wait(timeout=30) != 0:
                 raise RuntimeError(f"Server-side invariants failed; see {log}")
         finally:
+            adb(args.device, "shell", "am", "force-stop", PACKAGE)
             if physical and not args.lan and metadata.exists():
                 port = json.loads(metadata.read_text())["port"]
                 adb(args.device, "reverse", "--remove", f"tcp:{port}")

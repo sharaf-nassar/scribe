@@ -3810,10 +3810,9 @@ revision within the 8 MiB budget. `apps/mobile/lib/connection.dart` is the one
 owner of the live link: saved hosts, the dial, the session list, frame
 polling, control, the ordered input queue and reconnect backoff. Screens
 listen to it and never call the bridge. `apps/mobile/lib/main.dart` keeps a
-stack of screens in step with it (`hosts_screen.dart`, `windows_screen.dart`
-for a computer's windows and for one window, `terminal_screen.dart`), so a
-session that ends, a window that closes or a host that is left takes its
-screen with it and the back gesture is the same as the back button. Screens slide and never fade, so a transition needs no
+stack of screens in step with it (`hosts_screen.dart`, `windows_screen.dart`,
+`terminal_screen.dart`), so a session that ends or a host that is left takes
+its screen with it and the back gesture is the same as the back button. Screens slide and never fade, so a transition needs no
 full-screen offscreen buffer. Leaving a session releases control and detaches on the
 same link; only a link that cannot detach is replaced. The look is the
 Console design in `specs/031-mobile-session-client/design.md`, with every
@@ -3859,17 +3858,23 @@ While connected the session list is read again every two seconds, which is
 what keeps agent states current; sessions waiting on a person are listed
 first. On a host that announces it, the same refresh reads the window layout
 and the screens some picker is showing, and both cross the bridge only when
-they changed. `apps/mobile/lib/window_map.dart` draws each window as the host
-lays it out: workspaces by their split ratios, a strip of tabs over each, and
-the shown tab's panes each painted from its session's current screen, as real
+they changed. The windows screen lists each window's workspaces as entries
+that wrap onto as many lines as they need, each with its colour, name, tab
+count and most urgent agent state, and draws only the chosen workspace
+beneath them, so a window of many workspaces stays one screen wide.
+`apps/mobile/lib/window_map.dart` draws that workspace the way the desktop
+does, in the desktop's two chrome tones: a bar of tabs sharing the width over
+the pane cards of the tab that is showing, whose card is outlined on its top
+and sides and painted one pixel over the pane's top edge so the two read as
+one surface. Each pane is painted from its session's current screen, as real
 characters where a cell is at least 2.2 dp wide and otherwise as one bar per
-run of text in its own colour. The windows screen pictures every window under
-the sessions that need a person; choosing one opens it alone, where a tab
-strip switches what the phone shows (never the host's active tab) and a pane
-opens its session. The panes are repeated as rows below the picture for
-full-size targets and for screen readers. Typing in the search field replaces
-the pictures with a flat list of matching sessions, which is also what a host
-too old to describe its windows gets. Previews stop while a session is open. Touch on the terminal is local: a drag pans a wide screen or walks back
+run of text in its own colour. An entry chooses the workspace a window shows
+and a tab the tab a workspace shows, both kept in the connection and never
+sent to the host; a pane opens its session. Previews are asked for only the
+panes showing, one tab of one workspace per window. Typing in the search
+field replaces the windows with a flat list of matching sessions, which is
+also what a host too old to describe its windows gets. Previews stop while a
+session is open. Touch on the terminal is local: a drag pans a wide screen or walks back
 a row at a time, first through a screen taller than the view and then into
 host history, a pinch changes text size past a small dead zone, and fit-width
 shrinks text until every column shows. None of it sends PTY resize or input

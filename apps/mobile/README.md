@@ -14,12 +14,13 @@ Input lifecycle and device verification remain release gates. This is separate f
   saved hosts are encrypted with Android Keystore AES-GCM in no-backup storage.
 - Require an active OS VPN and a Tailscale-range destination for plaintext tailnet
   dialing. The user must enable Tailscale and include Scribe in its app routing.
-- Four screens: computers, one computer's windows, one window, one session.
-  Windows are pictured as the computer lays them out, each pane showing its
-  session's current screen, under the sessions waiting on a person. A window
-  opens alone to switch between each workspace's tabs and pick a pane; the
-  search field turns the pictures into a flat list. A host too old to
-  describe its windows gets the list only.
+- Three screens: computers, one computer's windows, one session. Each window
+  lists its workspaces as entries and draws the chosen one beneath them as
+  the desktop draws it: a bar of tabs over the pane cards of the showing tab,
+  each pane showing its session's current screen. Tabs switch and panes open
+  there. Sessions waiting on a person are listed first, and the search field
+  turns the windows into a flat list. A host too old to describe its windows
+  gets the list only.
 - Attach as an observer and view bounded canonical frames. Drag to scroll back
   and to pan a wide session, pinch to change local text size, fit the whole
   width with one tap, and long-press to select and copy the screen's text.
@@ -141,8 +142,9 @@ from needing a full-screen offscreen buffer.
 
 Measured 2026-12-18 with the window picker in place, same phone and network:
 key press to painted echo 41 ms median, 54 ms at the 95th percentile and
-87 ms worst. From tapping a saved computer to a painted session now passes
-through the windows screen and one window and took 455 ms. Build time was
+87 ms worst. From tapping a saved computer to a painted session passed
+through the windows screen and a separate window screen, since removed, and
+took 455 ms. Build time was
 7.9 ms at the 95th percentile and 11.1 ms at the 99th, raster time 5.1 ms and
 5.8 ms. The 20-reconnect soak plateaued near 350 MB with 202 MB of graphics,
 unchanged, so drawing the previews did not move memory.

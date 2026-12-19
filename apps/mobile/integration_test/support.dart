@@ -1,5 +1,6 @@
 import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
+import 'package:scribe_mobile/windows_screen.dart';
 
 /// The fixture host: the emulator's alias for its machine unless the driver
 /// tunnels a physical device to it.
@@ -76,29 +77,26 @@ Future<void> addFixtureHost(
   await tapVisible(tester, key('trust-host'));
 }
 
-/// Pick the fixture's window from its picture, then [session]'s pane in it.
+/// Open [session] by tapping its pane, choosing its workspace first when
+/// another one of the window is showing.
 Future<void> openSession(
   WidgetTester tester,
   String session, {
   Duration step = const Duration(milliseconds: 100),
 }) async {
   // A screen being left is still sliding away, so take what is in front.
-  final window = find
-      .byWidgetPredicate(
-        (widget) => switch (widget.key) {
-          ValueKey<String>(:final value) => value.startsWith('window-'),
-          _ => false,
-        },
-      )
-      .hitTestable();
-  await waitFor(tester, window, step: step);
-  await tester.tap(window.first);
   final pane = key('pane-$session').hitTestable();
-  await waitFor(tester, pane, step: step);
+  final entries = find.byType(WorkspaceEntry).hitTestable();
+  await waitFor(tester, entries, step: step);
+  for (var index = 0; pane.evaluate().isEmpty; index++) {
+    expect(index, lessThan(entries.evaluate().length), reason: 'no such pane');
+    await tester.tap(entries.at(index));
+    await tester.pump(const Duration(milliseconds: 100));
+  }
   await tester.tap(pane);
 }
 
-/// Open [session] through its window and take control of it.
+/// Open [session] from the windows screen and take control of it.
 Future<void> openAndControl(WidgetTester tester, String session) async {
   await openSession(tester, session);
   await waitFor(tester, find.text('Viewing'));
@@ -123,19 +121,18 @@ Future<void> releaseControl(WidgetTester tester) async {
   await waitFor(tester, find.text('Viewing'));
 }
 
-/// Leave the session, its window, then the computer, back to the first
-/// screen.
-Future<void> backToComputers(WidgetTester tester, String session) async {
-  // The screen underneath keeps its own back button, so take the top one.
+/// Go back, screen by screen, to the first one.
+Future<void> backToComputers(WidgetTester tester) async {
+  // Every screen underneath keeps its own back button, so take the top one.
   // A sheet that is still closing covers it for a moment.
   final back = find.byTooltip('Back').hitTestable();
-  await waitFor(tester, back);
-  await tester.tap(back);
-  await waitFor(tester, key('pane-$session').hitTestable());
-  await waitFor(tester, back);
-  await tester.tap(back);
-  await waitFor(tester, key('session-filter').hitTestable());
-  await waitFor(tester, back);
-  await tester.tap(back);
-  await waitFor(tester, find.text('Add a computer').hitTestable());
+  final home = find.text('Add a computer').hitTestable();
+  for (var screens = 0; screens < 4 && home.evaluate().isEmpty; screens++) {
+    await waitFor(tester, back);
+    await tester.tap(back);
+    // Long enough for the screen to slide away; a working session's dot
+    // never stops animating, so there is nothing to settle on.
+    await tester.pump(const Duration(milliseconds: 400));
+  }
+  await waitFor(tester, home);
 }
