@@ -165,7 +165,8 @@ always downloads the newest:
 
 The desktop settings window shows that link as a QR code on its Remote page.
 Beside the APK each release carries `scribe-mobile.json`, one line naming the
-APK's version, version code, size and SHA-256.
+APK's version, version code, size and SHA-256, which installed apps read to
+learn whether a newer one exists.
 
 The `mobile` job of `.github/workflows/release.yml` supplies both. It rebuilds
 the app only when something it is made from changed since the previous
@@ -205,9 +206,32 @@ the installed copy, so a lost key cannot be replaced: every user would have to
 uninstall and start again. Keep a backup of the keystore and its password
 somewhere other than one machine.
 
+### Updates
+
+A released app updates itself. At launch it reads the manifest from the
+latest release; if that names a higher version code than its own, the first
+screen offers the update, and one tap downloads and installs it. "Check for
+updates" in that screen's menu runs the same check on request. Nothing is
+downloaded before the tap, and the launch check sends GitHub nothing but the
+request itself.
+
+Android does the trusting: it replaces an app only with an APK signed by the
+same key, so the app checks only that the download is the size the manifest
+gave and is a newer build of itself. The first update asks the user to allow
+Scribe to install apps and to confirm; on Android 12 and later the ones after
+it install without a prompt. Installing closes the app, and the user opens it
+again.
+
+Only `dist/ci/build-android-apk.sh` turns this on, with
+`--dart-define=SCRIBE_UPDATES=true`. A build for Google Play or F-Droid, both
+of which forbid an app updating itself, would leave that out and remove
+`REQUEST_INSTALL_PACKAGES` and `UPDATE_PACKAGES_WITHOUT_USER_ACTION` from the
+manifest; no such build exists yet.
+
 Without the signing variables a release-mode build is signed with the
 development key, like debug and profile builds. Such builds are for
-development and are not published; a phone that has one must uninstall it before installing a
-released APK, because the keys differ. iOS distribution and the licensing
+development and are not published; they never look for updates, and a phone
+that has one must uninstall it before installing a released APK, because the
+keys differ. iOS distribution and the licensing
 review it depends on remain separate gates. Do not upgrade or restart a user's
 live Scribe server without explicit approval.

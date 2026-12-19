@@ -5,6 +5,7 @@ import 'package:flutter/material.dart';
 import 'package:flutter/rendering.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
+import 'package:scribe_mobile/update.dart';
 import 'package:scribe_mobile/connection.dart';
 import 'package:scribe_mobile/main.dart';
 import 'package:scribe_mobile/src/rust/api/simple.dart';
@@ -92,6 +93,7 @@ Future<void> _pump(
   WidgetTester tester,
   Connection link, {
   Size size = const Size(412, 892),
+  Updater? updater,
 }) async {
   tester.view.devicePixelRatio = 2;
   tester.view.physicalSize = size * 2;
@@ -100,7 +102,7 @@ Future<void> _pump(
   await tester.pumpWidget(
     RepaintBoundary(
       key: const ValueKey('shot'),
-      child: ScribeApp(connection: link),
+      child: ScribeApp(connection: link, updater: updater),
     ),
   );
   await _settle(tester);
@@ -143,6 +145,58 @@ void main() {
     await tester.tap(find.byKey(const ValueKey('add-host')));
     await _settle(tester);
     await _shot(tester, '2-add-computer');
+  });
+
+  testWidgets('a newer release is offered above the computers', (tester) async {
+    final link = _staged();
+    addTearDown(link.dispose);
+    final updater = Updater(enabled: true)
+      ..installed = '0.2.5'
+      ..available = const Release(version: '0.2.6', code: 2006, size: 1);
+    addTearDown(updater.dispose);
+    await _pump(tester, link, updater: updater);
+    expect(find.text('Scribe 0.2.6 is available.'), findsOneWidget);
+    expect(find.widgetWithText(TextButton, 'Update'), findsOneWidget);
+    // A released build names itself where a development build says it is one.
+    expect(find.text('Scribe 0.2.5'), findsOneWidget);
+    expect(find.textContaining('Development build'), findsNothing);
+    await _shot(tester, '1-update-available');
+
+    // Each stage of taking it replaces the offer, and none can be tapped.
+    updater
+      ..progress = 0.42
+      ..notifyListeners();
+    await _settle(tester);
+    expect(find.text('Downloading Scribe 0.2.6: 42%'), findsOneWidget);
+    expect(find.byType(TextButton), findsNothing);
+    updater
+      ..progress = null
+      ..installing = true
+      ..notifyListeners();
+    await _settle(tester);
+    expect(find.textContaining('Scribe closes to finish'), findsOneWidget);
+    updater
+      ..installing = false
+      ..message = 'The update did not download completely.'
+      ..notifyListeners();
+    await _settle(tester);
+    expect(find.widgetWithText(TextButton, 'Try again'), findsOneWidget);
+
+    // The menu offers a check and says which version this is.
+    await tester.tap(find.byTooltip('About'));
+    await _settle(tester);
+    expect(find.text('Check for updates'), findsOneWidget);
+    expect(find.text('This is Scribe 0.2.5.'), findsOneWidget);
+  });
+
+  testWidgets('a development build offers no updates', (tester) async {
+    final link = _staged();
+    addTearDown(link.dispose);
+    await _pump(tester, link);
+    expect(find.textContaining('Development build'), findsOneWidget);
+    await tester.tap(find.byTooltip('About'));
+    await _settle(tester);
+    expect(find.text('Check for updates'), findsNothing);
   });
 
   testWidgets('first run explains how to make a computer reachable', (

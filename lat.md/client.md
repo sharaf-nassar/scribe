@@ -3956,6 +3956,39 @@ page. `apps/mobile/generate-notices.py` rebuilds that asset from the license
 files of every crate the bridge links, grouped by identical text; rerun it
 after `rust/Cargo.lock` changes.
 
+### Self-update
+
+A released build of the app finds a newer release by itself and installs it on one tap. Android, not the app, decides the file is genuine: it replaces an app only with one the same key signed.
+
+`apps/mobile/lib/update.dart`'s `Updater` asks the platform for the app's own
+version code at launch and reads `scribe-mobile.json` from the stable
+latest-release address ([[architecture#Build Tooling#Mobile Release]]). A
+higher code than its own is an update, which the first screen offers above the
+computers; nothing is downloaded until the offer is tapped. The check at
+launch is silent unless it finds one, and the same check from the menu says
+what it found.
+
+The APK is fetched from the release the manifest redirect named, not from the
+stable address again, so a release published between the two requests cannot
+pair one release's manifest with another's file. The download must be exactly
+the size the manifest gave before `MainActivity.installUpdate` sees it. That
+reads the file's package name and version code back and refuses anything that
+is not a newer build of this app, then streams it into a `PackageInstaller`
+session restricted to this package and commits it. Android answers through a
+`PendingIntent` to `UpdateReceiver`, a receiver rather than the activity
+because Android will not start an activity for an app that is in the
+background or already replaced: it either shows its own confirmation, which
+includes letting the user allow installs from this app the first time, or
+installs at once where it permits an app to update itself unprompted (Android
+12 and later). A successful install ends the process, so the notice says the
+app will close and the user opens it again.
+
+Only the release script passes `SCRIBE_UPDATES`, so a development build,
+signed with a key no release could replace, never looks and says it is one
+where a release shows its version. A build for a store that forbids
+self-updating would leave that define out and drop the two install
+permissions from the manifest.
+
 ## Remote Control
 
 Feature 013's connecting side: a remote-dialed client process attaches to another tailnet machine's window over TCP, auto-reconnects after drops, and renders the displaced state when another controller takes the window.

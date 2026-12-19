@@ -75,6 +75,13 @@ nothing it finds. Adding by address is a sheet behind the one primary button.
 A row's menu renames or forgets the computer. First run explains how to turn
 on remote access on the computer.
 
+A released build that finds a newer release says so in one notice above the
+list, with Update as its action; the notice becomes the download's progress,
+then a line saying Scribe will close to finish. A failure replaces it with
+what went wrong and Try again. The foot of the list names the installed
+version, and the screen's menu offers Check for updates. Nothing here
+interrupts a session: the offer lives only on this screen and waits for a tap.
+
 An unknown computer's fingerprint is shown in a sheet that cannot be
 dismissed by accident, in groups of four characters, four groups to a line.
 Declining returns to this screen.

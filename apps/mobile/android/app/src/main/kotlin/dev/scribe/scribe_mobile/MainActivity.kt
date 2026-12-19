@@ -1,5 +1,11 @@
 package dev.scribe.scribe_mobile
 
+import android.app.PendingIntent
+import android.content.BroadcastReceiver
+import android.content.Context
+import android.content.Intent
+import android.content.pm.PackageInfo
+import android.content.pm.PackageInstaller
 import android.net.ConnectivityManager
 import android.net.NetworkCapabilities
 import android.net.nsd.NsdManager
@@ -25,15 +31,34 @@ import javax.crypto.KeyGenerator
 import javax.crypto.SecretKey
 import javax.crypto.spec.GCMParameterSpec
 
+/**
+ * Where Android reports how installing an update went. A receiver rather than
+ * the activity: Android may not start an activity for an app that is in the
+ * background, or gone, and the answer must not depend on that.
+ */
+class UpdateReceiver : BroadcastReceiver() {
+    override fun onReceive(context: Context, intent: Intent) {
+        listener?.invoke(intent)
+    }
+
+    companion object {
+        /** The running activity, while there is one to tell. */
+        var listener: ((Intent) -> Unit)? = null
+    }
+}
+
 class MainActivity : FlutterActivity() {
     private val storageExecutor = Executors.newSingleThreadExecutor()
     private val alias = "scribe-mobile-state-v1"
     private val maxBytes = 65536
+    // The Dart call waiting to hear how installing an update went.
+    private var installing: MethodChannel.Result? = null
 
     override fun configureFlutterEngine(flutterEngine: FlutterEngine) {
         super.configureFlutterEngine(flutterEngine)
         // Terminal content and device credentials must not enter screenshots or recents.
         window.addFlags(WindowManager.LayoutParams.FLAG_SECURE)
+        UpdateReceiver.listener = { intent -> runOnUiThread { updateStatus(intent) } }
         MethodChannel(flutterEngine.dartExecutor.binaryMessenger, "scribe/platform")
             .setMethodCallHandler { call, result ->
                 if (call.method == "vpnActive") {
@@ -42,6 +67,11 @@ class MainActivity : FlutterActivity() {
                     result.success(capabilities?.hasTransport(NetworkCapabilities.TRANSPORT_VPN) == true)
                 } else if (call.method == "discoverHosts") {
                     discoverHosts(result)
+                } else if (call.method == "appVersion") {
+                    val info = packageManager.getPackageInfo(packageName, 0)
+                    result.success(mapOf("name" to info.versionName, "code" to versionCode(info)))
+                } else if (call.method == "installUpdate") {
+                    installUpdate(call.arguments as String, result)
                 } else if (call.method == "loadState" || call.method == "saveState") {
                     val bytes = call.arguments as? ByteArray
                     storageExecutor.execute {
@@ -131,6 +161,96 @@ class MainActivity : FlutterActivity() {
         }, 3000)
     }
 
+    /**
+     * Hand a downloaded APK to Android as an update to this app. Android
+     * installs it only if the key that signed this app signed it too, so the
+     * file needs no checking here. The answer comes back to [updateStatus];
+     * a success never does, because replacing the app ends this process.
+     */
+    private fun installUpdate(path: String, result: MethodChannel.Result) {
+        if (installing != null) {
+            result.error("busy", "An update is already installing.", null)
+            return
+        }
+        installing = result
+        storageExecutor.execute {
+            try {
+                // Android would reinstall the version already here, and a
+                // file for some other app has no business in this session.
+                val archive = packageManager.getPackageArchiveInfo(path, 0)
+                val own = packageManager.getPackageInfo(packageName, 0)
+                if (archive == null || archive.packageName != packageName || versionCode(archive) <= versionCode(own)) {
+                    runOnUiThread { installed("install_failed", "The download is not a newer Scribe. Try again later.") }
+                    return@execute
+                }
+                val installer = packageManager.packageInstaller
+                val parameters = PackageInstaller.SessionParams(PackageInstaller.SessionParams.MODE_FULL_INSTALL)
+                // Nothing but this app may come out of the session.
+                parameters.setAppPackageName(packageName)
+                // An app may update itself without a prompt from Android 12;
+                // where Android wants one anyway it says so in its answer.
+                if (Build.VERSION.SDK_INT >= 31) {
+                    parameters.setRequireUserAction(PackageInstaller.SessionParams.USER_ACTION_NOT_REQUIRED)
+                }
+                val id = installer.createSession(parameters)
+                installer.openSession(id).use { session ->
+                    val file = File(path)
+                    session.openWrite("scribe.apk", 0, file.length()).use { output ->
+                        file.inputStream().use { it.copyTo(output) }
+                        session.fsync(output)
+                    }
+                    // Android fills the outcome in, so the intent must be mutable,
+                    // and a mutable one must name its receiver outright.
+                    val flags = PendingIntent.FLAG_UPDATE_CURRENT or
+                        (if (Build.VERSION.SDK_INT >= 31) PendingIntent.FLAG_MUTABLE else 0)
+                    val answer = Intent(this, UpdateReceiver::class.java)
+                    session.commit(PendingIntent.getBroadcast(this, id, answer, flags).intentSender)
+                }
+            } catch (error: IOException) {
+                runOnUiThread { installed("install_failed", "The update could not be read.") }
+            } catch (error: SecurityException) {
+                runOnUiThread { installed("install_failed", "Android did not allow the update.") }
+            }
+        }
+    }
+
+    private fun versionCode(info: PackageInfo) =
+        if (Build.VERSION.SDK_INT >= 28) info.longVersionCode else info.versionCode.toLong()
+
+    /** Answer the Dart call that started an install, once. */
+    private fun installed(code: String, message: String) {
+        installing?.error(code, message, null)
+        installing = null
+    }
+
+    private fun updateStatus(intent: Intent) {
+        when (intent.getIntExtra(PackageInstaller.EXTRA_STATUS, PackageInstaller.STATUS_FAILURE)) {
+            PackageInstaller.STATUS_PENDING_USER_ACTION -> {
+                // Android wants the user to confirm, or to allow this app to
+                // install at all; the screen for that is in the intent.
+                val confirm = if (Build.VERSION.SDK_INT >= 33) {
+                    intent.getParcelableExtra(Intent.EXTRA_INTENT, Intent::class.java)
+                } else {
+                    intent.getParcelableExtra(Intent.EXTRA_INTENT)
+                }
+                if (confirm == null) installed("install_failed", "Android could not ask to install the update.")
+                else startActivity(confirm)
+            }
+            PackageInstaller.STATUS_SUCCESS -> {
+                installing?.success(null)
+                installing = null
+            }
+            PackageInstaller.STATUS_FAILURE_ABORTED -> installed("cancelled", "The update was cancelled.")
+            PackageInstaller.STATUS_FAILURE_STORAGE ->
+                installed("install_failed", "There is not enough space to install the update.")
+            PackageInstaller.STATUS_FAILURE_INVALID ->
+                installed("install_failed", "The update file was damaged. Try again.")
+            PackageInstaller.STATUS_FAILURE_CONFLICT, PackageInstaller.STATUS_FAILURE_INCOMPATIBLE ->
+                installed("install_failed", "This update cannot replace the Scribe on this phone.")
+            else -> installed("install_failed", "Android could not install the update.")
+        }
+    }
+
     private fun key(create: Boolean): SecretKey {
         val store = KeyStore.getInstance("AndroidKeyStore").apply { load(null) }
         val existing = store.getKey(alias, null)
@@ -177,6 +297,7 @@ class MainActivity : FlutterActivity() {
     }
 
     override fun onDestroy() {
+        UpdateReceiver.listener = null
         storageExecutor.shutdown()
         super.onDestroy()
     }

@@ -5,13 +5,15 @@ import 'package:flutter/material.dart';
 import 'connection.dart';
 import 'storage.dart';
 import 'theme.dart';
+import 'update.dart';
 import 'widgets.dart';
 
 /// Where the app opens: the computers this phone knows, and the ones the
 /// local network is advertising right now.
 class HostsScreen extends StatefulWidget {
-  const HostsScreen(this.connection, {super.key});
+  const HostsScreen(this.connection, this.updater, {super.key});
   final Connection connection;
+  final Updater updater;
 
   @override
   State<HostsScreen> createState() => _HostsScreenState();
@@ -19,6 +21,7 @@ class HostsScreen extends StatefulWidget {
 
 class _HostsScreenState extends State<HostsScreen> {
   Connection get _link => widget.connection;
+  Updater get _updater => widget.updater;
 
   @override
   void initState() {
@@ -76,7 +79,55 @@ class _HostsScreenState extends State<HostsScreen> {
     if (confirmed) await _link.forget(host);
   }
 
+  /// The app's own update, where there is one or one is under way.
+  Widget? _updateNotice() {
+    final release = _updater.available;
+    final progress = _updater.progress;
+    if (_updater.installing) {
+      return const Notice(
+        'Installing the update. Scribe closes to finish; open it again after.',
+        key: ValueKey('update-installing'),
+        tone: Tone.live,
+      );
+    }
+    if (progress != null) {
+      return Notice(
+        'Downloading Scribe ${release?.version ?? ''}: ${(progress * 100).floor()}%',
+        key: const ValueKey('update-progress'),
+        tone: Tone.live,
+      );
+    }
+    if (_updater.message != null) {
+      return Notice(
+        _updater.message!,
+        key: const ValueKey('update-message'),
+        tone: release == null ? Tone.quiet : Tone.error,
+        action: release == null ? 'Dismiss' : 'Try again',
+        onAction: release == null ? _updater.dismiss : _updater.install,
+      );
+    }
+    if (release == null) return null;
+    return Notice(
+      'Scribe ${release.version} is available.',
+      key: const ValueKey('update-available'),
+      tone: Tone.live,
+      action: 'Update',
+      onAction: _updater.install,
+    );
+  }
+
   void _about() => menuSheet(context, [
+    if (_updater.enabled)
+      MenuRow(
+        'Check for updates',
+        detail: _updater.installed == null
+            ? null
+            : 'This is Scribe ${_updater.installed}.',
+        onTap: () {
+          Navigator.pop(context);
+          unawaited(_updater.check(manual: true));
+        },
+      ),
     MenuRow(
       'Open-source licences',
       onTap: () {
@@ -92,8 +143,9 @@ class _HostsScreenState extends State<HostsScreen> {
 
   @override
   Widget build(BuildContext context) => ListenableBuilder(
-    listenable: _link,
+    listenable: Listenable.merge([_link, _updater]),
     builder: (context, _) {
+      final update = _updateNotice();
       final saved = _link.saved.hosts;
       final known = {for (final host in saved) host.key};
       final seen = {for (final item in _link.found ?? const []) item.host.key};
@@ -137,6 +189,7 @@ class _HostsScreenState extends State<HostsScreen> {
                           ],
                         ),
                       ),
+                      ?update,
                       if (_link.error != null)
                         Notice(
                           _link.error!,
@@ -221,10 +274,12 @@ class _HostsScreenState extends State<HostsScreen> {
                             style: Face.caption,
                           ),
                         ),
-                      const Padding(
-                        padding: EdgeInsets.fromLTRB(20, 32, 20, 0),
+                      Padding(
+                        padding: const EdgeInsets.fromLTRB(20, 32, 20, 0),
                         child: Text(
-                          'Development build. Not for distribution.',
+                          _updater.enabled
+                              ? 'Scribe ${_updater.installed ?? ''}'
+                              : 'Development build. Not for distribution.',
                           style: Face.data,
                         ),
                       ),

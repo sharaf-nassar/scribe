@@ -11,6 +11,7 @@ import 'notices.dart';
 import 'src/rust/frb_generated.dart';
 import 'terminal_screen.dart';
 import 'theme.dart';
+import 'update.dart';
 import 'windows_screen.dart';
 
 Future<void> main() async {
@@ -25,10 +26,13 @@ Future<void> main() async {
 /// session. The stack follows the connection, so a session that ends or a
 /// host that is left takes its screen with it.
 class ScribeApp extends StatefulWidget {
-  const ScribeApp({super.key, this.connection});
+  const ScribeApp({super.key, this.connection, this.updater});
 
   /// A connection to show instead of a fresh one; tests supply a staged one.
   final Connection? connection;
+
+  /// An updater to show instead of a fresh one; tests supply a staged one.
+  final Updater? updater;
 
   @override
   State<ScribeApp> createState() => _ScribeAppState();
@@ -37,6 +41,7 @@ class ScribeApp extends StatefulWidget {
 class _ScribeAppState extends State<ScribeApp> {
   final _navigator = GlobalKey<NavigatorState>();
   late final Connection _link;
+  late final Updater _updater;
   // The screens above the first one, bottom to top, each with its route.
   final _stack = <(String, Route<void>)>[];
 
@@ -51,6 +56,8 @@ class _ScribeAppState extends State<ScribeApp> {
           : confirmHostSheet(context, host, fingerprint);
     };
     _link.addListener(_follow);
+    _updater = widget.updater ?? Updater();
+    if (widget.updater == null) unawaited(_updater.load());
     if (widget.connection == null) {
       unawaited(_link.load());
     } else {
@@ -117,6 +124,7 @@ class _ScribeAppState extends State<ScribeApp> {
   void dispose() {
     _link.removeListener(_follow);
     if (widget.connection == null) _link.dispose();
+    if (widget.updater == null) _updater.dispose();
     super.dispose();
   }
 
@@ -128,7 +136,7 @@ class _ScribeAppState extends State<ScribeApp> {
       debugShowCheckedModeBanner: false,
       navigatorKey: _navigator,
       theme: scribeTheme,
-      home: HostsScreen(_link),
+      home: HostsScreen(_link, _updater),
     ),
   );
 }

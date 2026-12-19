@@ -80,6 +80,30 @@ with the computer", and a session menu without resize or release.
 against a sharing fixture, where the soak's markers are typed with no claim
 and still counted byte for byte at the PTY.
 
+## Mobile Self-update
+
+The app's updater is tested against a local stand-in for the release page that answers the stable address with a redirect, as GitHub does. See [[client#Client#Mobile Session Client#Self-update]].
+
+`apps/mobile/test/update_test.dart` requires a manifest to be read strictly;
+a higher version code to be offered, downloaded and handed to the platform
+byte for byte; the same or a lower code to be no update; a development build
+never to ask; a failed check to be silent at launch and explained when the
+user asked; and a download shorter or longer than the manifest said never to
+reach the installer. It also moves the stand-in's latest release on between
+the manifest and the APK and requires the APK to come from the release the
+manifest was read from, and requires Android's refusal to be shown while a
+cancelled prompt is not. `screens_test.dart` stages the offer, its progress,
+the closing notice and a failure on the first screen, and requires a
+development build to offer no check at all.
+
+The platform half has no automated test. It was run by hand on the API 36
+emulator with two release-signed builds and the same stand-in. The first
+update asked to allow installs from Scribe and then to confirm, and
+confirming installed it. Declining that prompt instead left the offer in
+place with no error, and the next attempt installed with no prompt at all,
+within a second. Either way the app closed and reopened as the new version
+with nothing on offer.
+
 ## Mobile Presence
 
 The desktop always shows which phones are connected and what each may do. The list covers the machine, follows every arrival, attach, control change and departure, and is described per window.
