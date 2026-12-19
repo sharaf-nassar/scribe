@@ -1,0 +1,45 @@
+name: Mobile toolchain
+description: >
+  Java, Flutter, Rust and the Android NDK the mobile app builds with. Shared
+  by the release job, which holds the app's permanent signing key, and the
+  pull-request check, so third-party actions are pinned to commits here.
+
+runs:
+  using: composite
+  steps:
+    - uses: actions/setup-java@v6
+      with:
+        distribution: temurin
+        java-version: "17"
+
+    - uses: subosito/flutter-action@65e5822761c45b7f5db6a348c78e39e77e3ff2dc # v2.24.0
+      with:
+        flutter-version: 3.47.5
+        channel: stable
+        cache: true
+
+    - uses: dtolnay/rust-toolchain@79536f047a033aa558f358128a1e991ee36b3583 # 1.95.0
+      with:
+        targets: aarch64-linux-android
+
+    - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      with:
+        prefix-key: v1-rust
+        workspaces: apps/mobile/rust
+        cache-bin: "false"
+
+    # The runner's ANDROID_NDK_HOME names an older NDK, and Flutter hands
+    # that one to the Rust build ahead of the NDK Gradle uses. Both must be
+    # the NDK this Flutter builds with.
+    - name: Install the NDK
+      shell: bash
+      env:
+        NDK_VERSION: 28.2.13676358
+      run: |
+        # `yes` dies of a closed pipe once the licences are answered, which
+        # pipefail would report as this step failing.
+        set +o pipefail
+        yes | "${ANDROID_HOME}/cmdline-tools/latest/bin/sdkmanager" --install "ndk;${NDK_VERSION}" > /dev/null
+        set -o pipefail
+        test -f "${ANDROID_HOME}/ndk/${NDK_VERSION}/source.properties"
+        echo "ANDROID_NDK_HOME=${ANDROID_HOME}/ndk/${NDK_VERSION}" >> "$GITHUB_ENV"

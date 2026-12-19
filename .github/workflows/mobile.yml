@@ -1,0 +1,59 @@
+name: Mobile
+
+# The Android app is otherwise built only when a release is tagged, where a
+# break stops the desktop release too. This builds and tests it whenever
+# something it is made from changes; dist/ci/reuse-android-apk.sh keeps the
+# same list for deciding whether a release rebuilds it.
+on:
+  pull_request:
+    paths:
+      - apps/mobile/**
+      - crates/scribe-remote-core/**
+      - Cargo.toml
+      - dist/ci/build-android-apk.sh
+      - .github/actions/mobile-toolchain/**
+      - .github/workflows/mobile.yml
+  push:
+    branches:
+      - main
+    paths:
+      - apps/mobile/**
+      - crates/scribe-remote-core/**
+      - Cargo.toml
+      - dist/ci/build-android-apk.sh
+      - .github/actions/mobile-toolchain/**
+      - .github/workflows/mobile.yml
+
+permissions:
+  contents: read
+
+jobs:
+  android:
+    name: Android app
+    runs-on: ubuntu-24.04
+
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+
+      - uses: ./.github/actions/mobile-toolchain
+
+      - name: Analyze
+        working-directory: apps/mobile
+        run: |
+          flutter pub get --enforce-lockfile
+          flutter analyze
+
+      # The widget tests load the Rust library built for this machine.
+      - name: Test
+        working-directory: apps/mobile
+        run: |
+          cargo build --manifest-path rust/Cargo.toml --release --locked
+          flutter test test
+
+      # The release build and its checks, without the signing key.
+      - name: Build
+        env:
+          SCRIBE_ANDROID_DEV_BUILD: "1"
+        run: bash dist/ci/build-android-apk.sh 0.0.1

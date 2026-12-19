@@ -193,6 +193,64 @@ publish path.
 
 Release CI disables `Swatinem/rust-cache` caching for `~/.cargo/bin` and uses a cache prefix that excludes older bin-cached archives. This prevents restored caches from replacing the runner's `cargo` shim with unrelated binaries before the release build starts.
 
+### Mobile Release
+
+Every release carries the Android app as `scribe-mobile.apk` beside a manifest, `scribe-mobile.json`, both under fixed names so `releases/latest/download/` reaches them.
+
+`release.yml`'s `mobile` job supplies both and the publish job waits for it: a
+release without them would break the link the settings window's QR code
+carries ([[settings#GPUI Settings Window#Phone app download]]) and the address
+installed apps look for updates at
+([[client#Client#Mobile Session Client#Self-update]]). The names have no
+version in them because GitHub's latest redirect matches assets by exact name.
+
+The app is rebuilt only when something it is made from changed.
+`dist/ci/reuse-android-apk.sh` compares this tag with the previous release
+over the app, the shared crate, the root `Cargo.toml`, the build scripts and
+the workflow; when nothing differs it downloads that release's APK, signature
+and manifest and the job publishes them untouched. The manifest then still
+names the older version, which is the truth: phones that have it see no
+update. Any doubt, a missing asset or an APK that does not match its manifest
+among them, falls back to building.
+
+`dist/ci/build-android-apk.sh` builds an arm64 release APK and derives
+Android's version code from the version itself (1.2.3 is 1002003), since
+Android refuses to install over a higher code; a pre-release suffix keeps its
+version's code, and a version the scheme cannot hold is refused before
+building. Two checks then stand between the build and
+`target/scribe-mobile.apk`, which is written with its manifest only if both
+pass.
+
+The signer check reads every signer back with `apksigner` and requires the
+release certificate's SHA-256 alone. It exists because
+`apps/mobile/android/app/build.gradle.kts` signs a release build with the
+debug key when `SCRIBE_ANDROID_KEYSTORE` is unset, which keeps development
+builds working and would otherwise publish an APK no later release could
+update.
+
+The page-size check requires every native library in the APK to be laid out
+for 16 KB pages, which newer phones need to load it at all. NDK 28 does that
+by default and older ones do not, and Flutter hands the Rust build whichever
+NDK `ANDROID_NDK_HOME` names ahead of the one Gradle uses. GitHub's runners
+set that variable to an older NDK, so `.github/actions/mobile-toolchain`
+installs the NDK this Flutter builds with and points the variable at it; the
+check catches the same drift anywhere else.
+
+The key reaches Gradle only by environment: `SCRIBE_ANDROID_KEYSTORE` (a
+PKCS12 store, alias `scribe-mobile`) and `SCRIBE_ANDROID_KEYSTORE_PASSWORD`.
+CI decodes the `ANDROID_KEYSTORE_BASE64` secret to a temporary file that a
+trap removes however the step ends. Because the key cannot be revoked, the job
+has a read-only token and the toolchain action pins its third-party actions to
+commits. The APK is minisigned like the other artifacts. Losing the key means
+no installed copy can be updated, only replaced.
+
+`.github/workflows/mobile.yml` is the check between releases. On a pull
+request or a push to `main` that touches the same inputs it analyzes the app,
+runs its tests and runs the build script with `SCRIBE_ANDROID_DEV_BUILD=1`:
+the same build and page-size check without the key, the signer check or any
+output. Without it the app would first be built at tag time, where a failure
+stops the desktop release too.
+
 ### Lint Suppression Guard
 
 New Rust lint suppressions are blocked by a committed baseline so contributors must fix the underlying warning instead of adding `#[allow]` or `#[expect]`.

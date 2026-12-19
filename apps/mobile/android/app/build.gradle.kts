@@ -4,6 +4,9 @@ plugins {
     id("dev.flutter.flutter-gradle-plugin")
 }
 
+// The release key is handed over by environment, never by a file in the tree.
+val releaseKeystore: String? = System.getenv("SCRIBE_ANDROID_KEYSTORE")
+
 android {
     namespace = "dev.scribe.scribe_mobile"
     compileSdk = flutter.compileSdkVersion
@@ -26,10 +29,24 @@ android {
         versionName = flutter.versionName
     }
 
+    signingConfigs {
+        if (releaseKeystore != null) {
+            create("release") {
+                storeFile = file(releaseKeystore)
+                storePassword = System.getenv("SCRIBE_ANDROID_KEYSTORE_PASSWORD")
+                keyAlias = "scribe-mobile"
+                // A PKCS12 store has one password for the store and its key.
+                keyPassword = System.getenv("SCRIBE_ANDROID_KEYSTORE_PASSWORD")
+            }
+        }
+    }
+
     buildTypes {
         release {
-            // Internal development builds only; public signing is not configured.
-            signingConfig = signingConfigs.getByName("debug")
+            // Without the release key this is a development build and is signed
+            // like one; dist/ci/build-android-apk.sh refuses to publish that.
+            signingConfig =
+                signingConfigs.getByName(if (releaseKeystore != null) "release" else "debug")
         }
     }
 }

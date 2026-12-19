@@ -143,9 +143,83 @@ jobs:
             ${{ steps.artifact.outputs.sigfile }}
           if-no-files-found: error
 
+  # The Android app ships in every release under one fixed name, so
+  # releases/latest/download/scribe-mobile.apk always resolves. It is rebuilt
+  # only when something it is made from changed since the previous release;
+  # otherwise that release's APK is carried forward untouched. This job holds
+  # the app's permanent signing key, so it gets a read-only token and the
+  # toolchain action pins its third-party actions to commits.
+  mobile:
+    name: Build (android-arm64)
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+          # The previous release's tag, to compare the app's sources with.
+          fetch-depth: 0
+
+      - name: Reuse the previous release's app if nothing changed
+        id: reuse
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          if bash dist/ci/reuse-android-apk.sh; then
+            echo "build=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "build=true" >> "$GITHUB_OUTPUT"
+          fi
+
+      - uses: ./.github/actions/mobile-toolchain
+        if: steps.reuse.outputs.build == 'true'
+
+      - name: Build and sign APK
+        if: steps.reuse.outputs.build == 'true'
+        env:
+          ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          SCRIBE_ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          SCRIBE_ANDROID_KEYSTORE="$(mktemp)"
+          trap 'rm -f "$SCRIBE_ANDROID_KEYSTORE"' EXIT
+          export SCRIBE_ANDROID_KEYSTORE
+          printf '%s' "$ANDROID_KEYSTORE_BASE64" | base64 -d > "$SCRIBE_ANDROID_KEYSTORE"
+          unset ANDROID_KEYSTORE_BASE64
+          bash dist/ci/build-android-apk.sh "${TAG#v}"
+          cp target/scribe-mobile.apk target/scribe-mobile.json .
+
+      - name: Install minisign
+        if: steps.reuse.outputs.build == 'true'
+        run: |
+          MSIGN_VER="0.12"
+          curl -fsSL "https://github.com/jedisct1/minisign/releases/download/${MSIGN_VER}/minisign-${MSIGN_VER}-linux.tar.gz" \
+            | sudo tar xz -C /usr/local/bin --strip-components=2 "minisign-linux/$(uname -m)/minisign"
+
+      - name: Sign artifact
+        if: steps.reuse.outputs.build == 'true'
+        env:
+          MINISIGN_SECRET_KEY: ${{ secrets.MINISIGN_SECRET_KEY }}
+        run: |
+          KEYFILE="$(mktemp)"
+          trap 'rm -f "$KEYFILE"' EXIT
+          printf '%s\n' "$MINISIGN_SECRET_KEY" > "$KEYFILE"
+          minisign -Sm scribe-mobile.apk -s "$KEYFILE"
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: android-arm64
+          path: |
+            scribe-mobile.apk
+            scribe-mobile.apk.minisig
+            scribe-mobile.json
+          if-no-files-found: error
+
   publish:
     name: Publish release
-    needs: build
+    needs: [build, mobile]
     runs-on: ubuntu-22.04
     permissions:
       contents: write
@@ -182,4 +256,5 @@ jobs:
           gh release create "$TAG" \
             --title "$TAG" \
             --notes-file /tmp/release-notes.md \
-            artifacts/*.deb artifacts/*.dmg artifacts/*.minisig
+            artifacts/*.deb artifacts/*.dmg artifacts/*.apk artifacts/*.minisig \
+            artifacts/scribe-mobile.json

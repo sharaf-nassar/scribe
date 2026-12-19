@@ -62,8 +62,9 @@ packages, the bundled font and every linked crate from the generated
 
 Android:
 
-- Internal: signed APK installed by ADB or an internal testing track. The
-  current artifacts use development signing and must not be published.
+- Direct: a release-signed APK on GitHub Releases, installed by the user
+  after allowing installs from the browser. Builds made without the release
+  key use development signing and must not be published.
 - Store: Google Play accepts GPL applications in general; the current Play
   developer terms still need a read before submission. F-Droid is the
   conventional channel for GPL apps and imposes no conflict.
@@ -81,12 +82,27 @@ iOS (deferred by the user):
 
 ## Open items for the decision
 
-1. Choose the Android channel (internal APK now; Play or F-Droid later).
+1. Decided 2026-12-18: Android ships as a signed APK attached to every
+   GitHub release, reached by the stable latest-release link the desktop
+   settings window shows as a QR code. Play and F-Droid stay open for later.
 2. Decide whether to grant a dual license or App Store exception for
    `scribe-remote-core` and `apps/mobile`, and record the contribution policy
    that preserves that right.
-3. Establish release signing ownership and key custody; no release key exists.
+3. Decided 2026-12-18: one RSA 4096 release key, created by the
+   rightsholder's instruction, valid to 2056. Its keystore and password live
+   outside the repository on the rightsholder's machine and as the
+   `ANDROID_KEYSTORE_BASE64` and `ANDROID_KEYSTORE_PASSWORD` repository
+   secrets. The certificate's SHA-256 is recorded in `apps/mobile/README.md`
+   and checked by the release build script. Still open: an offline backup of the
+   keystore, and registering the package and key with Google before
+   developer verification applies to direct downloads worldwide in 2027.
+5. Decided 2026-12-18: the released app updates itself from GitHub Releases
+   through Android's package installer. Google Play forbids that and F-Droid
+   treats it as an anti-feature, so a build for either must be made without
+   the updater and its two install permissions. Google's developer
+   verification will cover these updates as well as first installs.
 4. Done: the in-app third-party notice screen is generated from the crate
    license files. Regenerate it whenever `apps/mobile/rust/Cargo.lock` changes.
 
-Nothing in the current tree changes license files, signing or publication.
+Nothing in the current tree changes license files. Release signing and the
+release job exist; nothing is published until a release tag is pushed.

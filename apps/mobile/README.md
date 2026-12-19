@@ -156,7 +156,58 @@ took 455 ms. Build time was
 5.8 ms. The 20-reconnect soak plateaued near 350 MB with 202 MB of graphics,
 unchanged, so drawing the previews did not move memory.
 
-Builds currently use development signing, including local release-mode builds.
-Do not publish these artifacts. GPL/distribution review and signing ownership
-remain separate gates. Do not upgrade or restart a user's live Scribe server
-without explicit approval.
+## Release
+
+Every Scribe release carries the app as `scribe-mobile.apk`, so one link
+always downloads the newest:
+
+    https://github.com/sharaf-nassar/scribe/releases/latest/download/scribe-mobile.apk
+
+The desktop settings window shows that link as a QR code on its Remote page.
+Beside the APK each release carries `scribe-mobile.json`, one line naming the
+APK's version, version code, size and SHA-256.
+
+The `mobile` job of `.github/workflows/release.yml` supplies both. It rebuilds
+the app only when something it is made from changed since the previous
+release (`dist/ci/reuse-android-apk.sh` holds the list: this directory,
+`crates/scribe-remote-core`, the root `Cargo.toml`, the build scripts and the
+workflow). Otherwise it republishes the previous release's APK, signature and
+manifest untouched, so a desktop-only release does not hand phones a new
+version with nothing new in it. `.github/workflows/mobile.yml` builds and
+tests the app on any pull request or push to `main` that touches those same
+files, without the signing key.
+
+A build is `dist/ci/build-android-apk.sh <version>`: an arm64 release APK
+whose version name is the release's and whose version code is derived from it
+(0.2.5 is 2005). The same script builds one locally:
+
+```sh
+. "$HOME/.local/share/scribe-mobile-sdk/env.sh"
+. "$HOME/.config/scribe-mobile-signing/env.sh"
+dist/ci/build-android-apk.sh 0.2.5    # writes target/scribe-mobile.apk and .json
+```
+
+Release builds are signed with one permanent key. Its certificate is
+`CN=Scribe Mobile, O=Scribe`, valid to 2056, SHA-256:
+
+    c3ff350e7a4c66f89f8cec881d11c7217595cfc39b9a2692103f8a13feef5f6f
+
+`apksigner verify --print-certs scribe-mobile.apk` shows it, and the script
+refuses an APK with any other signer. It also refuses one whose native
+libraries are not laid out for 16 KB memory pages, which newer phones require
+and an NDK older than 28 does not produce; if `ANDROID_NDK_HOME` is set,
+Flutter builds the Rust library with that NDK, so it must name 28.2.13676358.
+Gradle takes the key from
+`SCRIBE_ANDROID_KEYSTORE` and `SCRIBE_ANDROID_KEYSTORE_PASSWORD`; CI fills
+them from the `ANDROID_KEYSTORE_BASE64` and `ANDROID_KEYSTORE_PASSWORD`
+repository secrets. Android accepts an update only from the key that signed
+the installed copy, so a lost key cannot be replaced: every user would have to
+uninstall and start again. Keep a backup of the keystore and its password
+somewhere other than one machine.
+
+Without the signing variables a release-mode build is signed with the
+development key, like debug and profile builds. Such builds are for
+development and are not published; a phone that has one must uninstall it before installing a
+released APK, because the keys differ. iOS distribution and the licensing
+review it depends on remain separate gates. Do not upgrade or restart a user's
+live Scribe server without explicit approval.
