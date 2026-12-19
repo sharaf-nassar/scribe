@@ -206,6 +206,14 @@ impl TabShown {
     }
 }
 
+/// A connected phone or tablet with a tab's session open.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TabDevice {
+    pub name: String,
+    /// It holds the session's input, so this machine cannot type there.
+    pub controls: bool,
+}
+
 /// Per-tab data the titlebar renders.
 #[derive(Debug, Clone, PartialEq)]
 pub struct TabData {
@@ -221,6 +229,8 @@ pub struct TabData {
     pub shown: TabShown,
     /// Whether the agent API currently holds an activity lease for this tab.
     pub agent_active: bool,
+    /// A phone or tablet that has this tab's session open.
+    pub device: Option<TabDevice>,
     /// AI state indicator color. `None` when no active AI state.
     pub ai_indicator: Option<Rgba>,
     /// Colored context-% suffix appended to the label. `None` when not shown.
@@ -280,6 +290,7 @@ impl TabData {
             title,
             shown: TabShown::Rest,
             agent_active: false,
+            device: None,
             ai_indicator: None,
             context_suffix: None,
             tab_flash: None,

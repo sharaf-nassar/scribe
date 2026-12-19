@@ -96,9 +96,19 @@ Future<void> openSession(
   await tester.tap(pane);
 }
 
-/// Open [session] from the windows screen and take control of it.
+/// Whether the fixture host shares its sessions instead of handing over
+/// control.
+const sharedHost = bool.fromEnvironment('SHARED');
+
+/// Open [session] from the windows screen and get to where typing works:
+/// by taking control, or at once on a host that shares.
 Future<void> openAndControl(WidgetTester tester, String session) async {
   await openSession(tester, session);
+  if (sharedHost) {
+    await waitFor(tester, key('shared-session'));
+    expect(find.text('Take control'), findsNothing);
+    return;
+  }
   await waitFor(tester, find.text('Viewing'));
   await waitFor(
     tester,
@@ -113,8 +123,10 @@ Future<void> openAndControl(WidgetTester tester, String session) async {
   await waitFor(tester, key('you-control'));
 }
 
-/// Give control back through the session menu.
+/// Give control back through the session menu. A sharing host handed none
+/// over, so there is nothing to give back.
 Future<void> releaseControl(WidgetTester tester) async {
+  if (sharedHost) return;
   await tapVisible(tester, key('session-menu'));
   await waitFor(tester, key('release-control'));
   await tapVisible(tester, key('release-control'));

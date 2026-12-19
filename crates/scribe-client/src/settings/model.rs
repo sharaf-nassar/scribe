@@ -495,29 +495,107 @@ fn remote_controls() -> Vec<Control> {
         stepper("remote.lan.port", "LAN port", (1024.0, 65535.0, 1.0, 0)),
         choice(
             "remote.sharing_mode",
-            "Sharing mode",
-            vec![
-                ("single_controller", "Single controller"),
-                ("shared_single_typist", "Shared single typist"),
-                ("free_for_all", "Free for all"),
-            ],
+            "When another device connects",
+            vec![("single_controller", "Take control"), ("free_for_all", "Share")],
         ),
         choice(
             "remote.control_acquisition",
-            "Control acquisition",
-            vec![("free_claim", "Free claim"), ("request_and_grant", "Request and grant")],
+            "A phone taking control",
+            vec![("free_claim", "At once"), ("request_and_grant", "Ask this computer")],
         ),
         stepper(
             "remote.participant_limit",
-            "Participant limit (0 = unlimited)",
+            "Computers per shared window (0 = no limit)",
             (0.0, 64.0, 1.0, 0),
         ),
     ]
 }
 
+/// The quiet second line under a control's label: what its current `value`
+/// does. Only controls whose label cannot say it carry one, and each fits
+/// the label column on one line.
+#[must_use]
+pub fn control_description(key: &str, value: &str) -> Option<&'static str> {
+    Some(match (key, value) {
+        ("remote.sharing_mode", "single_controller") => {
+            "One device types: a computer takes the window, a phone a session."
+        }
+        ("remote.sharing_mode", "free_for_all") => "Every device types alongside this computer.",
+        ("remote.control_acquisition", "free_claim") => "A phone that asks gets control.",
+        ("remote.control_acquisition", "request_and_grant") => {
+            "This computer approves each phone's request."
+        }
+        _ => return None,
+    })
+}
+
+/// Why a control does nothing right now, given the value of the setting it
+/// depends on, or `None` when it is live or stands alone.
+///
+/// One table, so the row's dimming, its stated reason and the keyboard
+/// traversal filter can never disagree about what is gated.
+#[must_use]
+pub fn gate(key: &str) -> Option<Gate> {
+    Some(match key {
+        "notifications.condition" | "notifications.timeout_mode" | "notifications.timeout_secs" => {
+            Gate {
+                parent: "notifications.enabled",
+                closed_by: "false",
+                reason: "Notifications are off.",
+            }
+        }
+        "remote.control_acquisition" => Gate {
+            parent: "remote.sharing_mode",
+            closed_by: "free_for_all",
+            reason: "Nothing is taken while devices share.",
+        },
+        _ => return None,
+    })
+}
+
+/// A dependency that makes a control inert: while `parent` holds `closed_by`
+/// the control is dimmed, read-only and explained by `reason`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Gate {
+    pub parent: &'static str,
+    /// The parent's value, as text, under which the control is inert.
+    pub closed_by: &'static str,
+    pub reason: &'static str,
+}
+
 #[cfg(test)]
 mod tests {
-    use super::{ControlKind, SettingsPage, page_controls};
+    use super::{ControlKind, SettingsPage, control_description, gate, page_controls};
+
+    // @lat: [[test#GPUI Settings Window#Sharing choices say what each does]]
+    #[test]
+    fn remote_sharing_choices_are_named_and_described_for_every_value() {
+        let controls = page_controls(SettingsPage::Remote);
+        let options = |key: &str| {
+            let control = controls.iter().find(|control| control.key == key).expect(key);
+            let ControlKind::Choice(options) = &control.kind else { panic!("{key} is a choice") };
+            (control.label.clone(), options.clone())
+        };
+        let (label, modes) = options("remote.sharing_mode");
+        assert_eq!(label, "When another device connects");
+        // Exactly two ways for a device to type, and no third.
+        assert_eq!(modes, [("single_controller", "Take control"), ("free_for_all", "Share")]);
+        let (_, acquisition) = options("remote.control_acquisition");
+        for (key, values) in
+            [("remote.sharing_mode", modes), ("remote.control_acquisition", acquisition)]
+        {
+            for (value, _) in values {
+                // Each stays on one line of the label column.
+                let text = control_description(key, value).expect(value);
+                assert!(text.len() <= 66, "{text}");
+            }
+        }
+        assert_eq!(control_description("remote.port", "46061"), None);
+        // Nothing is taken while devices share, so how it is taken is moot.
+        let closed = gate("remote.control_acquisition").expect("gated");
+        assert_eq!((closed.parent, closed.closed_by), ("remote.sharing_mode", "free_for_all"));
+        assert_eq!(gate("remote.sharing_mode"), None);
+    }
 
     #[test]
     fn prompt_bar_override_labels_name_the_edited_parts() {

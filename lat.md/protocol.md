@@ -612,7 +612,10 @@ move, since a program may reuse an image id with new pixels. The phone retains a
 and rendered as a truthful diagnostic rather than partially painted.
 
 The unreleased session profile remains version `1`. Frames include `ControlStatus`,
-whose `role` is exactly one of observer, pending or holder;
+whose `role` is exactly one of observer, pending or holder, and whose additive
+`shared` flag says the host shares the session: input then names epoch zero,
+no claim is offered and none is accepted. A status never carries both `shared`
+and an epoch, and the client rejects one that does;
 `Claim`, `Release` and `Input` require the current attachment UUID. Claims require
 a delivered frame; under request-and-grant they return `pending` status and
 `Release` with epoch zero withdraws the petition. `ApprovalDenied` appears once
@@ -652,10 +655,13 @@ Structured Pi provider support bumps the constant to `8` because remote session 
 
 `AiState::WaitingForBackground` bumps the constant to `11` for the same reason: session metadata and live AI state may carry a value a v10 peer cannot decode. Locally, `Hello.ai_background_wait` negotiates it the same additive way, downgrading the state to `Processing` for a client that did not advertise it.
 
-Per-session desktop control notices advance the desktop remote protocol to `12`.
+Per-session desktop control notices advance the desktop remote protocol to `12`,
+and reducing sharing to two modes advances it to `13` ([[protocol#Remote Protocol#Sharing Messages]]).
 `Welcome.session_controls`, defaulting false, gates `SessionControlsReady`.
 Only advertised servers receive that opt-in. `SessionControls` carries holders
-and current generations for every session in the window. Negotiated `KeyInput`
+and current generations for every session in the window, and an additive
+`devices` list of every phone or tablet connected to the machine, each with
+the session it has open and a `SessionDeviceRole`. Negotiated `KeyInput`
 and `PasteInput` require a matching generation at the PTY write boundary. A paste is
 bounded at 4 MiB and its complete bracketed transaction holds the session's
 input-handoff barrier. Individual PTY writes remain chunked so terminal replies
@@ -744,15 +750,15 @@ Feature 015 adds three more `#[serde(default)]` fields for shared windows: `part
 
 ### Sharing Messages
 
-Feature 015's additive v3 layer for multi-machine sharing: control-handoff frames, a full-state roster broadcast, share-notice frames, an additive `Welcome.participant_id`, and a reinterpreted `Resize`, gated by the exact-match bump to `3`.
+The sharing layer of the remote protocol: a full-state roster broadcast, a share-ended notice, an additive `Welcome.participant_id`, and a reinterpreted `Resize`.
 
-The owning-side handling is [[server#Remote Control#Sharing]] and the connecting side is [[client#Remote Control]]. Three new `ClientMessage` variants pass input control between attached machines without disconnecting anyone. `ControlClaim { window_id }` takes control in `SharedSingleTypist` under `control_acquisition = FreeClaim` (or the owning machine claiming regardless); `ControlRequest { window_id }` asks for it under `RequestAndGrant`; and `ControlGrant { window_id, participant_id, accept }` answers, naming the requester's server-monotonic `participant_id` (`u64`). The result reaches clients through the next `ShareRoster` (its new `holder`) or a `ControlDenied` — no dedicated ack. All are additive, never sent by a v2 client or on the local socket.
+The owning-side handling is [[server#Remote Control#Sharing]] and the connecting side is [[client#Remote Control]]. Version `13` removed the take-turns mode and with it the `ControlClaim`, `ControlRequest` and `ControlGrant` client frames, the `ControlRequested` and `ControlDenied` server frames, the roster's `holder` and each entry's `is_holder`: sharing has two modes, and in neither does control pass between machines attached to one window.
 
-Server→participant frames announce presence and outcomes. `ShareRoster { window_id, participants, mode, holder }` is a full-state broadcast — no deltas — on every join, leave, control transfer, ejection, mode change, and committed workspace move ([[server#Workspace Move#Share route migration]]) (FR-008, SC-005); each `participants` entry is a [[crates/scribe-common/src/protocol.rs#ParticipantInfo]] (`participant_id`, `device_name`, `login_name`, `is_local`, `is_holder`) reusing the `device_name`/`login_name` pair of [[crates/scribe-common/src/protocol.rs#ControllerInfo]] so the identity surface never drifts. `ControlRequested { window_id, from }` reaches the current holder (or the owner when unheld) under request-and-grant; `ControlDenied { window_id }` reaches a requester on a declined request, one cancelled by a live mode change, or one discarded because a workspace move re-homed the window's sessions; and `ShareEnded { window_id, reason }` (a [[crates/scribe-common/src/protocol.rs#ShareEndReason]] — `OwnerClosed` / `WindowClosed` / `ModeChangedToSingleController`) is the mode-neutral notice sent to remote participants when the owner closes the window/session or flips to `SingleController` (for that flip they also receive the legacy `WindowTakenOver`).
+`ShareRoster { window_id, participants, mode }` is a full-state broadcast, never a delta, on every join, leave, ejection, mode change and committed workspace move ([[server#Workspace Move#Share route migration]]); each `participants` entry is a [[crates/scribe-common/src/protocol.rs#ParticipantInfo]] (`participant_id`, `device_name`, `login_name`, `is_local`) reusing the `device_name`/`login_name` pair of [[crates/scribe-common/src/protocol.rs#ControllerInfo]]. `ShareEnded { window_id, reason }` (a [[crates/scribe-common/src/protocol.rs#ShareEndReason]]: `OwnerClosed` / `WindowClosed` / `ModeChangedToSingleController`) is sent to remote participants when the owner closes the window or session or switches to take control; for that switch they also receive the legacy `WindowTakenOver`.
 
-`WindowTakenOver { device_name, login_name }` is retained UNCHANGED but used only for exclusive-takeover displacement and the `SingleController` mode flip (FR-003/017) — the frozen dimmed-frame experience ([[client#Remote Control#Displaced and Lost Control]]). It is never sent for an additive share join or a single-typist control pass, which keep the displaced machine live and use `ShareRoster`.
+`WindowTakenOver { device_name, login_name }` is the take-control frame: sent for an exclusive takeover and for the switch from share to take control, it freezes the displaced window under its banner ([[client#Remote Control#Displaced and Lost Control]]). It is never sent for a shared join, which keeps every machine live and uses `ShareRoster`.
 
-`Resize { session_id, size }` keeps its exact v2 wire shape but changes meaning in a share (v3): each participant's `size` is stored as its `viewport` rather than setting the session grid directly, and the server drives the authoritative grid to `min(rows)` × `min(cols)` across attached participants, debounced 250 ms (data-model `AuthoritativeGrid`, [[server#Remote Control#Sharing]]). In shared modes it is exempt from control gating — accepted from any attached participant, including a viewer, so a smaller window can drive smallest-wins; only `SingleController` keeps the legacy controller-gated direct grid-set. It is wire-identical to v2, but a v2 peer never shares, so the reinterpretation only applies among v3 peers.
+`Resize { session_id, size }` keeps its exact v2 wire shape but changes meaning in a share (v3): each participant's `size` is stored as its `viewport` rather than setting the session grid directly, and the server drives the authoritative grid to `min(rows)` × `min(cols)` across attached participants, debounced 250 ms (data-model `AuthoritativeGrid`, [[server#Remote Control#Sharing]]). In a shared window it is accepted from any attached participant, so a smaller window can drive smallest-wins; only `SingleController` keeps the legacy controller-gated direct grid-set. It is wire-identical to v2, but a v2 peer never shares, so the reinterpretation only applies among v3 peers.
 
 `Welcome` gains an additive `participant_id: Option<u64>` (`#[serde(default)]`) carrying the connection's own server-assigned id in the window's share, so a client matches itself in a later `ShareRoster` exactly (its own `is_holder`) rather than by device name; `None` from an older server or a claim that registered no participant (a lost-control landing). `Hello` is unchanged — a joiner needs no new field because sharing is the owner's mode, not the joiner's request, and `takeover: true` keeps its exact 013 meaning (an exclusive claim that ends any share). The participant-limit refusal reuses the existing `Busy` refusal — no new variant (FR-018) — and the local Unix-socket path is completely unchanged (SC-006).
 

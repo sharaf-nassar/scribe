@@ -7,6 +7,7 @@ import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:scribe_mobile/connection.dart';
 import 'package:scribe_mobile/main.dart';
+import 'package:scribe_mobile/src/rust/api/simple.dart';
 import 'package:scribe_mobile/storage.dart';
 import 'package:scribe_mobile/widgets.dart';
 import 'package:scribe_mobile/window_map.dart';
@@ -66,8 +67,13 @@ void _connect(Connection link, {bool layout = true}) {
   if (layout) link.previews.addAll(samplePreviews());
 }
 
-void _open(Connection link, {required bool control, int columns = 132}) {
-  final state = control ? controllingState : viewing;
+void _open(
+  Connection link, {
+  required bool control,
+  int columns = 132,
+  ControlState? as,
+}) {
+  final state = as ?? (control ? controllingState : viewing);
   link
     ..selected = sampleSessions.first
     ..control = state
@@ -327,6 +333,36 @@ void main() {
     await _settle(tester);
     expect(find.text('Reconnect'), findsOneWidget);
     await _shot(tester, '6-disconnected');
+  });
+
+  testWidgets('a shared session types at once and has nothing to take', (
+    tester,
+  ) async {
+    final link = _staged();
+    addTearDown(link.dispose);
+    _connect(link);
+    _open(link, control: false, as: sharingState, columns: 58);
+    await _pump(tester, link);
+    // The key row is there from the start: no bar, no control to take.
+    expect(find.text('Take control'), findsNothing);
+    expect(find.byKey(const ValueKey('modifier-ctrl')), findsOneWidget);
+    expect(link.canType && link.sharing && !link.controlling, isTrue);
+    final semantics = tester.ensureSemantics();
+    expect(
+      tester.getSemantics(find.byKey(const ValueKey('shared-session'))),
+      isSemantics(
+        label: 'Typing is shared with the computer',
+        isLiveRegion: true,
+      ),
+    );
+    semantics.dispose();
+    await _shot(tester, '7a-shared');
+    // The computer keeps its own size, and there is no control to release.
+    await tester.tap(find.byKey(const ValueKey('session-menu')));
+    await _settle(tester);
+    expect(find.text('Select and copy text'), findsOneWidget);
+    expect(find.byKey(const ValueKey('fit-to-phone')), findsNothing);
+    expect(find.byKey(const ValueKey('release-control')), findsNothing);
   });
 
   testWidgets('a controlled session swaps the bar for the key row', (

@@ -15,6 +15,12 @@ and panes, read-only) and `Previews` (the current screen of up to twelve
 sessions, text only, with no attachment). The flag is additive: the profile
 version stays 1, older hosts omit it and are never sent either request. `Read` pulls authoritative
 row-run frames; it does not install a desktop sink or replay ANSI on the phone.
+`ControlStatus.shared` (additive, absent from older hosts) says the host shares
+the session: the connection types with no lease, sending `Input` with epoch
+zero, which never names a lease. Such a status carries no epoch and offers no
+claim, `Claim` and `Resize` are refused, and input is sequenced per
+attachment exactly as a lease would sequence it. An app that predates the
+field sees a session it can only view.
 Viewport reads and accepted input renew a 15-second lease. Request-and-grant
 policy returns `ApprovalRequired` until its approval workflow is implemented.
 Committed text excludes control characters and can explicitly append Enter.

@@ -253,6 +253,7 @@ impl Observer {
             || (control.can_claim
                 && control.refusal.is_some_and(|reason| reason != Refusal::ApprovalDenied))
             || (control.pending() && control.can_claim)
+            || (control.shared && (control.can_claim || control.epoch.is_some()))
         {
             return self.protocol_error();
         }
@@ -261,11 +262,15 @@ impl Observer {
     }
 
     pub async fn input(&mut self, action: InputAction) -> Result<InputOutcome, ClientError> {
-        let epoch = self
-            .control
-            .epoch
-            .filter(|_| self.control.yours())
-            .ok_or(ClientError::Refused(Refusal::ControlLost))?;
+        // A shared session grants no lease; its input names epoch zero.
+        let epoch = if self.control.shared {
+            0
+        } else {
+            self.control
+                .epoch
+                .filter(|_| self.control.yours())
+                .ok_or(ClientError::Refused(Refusal::ControlLost))?
+        };
         let attachment_id = self.attachment.clone().ok_or(ClientError::Closed)?;
         self.next_input = self.next_input.checked_add(1).ok_or(ClientError::Protocol)?;
         let sequence = self.next_input;

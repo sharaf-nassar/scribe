@@ -2156,9 +2156,8 @@ pub struct RemoteConfig {
     /// config-reload path; no server restart.
     #[serde(default)]
     pub sharing_mode: SharingMode,
-    /// Feature 015: how input control is acquired in
-    /// [`SharingMode::SharedSingleTypist`] mode (FR-005). Default
-    /// [`ControlAcquisition::FreeClaim`]; only meaningful in single-typist mode.
+    /// How a phone takes control of a session: at once, or after this
+    /// machine approves. Default [`ControlAcquisition::FreeClaim`].
     #[serde(default)]
     pub control_acquisition: ControlAcquisition,
     /// Feature 015: maximum number of REMOTE participants a shared window
@@ -2186,38 +2185,36 @@ fn default_remote_port() -> u16 {
     46061
 }
 
-/// Feature 015: how a shared window admits and authorizes remote participants
-/// (spec "Sharing Mode", FR-004). The owning machine's [`RemoteConfig`] holds
-/// this; a live share snapshots it at mutation time. Default `SingleController`
-/// preserves feature 013's exclusive single-writer behavior for existing config
-/// files (FR-014).
+/// How a remote device gets to type, another desktop joining a window as
+/// much as a phone opening a session. There are exactly two ways. The owning
+/// machine's [`RemoteConfig`] holds this; a live share snapshots it.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum SharingMode {
-    /// Legacy 013 exclusive ownership: at most one controller; a takeover
-    /// displaces the previous holder. No additive sharing.
+    /// Take control: one device types. A desktop takes over the window and
+    /// displaces whoever held it; a phone takes one session with a lease.
+    /// The default, and what a config file that predates sharing gets.
+    ///
+    /// `shared_single_typist` named a third, take-turns mode that no longer
+    /// exists; a file that still says it loads as this, the closest of the two.
     #[default]
+    #[serde(alias = "shared_single_typist")]
     SingleController,
-    /// Shared view, single typist: many participants view live; at most one
-    /// holds input control, passed via claim or request-and-grant.
-    SharedSingleTypist,
-    /// Collaborative free-for-all: every attached participant may type,
-    /// interleaved in arrival order.
+    /// Share: every attached device types alongside this machine, interleaved
+    /// in arrival order, and nothing is taken from anyone.
     FreeForAll,
 }
 
-/// Feature 015: how input control is acquired in
-/// [`SharingMode::SharedSingleTypist`] mode (FR-005). Default `FreeClaim`. Only
-/// meaningful under single-typist sharing.
+/// How a phone takes control of a session while the mode is
+/// [`SharingMode::SingleController`]. Default `FreeClaim`. Nothing is taken
+/// while devices share, so it has no effect then.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ControlAcquisition {
-    /// A viewer takes control instantly by claiming it; the previous holder is
-    /// demoted to a still-live viewer.
+    /// The phone takes control as soon as it asks.
     #[default]
     FreeClaim,
-    /// A viewer must request control and the current holder (or owner) grants
-    /// it before the handoff.
+    /// The phone asks and this machine approves or declines.
     RequestAndGrant,
 }
 
@@ -2506,11 +2503,31 @@ fn try_load_theme_file(name: &str) -> Result<Theme, ScribeError> {
 
 #[cfg(test)]
 mod tests {
-    use super::{AiContextThresholds, AiIntegrationToggle, ContextBand, ScribeConfig};
+    use super::{
+        AiContextThresholds, AiIntegrationToggle, ContextBand, RemoteConfig, ScribeConfig,
+        SharingMode,
+    };
     use crate::agent::AgentPolicyMode;
     use crate::ai_state::AiProvider;
 
     // @lat: [[test#Test Harness#Pi Provider Compatibility#Provider identity and config]]
+    // @lat: [[test#Test Harness#Mobile Shared Input]]
+    #[test]
+    fn sharing_has_two_modes_and_the_retired_one_loads_as_take_control() {
+        let mode = |text: &str| {
+            let toml = format!("[remote]\nsharing_mode = \"{text}\"\n");
+            toml::from_str::<ScribeConfig>(&toml).ok().map(|config| config.remote.sharing_mode)
+        };
+        assert_eq!(mode("single_controller"), Some(SharingMode::SingleController));
+        assert_eq!(mode("free_for_all"), Some(SharingMode::FreeForAll));
+        // A file written while a third mode existed still loads, as the closer
+        // of the two, and is saved back under the name that remains.
+        assert_eq!(mode("shared_single_typist"), Some(SharingMode::SingleController));
+        let saved = toml::to_string(&RemoteConfig::default()).unwrap();
+        assert!(saved.contains("sharing_mode = \"single_controller\""), "{saved}");
+        assert_eq!(mode("take_turns"), None);
+    }
+
     #[test]
     fn pi_integration_defaults_on_and_gates_only_pi() {
         let default = ScribeConfig::default();

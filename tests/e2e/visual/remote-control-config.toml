@@ -1,6 +1,6 @@
 [remote]
 enabled = true
-sharing_mode = "shared_single_typist"
+sharing_mode = "free_for_all"
 
 [remote.lan]
 enabled = false

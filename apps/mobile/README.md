@@ -21,6 +21,11 @@ Input lifecycle and device verification remain release gates. This is separate f
   there. Sessions waiting on a person are listed first, and the search field
   turns the windows into a flat list. A host too old to describe its windows
   gets the list only.
+- Type the way the computer's Sharing setting decides. Set to share, the
+  phone types alongside the computer from the moment a session opens and
+  takes nothing, its size included. Otherwise the phone views until it takes
+  control, which the computer can require approving. The computer's status
+  bar and tabs show the phone either way.
 - Attach as an observer and view bounded canonical frames. Drag to scroll back
   and to pan a wide session, pinch to change local text size, fit the whole
   width with one tap, and long-press to select and copy the screen's text.
@@ -106,6 +111,8 @@ The profile plateau is about 27 MiB over the 256 MiB release target, and the
 phone is a flagship, not the mid-range device the target is written for.
 Android's summary puts 134 MB of that under Graphics, already present on the
 idle host screen of a plain profile build (235 MB total without the harness).
+Add `--share` to run the same flows against a fixture host that shares its
+sessions, where the phone types without taking control.
 
 `--latency` times key echo, frames and reconnect recovery against an echoing
 fixture. Add `--lan ADDRESS` so the phone connects over Wi-Fi: the default

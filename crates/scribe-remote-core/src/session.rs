@@ -49,6 +49,8 @@ pub enum Request {
         attachment_id: String,
         epoch: u64,
     },
+    /// `epoch` names the lease this connection holds, or is zero on a host
+    /// that shares the session and grants no lease.
     Input {
         request_id: u64,
         attachment_id: String,
@@ -180,12 +182,23 @@ pub struct ControlStatus {
     pub role: ControlRole,
     pub can_claim: bool,
     pub refusal: Option<Refusal>,
+    /// The host shares its sessions: this connection types alongside the
+    /// computer with no lease, naming epoch zero. Absent from older hosts.
+    #[serde(default)]
+    pub shared: bool,
 }
 
 impl ControlStatus {
     #[must_use]
     pub fn yours(&self) -> bool {
         self.role == ControlRole::Holder
+    }
+
+    /// Whether input from this connection is accepted: it holds the lease, or
+    /// the host shares the session.
+    #[must_use]
+    pub fn can_type(&self) -> bool {
+        self.shared || self.yours()
     }
 
     #[must_use]

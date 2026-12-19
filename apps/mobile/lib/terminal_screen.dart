@@ -10,8 +10,8 @@ import 'terminal_view.dart';
 import 'theme.dart';
 import 'widgets.dart';
 
-/// One session, full screen: watch it, and after taking control type
-/// straight into it.
+/// One session, full screen: watch it, and type straight into it where the
+/// computer shares it or after taking control.
 class TerminalScreen extends StatefulWidget {
   const TerminalScreen(this.connection, {super.key});
   final Connection connection;
@@ -60,8 +60,8 @@ class _TerminalScreenState extends State<TerminalScreen> {
       : KeyEventResult.ignored;
 
   void _controlChanged() {
-    // The keyboard never outlives the control that lets it type.
-    if (!_link.controlling && _keyboard.attached) _keyboard.hide();
+    // The keyboard never outlives whatever lets it type.
+    if (!_link.canType && _keyboard.attached) _keyboard.hide();
   }
 
   Future<void> _toggleControl() async {
@@ -112,7 +112,7 @@ class _TerminalScreenState extends State<TerminalScreen> {
 
   Future<void> _paste() async {
     final text = (await Clipboard.getData(Clipboard.kTextPlain))?.text ?? '';
-    if (!mounted || !_link.controlling) return;
+    if (!mounted || !_link.canType) return;
     final problem = Connection.pasteProblem(text);
     if (problem != null) return _link.report(problem);
     final lines = '\n'.allMatches(text).length + 1;
@@ -302,6 +302,17 @@ class _TerminalScreenState extends State<TerminalScreen> {
               key: ValueKey('you-control'),
             ),
           )
+        else if (_link.sharing)
+          Semantics(
+            liveRegion: true,
+            label: 'Typing is shared with the computer',
+            excludeSemantics: true,
+            child: const StateMark(
+              'Shared',
+              Tone.live,
+              key: ValueKey('shared-session'),
+            ),
+          )
         else if (state != null)
           StateMark(
             state.label,
@@ -316,7 +327,7 @@ class _TerminalScreenState extends State<TerminalScreen> {
   Widget build(BuildContext context) => ListenableBuilder(
     listenable: _link,
     builder: (context, _) {
-      final controlling = _link.controlling;
+      final controlling = _link.canType;
       final keyboardOpen = MediaQuery.viewInsetsOf(context).bottom > 0;
       return Scaffold(
         body: SafeArea(

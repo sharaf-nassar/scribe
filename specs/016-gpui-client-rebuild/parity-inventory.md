@@ -91,7 +91,7 @@ upgrade. The `Bell` row was `manual` for the same reason and has since been
 upgraded to `scripted-E2E`: FU-22 found the routed behaviour lands on the
 window's `WM_HINTS` urgency flag, which a script can read directly.
 
-## Client messages (66 variants, 60 reachable)
+## Client messages (63 variants, 57 reachable)
 
 Every `ClientMessage` variant from `crates/scribe-common/src/protocol.rs` must
 remain serializable and be emitted by the corresponding GPUI interaction.
@@ -126,7 +126,7 @@ remain serializable and be emitted by the corresponding GPUI interaction.
 | `CheckForUpdates` | release settings | scripted-E2E | `settings/window.rs::SettingsWindow::run_action` — settings-window row (in-app since bead .82) | required |
 | `ListReleases` | release settings | scripted-E2E | `settings/window.rs::SettingsWindow::run_action` — settings-window row (in-app since bead .82) | required |
 | `ListWindows` | window management | scripted-E2E | `main.rs::TerminalView::poll_window_list` → `ipc_bridge::IpcSink::list_windows`, on the lifecycle tick while `remote.enabled` | required |
-| `DispatchAction` | remote automation | scripted-E2E | `main.rs::TerminalView::offer_action_to_controller` → `ipc_bridge::IpcSink::dispatch_action`, for a feature-015 viewer's window-mutating palette row | required |
+| `DispatchAction` | remote automation | scripted-E2E | `main.rs::TerminalView::offer_action_to_owner` → `ipc_bridge::IpcSink::dispatch_action`, for a shared window's guest whose window-arranging palette row the server would refuse | required |
 | `AgentRequest` | local agent control surface | unit | — (unwired; `scribe agent` CLI emission lands in `scribe-8uuf.15`) | required |
 | `AgentPromptResponse` | agent capability consent | unit | — (unwired; consent-dialog response routing lands in `scribe-8uuf.18`) | required |
 | `ActionCompleted` | correlated agent action completion | unit | — (unwired; client completion reporting lands in `scribe-8uuf.8`) | required |
@@ -148,9 +148,6 @@ remain serializable and be emitted by the corresponding GPUI interaction.
 | `RemoveTrustedNetwork` | Remote settings trusted-network removal action | scripted-E2E | `settings/window.rs::SettingsWindow::run_action`, per trusted-network row — settings-window row (in-app since bead .82) | required |
 | `GetLanEnv` | Remote settings LAN listener/environment summary | scripted-E2E | `settings/window.rs::SettingsWindow::refresh_trust`; also `main.rs::probe_lan_env` → `lan_dial.rs::probe_lan_env` in the terminal window | required |
 | `GetLanDialIdentity` | local-server identity fetch before mTLS dialing | scripted-E2E | `main.rs::run_lan_connection` → `lan_dial.rs::LanDialer::build` | required |
-| `ControlClaim` | viewer claim/request affordance for a shared window | scripted-E2E | `main.rs::TerminalView::run_share_key` → `share.rs::ShareChrome::intercept_key` → `ipc_bridge.rs::IpcSink::control_intent` | required |
-| `ControlRequest` | v3 compatibility alias; the client emits `ControlClaim` | golden | not emitted by design; its live substitute `ControlClaim` is wired through `ipc_bridge.rs::IpcSink::control_intent` | required |
-| `ControlGrant` | holder grant/deny prompt for a control request | scripted-E2E | `main.rs::TerminalView::handle_overlay_key` → `share.rs::ShareChrome::intercept_key` → `ipc_bridge.rs::IpcSink::control_intent` | required |
 | `MirrorStreamAttach` | tab-mirror stream opened by the Pi extension's helper | unit | `crates/scribe-hook-helper/src/main.rs::run_mirror_stream` — out-of-client by design | required |
 | `MirrorFrame` | program-rendered mirror frame from the helper | unit | `crates/scribe-hook-helper/src/main.rs::run_mirror_stream` — out-of-client by design | required |
 | `MirrorViewport` | tab mirror asks the session's program for frames at its grid | unit | `mirror_window.rs::MirrorView::set_viewport` → `ipc_bridge.rs::IpcSink::mirror_viewport` | required |
@@ -165,13 +162,13 @@ remain serializable and be emitted by the corresponding GPUI interaction.
 | `BeadsIssueWrite` | workspace Beads issue detail edits | unit | — (unwired; protocol-only slice, editing pending a guard-capable bd) | required |
 | `RequestBeadsEpicGraph` | workspace Beads Flow epic dependency graph | unit | `beads_board.rs::BeadsBoards::request_card_flow` → `main.rs::TerminalView::sync_beads_board_strips` → `ipc_bridge.rs::IpcSink::request_beads_epic_graph` | required |
 
-**Reachability:** 60 of 66 rows name a live-path symbol; 6 are unwired and 0
+**Reachability:** 57 of 63 rows name a live-path symbol; 6 are unwired and 0
 are missing. Three of them — `HookEvent`, `MirrorStreamAttach` and
 `MirrorFrame` — name `scribe-hook-helper` symbols rather than client ones,
 because the hook ingress and the mirror-stream bridge are a separate binary by
 design; they are the only out-of-client rows in the whole inventory.
 
-## Server messages (82 variants, 75 reachable)
+## Server messages (80 variants, 73 reachable)
 
 Every `ServerMessage` variant from `crates/scribe-common/src/protocol.rs` must
 be handled without loss, including additive sharing and LAN variants.
@@ -263,9 +260,7 @@ erase a replacement.
 | `TrustedNetworkList` | Remote settings trusted-network rows | scripted-E2E | `settings/server_action.rs::parse_trusted_networks_response`, rendered by `SettingsWindow::trusted_network_rows` — settings-window row (in-app since bead .82) | required |
 | `LanEnv` | Remote settings LAN listener/environment summary | scripted-E2E | `settings/server_action.rs::parse_lan_env_response` in the settings window; `main.rs::on_lan_message` → `lan.rs::LanChrome::set_env` in the terminal window | required |
 | `LanDialIdentity` | client mTLS identity returned by the local server | scripted-E2E | `lan_dial.rs::fetch_dial_identity`; named (never stored or logged) by `main.rs::on_lan_message` | required |
-| `ShareRoster` | presence badge and live-viewer role/claim state | visual-E2E | `main.rs::dispatch_share_message` → `share.rs::ShareChrome::apply_roster` | required |
-| `ControlRequested` | holder or owner grant/deny control prompt | visual-E2E | `main.rs::dispatch_share_message` → `share.rs::ShareChrome::request` | required |
-| `ControlDenied` | requester control-denied notice | visual-E2E | `main.rs::dispatch_share_message` → `share.rs::ShareChrome::deny` | required |
+| `ShareRoster` | presence badge and roster panel of a shared window | visual-E2E | `main.rs::dispatch_share_message` → `share.rs::ShareChrome::apply_roster` | required |
 | `ShareEnded` | shared-viewer end landing and state cleanup | visual-E2E | `main.rs::dispatch_share_message` → `share.rs::ShareChrome::end` | required |
 | `MirrorViewport` | stream-bound viewport; a window only ignores it | unit | `main.rs::dispatch_server_message` (stream-bound arm) | required |
 | `MirrorScroll` | stream-bound wheel step; a window only ignores it | unit | `main.rs::dispatch_server_message` (stream-bound arm) | required |
@@ -280,7 +275,7 @@ erase a replacement.
 | `BeadsEpicGraph` | workspace Beads Flow epic dependency graph reply | unit | `main.rs::dispatch_workspace_message` → `beads_board.rs::BeadsBoards::apply_epic_graph` → `beads_board.rs::flow_strip` | required |
 | `IssueFocused` | local unshared Flow live-agent issue binding | unit | `main.rs::dispatch_workspace_message` → `beads_board.rs::BeadsBoards::set_focused_issue` → `beads_flow.rs::node_dot` | required |
 
-**Reachability:** 75 of 82 rows name a live-path symbol; 7 are unwired and 0
+**Reachability:** 73 of 80 rows name a live-path symbol; 7 are unwired and 0
 are missing. (The audit's original figures at `f56ef95` were 18 reachable, 11
 unwired and 30 missing.)
 
@@ -503,20 +498,20 @@ with them. They are the launch gate's metric — not the unit-test count.
 
 | Table | Rows | Reachable | Unwired | Missing |
 | --- | --- | --- | --- | --- |
-| Client messages | 66 | 60 | 6 | 0 |
-| Server messages | 82 | 75 | 7 | 0 |
+| Client messages | 63 | 57 | 6 | 0 |
+| Server messages | 80 | 73 | 7 | 0 |
 | Input and keybinding actions | 56 | 56 | 0 | 0 |
 | Rendering and window | 6 | 6 | 0 | 0 |
 | Spec behaviour requirements | 28 | 28 | 0 | 0 |
 | Removed configuration keys | 9 | 9 | 0 | 0 |
-| **Total** | **247** | **234** | **13** | **0** |
+| **Total** | **242** | **229** | **13** | **0** |
 
 Excluding the nine removed-configuration-key rows (satisfied by *absence* of
-behaviour), the user-facing parity surface is **238 rows, of which 225 are
-reachable (95%)** and 13 are not. **3 of those 238** rows — `HookEvent`,
+behaviour), the user-facing parity surface is **233 rows, of which 220 are
+reachable (94%)** and 13 are not. **3 of those 233** rows — `HookEvent`,
 `MirrorStreamAttach` and `MirrorFrame`, whose named symbols are
 `scribe-hook-helper`'s — are out-of-client by design, so
-the in-client figure is **222 of 238**.
+the in-client figure is **217 of 233**.
 
 At the `f56ef95` audit baseline the same surface was 164 rows with 51 reachable
 (31%), against a roll-up total of 173 rows and 60 reachable; the sixth
@@ -567,7 +562,7 @@ than by a reachable client symbol.
 | `US4-1` | `AI indicator borders and tab tint`, `Prompt bar and tab context meter`, `AiStateChanged`, `TaskLabelChanged` |
 | `US4-2` | `Command-mark scrollbar` |
 | `US4-3` | `Workspace accent colours and badges`, `workspace_split_vertical` |
-| `US4-4` | `Remote connect picker overlay`, `LanApprovalRequest`, `WindowTakenOver`, `ShareRoster`, `ControlRequested` |
+| `US4-4` | `Remote connect picker overlay`, `LanApprovalRequest`, `WindowTakenOver`, `ShareRoster` |
 | `US4-5` | `Status bar segments` |
 | `US5-1` | not a parity row — deletion sweep, gated by bead `scribe-38e.45` |
 | `US5-2` | not a parity row — deletion sweep, gated by bead `scribe-38e.45`; the ported feature set is covered by the settings-window rows |
@@ -600,10 +595,10 @@ dispatch, not the legacy one they were originally written against.
 preamble and `main.rs::on_lan_message` folds its live-reader answers into
 `lan.rs::LanChrome`; `main.rs::on_remote_message` does the same for the tailnet
 family through `remote_chrome::RemoteChrome`; and
-`main.rs::dispatch_share_message` drives `share.rs::ShareChrome` for the roster
-and control UI. `ControlRequest` remains a serializable protocol alias because
-the server handles it as `ControlClaim`; the client deliberately emits only the
-latter, which is why its row names that substitute rather than a sender.
+`main.rs::dispatch_share_message` drives `share.rs::ShareChrome` for the
+roster. The take-turns sharing mode was removed on 2026-12-18, leaving two
+(take control, share), and with it the `ControlClaim`, `ControlRequest`,
+`ControlGrant`, `ControlRequested` and `ControlDenied` rows.
 
 Three fix units closed this family: FU-19 put `share.rs` on the live path
 (roster, control notices, claim/grant frames, verified by

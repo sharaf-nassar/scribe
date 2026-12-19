@@ -49,6 +49,56 @@ remaining bytes still produce the expected Pong. A claim blocked on policy canno
 undo an intervening lifecycle revocation. A queued clipboard reply must send empty
 contents if a mobile claim acquires authority before the PTY writer becomes free.
 
+## Mobile Shared Input
+
+A host set to share takes a phone's typing without a lease and takes nothing from the desktop. Leaseless input is sequenced, bounded to the setting and never survives the setting being turned off.
+
+`crates/scribe-server/src/ipc_server/tests/session_input.rs` sets the sharing
+mode on the fixture host. The status reports `shared` only after the first
+delivered frame. While the desktop has not opted into session controls it
+carries `DesktopUpdateRequired` instead and input is refused, so nothing is
+typed past a desktop that cannot show it. After the opt-in the status offers
+no claim and carries no epoch or refusal; a claim is refused; text with epoch
+zero reaches the PTY once and a repeated sequence does not; the desktop's own
+generation still passes the input gate; a resize is refused and the grid
+stays the desktop's. Returning the setting to take control refuses the next
+leaseless input before it reaches the PTY. The second test takes a lease,
+turns sharing on and requires the stale lease refused, the status shared with
+no holder, and leaseless input written. The third parks a claim on the policy
+registry, switches to sharing and releases it: the claim is refused, no lease
+exists and the phone shares.
+`crates/scribe-common/src/config.rs` requires the two mode names to parse, the
+retired `shared_single_typist` to load as take control and be saved back as
+it, and an unknown name to be refused.
+`crates/scribe-remote-core/src/client/tests.rs` requires the client to send
+epoch zero on a shared status, send nothing for a claim the host never
+offered, and reject a status that is both shared and leased.
+`apps/mobile/test/screens_test.dart` opens a shared session and requires the
+key row at once, no "Take control", the header's spoken "Typing is shared
+with the computer", and a session menu without resize or release.
+`python3 apps/mobile/run-device-test.py --share` runs the device flows
+against a sharing fixture, where the soak's markers are typed with no claim
+and still counted byte for byte at the PTY.
+
+## Mobile Presence
+
+The desktop always shows which phones are connected and what each may do. The list covers the machine, follows every arrival, attach, control change and departure, and is described per window.
+
+The server test in `session_input.rs` reads desktop notices until the phone
+is listed as viewing its session on opt-in, controlling after a claim,
+viewing after release, sharing once the setting changes, without a session
+after detach, and gone after disconnect.
+`crates/scribe-client/src/share/tests.rs` requires the band text for one
+viewing device, for control of one of this window's sessions with others
+connected, and for several devices without control; a hover line per device
+by role, a session of another window named as such, and the take-back hint
+only when this window is controlled; the tab mark preferring the controlling
+device; and the list forgotten on reconnect. The status bar test requires
+the hover text on the device span, on the shared-window badge and on the
+controller summary, and the warning colour only while controlled. The
+titlebar test requires the tab's accessible name to say which device has it
+open or controls it.
+
 ## LAN Approval Withdrawal
 
 One answer to a LAN device approval must clear the prompt from every local window, without sending an older window a frame it cannot decode.
@@ -332,16 +382,14 @@ activate unchanged live sessions over real PTY pairs in two populated windows.
 They assert no replacement session is created, both env owners and workspace
 identities survive, and outgoing sinks/attached sets are severed.
 
-Share-route coverage runs a swap between two `SharedSingleTypist` windows, each
-with a remote viewer and an in-flight control request. It asserts symmetry in
-both directions: every moved session ends with no sink, no session attachment,
-and no armed pending resize (armed through the pacer before the move), while
-sessions that stayed keep their window's sink; neither window's participants
-retain a departed session or adopt an arriving one; and both pending requests
-are discarded. The frame oracle then reads each of the four connections in
-order — `ControlDenied` for the two requesters, then exactly one `SessionList`
-with a tree, one `ShareRoster` for that window, and a timed-out read proving
-nothing else follows. Separate tests assert stale source key/resize/search/
+Share-route coverage runs a swap between two shared windows, each with a
+remote participant. It asserts symmetry in both directions: every moved
+session ends with no sink, no session attachment, and no armed pending resize
+(armed through the pacer before the move), while sessions that stayed keep
+their window's sink; and neither window's participants retain a departed
+session or adopt an arriving one. The frame oracle then reads each of the four
+connections in order: exactly one `SessionList` with a tree, one `ShareRoster`
+for that window, and a timed-out read proving nothing else follows. Separate tests assert stale source key/resize/search/
 close frames for a moved session are refused (and a close through the
 dispatcher leaves it alive) while the destination window is authorized, that a
 remote participant holding control is refused `NoSourceWindowControl` with a
@@ -3515,7 +3563,7 @@ Both PTY comparisons squeeze out spaces, because 我 is double-width and the sna
 
 Multi-machine sharing needs a second machine, so the run interposes  (`scribe-test share-tap`, enabled with `SCRIBE_SHARE_TAP=1`) between the client and `scribe-server`: the entrypoint renames the real socket to `server-upstream.sock` and the tap binds the original path, so the client's `Hello` handshake, its `SessionList`, and every byte of pane output still come from the real server over the real framed protocol. The tap records every frame in both directions to `/output/share-wire.jsonl` and injects the four notices a remote participant would have caused via  (`scribe-test share-inject`). The daemon connects before the tap is interposed, so the client under test is the tap's newest connection and therefore the injection target.
 
-The script walks the surface in five phases, screenshotting each: a `ShareRoster` raises the roster panel and the presence badge; a `ControlRequested` opens the modal prompt, swallows an ordinary keystroke, and Esc puts `ControlGrant { accept: false }` on the wire; a roster handing control to the remote peer makes the client a viewer, whose keystroke is swallowed and raises the take-control hint from which Enter puts `ControlClaim` on the wire; `ControlDenied` posts its notice; and `ShareEnded` tears the surfaces down. The wire assertions read the recorded JSONL, so they prove the client emitted the frames rather than that a test constructed them.
+The script walks the surface in five phases, screenshotting each: a `ShareRoster` raises the roster panel and the presence badge; a session-control inventory listing a phone puts the device span in the status bar; an inventory carrying that phone's request opens the modal prompt, swallows an ordinary keystroke, and Esc puts `SessionControlDecision { accept: false }` on the wire; an inventory without the request takes the prompt with it; and `ShareEnded` tears the roster down. The wire assertions read the recorded JSONL, so they prove the client emitted the frame rather than that a test constructed it.
 
 Keystroke *suppression* is asserted from both the client log and an absent `KeyInput`. A fresh GPUI window now bootstraps a real first PTY, so the wire assertion is meaningful rather than vacuously true; `run_share_key` logs every swallowed key as the independent client-side oracle.
 
@@ -3674,7 +3722,7 @@ Phase 1's baselines are sampled before the relaunch, because the LAN probe runs 
 
 Two rigs stand in for what one machine cannot supply. The  wire tap (`SCRIBE_SHARE_TAP=1`) relays the Unix socket, recording every frame in both directions; `WindowTakenOver`, `RemoteDisconnect` and the viewer `ShareRoster` are injected through it because the owning server only produces them for a real second machine.  (`scribe-test remote-peer`) stands in for the second machine's tailnet listener — a much smaller rig than its LAN twin, because the tailnet transport is plain TCP and identity is `tailscaled`'s `WhoIs` on the owning side, so there is nothing to borrow and nothing to pin. It refuses any first frame but `RemoteHandshake`, answers the mandatory reply, and splices an accepted connection directly to the tap's upstream server socket so the GPUI client remains the tap's injection target.
 
-Six phases run after the same daemon-stop-and-relaunch preamble  documents. The startup probe's `GetRemoteEnv` and `ListRemotePeers` are asserted on the wire together with the real server's `RemoteEnv` and `RemotePeerList` answers — no injection is involved, and a container with no tailnet legitimately produces the fail-closed `tailscale_detected = false` and an empty peer list, which is precisely why the phase asserts the client's own log lines rather than the payloads. The next phase opens the command-palette picker in the real window, injects one discovered peer, screenshots its visible row, proves Enter sends `RemoteHandshake`, `ListWindows`, and receives `WindowList` on the stand-in's TCP wire, then dismisses both picker stages before later palette input. An injected `WindowTakenOver` must then change the window's body pixels, a plain letter must add no `KeyInput` to the wire while the window is frozen, and Enter must put `ControlClaim` on it and repaint. An injected `RemoteDisconnect` must surface its typed reason. A viewer roster then makes a palette "New Tab" row leave as `DispatchAction` and come back as `ActionDispatched`, and an injected `RunAction` must open a real tab. Finally a client launched with `SCRIBE_REMOTE_DIAL` must land a real `RemoteHandshake` on the stand-in peer's TCP wire, accept its reply, and send `Hello` over the tailnet link.
+Six phases run after the same daemon-stop-and-relaunch preamble  documents. The startup probe's `GetRemoteEnv` and `ListRemotePeers` are asserted on the wire together with the real server's `RemoteEnv` and `RemotePeerList` answers — no injection is involved, and a container with no tailnet legitimately produces the fail-closed `tailscale_detected = false` and an empty peer list, which is precisely why the phase asserts the client's own log lines rather than the payloads. The next phase opens the command-palette picker in the real window, injects one discovered peer, screenshots its visible row, proves Enter sends `RemoteHandshake`, `ListWindows`, and receives `WindowList` on the stand-in's TCP wire, then dismisses both picker stages before later palette input. An injected `WindowTakenOver` must then change the window's body pixels, a plain letter must add no `KeyInput` to the wire while the window is frozen, and Enter must redial, putting a `Hello` with `takeover = true` for the same window on the wire, and repaint. An injected `RemoteDisconnect` must surface its typed reason. A roster seating the client as a guest then makes a palette "New Tab" row leave as `DispatchAction` and come back as `ActionDispatched`, and an injected `RunAction` must open a real tab. Finally a client launched with `SCRIBE_REMOTE_DIAL` must land a real `RemoteHandshake` on the stand-in peer's TCP wire, accept its reply, and send `Hello` over the tailnet link.
 
 Phase 1's baselines are sampled before the relaunch, for the same reason the LAN script's are: the remote probe runs as part of connecting. The suppressed-keystroke assertion is a *count* on the recorded wire rather than a screenshot, because "nothing happened" is exactly what a screenshot cannot distinguish from an idle pane.
 
@@ -5057,7 +5105,7 @@ These suites run under `just test` (and the `Dockerfile.func` image's Rust toolc
 | LAN chrome | | `LanApprovalRequest`, `LanPeerList`, `LanEnv` shared state |
 | LAN dial preamble | | `LanHello`, `LanApprovalPending`, `LanApprovalResult` |
 | Remote chrome | | `RemoteEnv`, `RemotePeerList`, `WindowTakenOver`, `RunAction` shared state |
-| Window sharing | | `ShareRoster`, `ControlClaim`/`ControlRequest`/`ControlGrant` |
+| Window sharing | | `ShareRoster`, `ShareEnded` |
 | Local share join | | `Hello` window claim (harness plumbing, no parity row) |
 | Pane dividers | | "Pane divider drag-resize" chrome |
 | Focus borders | | "Focused pane/workspace border" chrome |
@@ -6283,7 +6331,7 @@ A client waiting on — or refused by — a peer reports that warning, and each 
 
 Confirms  — the state the IPC reader folds every feature-013 answer into and the window renders from — derives actionable feedback, freezes and reclaims exactly once, and bounds its automation queue.
 
-The suite is the headless half of two cross-thread hand-offs. The displacement one is asserted hardest: a window is frozen until  returns `true` exactly once, so the key path can never put a second `ControlClaim` on the wire for a banner that is already gone, and it returns `false` when nothing was displaced so an Enter on a normal window is not mistaken for a reclaim. The automation one asserts FIFO order and the overflow rule: past the bound the OLDEST request is dropped, because the newest is the one the user just typed and a wedged window must not replay a minute of stale actions. It also asserts that healthy peer discovery is silent while missing Tailscale, refusal, and severance remain visible.
+The suite is the headless half of two cross-thread hand-offs. The displacement one is asserted hardest: a window is frozen until  returns `true` exactly once, so the key path can never start a second reclaim for a banner that is already gone, and it returns `false` when nothing was displaced so an Enter on a normal window is not mistaken for a reclaim. The automation one asserts FIFO order and the overflow rule: past the bound the OLDEST request is dropped, because the newest is the one the user just typed and a wedged window must not replay a minute of stale actions. It also asserts that healthy peer discovery is silent while missing Tailscale, refusal, and severance remain visible.
 
 #### Status line reports actionable tailnet states
 
@@ -6319,33 +6367,39 @@ A peer that answers `LanApprovalPending` first reports the waiting state exactly
 
 A refusal with no reason, a frame that is not the gate at all, and a peer that hangs up before answering all collapse to `ConnectionFailure`, so no window data is ever trusted from a connection that skipped the gate.
 
+### Reclaim redials with takeover
+
+A displaced window is taken back by one handshake that says so. Every other handshake claims its window plainly and displaces no one.
+
+The test drives the real `serve_connection` against a duplex peer and reads the `Hello` it opens with: an ordinary dial names the window without `takeover`, the dial a reclaim asked for names it with `takeover`, and the one after that is plain again. `redial_for_reclaim` owes a pending reclaim exactly one immediate dial, owes an ordinary ending none, and drops a reclaim whose dial never reached its handshake instead of spinning on it.
+
 ### GPUI window sharing
 
-Confirms the ported feature-015 sharing surfaces —  and the control overlays from the winit  — derive roster roles correctly and lower control passing onto the frozen v3 protocol.
+Headless tests of what a window shows about the other devices using it. A shared window names no holder, and the only input held back is in a session a phone controls.
 
-The suite checks roster-derived multi/holder/label state and  formatting, the  expiry window, and that a viewer's take-control and a  answer lower through  to `ControlClaim` / `ControlRequest` / `ControlGrant`  messages.
-
-The live-path aggregate  is covered below. Its user-visible half — that the running client actually renders and sends any of this — is proven separately by , not here.
+The suite checks participant labels and the hint's expiry window alongside the cases below. Its user-visible half, that the running client renders and sends any of this, is proven by `tests/e2e/visual/share-control.sh`.
 
 #### Roster drives the presence surfaces
 
-A multi-participant `ShareRoster` raises the status-bar presence badge and the roster rows (holder marked, local machine named); a roster that drains back to one participant tears the badge and the viewer affordances down again.
+A multi-participant `ShareRoster` raises the presence badge and the roster rows, with the local machine named and no row claiming control; keys pass in a shared window; a roster that drains back to one participant tears the badge down.
 
-#### Viewer keystrokes claim control
+#### Phone control is session scoped
 
-A viewer's first keystroke is swallowed and raises the take-control hint; pressing Enter while that hint is up emits `ControlClaim`. Once the roster returns control to this machine, keys pass straight through to the terminal.
+A key in a session a phone controls is swallowed and raises the hint naming the phone; Enter while that hint is up emits `ReclaimSession`. Other sessions, and a key aimed at no session, pass straight through.
 
 #### Prompt is modal until answered
 
-While a `ControlRequested` prompt is pending every other key is swallowed, so no keystroke leaks to the PTY mid-decision; Enter emits `ControlGrant { accept: true }` and Esc emits `ControlGrant { accept: false }`, each clearing the prompt.
+While a phone's request is pending every other key is swallowed, whichever session it was aimed at. Enter grants and Esc denies, each clearing the prompt.
 
-#### Denied and ended notices
+The decision leaves as `SessionControlDecision` with `accept` true or false. A request the inventory no longer lists takes its prompt with it.
 
-`ControlDenied` leaves the share intact and only posts a transient notice, while `ShareEnded` clears the roster, any pending prompt, and the viewer state, leaving the reason notice behind.
+#### A guest is known by its seat
 
-#### Self id resolves the local seat
+The seat `Welcome` named decides whether this client is a guest: seated as the roster's local entry or outside any share it is not, seated as the remote entry it is, and an ended share leaves no guest.
 
-The `participant_id` carried by `Welcome` wins over the roster's `is_local` flag when resolving which seat is this connection, so a client seated as a non-local participant still reads its own holder state correctly.
+#### Ended notice
+
+`ShareEnded` clears the roster and leaves a transient notice that has not yet aged out.
 
 ### GPUI local share join
 
@@ -7036,9 +7090,9 @@ The test pins the reference sizes (14px text, 16px readouts, a 22px graph box, 1
 
  deduplicates controllers by device in first-seen order and pluralises the per-device window count (FR-009b).
 
-### Share presence badge names the control holder
+### Share presence badge counts the attached machines
 
-The feature-015 presence badge reports the attached-participant count and names the current control holder, or states no one holds control when unheld.
+The presence badge of a shared window reports how many machines are attached. Everyone types in a shared window, so it names no holder.
 
 ### Centered update CTA reflects progress state
 
@@ -7065,6 +7119,17 @@ Unit tests for the GPUI settings window that replaces the deleted `scribe-settin
 Every settings page exposes controls, and each config-backed control routes through the apply path with the value the window reads for it.
 
 Window-placement coverage converts the live terminal bounds into a launcher anchor and proves the settings rectangle is centered over that anchor before display clamping. Updates additionally proves release navigation stops at both ends, HTTP(S) link targets survive parsing, sanitized HTML becomes readable typed note blocks without duplicate version chrome, and the persistent nested scrollbar tracks scroll progress only when notes overflow.
+
+### Sharing choices say what each does
+
+The Remote page names the sharing choices in the words the phone uses and explains the chosen one. A control with nothing to do is inert rather than hidden.
+
+The model test requires the label "When another device connects" with exactly
+Take control and Share, a description for every value of both choices
+that fits the label column, and no description for an ordinary control. The
+window test requires "A phone taking control" live by default and inert with its
+reason once devices share, the section heading "Sharing", and the
+notification rows still gated through the same table.
 
 ### Retired tab width stays retired
 

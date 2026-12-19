@@ -13,7 +13,7 @@
 //! `ListRemotePeers` request, a window-list probe, or a spawned remote-control
 //! client process (via the [`crate::remote_handshake`] dial-env spawn).
 
-use scribe_common::config::{RemoteConfig, SharingMode};
+use scribe_common::config::RemoteConfig;
 use scribe_common::ids::WindowId;
 use scribe_common::protocol::{
     LanPeerInfo, LanRefusal, REMOTE_PROTOCOL_VERSION, RemotePeerInfo, RemoteRefusal, WindowInfo,
@@ -130,8 +130,6 @@ struct WindowRow {
     in_use: bool,
     /// Feature 015 (T025): total attached participants (owner + remotes).
     participant_count: usize,
-    /// Feature 015 (T025): the window's sharing mode, `None` from a pre-sharing server.
-    mode: Option<SharingMode>,
 }
 
 /// One selectable device in the merged peer step (feature 014, T024).
@@ -327,7 +325,6 @@ impl RemoteConnect {
                 session_count: info.session_count,
                 in_use: info.connected,
                 participant_count: info.participant_count,
-                mode: info.mode,
             })
             .collect();
         built.push(WindowRow {
@@ -336,7 +333,6 @@ impl RemoteConnect {
             session_count: 0,
             in_use: false,
             participant_count: 0,
-            mode: None,
         });
         *rows = built;
         *loading = false;
@@ -904,7 +900,7 @@ fn window_row(row: &WindowRow) -> PickerRow {
         String::from("+ New window")
     } else {
         let occupancy = if row.participant_count >= 2 {
-            format!("  {} \u{00B7} {} attached", share_kind_label(row.mode), row.participant_count)
+            format!("  {SHARED_LABEL} \u{00B7} {} attached", row.participant_count)
         } else if row.in_use {
             String::from("  (in use)")
         } else {
@@ -915,13 +911,10 @@ fn window_row(row: &WindowRow) -> PickerRow {
     PickerRow { text, dim: false }
 }
 
-/// Feature 015 (T025): the occupancy prefix for a shared window's picker row.
-fn share_kind_label(mode: Option<SharingMode>) -> &'static str {
-    match mode {
-        Some(SharingMode::FreeForAll) => "free-for-all",
-        Some(SharingMode::SharedSingleTypist | SharingMode::SingleController) | None => "shared",
-    }
-}
+/// The occupancy prefix for a picker row of a window several machines are
+/// attached to. Only a sharing host admits more than one, so the mode is not
+/// needed to say it.
+const SHARED_LABEL: &str = "shared";
 
 /// Map a typed [`RemoteRefusal`] to its distinct UX-002 failure copy.
 fn refusal_lines(reason: RemoteRefusal, peer: &str) -> Vec<String> {

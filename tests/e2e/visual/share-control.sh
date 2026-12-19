@@ -1,21 +1,22 @@
 #!/bin/bash
 [ "${SCRIBE_E2E_SANDBOX:-0}" = "1" ] || { echo "FATAL: this script only runs inside the scribe e2e container (use just e2e-func / e2e-visual)." >&2; exit 99; }
-# Visual + scripted E2E test: the feature-015 window-sharing and control
-# claim/grant surface of the GPUI client.
+# Visual + scripted E2E test: what the GPUI client shows about the other
+# devices using its window.
 #
 # Runs against the real client and the real scribe-server, with the wire tap
 # (`scribe-test share-tap`, SCRIBE_SHARE_TAP=1) interposed on the server socket
-# so the notices a second machine would have produced can be injected and every
-# frame the client sends is recorded for on-the-wire assertions.
+# so the notices a second machine or a phone would have produced can be
+# injected and every frame the client sends is recorded for on-the-wire
+# assertions.
 #
-# Walks the whole surface: the roster/presence panel, the modal grant/deny
-# prompt (and the `ControlGrant` it puts on the wire), viewer keystroke
-# suppression with the take-control hint, the `ControlClaim` Enter sends, and
-# the denied / ended notices.
+# Walks the whole surface: the roster panel and presence badge of a shared
+# window, the connected-device badge, the modal grant/deny prompt for a phone's
+# request to control a session (and the `SessionControlDecision` it puts on the
+# wire), and the notice a share leaves when it ends.
 #
 # The client's own window holds no PTY here (it cannot create its first session
 # until `CreateWorkspace` lands, FU-6), so keystroke *suppression* is asserted
-# from the client log while the control frames themselves are asserted from the
+# from the client log while the decision frame itself is asserted from the
 # recorded wire.
 #
 # Requires: visual container with SCRIBE_SHARE_TAP=1, xdotool, scrot, python3.
@@ -148,80 +149,83 @@ SELF=$(welcome_field participant_id)
 PEER=$((SELF + 1))
 echo "client window id: $WIN (own participant id $SELF, injected peer $PEER)"
 
-roster() {
-    local holder="$1"
-    cat <<JSON
-{"type":"ShareRoster","window_id":"$WIN","mode":"shared_single_typist","holder":$holder,
+# A window this machine shares with one remote laptop. Everyone types in a
+# shared window, so the roster names no holder.
+ROSTER=$(cat <<JSON
+{"type":"ShareRoster","window_id":"$WIN","mode":"free_for_all",
  "participants":[
-   {"participant_id":$SELF,"device_name":"this machine","login_name":"","is_local":true,"is_holder":$([ "$holder" = "$SELF" ] && echo true || echo false)},
-   {"participant_id":$PEER,"device_name":"laptop","login_name":"alex","is_local":false,"is_holder":$([ "$holder" = "$PEER" ] && echo true || echo false)}
+   {"participant_id":$SELF,"device_name":"this machine","login_name":"","is_local":true},
+   {"participant_id":$PEER,"device_name":"laptop","login_name":"alex","is_local":false}
  ]}
 JSON
+)
+
+# A phone's session, in the inventory the server sends about phones.
+SESSION="7d9f2c1e-3b4a-4c5d-8e6f-0a1b2c3d4e5f"
+controls() {
+    local role="$1" requests="$2"
+    printf '{"type":"SessionControls","holders":[],"generations":{},"requests":%s,"devices":[{"device_name":"Pixel","session_id":"%s","role":"%s"}]}' \
+        "$requests" "$SESSION" "$role"
 }
 
-
 # ── Phase 1: roster arrives, presence surfaces appear ─────────────
-inject "$(roster "$SELF" | tr -d '\n')"
+inject "$(printf '%s' "$ROSTER" | tr -d '\n')"
 shot /output/01-share-roster.png
 echo "PHASE 1 PASS: ShareRoster renders the roster panel and presence badge"
 
-# ── Phase 2: incoming control request is modal, Esc denies ────────
-inject "{\"type\":\"ControlRequested\",\"window_id\":\"$WIN\",\"from\":{\"participant_id\":$PEER,\"device_name\":\"laptop\",\"login_name\":\"alex\",\"is_local\":false,\"is_holder\":false}}"
-shot /output/02-control-requested.png
+# ── Phase 2: a connected phone is named in the status bar ─────────
+inject "$(controls Viewing '[]')"
+shot /output/02-device-connected.png
+echo "PHASE 2 PASS: the device inventory reaches the status bar"
+
+# ── Phase 3: a phone's request is modal, Esc denies ───────────────
+REQUEST="[{\"session_id\":\"$SESSION\",\"request_id\":4,\"device_name\":\"Pixel\"}]"
+inject "$(controls Requesting "$REQUEST")"
+shot /output/03-control-requested.png
 SWALLOWED_BEFORE=$(count_swallowed)
+KEYS_BEFORE=$(count_client KeyInput)
 send_keys x
 if [ "$(count_swallowed)" = "$SWALLOWED_BEFORE" ]; then
     echo "FAIL: a keystroke was not swallowed while the grant prompt was modal" >&2
     exit 1
 fi
-send_keys Escape
-assert_client_frame ControlGrant "participant_id=$PEER" accept=false >/dev/null
-echo "PHASE 2 PASS: ControlRequested is modal; Esc puts ControlGrant{accept:false} on the wire"
-
-# ── Phase 3: viewer suppression and the take-control claim ────────
-inject "$(roster "$PEER" | tr -d '\n')"
-shot /output/03-viewer-roster.png
-SWALLOWED_BEFORE=$(count_swallowed)
-KEYS_BEFORE=$(count_client KeyInput)
-send_keys a
-if [ "$(count_swallowed)" = "$SWALLOWED_BEFORE" ]; then
-    echo "FAIL: a viewer keystroke was not swallowed" >&2
-    exit 1
-fi
 if [ "$(count_client KeyInput)" != "$KEYS_BEFORE" ]; then
-    echo "FAIL: a viewer keystroke reached the PTY" >&2
+    echo "FAIL: a keystroke reached the PTY while the grant prompt was modal" >&2
     exit 1
 fi
-shot /output/04-control-hint.png
-send_keys Return
-assert_client_frame ControlClaim "window_id=$WIN" >/dev/null
-shot /output/05-claim-requested.png
-echo "PHASE 3 PASS: a viewer's keystroke is suppressed and Enter puts ControlClaim on the wire"
+send_keys Escape
+assert_client_frame SessionControlDecision "session_id=\"$SESSION\"" request_id=4 accept=false >/dev/null
+echo "PHASE 3 PASS: the request is modal; Esc puts SessionControlDecision{accept:false} on the wire"
 
-# ── Phase 4: the denial notice ────────────────────────────────────
-inject "{\"type\":\"ControlDenied\",\"window_id\":\"$WIN\"}"
-shot /output/06-control-denied.png
-echo "PHASE 4 PASS: ControlDenied surfaces the transient notice"
+# ── Phase 4: a withdrawn request takes its prompt with it ─────────
+inject "$(controls Requesting "$REQUEST")"
+inject "$(controls Viewing '[]')"
+SWALLOWED_BEFORE=$(count_swallowed)
+send_keys y
+if [ "$(count_swallowed)" != "$SWALLOWED_BEFORE" ]; then
+    echo "FAIL: a withdrawn request left its prompt swallowing keys" >&2
+    exit 1
+fi
+shot /output/04-request-withdrawn.png
+echo "PHASE 4 PASS: the prompt follows the inventory"
 
 # ── Phase 5: the share ends ───────────────────────────────────────
 inject "{\"type\":\"ShareEnded\",\"window_id\":\"$WIN\",\"reason\":\"owner_closed\"}"
-shot /output/07-share-ended.png
+shot /output/05-share-ended.png
 if grep -q "server message not wired into the GPUI client" /output/client.log; then
-    if grep -E "variant=(ShareRoster|ControlRequested|ControlDenied|ShareEnded)" /output/client.log; then
+    if grep -E "variant=(ShareRoster|SessionControls|ShareEnded)" /output/client.log; then
         echo "FAIL: a share message still fell through to the unhandled counter" >&2
         exit 1
     fi
 fi
-echo "PHASE 5 PASS: ShareEnded tears the share surfaces down and leaves a notice"
+echo "PHASE 5 PASS: ShareEnded tears the roster down and leaves a notice"
 
 echo ""
 echo "PASS: visual share/control test"
 echo "  Inspect screenshots in test-output/:"
-echo "    01-share-roster.png     — roster panel + presence badge"
-echo "    02-control-requested.png— modal grant/deny prompt"
-echo "    03-viewer-roster.png    — remote peer holds control"
-echo "    04-control-hint.png     — suppressed keystroke raises the hint"
-echo "    05-claim-requested.png  — Enter claimed control"
-echo "    06-control-denied.png   — denial notice"
-echo "    07-share-ended.png      — share torn down with its notice"
+echo "    01-share-roster.png      — roster panel + presence badge"
+echo "    02-device-connected.png  — a connected phone in the status bar"
+echo "    03-control-requested.png — modal grant/deny prompt for a phone"
+echo "    04-request-withdrawn.png — the prompt gone with its request"
+echo "    05-share-ended.png       — roster torn down with its notice"
 echo "  Wire record: test-output/share-wire.jsonl"

@@ -623,11 +623,7 @@ destination participant can address it.
 Both windows' participant lists are swept for every moved session, so a swap is
 symmetric without tracking direction: sinks, attached-id entries, and the
 session attachment all go, and the resize pacer's pending size is dropped
-unconditionally — it belongs to a report from the window the session left. A
-window that gave sessions up also loses its in-flight control request
-([[crates/scribe-server/src/ipc_server.rs#discard_control_request]]), whose
-requester gets the existing `ControlDenied` and audit line; holders never
-travel and the destination holder survives. Only destination participants can
+unconditionally — it belongs to a report from the window the session left. Only destination participants can
 then attach, because
 [[crates/scribe-server/src/ipc_server.rs#filter_attachable_sessions]] admits an
 attach only from the authoritative owner window; the move itself installs no
@@ -1694,7 +1690,7 @@ Neither transition is signalled to a running shell, and no wire message exists t
 
 ## Mobile Session Observation
 
-The session profile reuses authenticated remote listeners without claiming a window. Clients attach by session UUID, pull authoritative viewports and explicitly acquire a session input lease. Physical-device and release validation remain open.
+The session profile reuses authenticated remote listeners without claiming a window. Clients attach by session UUID, pull authoritative viewports and type through a session lease or, on a host that shares, with none.
 
 [[crates/scribe-server/src/ipc_server/session_access.rs#serve]] is reached only
 after the existing tailnet identity or LAN device approval gates, independent
@@ -1745,6 +1741,36 @@ moves revoke it. Revocation advances a generation checked after asynchronous
 claim-policy reads, so a queued claim cannot resurrect revoked control. An
 unmapped session with desktop sinks refuses claims until ownership is known.
 Legacy focus events cannot override mobile focus.
+
+One setting decides whether a phone needs that lease at all.
+[[crates/scribe-server/src/ipc_server.rs#RemoteControl#shares_input]] is true
+under `SharingMode::FreeForAll`, and then
+[[crates/scribe-server/src/ipc_server/mobile_control.rs#status]] reports
+`shared` instead of offering a claim: an input naming epoch zero passes
+[[crates/scribe-server/src/ipc_server/mobile_control.rs#admit]] under the PTY
+writer when the setting still holds, its sequence is new for the attachment
+and no lease exists, which is the gate desktop typing passes. Nothing is
+taken: the desktop keeps typing, focus, clipboard and size, so a sharing
+phone cannot resize. Sharing still requires every desktop in the session's
+window to have opted into session controls, because showing who is connected
+is what stands in for per-session consent; otherwise the status carries
+`DesktopUpdateRequired` and input is refused with it. Claims are refused
+while sharing, and asked again under the authority lock so one that waited
+across the switch creates no lease.
+[[crates/scribe-server/src/ipc_server/mobile_control.rs#sharing_changed]] runs
+when a reload changes the mode: it revokes every lease and petition, so a
+host that starts sharing is not locked out of its own session, and leaseless
+input stops at the next write when sharing ends.
+
+[[crates/scribe-server/src/ipc_server/session_access.rs#serve]] records each
+connection in the remote control's device list with the session it has open,
+and every attach, detach, arrival and departure tells all desktop windows.
+[[crates/scribe-server/src/ipc_server/session_access.rs#connected_devices]]
+adds the whole machine's list to each window's inventory with a role per
+device (viewing, sharing, requesting or controlling), read from the session's
+authority and the sharing setting. A device that only browses is listed
+without a session, as is one whose session ended, from its next read. Only a
+change to what is known about a device is sent.
 
 A controller's explicit `Resize` reflows only its session through the shared
 [[crates/scribe-server/src/ipc_server.rs#resize_term]] path and records the
@@ -1826,7 +1852,7 @@ The claim mode is derived by  from `Hello.takeover`, the window's sharing mode, 
 
 Input authorization is enforced server-side, not merely signalled, and is mode-aware:  decides whether a connection's gated frame reaches the session, dropping it safely otherwise (FR-006/007/011).
 
-The guard (feature 015, replacing the single-writer `connection_controls_window`) branches on the window share's mode. In `SingleController` it is the legacy `Arc::ptr_eq` writer-identity test — the same one  and  apply — so a displaced connection (which keeps its stale, never-revoked `attached_ids`) is a no-op, byte-identical to feature 013. In `SharedSingleTypist` a gated frame is honored only from the current `SingleTypist` holder, while `Resize` is exempt — accepted from any attached participant as an ungated per-participant viewport report (). In `FreeForAll` `KeyInput` and `Resize` are admitted from any attached participant, and the lifecycle/focus/search frames (which have no single holder to follow) fall to the owning machine's always-present `ControllerIdentity::Local` participant (spec Assumptions).
+The guard branches on the window share's mode, of which there are two. Under take control (`SingleController`) it is the legacy `Arc::ptr_eq` writer-identity test, so a displaced connection (which keeps its stale, never-revoked `attached_ids`) is a no-op, byte-identical to feature 013. Under share (`FreeForAll`) `KeyInput`, `PasteInput` and `Resize` are admitted from any attached participant, and the lifecycle/focus/search frames, which have no single holder to follow, fall to the owning machine's always-present `ControllerIdentity::Local` participant.
 
  applies the guard via  to every window-mutating or scrollback-reading frame (`KeyInput`, `Resize`, `CloseSession`, `CloseWindow`, `FocusChanged`, `SearchRequest`), and  applies it to `AttachSessions` so a displaced or unauthorized peer cannot re-steal the `PtyOutput` stream and clipboard-bridge routing by re-attaching. A local Unix-socket client is always its own window's controller, so the guard is a no-op locally; a `LostControl` reconnect never registered, so it fails the guard too, as intended.
 
@@ -1834,9 +1860,9 @@ The guard (feature 015, replacing the single-writer `connection_controls_window`
 
 Feature 015's owning-side sharing: when the owner's `sharing_mode` permits it, several approved machines attach to one window at once, and the roster, control state, and grid all live in that window's  (FR-001/002/004).
 
-Design lives in `specs/015-multi-machine-sharing/`. The mode and its options are a snapshot, taken at each mutation, of the owner's  keys: `sharing_mode` ( = `SingleController | SharedSingleTypist | FreeForAll`), `control_acquisition` ( = `FreeClaim | RequestAndGrant`), and `participant_limit` (`Option<u32>`, `None` = unlimited), all `#[serde(default)]` so an existing config loads legacy behavior (FR-004/005/018, SC-006). A remote no-takeover claim that the mode admits registers the joiner through  as a new  — no existing participant disturbed (FR-002); a join beyond `participant_limit` is refused as a lost-control landing (`::LostControl` naming the current controller), leaving the active share undisturbed (FR-018).
+Design lives in `specs/015-multi-machine-sharing/`, which described three modes; the take-turns one was removed on 2026-12-18. The mode and its options are a snapshot, taken at each mutation, of the owner's `[remote]` keys: `sharing_mode` (`SingleController | FreeForAll`, with the retired `shared_single_typist` loading as the former), `control_acquisition` (`FreeClaim | RequestAndGrant`, which now governs only a phone taking control of a session), and `participant_limit` (`Option<u32>`, `None` = unlimited), all `#[serde(default)]` so an existing config loads take control. A remote no-takeover claim that the mode admits registers the joiner as a new participant with no existing participant disturbed; a join beyond `participant_limit` is refused as a lost-control landing naming the current controller, leaving the active share undisturbed.
 
-Input control passes without disconnecting anyone through , which routes the v3 `ControlClaim` / `ControlRequest` / `ControlGrant` frames.  is the acquisition decision: under `FreeClaim` a viewer becomes holder instantly (the previous holder demoted to a still-live viewer); under `RequestAndGrant` it records a  and routes `ControlRequested` to the current holder (or the owner when unheld), resolved by  on the answering `ControlGrant`. The owning machine can always claim regardless of the option (FR-005/007). A holder's detach or eject leaves control unheld — no silent inheritance (FR-016) — and  pushes the full-state `ShareRoster` to every participant on each membership, control, or mode change (FR-008, SC-005).
+A shared window has no control to pass: every participant types, so the roster carries no holder and there are no claim, request or grant frames. [[crates/scribe-server/src/ipc_server.rs#broadcast_share_roster]] pushes the full-state `ShareRoster` to every participant on each membership or mode change.
 
 The session runs one authoritative grid sized smallest-attached-wins (FR-012): each participant's `Resize` is stored as its viewport (ungated in shared modes), and [[crates/scribe-server/src/ipc_server.rs#apply_authoritative_grid|apply_authoritative_grid]] recomputes `min(rows)` × `min(cols)` over the attached viewports once the reports settle, driving the existing `resize_term` + `TIOCSWINSZ` path; because it is a pure function of the participant set it never flaps, and a participant detaching regrows the grid to the next-smallest.
 
@@ -1844,9 +1870,15 @@ Because that recompute is debounced, its apply is a deferred one in exactly the 
 
 That 250 ms debounce is trailing and single-armed. The first report arms one timer ([[crates/scribe-server/src/ipc_server.rs#AuthoritativeGrid#arm_trailing_apply|arm_trailing_apply]]); every report that lands while it counts down bumps the grid's report generation and restarts the window rather than arming a timer of its own ([[crates/scribe-server/src/ipc_server.rs#await_settled_viewport_reports|await_settled_viewport_reports]]). A continuous drag therefore costs one apply once it stops. With a timer per report each apply matured 250 ms behind its own report, so a drag that outlived one window drove a stream of mid-drag `TIOCSWINSZ` calls — and one `SIGWINCH` each — into every session in the window.
 
-Changing any sharing key applies live over `ConfigReloaded` with no restart:  takes a  and rewrites active shares immediately (FR-017) — `SharedSingleTypist` demotes all participants to viewers with control unheld, `SingleController` detaches every remote participant with the legacy `WindowTakenOver` displaced notice, `FreeForAll` makes everyone a typist — and cancels any pending control request, informing the requester.
+Changing any sharing key applies live over `ConfigReloaded` with no restart: [[crates/scribe-server/src/ipc_server.rs#reconcile_shares_for_mode_change]] rewrites active shares immediately. Switching to take control detaches every remote participant with the legacy `WindowTakenOver` displaced notice; switching to share makes everyone a typist; and [[crates/scribe-server/src/ipc_server/mobile_control.rs#sharing_changed]] ends every phone lease and request granted under the old setting.
 
-Session-initiated clipboard requests route through : an OSC 52 write goes to the current control holder, falling back to the owning machine when control is unheld or in free-for-all where no single holder exists (FR-013). Which window's share that is comes from [[crates/scribe-server/src/ipc_server.rs#session_route_window|session_route_window]], not from the window the PTY reader started under, so a session a workspace transfer or move re-homed prompts its new window instead of the one it left. Revoking a device or severing a transport ejects only the affected participant via the existing sever→detach path (), which detaches its sessions, drops it from the share, and — through  on the 013 remote-audit target — records the departure as `eject` (versus `leave` for a clean disconnect); the share continues for everyone else (FR-011/015, SC-007).
+Session-initiated clipboard requests route through : an OSC 52 write goes to the window's one controller, which in a shared window is the owning machine (FR-013). Which window's share that is comes from [[crates/scribe-server/src/ipc_server.rs#session_route_window|session_route_window]], not from the window the PTY reader started under, so a session a workspace transfer or move re-homed prompts its new window instead of the one it left. Revoking a device or severing a transport ejects only the affected participant via the existing sever→detach path (), which detaches its sessions, drops it from the share, and — through  on the 013 remote-audit target — records the departure as `eject` (versus `leave` for a clean disconnect); the share continues for everyone else (FR-011/015, SC-007).
+
+#### A remote never displaces a shared window
+
+While this machine shares, another machine's claim joins however it asks. Only take control lets a remote take a window, and the owning machine can always take its own back.
+
+[[crates/scribe-server/src/ipc_server.rs#claim_mode_for]] resolves a remote `Hello` carrying `takeover` as a join when the mode is share. The client sends `takeover` from the displaced banner's reclaim, and the one banner a sharing host raises is the refusal of a share already at its participant limit: without this rule that joiner's Enter would have taken the window from everyone in it. Under take control the same claim is the takeover it says it is.
 
 #### Local Additive Join
 

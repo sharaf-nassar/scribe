@@ -24,8 +24,8 @@ use scribe_common::ids::{SessionId, WorkspaceId};
 
 use crate::painted_tabs::PaintedTabs;
 use crate::tab_bar::{
-    GroupBadge, TabBarColors, TabData, TabShown, flash_blend, lifted_tone, pill_fill, px_units,
-    reorder_target_index, tab_display_title,
+    GroupBadge, TabBarColors, TabData, TabDevice, TabShown, flash_blend, lifted_tone, pill_fill,
+    px_units, reorder_target_index, tab_display_title,
 };
 use crate::tab_drop_motion::{GapSlot, TabDropMotion, TabDropTarget};
 use crate::workspace_drag::{EmptyWorkspaceDragGhost, WorkspaceDragMarker};
@@ -35,6 +35,7 @@ const CHAR_WIDTH: f32 = 8.0;
 
 /// Leading tab mark shown while the server holds an agent activity lease.
 const AGENT_ACTIVE_GLYPH: &str = "◆";
+const TAB_DEVICE_GLYPH: &str = "\u{21C5}";
 
 /// The width a tab starts from before it flexes: its basis, and the fallback
 /// the drag geometry uses until a frame has measured a real one.
@@ -384,6 +385,7 @@ struct TabClose<'a> {
 
 struct TabChildren {
     display: String,
+    device: Option<AnyElement>,
     agent_indicator: Option<AnyElement>,
     ai_indicator: Option<AnyElement>,
     suffix: Option<AnyElement>,
@@ -396,6 +398,7 @@ impl TabChildren {
     /// The tab's content, left to right.
     fn attach(self, tab: gpui::Stateful<gpui::Div>) -> gpui::Stateful<gpui::Div> {
         tab.children(self.mark)
+            .children(self.device)
             .children(self.agent_indicator)
             .children(self.ai_indicator)
             // `truncate` keeps the title a single clipped line; without it a
@@ -1001,10 +1004,36 @@ pub fn agent_active_glyph(color: Rgba) -> AnyElement {
         .into_any_element()
 }
 
-/// AccessKit name for a tab, including the non-visual agent activity state.
+/// One-column mark for a tab whose session a phone or tablet has open, in
+/// the status bar's remote glyph. It takes the accent only while the device
+/// holds the session's input, which is when this machine cannot type there.
+#[must_use]
+pub fn tab_device_glyph(device: &TabDevice, accent: Rgba, quiet: Rgba) -> AnyElement {
+    div()
+        .flex()
+        .flex_none()
+        .items_center()
+        .justify_center()
+        .w(px(CHAR_WIDTH))
+        .mr_1()
+        .text_color(if device.controls { accent } else { quiet })
+        .child(TAB_DEVICE_GLYPH)
+        .into_any_element()
+}
+
+/// AccessKit name for a tab, including the non-visual agent activity state
+/// and any device that has its session open.
 #[must_use]
 pub fn tab_accessible_label(tab: &TabData) -> String {
-    if tab.agent_active { format!("{}, agent active", tab.title) } else { tab.title.clone() }
+    let mut parts = vec![tab.title.clone()];
+    if tab.agent_active {
+        parts.push("agent active".to_owned());
+    }
+    if let Some(device) = &tab.device {
+        let relation = if device.controls { "controlled by" } else { "open on" };
+        parts.push(format!("{relation} {}", device.name));
+    }
+    parts.join(", ")
 }
 
 /// Half-open tab ranges split at workspace-region boundaries.
@@ -1199,6 +1228,10 @@ impl TitlebarView {
         // shorter than the space it had, which is what it looked like.
         let display = tab.title.clone();
         let agent_indicator = tab.agent_active.then(|| agent_active_glyph(self.colors.accent));
+        let device = tab
+            .device
+            .as_ref()
+            .map(|device| tab_device_glyph(device, self.colors.accent, self.colors.text));
         let ai_indicator = tab
             .ai_indicator
             .map(|color| div().size(px(6.0)).rounded_full().bg(color).mr_2().into_any_element());
@@ -1238,7 +1271,7 @@ impl TitlebarView {
         // "which tab is open here".
         let mark =
             tab.is_focused().then(|| focus_mark(tab.group_accent.unwrap_or(self.colors.accent)));
-        TabChildren { display, agent_indicator, ai_indicator, suffix, mirror, close, mark }
+        TabChildren { display, device, agent_indicator, ai_indicator, suffix, mirror, close, mark }
     }
 
     /// The Tab-key focus ring: an absolute child, not a border, because a
@@ -1979,6 +2012,17 @@ mod tests {
         assert_eq!(tab_accessible_label(&tab), "build");
         tab.agent_active = true;
         assert_eq!(tab_accessible_label(&tab), "build, agent active");
+    }
+
+    // @lat: [[test#Test Harness#Mobile Presence]]
+    #[test]
+    fn a_device_with_the_session_open_is_included_in_the_accessible_tab_label() {
+        let mut tab = TabData::new("build");
+        tab.device = Some(super::TabDevice { name: "Pixel".into(), controls: false });
+        assert_eq!(tab_accessible_label(&tab), "build, open on Pixel");
+        tab.agent_active = true;
+        tab.device = Some(super::TabDevice { name: "Pixel".into(), controls: true });
+        assert_eq!(tab_accessible_label(&tab), "build, agent active, controlled by Pixel");
     }
 
     #[gpui::test]

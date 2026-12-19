@@ -155,6 +155,8 @@ const CONTENT_MEASURE: f32 = 660.0;
 
 /// Control rows: one height, growing only for a description or an error.
 const ROW_HEIGHT: f32 = 52.0;
+/// What a described row adds for its second line.
+const NOTE_LINE: f32 = 14.0;
 
 /// Section labels sit far closer to what follows them than to what precedes.
 const SECTION_LEAD: f32 = 42.0;
@@ -6070,12 +6072,22 @@ impl SettingsWindow {
         cx: &mut Context<Self>,
     ) -> gpui::AnyElement {
         let colors = self.colors;
-        let enabled = self.control_is_enabled(&control.key);
+        let gated = self.gated_reason(&control.key);
+        let enabled = gated.is_none();
+        let note = self.control_note(&control.key);
         // Gating mutes with colour, never with an opacity that drops the
         // explanatory text below 4.5:1 — the description is the only thing
         // saying why the row is unavailable.
         let label =
             row_label(&control.label, if enabled { colors.text } else { colors.quiet_text });
+        let label = div()
+            .flex_1()
+            .min_w(px(0.0))
+            .flex()
+            .flex_col()
+            .gap(px(3.0))
+            .child(label)
+            .children(note.map(|note| row_note(note, colors.quiet_text)));
         let value_widget = if enabled {
             self.render_value_widget(control, window, cx)
         } else {
@@ -6086,14 +6098,17 @@ impl SettingsWindow {
             .group(STEPPER_GROUP)
             .role(Role::Group)
             .aria_label(control.label.clone())
-            .when(!enabled, |el| el.aria_description("Unavailable while its parent setting is off"))
-            // A row grows for the second line an open edit's rejection or a
-            // recording row's hint occupies, so neither overlaps its neighbour.
+            .when_some(gated.or(note), gpui::StatefulInteractiveElement::aria_description)
+            // A row grows for the second line an open edit's rejection, a
+            // recording row's hint or its own description occupies, so none
+            // overlaps its neighbour.
             .h(px(
                 if (self.edit_key() == Some(control.key.as_str()) && self.edit_error.is_some())
                     || self.capture_action.as_deref() == Some(control.key.as_str())
                 {
                     ROW_HEIGHT + 26.0
+                } else if note.is_some() {
+                    ROW_HEIGHT + NOTE_LINE
                 } else {
                     ROW_HEIGHT
                 },
@@ -6124,18 +6139,29 @@ impl SettingsWindow {
             .into_any_element()
     }
 
-    /// Whether a control is live, or dimmed and inert because the toggle it
-    /// depends on is off.
+    /// Whether a control is live, or dimmed and inert because the setting it
+    /// depends on leaves it nothing to do.
     ///
     /// The notification delivery condition and both timeout controls do nothing
     /// while `notifications.enabled` is off, but they used to render at full
     /// brightness and accept edits, which read as three working controls with no
     /// effect.
     fn control_is_enabled(&self, key: &str) -> bool {
-        let Some(parent) = gating_toggle(key) else {
-            return true;
-        };
-        current_value(&self.config, parent).as_bool().unwrap_or(false)
+        self.gated_reason(key).is_none()
+    }
+
+    /// Why a control is inert right now, or `None` when it is live.
+    fn gated_reason(&self, key: &str) -> Option<&'static str> {
+        gated_reason(&self.config, key)
+    }
+
+    /// The quiet line under a control's label: why it is inert, or else what
+    /// its current value does.
+    fn control_note(&self, key: &str) -> Option<&'static str> {
+        self.gated_reason(key).or_else(|| {
+            let value = current_value(&self.config, key);
+            super::model::control_description(key, value.as_str()?)
+        })
     }
 
     /// The read-only stand-in shown for a control its parent toggle has gated:
@@ -7783,17 +7809,12 @@ fn key_cap(token: &str, colors: &SettingsColors) -> gpui::AnyElement {
         .into_any_element()
 }
 
-/// The toggle a control depends on, or `None` when it stands alone.
-///
-/// Kept as one table so [`SettingsWindow::control_is_enabled`] and the keyboard
-/// traversal filter can never disagree about what is gated.
-fn gating_toggle(key: &str) -> Option<&'static str> {
-    match key {
-        "notifications.condition" | "notifications.timeout_mode" | "notifications.timeout_secs" => {
-            Some("notifications.enabled")
-        }
-        _ => None,
-    }
+/// Why `key`'s control is inert under `config`, or `None` when it is live.
+fn gated_reason(config: &ScribeConfig, key: &str) -> Option<&'static str> {
+    let gate = super::model::gate(key)?;
+    let parent = current_value(config, gate.parent);
+    let held = parent.as_str().map_or_else(|| parent.to_string(), str::to_owned);
+    (held == gate.closed_by).then_some(gate.reason)
 }
 
 fn workspace_roots_match_query(query: &str, roots: &[String]) -> bool {
@@ -8133,6 +8154,17 @@ fn row_label(text: &str, color: Rgba) -> gpui::Stateful<gpui::Div> {
         .font_weight(FontWeight::MEDIUM)
         .text_color(color)
         .child(Text::new_inaccessible(elide(text, NOTE_MAX_CHARS).into()))
+}
+
+/// The 12px quiet description under a row's label. The row's own ARIA
+/// description carries it, so the visible text adds no second node.
+fn row_note(text: &'static str, color: Rgba) -> gpui::Div {
+    div()
+        .font_family(UI_FONT)
+        .text_size(px(12.0))
+        .text_color(color)
+        .truncate()
+        .child(Text::new_inaccessible(text.into()))
 }
 
 /// A read-only current value still needs a semantic node: visual text alone is
@@ -8593,7 +8625,7 @@ fn remote_section(key: &str) -> &'static str {
         key,
         "remote.sharing_mode" | "remote.control_acquisition" | "remote.participant_limit"
     ) {
-        "Window sharing"
+        "Sharing"
     } else {
         "Tailnet listener"
     }
@@ -8900,6 +8932,26 @@ mod tests {
 
     fn keystroke(modifiers: Modifiers, key: &str) -> Keystroke {
         Keystroke { modifiers, key: key.to_owned(), key_char: None }
+    }
+
+    // @lat: [[test#GPUI Settings Window#Sharing choices say what each does]]
+    #[test]
+    fn a_control_is_inert_while_the_setting_it_depends_on_leaves_it_nothing_to_do() {
+        use scribe_common::config::SharingMode;
+        let mut config = ScribeConfig::default();
+        assert_eq!(super::gated_reason(&config, "remote.control_acquisition"), None);
+        assert_eq!(control_section(SettingsPage::Remote, "remote.sharing_mode"), "Sharing");
+        config.remote.sharing_mode = SharingMode::FreeForAll;
+        assert_eq!(
+            super::gated_reason(&config, "remote.control_acquisition"),
+            Some("Nothing is taken while devices share.")
+        );
+        assert_eq!(super::gated_reason(&config, "remote.sharing_mode"), None);
+        // The toggle-gated rows keep working through the same table.
+        config.notifications.enabled = true;
+        assert_eq!(super::gated_reason(&config, "notifications.timeout_secs"), None);
+        config.notifications.enabled = false;
+        assert!(super::gated_reason(&config, "notifications.timeout_secs").is_some());
     }
 
     #[test]

@@ -55,7 +55,11 @@ use crate::terminal_images::{
 ///
 /// Bumped to `11` because remote session metadata and live AI state may now
 /// carry [`AiState::WaitingForBackground`].
-pub const REMOTE_PROTOCOL_VERSION: u32 = 12;
+///
+/// Bumped to `13` when sharing became two modes: the take-turns mode went,
+/// and with it the control claim, request, grant and denial messages and
+/// the roster's holder. (`12` added per-session control notices.)
+pub const REMOTE_PROTOCOL_VERSION: u32 = 13;
 
 /// One desktop paste protected against input-control handoff, including large prompts.
 /// Larger pastes are refused before any bytes reach the PTY.
@@ -202,12 +206,10 @@ pub struct ControllerInfo {
 /// Feature 015: one attached participant in a shared window, as broadcast in a
 /// [`ServerMessage::ShareRoster`] (contracts/remote-protocol-v3.md). Reuses the
 /// `device_name` / `login_name` identity pair of [`ControllerInfo`] so the
-/// identity surface never drifts, plus the roster-only `is_local` / `is_holder`
-/// flags.
+/// identity surface never drifts, plus the roster-only `is_local` flag.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct ParticipantInfo {
-    /// Server-monotonic participant id, stable for the connection's lifetime;
-    /// the target of a [`ClientMessage::ControlGrant`].
+    /// Server-monotonic participant id, stable for the connection's lifetime.
     pub participant_id: u64,
     /// Participant's short device name.
     pub device_name: String,
@@ -215,8 +217,6 @@ pub struct ParticipantInfo {
     pub login_name: String,
     /// `true` for the owning (local) machine's own participant.
     pub is_local: bool,
-    /// `true` for the current input-control holder (single-typist mode).
-    pub is_holder: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -232,9 +232,8 @@ pub struct WindowInfo {
     pub workspace_names: Vec<String>,
     /// Feature 013: the remote controller currently holding this window, or
     /// `None` when it is unconnected or controlled locally (FR-009b, SC-006).
-    /// Additive: older servers omit it and it decodes as `None`. In feature 015
-    /// shared modes this names the current input-control holder (or `None` when
-    /// unheld); in `SingleController` mode it still names the sole holder.
+    /// Additive: older servers omit it and it decodes as `None`. A shared
+    /// window, where everyone types, names none.
     #[serde(default)]
     pub controller: Option<ControllerInfo>,
     /// Feature 015: remote participants attached to this shared window; empty
@@ -1225,38 +1224,6 @@ pub enum ClientMessage {
     /// machine's private device key. Answered with exactly one
     /// [`ServerMessage::LanDialIdentity`]. No fields.
     GetLanDialIdentity,
-    /// Feature 015: a participant takes input control of a shared window in
-    /// [`SharingMode::SharedSingleTypist`] mode under
-    /// `control_acquisition = FreeClaim` (default), or the owning machine claims
-    /// regardless of acquisition setting (FR-005, FR-007). The server sets the
-    /// holder, demotes the previous holder to a still-live viewer, and
-    /// broadcasts a fresh [`ServerMessage::ShareRoster`]. No-op in `FreeForAll`;
-    /// not applicable in `SingleController`. Additive v3 variant, never sent by a
-    /// v2 client or on the local Unix socket.
-    ControlClaim {
-        window_id: WindowId,
-    },
-    /// Feature 015: a viewer asks for input control under
-    /// `control_acquisition = RequestAndGrant`. The server records the pending
-    /// request and sends [`ServerMessage::ControlRequested`] to the current
-    /// holder (or the owner if unheld). Cancelled on holder change or mode
-    /// change. Additive v3 variant.
-    ControlRequest {
-        window_id: WindowId,
-    },
-    /// Feature 015: the current holder (or owner) answers a pending
-    /// [`ControlRequest`]. On `accept = true` the server transfers the holder to
-    /// `participant_id` and broadcasts [`ServerMessage::ShareRoster`]; on `false`
-    /// it clears the pending request and sends [`ServerMessage::ControlDenied`]
-    /// to the requester. Only honored from the approver named by the request
-    /// (FR-005). Additive v3 variant.
-    ControlGrant {
-        window_id: WindowId,
-        /// Server-monotonic id of the grant target (the requester).
-        participant_id: u64,
-        /// `true` transfers control; `false` denies the request.
-        accept: bool,
-    },
     /// First frame of a long-lived local connection from `scribe-hook-helper
     /// --mirror-stream`, run by the Pi extension inside `session_id`. The
     /// program behind the session offers to render its own screen a second
@@ -1309,17 +1276,44 @@ pub struct SessionControlRequest {
     pub device_name: String,
 }
 
+/// What a connected phone or tablet may do in the session it has open.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum SessionDeviceRole {
+    /// Watching; typing is off for it.
+    Viewing,
+    /// Typing alongside this computer, with nothing taken from it.
+    Sharing,
+    /// Asked for control and awaits this computer's answer.
+    Requesting,
+    /// Holds the session's input; this computer's typing there is refused.
+    Controlling,
+}
+
+/// A phone or tablet connected through the session profile. Every such
+/// connection is listed, whichever window its session belongs to.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SessionDevice {
+    pub device_name: String,
+    /// The session it has open; `None` while it only browses.
+    pub session_id: Option<SessionId>,
+    pub role: SessionDeviceRole,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "type")]
 pub enum ServerMessage {
     /// Full state for this window, sent only after `SessionControlsReady`.
     /// Requests are complete too: an absent request was granted, denied,
     /// cancelled or expired, so the desktop prompt follows the inventory.
+    /// `devices` is the whole machine's list, so presence shows in every
+    /// window.
     SessionControls {
         holders: Vec<SessionInputHolder>,
         generations: std::collections::HashMap<SessionId, u64>,
         #[serde(default)]
         requests: Vec<SessionControlRequest>,
+        #[serde(default)]
+        devices: Vec<SessionDevice>,
     },
     /// Fast path: raw PTY output bytes.
     PtyOutput {
@@ -1894,24 +1888,6 @@ pub enum ServerMessage {
         participants: Vec<ParticipantInfo>,
         /// The window's active sharing mode.
         mode: SharingMode,
-        /// The current input-control holder's participant id, or `None` when
-        /// unheld or not applicable to the mode.
-        #[serde(default)]
-        holder: Option<u64>,
-    },
-    /// Feature 015: sent to the current holder (or the owner if unheld) when a
-    /// viewer requests input control under `RequestAndGrant`. The recipient
-    /// answers with [`ClientMessage::ControlGrant`]. Additive v3 message.
-    ControlRequested {
-        window_id: WindowId,
-        /// The requesting participant.
-        from: ParticipantInfo,
-    },
-    /// Feature 015: sent to a requester when a [`ClientMessage::ControlGrant`]
-    /// with `accept = false` denies the request, or the pending request was
-    /// cancelled by a holder change or mode change. Additive v3 message.
-    ControlDenied {
-        window_id: WindowId,
     },
     /// Feature 015: sent to every remote participant of a share when the owning
     /// machine closes the window/session or flips to `SingleController`
@@ -3719,11 +3695,13 @@ mod tests {
         assert!(!live.make_pi_provider_compatible(false));
     }
 
-    /// Bumped for `AiState::WaitingForBackground`: a v10 peer cannot decode
-    /// session metadata or live AI state that carries it.
+    /// Bumped for `AiState::WaitingForBackground`, since a v10 peer cannot
+    /// decode session metadata or live AI state that carries it, and again when
+    /// sharing became two modes: a v12 peer still sends the control claim,
+    /// request and grant frames and reads a roster holder that no longer exist.
     #[test]
-    fn remote_protocol_advances_for_background_wait() {
-        assert_eq!(REMOTE_PROTOCOL_VERSION, 12);
+    fn remote_protocol_advances_for_background_wait_and_two_sharing_modes() {
+        assert_eq!(REMOTE_PROTOCOL_VERSION, 13);
     }
 
     /// The bump must keep the refusal legible: a v8 dialer meeting this server

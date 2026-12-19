@@ -93,10 +93,11 @@ pub(super) async fn notify_desktop_window(server: &IpcServerState, window_id: su
     let ids = server.workspace_manager.read().await.sessions_for_window(window_id);
     let mut generations = std::collections::HashMap::new();
     let mut requests = Vec::new();
-    let holders = {
+    let (holders, devices) = {
         let now = std::time::Instant::now();
         let sessions = server.live_sessions.read().await;
-        ids.into_iter()
+        let holders = ids
+            .into_iter()
             .filter_map(|session_id| {
                 let session = sessions.get(&session_id)?;
                 let authority = session
@@ -117,7 +118,8 @@ pub(super) async fn notify_desktop_window(server: &IpcServerState, window_id: su
                     device_name: holder.label.clone(),
                 })
             })
-            .collect()
+            .collect();
+        (holders, connected_devices(server, &sessions, now))
     };
     let writers: Vec<_> = {
         let shares = server.window_shares.read().await;
@@ -131,9 +133,57 @@ pub(super) async fn notify_desktop_window(server: &IpcServerState, window_id: su
             .map(|participant| Arc::clone(&participant.writer))
             .collect()
     };
-    let message = super::ServerMessage::SessionControls { holders, generations, requests };
+    let message = super::ServerMessage::SessionControls { holders, generations, requests, devices };
     for writer in writers {
         super::send_message(&writer, &message).await;
+    }
+}
+
+/// Every connected phone or tablet with what it may do in its session. The
+/// list is the machine's, not one window's, so presence shows everywhere.
+fn connected_devices(
+    server: &IpcServerState,
+    sessions: &std::collections::HashMap<SessionId, super::LiveSession>,
+    now: std::time::Instant,
+) -> Vec<scribe_common::protocol::SessionDevice> {
+    use scribe_common::protocol::{SessionDevice, SessionDeviceRole};
+    let shared = server.remote_control.shares_input();
+    server
+        .remote_control
+        .devices()
+        .into_iter()
+        .map(|(connection, device)| {
+            let connection = crate::session_control::ConnectionId(connection);
+            // A session that ended leaves its device connected but browsing.
+            let open = device.session.and_then(|id| Some((id, sessions.get(&id)?)));
+            let role = open.map_or(SessionDeviceRole::Viewing, |(_, live)| {
+                let authority =
+                    live.input_authority.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+                if authority.holder(now).is_some_and(|lease| lease.connection == connection) {
+                    SessionDeviceRole::Controlling
+                } else if authority.pending(now).is_some_and(|ask| ask.connection == connection) {
+                    SessionDeviceRole::Requesting
+                } else if shared {
+                    SessionDeviceRole::Sharing
+                } else {
+                    SessionDeviceRole::Viewing
+                }
+            });
+            SessionDevice {
+                device_name: device.name,
+                session_id: open.map(|(session, _)| session),
+                role,
+            }
+        })
+        .collect()
+}
+
+/// Tell every desktop window who is connected: a device arrived, left, or
+/// opened or closed a session, or the sharing setting changed what it may do.
+pub(super) async fn notify_desktop_windows(server: &IpcServerState) {
+    let windows: Vec<_> = server.window_shares.read().await.keys().copied().collect();
+    for window in windows {
+        notify_desktop_window(server, window).await;
     }
 }
 
@@ -159,6 +209,9 @@ pub(super) struct Attachment {
     pub session: SessionId,
     pub ready: bool,
     pub held: Option<HeldControl>,
+    /// The last input sequence accepted while the host shared this session,
+    /// where no lease exists to count them.
+    pub shared_sequence: u64,
 }
 
 /// Called only after transport authorization, version selection and slot
@@ -175,6 +228,7 @@ pub(super) async fn serve<R, W>(
 {
     let access = Access { server, identity };
     let mut attachment = None;
+    track(access, None).await;
     let was_revoked = tokio::select! {
         biased;
         _ = &mut revoked => true,
@@ -188,6 +242,8 @@ pub(super) async fn serve<R, W>(
     if let Some(target) = attachment.as_mut() {
         super::mobile_control::disconnect(access, target).await;
     }
+    server.remote_control.forget_device(identity.connection.0);
+    notify_desktop_windows(server).await;
     if was_revoked {
         let notice = Response::Shutdown { reason: Refusal::AccessRevoked };
         if !matches!(
@@ -316,7 +372,7 @@ async fn dispatch(
             super::session_layout::dispatch(picker, server).await
         }
         Request::Attach { request_id, session_id } => {
-            attach(request_id, &session_id, attachment, server).await
+            attach(request_id, &session_id, attachment, access).await
         }
         Request::Pixels {
             request_id,
@@ -350,19 +406,7 @@ async fn dispatch(
             else {
                 return refused(request_id, Refusal::StaleAttachment);
             };
-            match read_frame(server, target.session, history_offset, images).await {
-                Ok(frame) => Response::Frame {
-                    request_id,
-                    attachment_id,
-                    frame: Box::new(frame),
-                    control: super::mobile_control::status(access, target, true).await,
-                },
-                Err(reason) => {
-                    target.ready = false;
-                    super::mobile_control::disconnect(access, target).await;
-                    refused(request_id, reason)
-                }
-            }
+            read(access, target, request_id, (history_offset, images)).await
         }
         Request::Detach { request_id, attachment_id } => {
             if attachment.as_ref().is_none_or(|target| target.id != attachment_id) {
@@ -372,6 +416,7 @@ async fn dispatch(
                 super::mobile_control::disconnect(access, target).await;
             }
             *attachment = None;
+            track(access, None).await;
             Response::Detached { request_id }
         }
         action @ (Request::Claim { .. }
@@ -383,11 +428,39 @@ async fn dispatch(
     }
 }
 
+/// One viewport of the attached session with this connection's control
+/// status, or the refusal that ends its readiness.
+async fn read(
+    access: Access<'_>,
+    target: &mut Attachment,
+    request_id: u64,
+    (history_offset, images): (u32, bool),
+) -> Response {
+    match read_frame(access.server, target.session, history_offset, images).await {
+        Ok(frame) => Response::Frame {
+            request_id,
+            attachment_id: target.id.clone(),
+            frame: Box::new(frame),
+            control: super::mobile_control::status(access, target, true).await,
+        },
+        Err(reason) => {
+            target.ready = false;
+            super::mobile_control::disconnect(access, target).await;
+            // A session that ended stops being listed as open on this
+            // device, once, however often the phone asks again.
+            if reason == Refusal::SessionNotFound {
+                track(access, None).await;
+            }
+            refused(request_id, reason)
+        }
+    }
+}
+
 async fn attach(
     request_id: u64,
     session_id: &str,
     attachment: &mut Option<Attachment>,
-    server: &IpcServerState,
+    access: Access<'_>,
 ) -> Response {
     if attachment.is_some() {
         return refused(request_id, Refusal::InvalidRequest);
@@ -395,12 +468,24 @@ async fn attach(
     let Ok(session) = SessionId::from_str(session_id) else {
         return refused(request_id, Refusal::SessionNotFound);
     };
-    if !server.live_sessions.read().await.contains_key(&session) {
+    if !access.server.live_sessions.read().await.contains_key(&session) {
         return refused(request_id, Refusal::SessionNotFound);
     }
     let id = SessionId::new().to_full_string();
-    *attachment = Some(Attachment { id: id.clone(), session, ready: false, held: None });
+    *attachment =
+        Some(Attachment { id: id.clone(), session, ready: false, held: None, shared_sequence: 0 });
+    track(access, Some(session)).await;
     Response::Attached { request_id, attachment_id: id, session_id: session.to_full_string() }
+}
+
+/// Record the session this device has open and, when that is news, tell the
+/// desktop windows.
+async fn track(access: Access<'_>, session: Option<SessionId>) {
+    let identity = access.identity;
+    let label = display(identity.label, 128);
+    if access.server.remote_control.track_device(identity.connection.0, &label, session) {
+        notify_desktop_windows(access.server).await;
+    }
 }
 
 pub(super) fn display(value: &str, limit: usize) -> String {

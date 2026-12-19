@@ -179,11 +179,67 @@ or arbitrary per-session ACL administration. Still validate every operation
 against the authenticated connection and current session attachment. A listed
 UUID is not a bearer capability.
 
+### Sharing or taking control
+
+One host setting, `remote.sharing_mode`, decides how any remote device gets to
+type, a phone as much as another desktop. It was added for desktop window
+sharing (feature 015); since 2026-12-18 the phone follows it too, where it
+had ignored the mode and always needed a lease.
+
+| Setting | Another desktop | A phone |
+|---------|-----------------|---------|
+| Take control (`single_controller`, default) | takes over the window; the displaced machine freezes under a banner and takes it back with one key | takes one session's input with a lease |
+| Share (`free_for_all`) | every machine types | types alongside the computer, no lease |
+
+There are exactly these two. Feature 015 also had a take-turns mode
+(`shared_single_typist`); it was removed on 2026-12-18 with its claim,
+request and grant messages, and a config file that names it loads as take
+control. "A phone taking control" (at once, or after this computer approves)
+is a separate option that applies only under take control.
+
+A sharing host hands out no lease. A phone types as soon as its first
+viewport has arrived, the computer keeps typing, and nothing is taken from
+anyone: focus reporting, clipboard routing and geometry stay the computer's.
+The phone never resizes a shared session; it pans, zooms or fits the width
+locally. This follows the one complaint that recurs across tmux, WezTerm and
+mosh users, a small client shrinking everyone else's terminal, so only a
+device that explicitly took control may take the size too.
+
+Changing the setting takes effect at once. Turning sharing on ends every
+lease and pending request, so the computer is never left locked out of a
+session it now shares. Turning it off stops leaseless input at the PTY
+boundary; the phone is back to viewing and may take control.
+
+Sharing is opt-in and applies to devices this computer already trusts: the
+same tailnet account, or a LAN device approved once. There is no per-session
+consent step in this mode, which is why the computer always shows who is
+connected (see below), and why shared typing is refused with
+`DesktopUpdateRequired` while a desktop attached to the session's window is
+too old to show it.
+
+Clipboard requests a shared session's programs make are the computer's to
+answer under its own OSC 52 policy, exactly as when no phone is connected:
+the computer is typing there too and its programs need the clipboard. The
+phone is never a clipboard endpoint. This is no new exposure, since a device
+allowed to type can already run any command.
+
+### Presence on the computer
+
+Every desktop window is told about every connected phone or tablet: its
+name, the session it has open and whether it is viewing, sharing, asking for
+control or controlling. The status bar names the device, in the warning
+colour while it controls one of that window's sessions, and lists each
+device with what it is doing on hover. A tab whose session a device has open
+carries the remote mark, in the accent colour while the device controls it.
+Before this the computer showed nothing until a key was pressed in a
+controlled pane.
+
 ### Observation and input control
 
-Attach defaults to observation. A viewer can receive output, scroll locally and
-copy selected text. It cannot send keys, paste, mouse reports, focus events or
-resize the PTY. The server enforces this even for a forged client.
+Attach defaults to observation unless the host shares. A viewer can receive
+output, scroll locally and copy selected text. It cannot send keys, paste,
+mouse reports, focus events or resize the PTY. The server enforces this even
+for a forged client.
 
 Add one optional mobile control lease to each live session. Without it, current
 window authorization behaves as before. While it exists, only its holder may
@@ -292,7 +348,9 @@ Any active state -> Suspended -> Connecting on foreground
 Attached -> Ended / Revoked / Incompatible / Resource limited
 ```
 
-Only `Controlling` plus a current lease and completed replay enables input.
+Input needs a completed replay and either `Controlling` with a current lease or
+a host that shares, where `Viewing` is replaced by `Sharing` and the two
+control states never occur.
 Transient failures retry while foregrounded with jittered exponential backoff,
 starting around 500 ms and capped at 15 s. Permission denial, disabled remote
 access, identity change and protocol mismatch stop automatic retries with an

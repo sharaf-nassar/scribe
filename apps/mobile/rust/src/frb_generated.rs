@@ -1152,12 +1152,14 @@ impl SseDecode for crate::api::simple::ControlState {
         let mut var_yours = <bool>::sse_decode(deserializer);
         let mut var_canClaim = <bool>::sse_decode(deserializer);
         let mut var_pending = <bool>::sse_decode(deserializer);
+        let mut var_shared = <bool>::sse_decode(deserializer);
         let mut var_refusal = <Option<String>>::sse_decode(deserializer);
         return crate::api::simple::ControlState {
             holder: var_holder,
             yours: var_yours,
             can_claim: var_canClaim,
             pending: var_pending,
+            shared: var_shared,
             refusal: var_refusal,
         };
     }
@@ -1808,6 +1810,7 @@ impl flutter_rust_bridge::IntoDart for crate::api::simple::ControlState {
             self.yours.into_into_dart().into_dart(),
             self.can_claim.into_into_dart().into_dart(),
             self.pending.into_into_dart().into_dart(),
+            self.shared.into_into_dart().into_dart(),
             self.refusal.into_into_dart().into_dart(),
         ]
         .into_dart()
@@ -2175,6 +2178,7 @@ impl SseEncode for crate::api::simple::ControlState {
         <bool>::sse_encode(self.yours, serializer);
         <bool>::sse_encode(self.can_claim, serializer);
         <bool>::sse_encode(self.pending, serializer);
+        <bool>::sse_encode(self.shared, serializer);
         <Option<String>>::sse_encode(self.refusal, serializer);
     }
 }

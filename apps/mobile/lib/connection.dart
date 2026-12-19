@@ -81,7 +81,17 @@ class Connection extends ChangeNotifier with WidgetsBindingObserver {
   /// Whether a dropped link is waiting out its backoff before redialling.
   bool get retrying => _retrying;
 
+  /// This phone holds the session's input; the computer's typing is refused.
   bool get controlling => online && control?.yours == true;
+
+  /// The computer shares the session: both type and nothing is taken.
+  bool get sharing => online && control?.shared == true;
+
+  /// Whether typing reaches the session, by either route.
+  bool get canType => controlling || sharing;
+
+  static bool _types(ControlState? control) =>
+      control?.yours == true || control?.shared == true;
 
   /// Latched Ctrl/Alt bits. An armed bit applies to the next stroke only; a
   /// locked one stays until tapped off.
@@ -488,7 +498,10 @@ class Connection extends ChangeNotifier with WidgetsBindingObserver {
           await (images ??= SceneImages()).add(scene);
           if (_disposed || generation != _generation) return;
         }
-        final lostControl = control?.yours == true && !next.control.yours;
+        // Control that turns into sharing loses nothing; only typing that
+        // stops altogether is reported.
+        final lostControl = _types(control) && !_types(next.control);
+        final wasSharing = control?.shared == true;
         final label = controlStatus(next.control);
         final chrome =
             frame == null ||
@@ -508,7 +521,9 @@ class Connection extends ChangeNotifier with WidgetsBindingObserver {
             _strokes.clear();
             _mods = 0;
             _locked = 0;
-            error = 'Control ended. Take control again when you are ready.';
+            error = wasSharing
+                ? 'The computer stopped sharing. Take control to keep typing.'
+                : 'Control ended. Take control again when you are ready.';
           }
           control = next.control;
           status = label;
@@ -540,6 +555,7 @@ class Connection extends ChangeNotifier with WidgetsBindingObserver {
 
   static String controlStatus(ControlState control) {
     if (control.yours) return 'You control this session';
+    if (control.shared) return 'Typing is shared with the computer';
     if (control.pending) return 'Waiting for approval on the computer';
     return 'Viewing';
   }
@@ -604,7 +620,7 @@ class Connection extends ChangeNotifier with WidgetsBindingObserver {
   /// Send composed text as one write, behind any strokes still queued. Text
   /// with line breaks travels as a paste so the program sees one block.
   Future<bool> sendText(String text, {required bool submit}) async {
-    if (control?.yours != true || (text.isEmpty && !submit)) return false;
+    if (!_types(control) || (text.isEmpty && !submit)) return false;
     return _operate((remote) async {
       if (text.contains('\n')) {
         await remote.sendPaste(text: text);
@@ -631,7 +647,7 @@ class Connection extends ChangeNotifier with WidgetsBindingObserver {
   }
 
   Future<bool> sendPaste(String text) async {
-    if (control?.yours != true) return false;
+    if (!_types(control)) return false;
     return _operate((remote) async {
       await remote.sendPaste(text: text);
       return null;
@@ -689,7 +705,7 @@ class Connection extends ChangeNotifier with WidgetsBindingObserver {
   /// was taken for the session.
   bool hardwareKey(KeyEvent event) {
     final keyboard = HardwareKeyboard.instance;
-    if (event is KeyUpEvent || busy || !controlling || keyboard.isMetaPressed) {
+    if (event is KeyUpEvent || busy || !canType || keyboard.isMetaPressed) {
       return false;
     }
     final held =
@@ -705,7 +721,7 @@ class Connection extends ChangeNotifier with WidgetsBindingObserver {
   }
 
   void enqueue(Stroke stroke) {
-    if (!controlling) return;
+    if (!canType) return;
     if (_mods != _locked) _set(() => _mods = _locked);
     // Typing always answers the live screen, never a page of history.
     if (_offset != 0) scrollTo(0);
@@ -718,7 +734,7 @@ class Connection extends ChangeNotifier with WidgetsBindingObserver {
     try {
       while (_strokes.isNotEmpty) {
         final remote = _remote;
-        if (remote == null || control?.yours != true) break;
+        if (remote == null || !_types(control)) break;
         final first = _strokes.removeAt(0);
         var text = first.key;
         // Consecutive typed characters travel as one write.

@@ -32,9 +32,10 @@
 #   1. the startup remote probe puts GetRemoteEnv and ListRemotePeers on the wire
 #      and the client acts on both replies;
 #   2. an injected WindowTakenOver freezes the window under the displaced banner,
-#      suppresses input, and Enter reclaims with ControlClaim on the wire;
+#      suppresses input, and Enter reclaims by redialling with a takeover
+#      Hello on the wire;
 #   3. an injected RemoteDisconnect names the typed reason on the status bar;
-#   4. a viewer's palette row leaves as DispatchAction and comes back as
+#   4. a shared window guest's palette row leaves as DispatchAction and comes back as
 #      ActionDispatched, and an injected RunAction is executed by the window;
 #   5. a client launched with SCRIBE_REMOTE_DIAL puts a real RemoteHandshake on
 #      the stand-in peer's TCP wire and acts on its reply.
@@ -354,7 +355,7 @@ measure_window
 shot /output/01a-before-takeover.png
 crop_body /output/01a-before-takeover.png /output/01a-body.png
 KEYS_BEFORE=$(count_client KeyInput)
-CLAIM_BEFORE=$(count_client ControlClaim "window_id=\"$WIN\"")
+CLAIM_BEFORE=$(count_client Hello takeover=true "window_id=\"$WIN\"")
 inject '{"type":"WindowTakenOver","device_name":"desk-mini","login_name":"alex@example.com"}'
 sleep 1.5
 shot /output/02-taken-over.png
@@ -371,8 +372,10 @@ fi
 shot /output/03-frozen-input-suppressed.png
 # Enter is the one affordance the banner offers.
 send_keys Return
-wait_for "$RECORD" client "$CLAIM_BEFORE" 15 ControlClaim "window_id=\"$WIN\"" \
-    || fail "PHASE 2: Enter on the displaced banner sent no ControlClaim"
+# A displaced connection is no longer the window's, so the reclaim drops it and
+# dials again; only that one handshake asks to take the window over.
+wait_for "$RECORD" client "$CLAIM_BEFORE" 15 Hello takeover=true "window_id=\"$WIN\"" \
+    || fail "PHASE 2: Enter on the displaced banner sent no takeover Hello"
 sleep 1.0
 shot /output/04-after-reclaim.png
 crop_body /output/04-after-reclaim.png /output/04-body.png
@@ -392,15 +395,19 @@ grep -q "remote peer severed the connection" "$CLIENT_LOG" \
 echo "PHASE 3 PASS: RemoteDisconnect surfaced its typed reason"
 
 # ── Phase 4: the automation round trip ────────────────────────────
-# A viewer's window-mutating palette row cannot run locally — the server refuses
-# a CreateSession from a non-controller — so it goes out as DispatchAction and
-# the server answers ActionDispatched. Making this client a viewer needs a
-# roster naming a remote holder, which only a second machine produces.
+# A guest's window-arranging palette row cannot run locally — in a shared
+# window the server takes a CreateSession only from the machine that owns it —
+# so it goes out as DispatchAction and the server answers ActionDispatched.
+# Making this client a guest needs a roster seating it as the remote entry,
+# which only a second machine produces. The reclaim above reconnected, so the
+# seat is the one the newest Welcome named.
+SELF=$(welcome_field participant_id)
+PEER=$((SELF + 1))
 roster=$(cat <<JSON
-{"type":"ShareRoster","window_id":"$WIN","mode":"shared_single_typist","holder":$PEER,
+{"type":"ShareRoster","window_id":"$WIN","mode":"free_for_all",
  "participants":[
-   {"participant_id":$SELF,"device_name":"this machine","login_name":"","is_local":true,"is_holder":false},
-   {"participant_id":$PEER,"device_name":"desk-mini","login_name":"alex","is_local":false,"is_holder":true}
+   {"participant_id":$PEER,"device_name":"desk-mini","login_name":"alex","is_local":true},
+   {"participant_id":$SELF,"device_name":"this machine","login_name":"","is_local":false}
  ]}
 JSON
 )
@@ -414,7 +421,7 @@ type_text "New Tab"
 shot /output/06-viewer-palette.png
 send_keys Return
 wait_for "$RECORD" client "$DISPATCH_BEFORE" 15 DispatchAction \
-    || fail "PHASE 4: a viewer's palette row put no DispatchAction on the wire"
+    || fail "PHASE 4: a guest's palette row put no DispatchAction on the wire"
 wait_for "$RECORD" server "$ACK_BEFORE" 15 ActionDispatched \
     || fail "PHASE 4: the server never acknowledged the dispatch"
 grep -q "automation action routed by the server" "$CLIENT_LOG" \

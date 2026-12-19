@@ -38,7 +38,7 @@ fn window(session_count: usize, connected: bool, participant_count: usize) -> Wi
         workspace_names: Vec::new(),
         controller: None,
         participants: Vec::new(),
-        mode: if participant_count >= 2 { Some(SharingMode::SharedSingleTypist) } else { None },
+        mode: (participant_count >= 2).then_some(SharingMode::FreeForAll),
         participant_count,
     }
 }

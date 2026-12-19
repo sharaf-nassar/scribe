@@ -540,3 +540,174 @@ async fn mobile_input_rejects_a_scope_move_and_request_grant_policy() {
     phone.assert_pty_idle();
     finish(phone).await;
 }
+
+fn set_mode(phone: &Phone, mode: scribe_config::SharingMode) {
+    phone.fixture.server.remote_control.sharing.lock().unwrap().mode = mode;
+}
+
+/// Read desktop notices until one lists the phone the way `wanted` describes.
+async fn presence(
+    phone: &mut Phone,
+    wanted: impl Fn(&[scribe_common::protocol::SessionDevice]) -> bool,
+) -> Vec<scribe_common::protocol::SessionDevice> {
+    tokio::time::timeout(std::time::Duration::from_secs(20), async {
+        loop {
+            let notice: ServerMessage = read_message(&mut phone.fixture.client_read).await.unwrap();
+            if let ServerMessage::SessionControls { devices, .. } = notice
+                && wanted(&devices)
+            {
+                return devices;
+            }
+        }
+    })
+    .await
+    .unwrap()
+}
+
+// @lat: [[test#Test Harness#Mobile Shared Input]]
+#[tokio::test]
+async fn a_sharing_host_takes_phone_typing_without_a_lease() {
+    let mut phone = phone(64 * 1024).await;
+    set_mode(&phone, scribe_config::SharingMode::FreeForAll);
+    let early = phone.text(0, 1, "early", false).await;
+    assert!(matches!(early, Response::Refused { reason: Refusal::NotReady, .. }));
+    assert!(!control(phone.read().await).shared);
+    // A desktop that cannot show who is connected is not typed past unseen.
+    let unseen = control(phone.read().await);
+    assert_eq!((unseen.shared, unseen.refusal), (false, Some(Refusal::DesktopUpdateRequired)));
+    let hidden = phone.text(0, 1, "hidden", false).await;
+    assert!(matches!(hidden, Response::Refused { reason: Refusal::DesktopUpdateRequired, .. }));
+    phone.assert_pty_idle();
+    opt_in(&mut phone.fixture).await;
+    let status = control(phone.read().await);
+    assert!(status.shared && status.can_type() && !status.yours() && !status.can_claim);
+    assert_eq!((status.epoch, status.refusal), (None, None));
+    let claimed = phone.claim().await;
+    assert!(matches!(claimed, Response::Refused { reason: Refusal::NotReady, .. }));
+    let written = phone.text(0, 1, "hello", true).await;
+    assert!(matches!(written, Response::Input { outcome: InputOutcome::Written, .. }));
+    assert_eq!(phone.pty_bytes(6), b"hello\r");
+    let duplicate = phone.text(0, 1, "duplicate", true).await;
+    assert!(matches!(duplicate, Response::Refused { reason: Refusal::RepeatedInput, .. }));
+    phone.assert_pty_idle();
+    // Nothing was taken from the desktop: its own typing still passes.
+    let generation = phone.generation().await;
+    {
+        let sessions = phone.fixture.server.live_sessions.read().await;
+        let session = sessions.get(&phone.fixture.left_session).unwrap();
+        assert!(crate::session_control::permits_legacy_at(&session.input_authority, generation));
+    }
+    // A sharer keeps the computer's size.
+    let resize = Request::Resize {
+        request_id: phone.id(),
+        attachment_id: phone.attachment.clone(),
+        epoch: 0,
+        columns: 40,
+        rows: 10,
+    };
+    let resized = request(&mut phone.socket, &resize).await;
+    assert!(matches!(resized, Response::Refused { reason: Refusal::ControlLost, .. }));
+    assert_eq!(grid(phone.read().await), (80, 24));
+    // Sharing ends with the setting; leaseless input stops at once.
+    set_mode(&phone, scribe_config::SharingMode::SingleController);
+    mobile_control::sharing_changed(&phone.fixture.server).await;
+    let late = phone.text(0, 2, "late", true).await;
+    assert!(matches!(late, Response::Refused { reason: Refusal::ControlLost, .. }));
+    phone.assert_pty_idle();
+    assert!(!control(phone.read().await).shared);
+    finish(phone).await;
+}
+
+// @lat: [[test#Test Harness#Mobile Shared Input]]
+#[tokio::test]
+async fn turning_sharing_on_ends_a_lease_so_the_computer_is_not_locked_out() {
+    let mut phone = phone(64 * 1024).await;
+    opt_in(&mut phone.fixture).await;
+    let epoch = phone.ready_claim().await.epoch.unwrap();
+    set_mode(&phone, scribe_config::SharingMode::FreeForAll);
+    mobile_control::sharing_changed(&phone.fixture.server).await;
+    let stale = phone.text(epoch, 1, "stale", true).await;
+    assert!(matches!(stale, Response::Refused { reason: Refusal::ControlLost, .. }));
+    phone.assert_pty_idle();
+    let status = control(phone.read().await);
+    assert!(status.shared && !status.yours() && status.holder.is_none());
+    let typed = phone.text(0, 2, "ok", false).await;
+    assert!(matches!(typed, Response::Input { outcome: InputOutcome::Written, .. }));
+    assert_eq!(phone.pty_bytes(2), b"ok");
+    finish(phone).await;
+}
+
+// @lat: [[test#Test Harness#Mobile Presence]]
+#[tokio::test]
+async fn the_desktop_is_told_who_is_connected_and_what_each_device_may_do() {
+    use scribe_common::protocol::{SessionDevice, SessionDeviceRole};
+    let mut phone = phone(64 * 1024).await;
+    let session = Some(phone.fixture.left_session);
+    let listed = |role| {
+        move |devices: &[SessionDevice]| {
+            devices
+                == [SessionDevice { device_name: "test phone".into(), session_id: session, role }]
+        }
+    };
+    // Opting in answers with the inventory: the phone is already watching.
+    let mut context = ClientDispatchContext {
+        server: &phone.fixture.server,
+        writer: &phone.fixture.writer,
+        attached_ids: &phone.fixture.attached_ids,
+        window_id: phone.fixture.source_window,
+        is_remote: false,
+    };
+    dispatch_message(ClientMessage::SessionControlsReady, &mut context).await;
+    presence(&mut phone, listed(SessionDeviceRole::Viewing)).await;
+    let epoch = phone.ready_claim().await.epoch.unwrap();
+    presence(&mut phone, listed(SessionDeviceRole::Controlling)).await;
+    phone.release(epoch).await;
+    presence(&mut phone, listed(SessionDeviceRole::Viewing)).await;
+    set_mode(&phone, scribe_config::SharingMode::FreeForAll);
+    mobile_control::sharing_changed(&phone.fixture.server).await;
+    presence(&mut phone, listed(SessionDeviceRole::Sharing)).await;
+    // Leaving the session keeps the device listed; leaving the computer does not.
+    let detach =
+        Request::Detach { request_id: phone.id(), attachment_id: phone.attachment.clone() };
+    assert!(matches!(request(&mut phone.socket, &detach).await, Response::Detached { .. }));
+    presence(&mut phone, |devices| {
+        matches!(
+            devices,
+            [SessionDevice { session_id: None, role: SessionDeviceRole::Viewing, .. }]
+        )
+    })
+    .await;
+    let (socket, _unused) = tokio::io::duplex(64);
+    drop(std::mem::replace(&mut phone.socket, socket));
+    presence(&mut phone, <[SessionDevice]>::is_empty).await;
+}
+
+// @lat: [[test#Test Harness#Mobile Shared Input]]
+#[tokio::test]
+async fn a_claim_that_waited_across_the_switch_to_sharing_gets_no_lease() {
+    let mut phone = phone(64 * 1024).await;
+    opt_in(&mut phone.fixture).await;
+    assert!(matches!(phone.read().await, Response::Frame { .. }));
+    let (writer, authority) = {
+        let sessions = phone.fixture.server.live_sessions.read().await;
+        let session = sessions.get(&phone.fixture.left_session).unwrap();
+        (Arc::clone(&session.pty_write), Arc::clone(&session.input_authority))
+    };
+    // The claim passes its first check, then parks on the policy registry.
+    let shares = Arc::clone(&phone.fixture.server.window_shares);
+    let policy = shares.write().await;
+    let message =
+        Request::Claim { request_id: phone.id(), attachment_id: phone.attachment.clone() };
+    let sharing = Arc::clone(&phone.fixture.server.remote_control);
+    let share_then_release = || {
+        sharing.sharing.lock().unwrap().mode = scribe_config::SharingMode::FreeForAll;
+        drop(policy);
+    };
+    let result =
+        claim_blocked_on_writer(&mut phone.socket, &message, &writer, share_then_release).await;
+    assert!(matches!(result, Response::Refused { reason: Refusal::NotReady, .. }));
+    // The computer was never locked out, and the phone shares instead.
+    assert!(crate::session_control::permits_legacy(&authority));
+    assert!(control(phone.read().await).shared);
+    finish(phone).await;
+}

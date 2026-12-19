@@ -127,8 +127,7 @@ use scribe_client::selection::{SelectionMode, SelectionSpan};
 use scribe_client::server_lifecycle;
 use scribe_client::settings::{SettingsWindow, open_settings_window};
 use scribe_client::share::{
-    ControlIntent, ControlRequestPrompt, ShareChrome, ShareKey, ShareKeyOutcome,
-    ShareOverlayColors, ShareState, share_overlay,
+    ShareChrome, ShareKey, ShareKeyOutcome, ShareOverlayColors, ShareState, share_overlay,
 };
 use scribe_client::smart_selection::{
     ActionExpansionContext, ResolvedSmartSelectionAction, SmartSelectionCandidate,
@@ -178,7 +177,7 @@ use scribe_client::{
         TAB_MIN_WIDTH, TAB_RUN_INSET, TAB_WIDTH, TabActivationSource, TabDrag, TabDragGhost,
         TitlebarDropPreview, TitlebarEvent, TitlebarView, TitlebarWorkspaceDragSource,
         agent_active_glyph, beads_graph_icon, drag_placeholder, drop_gap, focus_mark,
-        magnifier_icon, narrowed_slot, new_window_chip, open_tab_edge, tab_card,
+        magnifier_icon, narrowed_slot, new_window_chip, open_tab_edge, tab_card, tab_device_glyph,
         workspace_pill_dot,
     },
 };
@@ -812,6 +811,9 @@ struct Shared {
     tabs: Arc<Mutex<TabSessions>>,
     /// Server-connection flag driving the status bar's connection dot.
     connected: Arc<AtomicBool>,
+    /// The user asked for a displaced window back: the next handshake claims
+    /// it with `takeover`, once.
+    reclaim: Arc<AtomicBool>,
     /// Whether the connected server negotiated structured Pi provider metadata.
     /// False until each connection's `Welcome` confirms support.
     pi_provider: Arc<AtomicBool>,
@@ -4091,6 +4093,11 @@ impl TerminalView {
                 tab.agent_active = agent_activity.contains(&slot.session_id);
             }
         }
+        if let Ok(share) = self.shared.share.lock() {
+            for (tab, slot) in data.iter_mut().zip(self.rendered_tabs.addresses()) {
+                tab.device = share.tab_device(slot.session_id);
+            }
+        }
         if let Ok(ai) = self.shared.ai.lock() {
             for (tab, slot) in data.iter_mut().zip(self.rendered_tabs.addresses()) {
                 tab.ai_indicator = ai
@@ -4916,9 +4923,9 @@ impl TerminalView {
         if let Some(key_action) = key_action_for_automation(&action) {
             if origin == ActionOrigin::Local
                 && matches!(key_action, KeyAction::Layout(_))
-                && self.share_is_viewer()
+                && self.shared.share.lock().is_ok_and(|share| share.is_guest())
             {
-                self.offer_action_to_controller(action);
+                self.offer_action_to_owner(action);
                 return;
             }
             let settings_anchor = self.current_settings_anchor();
@@ -5013,16 +5020,10 @@ impl TerminalView {
         }
     }
 
-    /// Whether this client is a share viewer whose window mutations the server
-    /// would refuse.
-    fn share_is_viewer(&self) -> bool {
-        self.shared.share.lock().is_ok_and(|share| share.is_viewer())
-    }
-
-    /// Ask the server to route a window-mutating action to whoever holds this
-    /// window, because this client does not.
-    fn offer_action_to_controller(&self, action: AutomationAction) {
-        tracing::info!(?action, "routing a viewer's automation row to the control holder");
+    /// Ask the server to route a window-arranging action to the machine that
+    /// owns this shared window, because the server refuses it from a guest.
+    fn offer_action_to_owner(&self, action: AutomationAction) {
+        tracing::info!(?action, "routing a guest's automation row to the window's owner");
         // `None` names this connection's own window: the server refuses any
         // other id from a registered connection, and answers with the
         // `ActionDispatched` the reader logs.
@@ -5792,9 +5793,6 @@ impl TerminalView {
     /// pane the pointer is over, which is not necessarily the focused one.
     fn send_pty_bytes_to(&self, session_id: SessionId, kind: &'static str, bytes: Vec<u8>) {
         if bytes.is_empty() {
-            return;
-        }
-        if self.shared.share.lock().is_ok_and(|share| share.is_viewer()) {
             return;
         }
         // The escaped payload is the scripted E2E's oracle: it is the only way
@@ -7172,29 +7170,22 @@ impl TerminalView {
         }
     }
 
-    /// Take back a window a remote controller displaced.
+    /// Take back a window another machine took over.
     ///
-    /// The banner clears optimistically — matching the winit client, which drops
-    /// the displaced connection and clears the state before the reclaiming
-    /// `Hello` is even answered — and the claim goes out as the frozen v3
-    /// [`ControlIntent::Claim`], which is how a participant takes input control
-    /// of a window it is already attached to. A server that refuses the claim
-    /// simply displaces this client again, which re-raises the banner.
+    /// The banner clears optimistically and the connection is dropped on
+    /// purpose: a displaced connection is no longer the window's, so only a
+    /// fresh handshake can claim it, and that one carries `takeover`. The
+    /// server's session list then rebuilds the window exactly as it does
+    /// after an upgrade. A claim that loses to another machine displaces this
+    /// client again, which re-raises the banner.
     fn reclaim_window(&mut self, cx: &mut Context<Self>) {
         let reclaimed = self.shared.remote.lock().ok().is_some_and(|mut remote| remote.reclaim());
         if !reclaimed {
             return;
         }
-        let window_id = self.shared.lifecycle.lock().ok().and_then(|l| l.window_id());
-        let Some(window_id) = window_id else {
-            tracing::warn!("reclaim requested before this connection adopted a window");
-            cx.notify();
-            return;
-        };
-        tracing::info!(%window_id, "reclaiming a displaced window");
-        if let Err(error) = self.sink.control_intent(ControlIntent::Claim { window_id }) {
-            tracing::warn!(%error, "reclaim dropped: IPC writer closed");
-        }
+        tracing::info!("reclaiming a displaced window");
+        self.shared.reclaim.store(true, Ordering::Release);
+        self.sink.redial();
         cx.notify();
     }
 
@@ -11431,6 +11422,8 @@ impl TerminalView {
         // so a fixed column budget only cuts the title short of its own slot.
         let display = tab.title.clone();
         let agent_glyph = tab.agent_active.then(|| agent_active_glyph(colors.accent));
+        let device =
+            tab.device.as_ref().map(|device| tab_device_glyph(device, colors.accent, colors.text));
         let ai_dot = tab
             .ai_indicator
             .map(|color| div().size(px(6.0)).rounded_full().bg(color).mr_2().into_any_element());
@@ -11471,6 +11464,7 @@ impl TerminalView {
             .map(|tab| Self::region_tab_interactions(tab, session_id, slot, ghost, cx))
             .when(!in_hand, |tab| {
                 tab.children(mark)
+                    .children(device)
                     .children(agent_glyph)
                     .children(ai_dot)
                     // `truncate`, as in the titlebar: without it a title that
@@ -13175,9 +13169,8 @@ impl TerminalView {
             }
             return true;
         }
-        // Feature 015 (T020): a pending control request is a full-window modal —
-        // the holder (or the owner while control is unheld) answers it before
-        // anything else reaches a binding, an overlay, or the PTY.
+        // A phone's pending request for control is a full-window modal: it is
+        // answered before anything else reaches a binding, an overlay, or the PTY.
         if self.share_prompt_pending() && self.run_share_key(event, cx) {
             return true;
         }
@@ -13504,18 +13497,18 @@ impl TerminalView {
                 .is_ok_and(|origins| origins.get(&session_id) == Some(&true))
     }
 
-    /// Whether a `ControlRequested` grant/deny prompt is currently modal.
+    /// Whether a phone's request for control of a session is awaiting an answer.
     fn share_prompt_pending(&self) -> bool {
         self.shared.share.lock().is_ok_and(|share| share.has_prompt())
     }
 
-    /// Run a keystroke through the feature-015 share surfaces, returning `true`
-    /// when they consumed it.
+    /// Run a keystroke through the share surfaces, returning `true` when they
+    /// consumed it.
     ///
     /// The decision table itself lives in
-    /// [`ShareChrome::intercept_key`](scribe_client::share::ShareChrome::intercept_key);
+    /// [`ShareChrome::intercept_session_key`](scribe_client::share::ShareChrome::intercept_session_key);
     /// this is the shell half that lowers the GPUI key, sends any resulting
-    /// `ControlClaim` / `ControlGrant` through the [`IpcSink`], and repaints.
+    /// reclaim or decision through the [`IpcSink`], and repaints.
     fn run_share_key(&mut self, event: &KeyDownEvent, cx: &mut Context<Self>) -> bool {
         let key = match event.keystroke.key.as_str() {
             "enter" => ShareKey::Enter,
@@ -14042,10 +14035,22 @@ impl TerminalView {
         // `Copy`) and release it before reading the names. The count mirrors
         // the legacy client's pane count: every session open in this window,
         // not just the attached one.
-        let (session_count, workspace_id) = self.shared.tabs.lock().map_or((0, None), |tabs| {
-            let workspace_id = active_session.and_then(|session_id| tabs.workspace_of(session_id));
-            (tabs.len(), workspace_id)
-        });
+        // Copied out so the share and strip locks are never held together;
+        // with no device connected this allocates nothing.
+        let on_devices =
+            self.shared.share.lock().map_or_else(|_| Vec::new(), |share| share.devices().to_vec());
+        let (session_count, workspace_id, devices) =
+            self.shared.tabs.lock().map_or((0, None, None), |tabs| {
+                let workspace_id =
+                    active_session.and_then(|session_id| tabs.workspace_of(session_id));
+                // Titles live on the strip, so devices are described under it.
+                let devices = scribe_client::share::device_presence(&on_devices, |session| {
+                    tabs.entries()
+                        .find(|entry| entry.session_id == session)
+                        .map(|entry| entry.display_title().to_owned())
+                });
+                (tabs.len(), workspace_id, devices)
+            });
         // Feature 013/014: the transport label is a `&'static str`, so the
         // tailnet chrome lock is released before `build_model` borrows anything
         // else rather than being held across the whole build.
@@ -14082,6 +14087,7 @@ impl TerminalView {
                 session_count,
                 remote: RemoteStatusData { enabled: remote_enabled, controllers },
                 share_presence: self.shared.share.lock().ok().and_then(|share| share.presence()),
+                devices,
                 // A remote shell's own host wins; a local pane keeps the
                 // placeholder until the hostname surface lands.
                 host_label: session.and_then(SessionChrome::host_label).unwrap_or("local"),
@@ -16041,6 +16047,7 @@ fn prepare_window_backend(
         focused_size: Arc::new(Mutex::new(terminal_size)),
         tabs: Arc::new(Mutex::new(TabSessions::new())),
         connected: Arc::new(AtomicBool::new(false)),
+        reclaim: Arc::new(AtomicBool::new(false)),
         pi_provider: Arc::new(AtomicBool::new(false)),
         workspace_transfer: Arc::new(AtomicBool::new(false)),
         workspace_transfers: Arc::new(Mutex::new(WorkspaceTransfers::default())),
@@ -17213,6 +17220,8 @@ async fn supervise_connection(mut ctx: IpcThread) {
     let retry_local =
         lan_dial::target_from_env().is_none() && remote_handshake::target_from_env().is_none();
     let mut reconnect_delay = INITIAL_RECONNECT_DELAY;
+    // Whether the dial now running was made to take a displaced window back.
+    let mut reclaiming = false;
     let Some(in_rx) = ctx.in_rx.take() else {
         tracing::error!("IPC inbound receiver was already consumed");
         set_status(
@@ -17259,6 +17268,10 @@ async fn supervise_connection(mut ctx: IpcThread) {
             }
         }
 
+        if redial_for_reclaim(&ctx.shared.reclaim, &mut reclaiming) {
+            continue;
+        }
+
         match result {
             Ok(()) => tracing::info!("server connection closed"),
             Err(error) => {
@@ -17298,6 +17311,23 @@ async fn supervise_connection(mut ctx: IpcThread) {
         tokio::time::sleep(reconnect_delay).await;
         reconnect_delay = (reconnect_delay * 2).min(MAX_RECONNECT_DELAY);
     }
+}
+
+/// Whether the stream that just ended was dropped to take a displaced
+/// window back, and so is owed one dial at once on any transport.
+///
+/// `reclaiming` remembers that the dial was made. If it never reached its
+/// handshake the request is still set when it ends: it is dropped then, and
+/// that outage is handled like any other.
+fn redial_for_reclaim(reclaim: &AtomicBool, reclaiming: &mut bool) -> bool {
+    if reclaim.load(Ordering::Acquire) && !std::mem::replace(reclaiming, true) {
+        tracing::info!("redialling to take the window back");
+        return true;
+    }
+    if std::mem::take(reclaiming) {
+        reclaim.store(false, Ordering::Release);
+    }
+    false
 }
 
 /// Establish this client's one connection and serve it until it closes.
@@ -17586,6 +17616,13 @@ where
         Transport::Local(_) | Transport::Lan => (ctx.window_claim(), false),
         Transport::Remote { window_id, takeover } => (*window_id, *takeover),
     };
+    // A reclaim is this one handshake's to make; a later redial claims the
+    // window back plainly and never displaces whoever holds it by then.
+    let reclaim = ctx.shared.reclaim.swap(false, Ordering::AcqRel);
+    let (claim_window, takeover) = (
+        if reclaim { ctx.window_claim().or(claim_window) } else { claim_window },
+        takeover || reclaim,
+    );
     if let Some(window_id) = claim_window {
         tracing::info!(%window_id, takeover, "claiming an existing window");
     }
@@ -19122,8 +19159,6 @@ fn server_message_variant(message: &ServerMessage) -> &'static str {
         ServerMessage::LanEnv { .. } => "LanEnv",
         ServerMessage::LanDialIdentity { .. } => "LanDialIdentity",
         ServerMessage::ShareRoster { .. } => "ShareRoster",
-        ServerMessage::ControlRequested { .. } => "ControlRequested",
-        ServerMessage::ControlDenied { .. } => "ControlDenied",
         ServerMessage::ShareEnded { .. } => "ShareEnded",
         ServerMessage::MirrorViewport { .. } | ServerMessage::MirrorScroll { .. } => "MirrorStream",
         ServerMessage::MirrorFeed { .. } | ServerMessage::MirrorOutput { .. } => "MirrorFeed",
@@ -19434,12 +19469,11 @@ async fn dispatch_server_message(
 ) -> Result<(), String> {
     match message {
         welcome @ ServerMessage::Welcome { .. } => on_welcome(ctx, registry, welcome),
-        ServerMessage::SessionControls { holders, generations, requests } => {
+        ServerMessage::SessionControls { holders, generations, requests, devices } => {
             ctx.sink
                 .set_session_controls(holders.iter().map(|holder| holder.session_id), generations);
-            let window_id = registry.adopted_window().unwrap_or_default();
             update_share_chrome(ctx, |share| {
-                share.set_session_controls(holders, &requests, window_id);
+                share.set_session_controls(holders, &requests, devices);
             });
         }
         ServerMessage::SessionList { sessions, workspaces, workspace_tree } => {
@@ -19591,10 +19625,9 @@ async fn dispatch_server_message(
         // Feature 015: the four share/control notices are routed as one group so
         // this table stays a screen of routing decisions; the arm names each
         // variant, so none of them can fall through to the drop counter.
-        share @ (ServerMessage::ShareRoster { .. }
-        | ServerMessage::ControlRequested { .. }
-        | ServerMessage::ControlDenied { .. }
-        | ServerMessage::ShareEnded { .. }) => dispatch_share_message(share, ctx),
+        share @ (ServerMessage::ShareRoster { .. } | ServerMessage::ShareEnded { .. }) => {
+            dispatch_share_message(share, ctx);
+        }
         // The three window-lifecycle answers all land in the same shared state
         // the GPUI thread's lifecycle tick drains, so they are named here and
         // routed as one to [`on_window_lifecycle_message`].
@@ -20952,36 +20985,24 @@ fn log_window_list(windows: &[WindowInfo]) {
     tracing::info!(windows = windows.len(), controlled, "server window list");
 }
 
-/// Fold one feature-015 share notice into the shared [`ShareChrome`].
+/// Fold one share notice into the shared [`ShareChrome`].
 ///
 /// A `ShareRoster` replaces the mirrored roster (and tears the surfaces down
-/// once the share drains back to one participant); `ControlRequested` raises the
-/// modal grant/deny prompt; `ControlDenied` and `ShareEnded` leave a transient
-/// notice, the latter after clearing the share. Every arm repaints through
-/// [`update_share_chrome`].
+/// once the share drains back to one participant); `ShareEnded` clears it and
+/// leaves a transient notice. Both repaint through [`update_share_chrome`].
 fn dispatch_share_message(message: ServerMessage, ctx: &ReaderCtx) {
     match message {
-        ServerMessage::ShareRoster { window_id, participants, mode, holder } => {
-            tracing::info!(%window_id, count = participants.len(), ?mode, ?holder, "share roster");
+        ServerMessage::ShareRoster { window_id, participants, mode } => {
+            tracing::info!(%window_id, count = participants.len(), ?mode, "share roster");
             update_share_chrome(ctx, |share| {
-                share.apply_roster(ShareState { window_id, participants, mode, holder });
+                share.apply_roster(ShareState { window_id, participants, mode });
             });
-        }
-        ServerMessage::ControlRequested { window_id, from } => {
-            tracing::info!(%window_id, requester = from.participant_id, "control requested");
-            update_share_chrome(ctx, |share| {
-                share.request(ControlRequestPrompt::new(window_id, &from));
-            });
-        }
-        ServerMessage::ControlDenied { window_id } => {
-            tracing::info!(%window_id, "control request denied");
-            update_share_chrome(ctx, ShareChrome::deny);
         }
         ServerMessage::ShareEnded { window_id, reason } => {
             tracing::info!(%window_id, ?reason, "share ended");
             update_share_chrome(ctx, |share| share.end(reason));
         }
-        // Unreachable: the caller only routes the four variants above here.
+        // Unreachable: the caller only routes the two variants above here.
         other => unhandled_server_message(&other),
     }
 }
@@ -21646,6 +21667,54 @@ mod tests {
             );
             assert!(result.is_err());
         }).await.expect("production connection dispatch timed out");
+    }
+
+    /// The handshake `serve_connection` opens one connection with, as
+    /// `(claimed window, takeover)`.
+    async fn handshake_of(ipc: &mut IpcThread) -> (Option<WindowId>, bool) {
+        tokio::time::timeout(Duration::from_secs(5), async {
+            let (client, mut server) = tokio::io::duplex(65536);
+            let (reader, writer) = tokio::io::split(client);
+            let probes = Box::new(LocalProbes { lan_env: None, remote_env: None });
+            let (_, hello) = tokio::join!(
+                serve_connection(ipc, reader, writer, Transport::Local(probes)),
+                async move {
+                    let hello = read_message::<ClientMessage, _>(&mut server).await.unwrap();
+                    let ClientMessage::Hello { window_id, takeover, .. } = hello else {
+                        panic!("the first frame is the handshake, got {hello:?}");
+                    };
+                    (window_id, takeover)
+                }
+            );
+            hello
+        })
+        .await
+        .expect("handshake timed out")
+    }
+
+    // @lat: [[test#GPUI Client Headless Suites#Reclaim redials with takeover]]
+    #[test]
+    fn a_reclaim_takes_the_window_back_with_one_takeover_handshake() {
+        let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        let mut backend = suspend_test_backend();
+        let window = backend.ipc.window_claim();
+        assert!(window.is_some());
+        // An ordinary dial claims its window and displaces no one.
+        assert_eq!(runtime.block_on(handshake_of(&mut backend.ipc)), (window, false));
+        // A reclaim ends the stream on purpose and is owed one dial at once.
+        let mut dialling = false;
+        assert!(!redial_for_reclaim(&backend.ipc.shared.reclaim, &mut dialling));
+        backend.ipc.shared.reclaim.store(true, Ordering::Release);
+        assert!(redial_for_reclaim(&backend.ipc.shared.reclaim, &mut dialling));
+        // That dial's handshake takes the window, and only that one does.
+        assert_eq!(runtime.block_on(handshake_of(&mut backend.ipc)), (window, true));
+        assert_eq!(runtime.block_on(handshake_of(&mut backend.ipc)), (window, false));
+        assert!(!redial_for_reclaim(&backend.ipc.shared.reclaim, &mut dialling));
+        // A reclaim whose dial never reached a handshake is dropped, not spun.
+        backend.ipc.shared.reclaim.store(true, Ordering::Release);
+        assert!(redial_for_reclaim(&backend.ipc.shared.reclaim, &mut dialling));
+        assert!(!redial_for_reclaim(&backend.ipc.shared.reclaim, &mut dialling));
+        assert!(!backend.ipc.shared.reclaim.load(Ordering::Acquire));
     }
 
     #[gpui::test]

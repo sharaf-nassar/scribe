@@ -89,7 +89,12 @@ DisplayFrame _frame() {
     background[3 * _columns + column] = 0xff3050a0;
   }
   return DisplayFrame(
-    control: const ControlState(yours: false, canClaim: false, pending: false),
+    control: const ControlState(
+      yours: false,
+      canClaim: false,
+      pending: false,
+      shared: false,
+    ),
     columns: _columns,
     rows: _rows,
     text: text,

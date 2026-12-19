@@ -202,7 +202,7 @@ scribe-test daemon stop
 scribe-test server stop
 printf '[github_ci]\nenabled = true\n\n[workspaces]\nroots = ["/tmp"]\n' \
     >"$HOME/.config/scribe/config.toml"
-printf '\n[remote]\nsharing_mode = "shared_single_typist"\n' \
+printf '\n[remote]\nsharing_mode = "free_for_all"\n' \
     >>"$HOME/.config/scribe/config.toml"
 scribe-test server start
 scribe-test daemon start

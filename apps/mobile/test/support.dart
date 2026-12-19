@@ -30,11 +30,25 @@ Future<void> loadFonts() async {
   }
 }
 
-const viewing = ControlState(yours: false, canClaim: true, pending: false);
+const viewing = ControlState(
+  yours: false,
+  canClaim: true,
+  pending: false,
+  shared: false,
+);
 const controllingState = ControlState(
   yours: true,
   canClaim: false,
   pending: false,
+  shared: false,
+);
+
+/// What a computer set to share reports: typing with nothing to take.
+const sharingState = ControlState(
+  yours: false,
+  canClaim: false,
+  pending: false,
+  shared: true,
 );
 
 /// A frame showing [lines]; `{g}`, `{a}`, `{q}` and `{w}` switch colour.

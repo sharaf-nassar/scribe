@@ -17,9 +17,8 @@
 //! [`IpcSink`] replaces Zed's `write_to_pty`, enqueuing `ClientMessage::KeyInput`,
 //! `Resize`, the session-lifecycle messages the tab shortcuts drive
 //! (`CreateSession` / `AttachSessions` / `Subscribe` / `RequestSnapshot` /
-//! `CloseSession`), the feature-015
-//! control-passing frames (`ControlClaim` / `ControlGrant`) the share surfaces
-//! raise, the `SearchRequest` the find overlay issues on every query edit,
+//! `CloseSession`), the session reclaim and
+//! control decisions the share surfaces raise, the `SearchRequest` the find overlay issues on every query edit,
 //! the update decisions the status-bar CTA drives (`TriggerUpdate` /
 //! `DismissUpdate`), the window-lifecycle frames the close dialog, the
 //! window-list poll and the focus observer raise (`CloseWindow` / `QuitAll` /
@@ -903,6 +902,13 @@ impl OutboundSender {
     /// foreground thread and cannot wait on a socket.
     ///
     /// # Errors
+    /// End the live stream on purpose so the supervisor dials again: the same
+    /// tear a wedged queue asks for, with nothing refused and nothing lost.
+    pub fn redial(&self) {
+        lock_outbound(&self.shared).tear = TearRequest::Pending;
+        self.shared.tear.notify_one();
+    }
+
     /// Returns [`SinkError::Closed`] once the IPC writer has dropped its
     /// receiver, and [`SinkError::Refused`] when the queue is at its cap.
     pub fn send(&self, message: ClientMessage) -> Result<(), SinkError> {
@@ -1713,12 +1719,11 @@ impl IpcSink {
         self.enqueue(ClientMessage::ReportWorkspaceTree { tree })
     }
 
-    /// Sends a feature-015 control-passing intent for a shared window: the
-    /// viewer's take-control affordance lowers to `ControlClaim`, and the
-    /// grant/deny prompt's answer lowers to `ControlGrant`.
+    /// Sends this machine's decision about a phone's control of a session:
+    /// taking it back, or answering the phone's request for it.
     ///
     /// The intent is lowered here rather than in the view so the shell never
-    /// hand-builds a v3 control frame; the mapping lives once in
+    /// hand-builds the frame; the mapping lives once in
     /// [`ControlIntent::into_message`].
     ///
     /// # Errors
@@ -1898,11 +1903,9 @@ impl IpcSink {
     ///
     /// `window_id: None` means "the window this connection registered"; the
     /// server refuses any other id from a registered connection, so that is the
-    /// only value the client ever sends. The controller the server forwards the
-    /// resulting `RunAction` to is not necessarily this process: under a share or
-    /// a remote takeover it is whichever client currently drives the window,
-    /// which is exactly why an action this shell cannot run locally is offered to
-    /// it rather than dropped.
+    /// only value the client ever sends. In a shared window the controller is
+    /// the machine that owns it, which is why a guest offers it the actions the
+    /// server would refuse from the guest itself.
     ///
     /// # Errors
     /// Returns [`SinkError`] when the writer task has dropped its receiver, or
@@ -1951,6 +1954,12 @@ impl IpcSink {
 
     fn enqueue(&self, message: ClientMessage) -> Result<(), SinkError> {
         self.tx.send(message)
+    }
+
+    /// Drop this connection and dial again, for a handshake that has to say
+    /// something a live connection cannot: taking a displaced window back.
+    pub fn redial(&self) {
+        self.tx.redial();
     }
 }
 

@@ -985,14 +985,15 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
   ControlState dco_decode_control_state(dynamic raw) {
     // Codec=Dco (DartCObject based), see doc to use other codecs
     final arr = raw as List<dynamic>;
-    if (arr.length != 5)
-      throw Exception('unexpected arr length: expect 5 but see ${arr.length}');
+    if (arr.length != 6)
+      throw Exception('unexpected arr length: expect 6 but see ${arr.length}');
     return ControlState(
       holder: dco_decode_opt_String(arr[0]),
       yours: dco_decode_bool(arr[1]),
       canClaim: dco_decode_bool(arr[2]),
       pending: dco_decode_bool(arr[3]),
-      refusal: dco_decode_opt_String(arr[4]),
+      shared: dco_decode_bool(arr[4]),
+      refusal: dco_decode_opt_String(arr[5]),
     );
   }
 
@@ -1491,12 +1492,14 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
     var var_yours = sse_decode_bool(deserializer);
     var var_canClaim = sse_decode_bool(deserializer);
     var var_pending = sse_decode_bool(deserializer);
+    var var_shared = sse_decode_bool(deserializer);
     var var_refusal = sse_decode_opt_String(deserializer);
     return ControlState(
       holder: var_holder,
       yours: var_yours,
       canClaim: var_canClaim,
       pending: var_pending,
+      shared: var_shared,
       refusal: var_refusal,
     );
   }
@@ -2138,6 +2141,7 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
     sse_encode_bool(self.yours, serializer);
     sse_encode_bool(self.canClaim, serializer);
     sse_encode_bool(self.pending, serializer);
+    sse_encode_bool(self.shared, serializer);
     sse_encode_opt_String(self.refusal, serializer);
   }
 

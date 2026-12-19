@@ -138,6 +138,10 @@ edge, and one region at the bottom that changes with the phone's role:
   pending request, another controller's name, a refusal, and a lost
   connection with "Reconnect".
 - In control: the key row, above the keyboard when it is open.
+- Sharing, on a computer set to share: the key row from the moment the
+  session opens, with "Shared" in the header where "You control" would be.
+  There is no bar and nothing to take or release, and the session menu does
+  not offer to resize the session, which stays the computer's size.
 
 Touch on the terminal is always local and never resizes the session:
 
@@ -146,7 +150,7 @@ Touch on the terminal is always local and never resizes the session:
 | drag up or down | scroll, first within a screen taller than the view, then into history, a row at a time with momentum |
 | drag sideways | pan a screen wider than the view; a thin bar shows the position |
 | pinch | text size in half-point steps, after a dead zone that ignores a clumsy two-finger touch |
-| tap | raise the keyboard (in control only) |
+| tap | raise the keyboard (in control or sharing) |
 | long press | open the screen's text for selection and copying |
 
 On a screen too short for everything, such as a phone on its side with the

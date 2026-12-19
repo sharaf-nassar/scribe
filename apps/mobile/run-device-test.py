@@ -3,7 +3,8 @@
 
 `--soak N` runs the reconnect soak instead: N real TLS reconnects, one marker
 command each, with the fixture counting PTY bytes and this driver sampling the
-app's PSS to reject monotonic growth.
+app's PSS to reject monotonic growth. `--share` sets the fixture host to share
+its sessions, so the same flows type without taking control.
 """
 
 import argparse
@@ -59,6 +60,8 @@ def main():
     parser.add_argument("--soak", type=int, default=0, help="reconnect iterations; 0 runs the viewer test")
     parser.add_argument("--latency", action="store_true",
                         help="measure key echo latency, frame times and reconnect recovery")
+    parser.add_argument("--share", action="store_true",
+                        help="the host shares its sessions: typing without taking control")
     parser.add_argument("--lan", metavar="ADDRESS",
                         help="bind the fixture to this LAN address so the phone connects over Wi-Fi")
     parser.add_argument("--profile", action="store_true",
@@ -89,6 +92,8 @@ def main():
         env["SCRIBE_MOBILE_ECHO"] = "1"
     if args.lan:
         env["SCRIBE_MOBILE_BIND"] = args.lan
+    if args.share:
+        env["SCRIBE_MOBILE_SHARE"] = "1"
     with log.open("w") as server_log:
         server = subprocess.Popen([
             "cargo", "test", "-p", "scribe-server", "--lib", "mobile_device_fixture",
@@ -139,6 +144,7 @@ def main():
                 f"--dart-define=TEST_SESSION={fixture['session_id']}",
                 *host,
                 *extra,
+                *(["--dart-define=SHARED=true"] if args.share else []),
             ], cwd=root / "apps/mobile", check=True, timeout=args.soak * 15 + 300)
             if server.wait(timeout=30) != 0:
                 raise RuntimeError(f"Server-side invariants failed; see {log}")

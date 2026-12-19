@@ -348,15 +348,15 @@ Covered headlessly by  and against the running app by .
 
 ### Share And Control Handoff
 
-The feature-015 sharing surface is live in the GPUI shell: the reader mirrors the server's roster and control notices, the key path answers them, and the render pass draws the presence panel, the transient hint, and the modal grant/deny prompt.
+What this window shows about the other devices using it: the roster of a shared window, the phones connected to the machine, and the hint and prompt for a phone that controls or asks to control a session.
 
- is the shared aggregate — the mirrored , the pending , the transient , and this connection's own participant id from `Welcome`.  folds `ShareRoster`, `ControlRequested`, `ControlDenied`, and `ShareEnded` into it through , which repaints on every change; a roster that drains back to a single participant tears the surfaces down, exactly like the winit  port it replaces.
+[[crates/scribe-client/src/share.rs#ShareChrome]] is the shared aggregate: the mirrored roster, the connected devices, the sessions phones control, the pending request and the transient hint, plus this connection's own seat from `Welcome`. The reader folds `ShareRoster`, `ShareEnded` and the session-control inventory into it, repainting on every change; a roster that drains back to a single participant tears the roster surfaces down. There are two sharing modes and neither has window-level turn taking: in a shared window everyone types, so the roster names no holder, and under take control another desktop displaces this window outright ([[client#Remote Control#Displaced and Lost Control]]).
 
-Input follows the winit dispatch order. A pending request is a full-window modal claimed at the top of , so it is answered before any binding, overlay, or PTY byte; everything else reaches  from , after the configured bindings, so a viewer keeps its shortcuts while its terminal keystrokes are suppressed. The decision table returns a : a viewer's first key raises the take-control hint and is dropped, Enter while that hint is up claims control, and the prompt's Enter/Esc grants or denies. Each emitted  leaves through , the single place the frozen v3 `ControlClaim` / `ControlGrant` frames are built.
+A phone's pending request for control is a full-window modal, so it is answered before any binding, overlay or PTY byte; every other key reaches [[crates/scribe-client/src/share.rs#ShareChrome#intercept_session_key]] after the configured bindings. A key in a session a phone controls raises the hint naming the phone and is dropped, Enter while that hint is up takes the session back, and the prompt's Enter or Esc grants or denies. Each decision leaves through the sink as `ReclaimSession` or `SessionControlDecision`. A guest in a window another machine owns ([[crates/scribe-client/src/share.rs#ShareChrome#is_guest]]) types like anyone, but its window-arranging actions are offered to the owner as `DispatchAction`, because the server takes those only from the owning machine.
 
-Rendering has two halves.  draws the roster panel, the hint strip, and the dimmed modal on the window's overlay layer, and  feeds the status bar's existing share badge (). A hint contributes its exact expiry deadline to [[crates/scribe-client/src/main.rs#TerminalView#redraw_deadline]], so a notice also clears when terminal traffic has stopped.
+Rendering has two halves. [[crates/scribe-client/src/share.rs#share_overlay]] draws the roster panel, the hint strip and the dimmed modal on the window's overlay layer, and the status bar carries the share badge and the device span. A hint contributes its exact expiry deadline to [[crates/scribe-client/src/main.rs#TerminalView#redraw_deadline]], so a notice also clears when terminal traffic has stopped.
 
-The surface is verified against the running app, not headlessly: see .
+The surface is verified against the running app by `tests/e2e/visual/share-control.sh`, not headlessly.
 
 ### Tab Order And The Reported Tree
 
@@ -3784,6 +3784,20 @@ Manual DMG replacement detection uses the later of the installed server inode's 
 
 A desktop client opts into session-specific controller inventories after its window handshake. Input suppression and explicit reclaim apply only to the named sessions, not the whole window.
 
+The same inventory lists every phone or tablet connected to the machine, and
+the window always shows it. [[crates/scribe-client/src/share.rs#device_presence]]
+turns the list into the status bar's device span: the device's name, or a
+count, in the accent colour, and "has control" in the warning colour while a
+device holds one of this window's sessions. Hovering lists each device with
+what it is doing and in which session, by tab title, and how to take a
+controlled session back; a session of another window is named as such.
+[[crates/scribe-client/src/share.rs#ShareChrome#tab_device]] marks the tab of
+a session a device has open with the remote glyph, quiet while it views or
+shares and in the accent while it controls, in the titlebar and the lower
+region bars alike, and the tab's accessible name says which. The device list
+is copied out of the share state before the tab strip is locked, so the two
+locks are never held together.
+
 The shared `IpcSink` blocks keyboard, paste and synthetic bytes for controlled
 sessions across every clone. Other panes keep accepting input. `ShareChrome`
 uses the existing control hint: the first key explains who holds the focused
@@ -3800,7 +3814,7 @@ the desktop. Old local servers retain the legacy byte path.
 
 ## Mobile Session Client
 
-`apps/mobile/` is the Android-first Flutter session client backed by `scribe-remote-core`. It offers observation, explicit or approved session input, geometry override and canonical images. Release validation remains incomplete.
+`apps/mobile/` is the Android-first Flutter session client backed by `scribe-remote-core`. It offers observation, typing that is shared or taken by lease as the host decides, geometry override and canonical images.
 
 [[apps/mobile/rust/src/api/simple.rs]] is the single generated-binding boundary:
 it owns the cancellable dial and session, maps shared errors to stable failure
@@ -3884,7 +3898,13 @@ stored on disk. Android screen capture is disabled. iOS execution is deferred.
 Take/release controls apply to the selected session. Under request-and-grant
 the same control shows the request as pending and offers cancellation; a denial
 or lapse is shown once. Taking control raises the keyboard and typing goes
-straight to the session with no draft field.
+straight to the session with no draft field. On a host that shares, the
+status's `shared` flag replaces all of that: `Connection.canType` is true from
+the first frame, the key row stands where the control bar would, the header
+says "Shared", and the session menu offers neither release nor resize. Every
+typing path asks `canType`; only resize and release ask for the lease. Typing
+that stops because the host stopped sharing or took control back clears the
+queue and says which; a lease that turns into sharing is not a loss.
 `apps/mobile/lib/terminal_input.dart` opens the keyboard as a password-style
 field, which keyboards neither predict, correct nor learn from, over a hidden
 padded buffer, and forwards only the difference from the last committed
@@ -3978,17 +3998,17 @@ Feature 014 merges a "Local network" source into the same picker.  requests both
 
 When the server sends `WindowTakenOver`,  builds a : the last frame is dimmed and frozen under a banner naming the new controller's device and account, with one-action reclaim.
 
-Under feature 015 this frozen path is scoped to `SingleController` displacement — an exclusive takeover or a mode flip to `SingleController` (FR-003/017) — because a shared join or single-typist control pass keeps the displaced machine live and drives the roster instead ().
+This frozen path is what take control means between desktops: an exclusive takeover, or the owner switching from share back to take control, which detaches every remote participant. A shared join keeps every machine live and drives the roster instead.
 
-Reclaim () re-claims the same window with `takeover = true`, but the two sides differ. The LOCAL owning-machine reclaim () is IN PLACE: it drops the displaced command sender — closing that connection cleanly, with no spurious `ServerDisconnected` because the local  select aborts the read task once the write task ends — then starts a fresh local IPC thread via  whose first `Hello` swaps the writer back, clears the banner, and KEEPS the window (no close+reopen, geometry already correct). The REMOTE controlling-side reclaim still re-dials the peer in a fresh process () and closes this window — a documented follow-up to make it in-place too. Either way a short grace timer defers the pane reattach () so a displacing `WindowTakenOver` can land first: a reclaim that lost the race resolves cleanly to lost control (the reattach is skipped) instead of clobbering the new controller.
+Reclaim is one redial. A displaced connection is no longer the window's, so [[crates/scribe-client/src/main.rs#TerminalView#reclaim_window]] clears the banner, marks the reclaim and ends the stream on purpose through the sink's `redial`; [[crates/scribe-client/src/main.rs#redial_for_reclaim]] then gives that request one dial at once on any transport, and that dial's `Hello` alone claims the window with `takeover = true`. The session list rebuilds the window as it does after a server upgrade. A reclaim whose dial never reaches its handshake is dropped and handled as an ordinary outage, and a claim that loses to another machine displaces this client again, which re-raises the banner. Before 2026-12-18 the GPUI client sent a control claim here, which the server honoured only in the since-removed take-turns mode, so a displaced window could not be taken back under the default mode.
 
 ### Shared Viewer and Control
 
-Feature 015's connecting-side sharing: a shared client stays live but, as a viewer, suppresses its own input and offers a take-control affordance. The roster arrives as `ShareRoster`, driving both the affordance and the presence badge (FR-006).
+A machine attached to a shared window stays live and types like every other. The roster arrives as `ShareRoster` and drives the roster panel and the presence badge.
 
- stores the incoming roster as a , and  matches this connection to its own entry by `Welcome.participant_id` (falling back to the `is_local` / device-name entry) so  is exact.  is true only in `SharedSingleTypist` while this client is NOT the holder; when it holds, or in free-for-all, input flows normally. A viewer's input is suppressed at three choke points so nothing the server would drop is ever sent: keystrokes (), paste, and the raw/synthetic byte path (, which also covers mouse-reporting sequences).
+[[crates/scribe-client/src/share.rs#ShareChrome#apply_roster]] stores the incoming roster as a [[crates/scribe-client/src/share.rs#ShareState]], and the seat `Welcome.participant_id` named tells a guest from the owner. Nothing in a shared window holds input back; the only suppression left is per session, for one a phone controls.
 
-Instead of typing, a viewer's key raises a non-intrusive  naming the current holder and how to take control (); pressing Enter while it shows calls , which sends `ControlClaim`. The client sends the same frame whether the owner's policy is free-claim or request-and-grant and learns the result from the next `ShareRoster` (granted) or a `ControlDenied`. When this client is the approver under request-and-grant, an incoming `ControlRequested` becomes a modal  resolved by  (Enter grants, Esc denies) into a `ControlGrant` naming the requester.  surfaces a `ShareEnded` notice when the owner ends the share.
+[[crates/scribe-client/src/share.rs#ShareChrome#end]] surfaces a `ShareEnded` notice when the owner ends the share.
 
 ### LAN Dial
 
@@ -4210,13 +4230,13 @@ Connection is indicated by a green/red dot. Transient connection and pane status
 
 Feature 013 (T022) adds two owning-machine remote indicators to the left side, between the env-warning glyph and the workspace name — see .
 
-A persistent subtle `⇅` (U+21C5, dimmed) shows while this machine allows remote control (`remote.enabled`, FR-009a). While a remote peer controls any window, a prominent accent segment names the controller(s) and window counts (e.g. `laptop-2 controls 1 window`, FR-009b) built by , with an account-naming tooltip from . Both fields live in  on .
+A persistent subtle `⇅` (U+21C5, dimmed) shows while this machine allows remote control (`remote.enabled`, FR-009a). While a remote peer controls any window, a prominent accent segment names the controller(s) and window counts (e.g. `laptop-2 controls 1 window`, FR-009b) built by , whose hover tooltip lists each device with its account. Both fields live in  on .
 
 The controller list is fed by polling the local server's window list every  (2s) while `remote.enabled`:  issues `::ListWindows`, and  caches the windows with `controller = Some` from the `::LocalWindowList` reply. Because the list comes from the server, it covers remotely-created windows that never had a local client (SC-006). Controlling-side (remote-dialed) windows suppress both surfaces, and disabling remote clears the cache via .
 
 Feature 014 (T025) adds a transport indicator on the CONTROLLING side: a controlling-side window carries the  it dials over on `::remote_transport`, and `::remote_transport` renders a persistent right-side `⇅ Local network` / `⇅ Tailscale` segment via , so the user always sees which path a controlled window uses (FR-009). An owning or ordinary local window leaves it `None` and renders nothing.
 
-Feature 015 adds a shared-window presence badge on the connecting side, fed by the roster: while a  has two or more participants, a  on  renders a badge naming the attached count and current holder () with a device/account tooltip (), so every participant sees who is attached and who is driving (FR-008). It clears when the share drops to a single machine.
+Feature 015 adds a shared-window presence badge on the connecting side, fed by the roster: while a  has two or more participants, a  on  renders a badge naming the attached count and current holder (), whose hover tooltip lists the roster one machine per line, so every participant sees who is attached and who is driving (FR-008). It clears when the share drops to a single machine.
 
 ## System Stats
 
@@ -4485,7 +4505,7 @@ Each is the transport-free core of a winit  module with the `CellInstance` paint
 
 The connect picker overlay, dial-env grammar, handshake preambles, and displaced banner are live, documented in , alongside the LAN half in .
 
-The displaced-client  (from ) keeps the `Controlled by <device> (<account>)` headline and Enter-only reclaim;  (from ) keeps the Decline-default focus, fingerprint-word body, and name-collision hint. The feature 015 sharing surfaces port into  (roster roles, holder derivation), the transient , and the  — with control passing expressed as a  that lowers to the frozen v3 `ControlClaim` / `ControlRequest` / `ControlGrant` messages the winit  emits.
+The displaced-client  (from ) keeps the `Controlled by <device> (<account>)` headline and Enter-only reclaim;  (from ) keeps the Decline-default focus, fingerprint-word body, and name-collision hint. The sharing surfaces are the roster, the transient hint and the grant/deny prompt in `share.rs`.
 
 ## Search Overlay
 

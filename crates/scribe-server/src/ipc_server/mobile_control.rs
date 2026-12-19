@@ -1,4 +1,5 @@
-//! Session input grants for authenticated mobile connections.
+//! Session input for authenticated mobile connections: an exclusive lease
+//! where the host hands control over, or leaseless typing where it shares.
 
 use super::session_access::{Access, Attachment, HeldControl};
 use super::{Arc, IpcServerState, SessionId, WindowId};
@@ -103,6 +104,7 @@ pub(super) async fn status(
     }
     let now = Instant::now();
     let connection = access.identity.connection;
+    let shared = access.server.remote_control.shares_input();
     // A decision or lapse is reported exactly once to the requester.
     let denied = authority.take_request_outcome(connection, now) == Some(false);
     let pending = authority.pending(now).is_some_and(|pending| pending.connection == connection);
@@ -124,13 +126,48 @@ pub(super) async fn status(
     } else {
         ControlRole::Observer
     };
+    if shared {
+        // Nothing is claimed on a sharing host. Typing still waits for every
+        // desktop in the window to be one that shows who is connected, since
+        // that presence stands in for per-session consent.
+        return ControlStatus {
+            holder: holder.map(|lease| lease.label.clone()),
+            shared: attachment.ready && holder.is_none() && permission.is_ok(),
+            refusal: permission.err(),
+            ..ControlStatus::default()
+        };
+    }
     ControlStatus {
         holder: holder.map(|lease| lease.label.clone()),
         epoch: holder.filter(|_| yours).map(|lease| lease.epoch),
         role,
         can_claim: permission.is_ok() && attachment.ready && role == ControlRole::Observer,
         refusal: permission.err().or(denied.then_some(Refusal::ApprovalDenied)),
+        shared: false,
     }
+}
+
+/// The sharing setting changed. A lease or petition granted under the old
+/// setting ends with it, so a host that now shares is not left locked out of
+/// its own session, and every window learns what its devices may now do.
+pub(super) async fn sharing_changed(server: &IpcServerState) {
+    let ended: Vec<_> = {
+        let now = Instant::now();
+        let sessions = server.live_sessions.read().await;
+        sessions
+            .iter()
+            .filter_map(|(id, live)| {
+                let mut authority =
+                    live.input_authority.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+                let active = authority.holder(now).is_some() || authority.pending(now).is_some();
+                active.then(|| authority.revoke()).map(|()| *id)
+            })
+            .collect()
+    };
+    for session in ended {
+        after_control_change(server, session).await;
+    }
+    super::session_access::notify_desktop_windows(server).await;
 }
 
 pub(super) async fn deadline(access: Access<'_>, attachment: &Attachment) -> Option<Instant> {
@@ -321,7 +358,8 @@ const fn refused(request_id: u64, reason: Refusal) -> Response {
 }
 
 async fn claim(access: Access<'_>, attachment: &mut Attachment) -> Result<(), Refusal> {
-    if !attachment.ready {
+    // A sharing host hands out no lease; the next status says so.
+    if !attachment.ready || access.server.remote_control.shares_input() {
         return Err(Refusal::NotReady);
     }
     let target = target(access.server, attachment.session).await?;
@@ -340,6 +378,12 @@ async fn claim(access: Access<'_>, attachment: &mut Attachment) -> Result<(), Re
             target.authority.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         if authority.generation() != generation {
             return Err(Refusal::ControlLost);
+        }
+        // Asked again under the authority: the setting is stored before
+        // `sharing_changed` takes this lock to revoke, so a claim that waited
+        // across a switch to sharing can never create a lease after it.
+        if access.server.remote_control.shares_input() {
+            return Err(Refusal::NotReady);
         }
         if !free_claim(access.server) {
             // Request-and-grant: the desktop decides; status reports pending.
@@ -457,6 +501,57 @@ async fn resize(
     Ok((columns, rows))
 }
 
+/// What lets one input through: the lease this connection holds, scoped to
+/// the window it was granted in, or the host sharing the session.
+#[derive(Clone, Copy)]
+enum Grant {
+    Lease { epoch: u64, scope: Option<WindowId> },
+    Shared,
+}
+
+/// Admit one input under the PTY writer, after its bytes are known to be
+/// valid: a refused input never consumes a sequence number.
+async fn admit(
+    access: Access<'_>,
+    target: &Target,
+    grant: Grant,
+    (session, sequence): (SessionId, u64),
+    shared_sequence: &mut u64,
+) -> Result<(), Refusal> {
+    let now = Instant::now();
+    match grant {
+        Grant::Lease { epoch, scope } => {
+            if eligible(access.server, session, &target.sinks).await? != scope {
+                return Err(Refusal::ControlLost);
+            }
+            target
+                .authority
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .admit_input(access.identity.connection, epoch, sequence, now)
+                .map_err(lease_error)
+        }
+        Grant::Shared => {
+            // The setting may have changed while this input waited its turn.
+            if !access.server.remote_control.shares_input() {
+                return Err(Refusal::ControlLost);
+            }
+            // Whichever window the session is in, its desktops must be able
+            // to show this device.
+            eligible(access.server, session, &target.sinks).await?;
+            if sequence <= *shared_sequence {
+                return Err(Refusal::RepeatedInput);
+            }
+            // The same gate desktop typing passes: no one holds a lease.
+            if !crate::session_control::permits_legacy(&target.authority) {
+                return Err(Refusal::InputBusy);
+            }
+            *shared_sequence = sequence;
+            Ok(())
+        }
+    }
+}
+
 async fn input(
     access: Access<'_>,
     attachment: &mut Attachment,
@@ -467,13 +562,15 @@ async fn input(
     if !attachment.ready {
         return Err(Refusal::NotReady);
     }
-    let scope = attachment
-        .held
-        .as_ref()
-        .filter(|held| held.epoch == epoch)
-        .ok_or(Refusal::ControlLost)?
-        .window;
-    let target = target(access.server, attachment.session).await?;
+    // Epoch zero never names a lease: it is how a shared session is typed in.
+    let grant = match attachment.held.as_ref().filter(|held| held.epoch == epoch) {
+        Some(held) => Grant::Lease { epoch, scope: held.window },
+        None if epoch == 0 && access.server.remote_control.shares_input() => Grant::Shared,
+        None => return Err(Refusal::ControlLost),
+    };
+    let session = attachment.session;
+    let shared_sequence = &mut attachment.shared_sequence;
+    let target = target(access.server, session).await?;
     let mut admitted = false;
     let operation = async {
         let _handoff = target.handoff.lock().await;
@@ -481,16 +578,8 @@ async fn input(
         if target.exit.is_finalized() {
             return Err(Refusal::SessionNotFound);
         }
-        if eligible(access.server, attachment.session, &target.sinks).await? != scope {
-            return Err(Refusal::ControlLost);
-        }
         let bytes = encode(&action, &target).await?;
-        target
-            .authority
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .admit_input(access.identity.connection, epoch, sequence, Instant::now())
-            .map_err(lease_error)?;
+        admit(access, &target, grant, (session, sequence), shared_sequence).await?;
         admitted = true;
         if bytes.is_empty() {
             return Ok(InputOutcome::NoBytes);

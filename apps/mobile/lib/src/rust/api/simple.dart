@@ -115,6 +115,10 @@ class ControlState {
 
   /// This phone's request awaits a decision on the desktop.
   final bool pending;
+
+  /// The computer shares this session: the phone types alongside it and
+  /// takes nothing.
+  final bool shared;
   final String? refusal;
 
   const ControlState({
@@ -122,6 +126,7 @@ class ControlState {
     required this.yours,
     required this.canClaim,
     required this.pending,
+    required this.shared,
     this.refusal,
   });
 
@@ -131,6 +136,7 @@ class ControlState {
       yours.hashCode ^
       canClaim.hashCode ^
       pending.hashCode ^
+      shared.hashCode ^
       refusal.hashCode;
 
   @override
@@ -142,6 +148,7 @@ class ControlState {
           yours == other.yours &&
           canClaim == other.canClaim &&
           pending == other.pending &&
+          shared == other.shared &&
           refusal == other.refusal;
 }
 

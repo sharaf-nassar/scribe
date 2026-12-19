@@ -174,8 +174,20 @@ impl StatusBarMetrics {
 pub struct SharePresenceData {
     /// Total attached participants (owner + remotes), always ≥ 2 when present.
     pub participant_count: usize,
-    /// Display label of the current control holder, or `None` when unheld.
-    pub holder: Option<String>,
+    /// One line per attached machine, revealed on hover.
+    pub roster: Vec<String>,
+}
+
+/// The phones and tablets connected to this machine, as the band shows them.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DevicePresenceData {
+    /// Compact text in the band.
+    pub badge: String,
+    /// One line per device saying what it is doing, revealed on hover.
+    pub lines: Vec<String>,
+    /// A device holds input to one of this window's sessions, so this
+    /// machine cannot type there until it takes the session back.
+    pub controlled: bool,
 }
 
 /// Feature 013 (T022): owning-machine remote-control status inputs.
@@ -205,6 +217,8 @@ pub struct StatusBarData<'a> {
     pub remote: RemoteStatusData<'a>,
     /// Feature 015 (T024/T026): the active share's presence badge.
     pub share_presence: Option<SharePresenceData>,
+    /// Phones and tablets connected through the session profile.
+    pub devices: Option<DevicePresenceData>,
     /// Remote or local host label for the focused pane.
     pub host_label: &'a str,
     /// Feature 014 (T025): controlling-side transport indicator.
@@ -513,14 +527,34 @@ fn push_remote_status(spans: &mut Vec<Span>, colors: &StatusBarColors, data: &St
     }
 
     if let Some(summary) = build_remote_control_summary(data.remote.controllers) {
-        spans.push(Span::new(summary, colors.accent));
+        // The band names devices; hovering adds the account behind each.
+        let mut accounts: Vec<String> = Vec::new();
+        for controller in data.remote.controllers {
+            let line = format!("{} ({})", controller.device_name, controller.login_name);
+            if !accounts.contains(&line) {
+                accounts.push(line);
+            }
+        }
+        spans.push(Span::new(summary, colors.accent).with_tooltip(accounts.join("\n")));
         spans.push(Span::new("  ", colors.text));
     }
 
     if let Some(presence) = &data.share_presence {
         spans.push(Span::new("\u{21C5}", colors.accent));
         spans.push(Span::new(" ", colors.text));
-        spans.push(Span::new(share_presence_badge(presence), colors.accent));
+        spans.push(
+            Span::new(share_presence_badge(presence), colors.accent)
+                .with_tooltip(presence.roster.join("\n")),
+        );
+        spans.push(Span::new("  ", colors.text));
+    }
+
+    if let Some(devices) = &data.devices {
+        // A session this machine cannot type in is worth the warning colour.
+        let color = if devices.controlled { colors.warning } else { colors.accent };
+        spans.push(Span::new("\u{21C5}", color));
+        spans.push(Span::new(" ", colors.text));
+        spans.push(Span::new(devices.badge.clone(), color).with_tooltip(devices.lines.join("\n")));
         spans.push(Span::new("  ", colors.text));
     }
 }
@@ -872,13 +906,9 @@ fn format_bytes_rate_fixed(bytes_per_sec: u64) -> String {
     format!("{:>4}", format_bytes_rate(bytes_per_sec))
 }
 
-/// Compact presence-badge text (feature 015, T024).
+/// Compact presence-badge text for a shared window, where everyone types.
 fn share_presence_badge(presence: &SharePresenceData) -> String {
-    let count = presence.participant_count;
-    presence.holder.as_ref().map_or_else(
-        || format!("{count} attached \u{00B7} no one has control"),
-        |holder| format!("{count} attached \u{00B7} {holder} has control"),
-    )
+    format!("{} attached", presence.participant_count)
 }
 
 /// Aggregate the per-window controller list into the status-bar summary
@@ -1169,7 +1199,10 @@ impl gpui::Render for SpanTooltip {
             .font_family(self.font_family.clone())
             .text_size(px(self.text_size))
             .text_color(rgba(self.colors.text))
-            .child(self.text.clone())
+            // One row per line: a roster lists a device on each.
+            .flex()
+            .flex_col()
+            .children(self.text.lines().map(str::to_owned))
     }
 }
 
@@ -1582,6 +1615,7 @@ mod tests {
             session_count: 0,
             remote: RemoteStatusData { enabled: false, controllers: &[] },
             share_presence: None,
+            devices: None,
             host_label: "",
             remote_transport: None,
             tmux_label: None,
@@ -1846,6 +1880,45 @@ mod tests {
         assert!(joined(&build_right(&d, &colors)).contains("1 session"));
     }
 
+    // @lat: [[test#Test Harness#Mobile Presence]]
+    #[test]
+    fn remote_presence_spans_list_who_is_connected_on_hover() {
+        fn hover(spans: &[Span], text: &str) -> (String, [f32; 4]) {
+            let span = spans.iter().find(|span| span.text == text).unwrap();
+            (span.tooltip.clone().unwrap(), span.color)
+        }
+        let colors = colors();
+        let controllers =
+            [ControllerInfo { device_name: "laptop".to_owned(), login_name: "a@b".to_owned() }];
+        let mut d = data();
+        d.remote = RemoteStatusData { enabled: true, controllers: &controllers };
+        d.share_presence = Some(SharePresenceData {
+            participant_count: 2,
+            roster: vec!["this machine".to_owned(), "laptop (a@b)".to_owned()],
+        });
+        d.devices = Some(DevicePresenceData {
+            badge: "Pixel has control".to_owned(),
+            lines: vec!["Pixel has control of zsh".to_owned(), "Tablet is connected".to_owned()],
+            controlled: true,
+        });
+        let mut spans = Vec::new();
+        push_remote_status(&mut spans, &colors, &d);
+        assert_eq!(hover(&spans, "laptop controls 1 window").0, "laptop (a@b)");
+        assert_eq!(hover(&spans, "2 attached").0, "this machine\nlaptop (a@b)");
+        // A session this machine cannot type in takes the warning colour.
+        let (listed, color) = hover(&spans, "Pixel has control");
+        assert_eq!(listed, "Pixel has control of zsh\nTablet is connected");
+        crate::assert_rgba_eq(color, colors.warning);
+        d.devices = Some(DevicePresenceData {
+            badge: "Pixel connected".to_owned(),
+            lines: vec!["Pixel is viewing zsh".to_owned()],
+            controlled: false,
+        });
+        spans.clear();
+        push_remote_status(&mut spans, &colors, &d);
+        crate::assert_rgba_eq(hover(&spans, "Pixel connected").1, colors.accent);
+    }
+
     // @lat: [[test#GPUI Status Bar#Remote control summary tallies windows per device]]
     #[test]
     fn remote_control_summary_tallies_windows_per_device() {
@@ -1861,13 +1934,11 @@ mod tests {
         );
     }
 
-    // @lat: [[test#GPUI Status Bar#Share presence badge names the control holder]]
+    // @lat: [[test#GPUI Status Bar#Share presence badge counts the attached machines]]
     #[test]
-    fn share_presence_badge_names_holder() {
-        let held = SharePresenceData { participant_count: 3, holder: Some("laptop".to_owned()) };
-        assert_eq!(share_presence_badge(&held), "3 attached \u{00B7} laptop has control");
-        let unheld = SharePresenceData { participant_count: 2, holder: None };
-        assert_eq!(share_presence_badge(&unheld), "2 attached \u{00B7} no one has control");
+    fn share_presence_badge_counts_the_attached_machines() {
+        let shared = SharePresenceData { participant_count: 3, roster: Vec::new() };
+        assert_eq!(share_presence_badge(&shared), "3 attached");
     }
 
     // @lat: [[test#GPUI Status Bar#Centered update CTA reflects progress state]]

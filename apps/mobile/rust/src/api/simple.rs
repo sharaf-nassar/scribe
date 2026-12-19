@@ -69,6 +69,9 @@ pub struct ControlState {
     pub can_claim: bool,
     /// This phone's request awaits a decision on the desktop.
     pub pending: bool,
+    /// The computer shares this session: the phone types alongside it and
+    /// takes nothing.
+    pub shared: bool,
     pub refusal: Option<String>,
 }
 
@@ -741,6 +744,7 @@ fn display_control(control: &ControlStatus) -> ControlState {
         yours: control.yours(),
         can_claim: control.can_claim,
         pending: control.pending(),
+        shared: control.shared,
         refusal: control.refusal.map(|reason| {
             match reason {
                 Refusal::DesktopUpdateRequired => "Update desktop Scribe before taking control.",

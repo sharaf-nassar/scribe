@@ -1,8 +1,8 @@
 //! Wire tap for the feature-015 sharing surface.
 //!
 //! Multi-machine sharing is the one client surface that cannot be exercised by
-//! a single machine: the server only broadcasts `ShareRoster` /
-//! `ControlRequested` / `ControlDenied` / `ShareEnded` once a *remote*
+//! a single machine: the server only broadcasts `ShareRoster` and
+//! `ShareEnded` once a *remote*
 //! participant has joined a window's share, which needs a second machine with
 //! tailnet or LAN identity. The tap stands in for that second machine without
 //! faking the client or the server: it is a transparent relay on the real Unix
@@ -14,7 +14,7 @@
 //!
 //! * every frame in both directions is appended to a JSONL record as
 //!   `{"dir": "client"|"server", "message": {…}}`, so a script can assert that
-//!   `ControlClaim` / `ControlGrant` actually left the client — not that a unit
+//!   a frame actually left the client — not that a unit
 //!   test constructed one — and can read the server's `Welcome` to learn the
 //!   window id the injected roster must name;
 //! * a control socket injects a `ServerMessage` toward the client, which is how

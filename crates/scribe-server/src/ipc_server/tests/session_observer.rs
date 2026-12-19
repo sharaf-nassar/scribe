@@ -220,10 +220,16 @@ async fn device_listener(fixture: &TransferFixture) -> (TcpListener, LanAccept) 
 /// reconnects N times and sends one marker per connection; the fixture counts
 /// every byte that actually reached the PTY. `SCRIBE_MOBILE_ECHO` instead echoes
 /// input across one extra connection for the latency measurement.
+/// `SCRIBE_MOBILE_SHARE` makes the host share its sessions, so the same flows
+/// type without a lease.
 #[tokio::test]
 #[ignore = "requires the Android integration-test driver"]
 async fn mobile_device_fixture() {
     let fixture = transfer_fixture([None, None]).await;
+    if std::env::var_os("SCRIBE_MOBILE_SHARE").is_some() {
+        fixture.server.remote_control.sharing.lock().unwrap().mode =
+            scribe_config::SharingMode::FreeForAll;
+    }
     let mut slave = raw_slave(&fixture);
     seed_device_session(&fixture, &mut slave).await;
     let soak: Option<usize> =

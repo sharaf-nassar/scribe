@@ -269,8 +269,6 @@ macro_rules! unused_server_message {
             | ServerMessage::ShareRoster { .. }
             // This daemon does not send SessionControlsReady or claim mobile control.
             | ServerMessage::SessionControls { .. }
-            | ServerMessage::ControlRequested { .. }
-            | ServerMessage::ControlDenied { .. }
             | ServerMessage::ShareEnded { .. }
             | ServerMessage::MirrorViewport { .. }
             | ServerMessage::MirrorScroll { .. }
@@ -502,24 +500,12 @@ where
             ServerMessage::ShareRoster {
                 window_id: roster_window,
                 participants,
-                mode: scribe_common::config::SharingMode::SharedSingleTypist,
-                holder: Some(holder),
+                mode: scribe_common::config::SharingMode::FreeForAll,
             } if roster_window == window_id => {
                 let Some(self_id) = participant_id else {
                     continue;
                 };
-                let viewer = participants.iter().find(|participant| {
-                    participant.participant_id == self_id && !participant.is_holder
-                });
-                let owner = participants.iter().find(|participant| {
-                    participant.participant_id == holder && participant.is_holder
-                });
-                if !joined
-                    && participants.len() == 2
-                    && viewer.is_some()
-                    && owner.is_some()
-                    && holder != self_id
-                {
+                if !joined && observer_seated(&participants, self_id) {
                     joined = true;
                     signal_ci_observer_ready(window_id, self_id, participants.len())?;
                 }
@@ -539,6 +525,18 @@ where
             _ => {}
         }
     }
+}
+
+/// Whether a shared window's roster holds exactly this observer and the
+/// window's own machine.
+fn observer_seated(
+    participants: &[scribe_common::protocol::ParticipantInfo],
+    self_id: u64,
+) -> bool {
+    let observer = |p: &&scribe_common::protocol::ParticipantInfo| p.participant_id == self_id;
+    participants.len() == 2
+        && participants.iter().find(observer).is_some_and(|p| !p.is_local)
+        && participants.iter().any(|p| p.is_local && p.participant_id != self_id)
 }
 
 fn signal_ci_observer_ready(
@@ -2563,13 +2561,12 @@ mod tests {
 
     use super::*;
 
-    fn participant(participant_id: u64, is_holder: bool) -> ParticipantInfo {
+    fn participant(participant_id: u64, is_local: bool) -> ParticipantInfo {
         ParticipantInfo {
             participant_id,
             device_name: "local".to_owned(),
             login_name: String::new(),
-            is_local: true,
-            is_holder,
+            is_local,
         }
     }
 
@@ -2617,8 +2614,7 @@ mod tests {
             &ServerMessage::ShareRoster {
                 window_id,
                 participants: vec![participant(1, true), participant(2, false)],
-                mode: SharingMode::SharedSingleTypist,
-                holder: Some(1),
+                mode: SharingMode::FreeForAll,
             },
         )
         .await

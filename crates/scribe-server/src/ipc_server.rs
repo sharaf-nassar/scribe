@@ -905,20 +905,9 @@ pub enum ControlState {
     /// `SingleController` mode — legacy 013 exclusive ownership. The writer Arc IS
     /// the holder (`Arc::ptr_eq`), identical to feature 013.
     LegacyExclusive { writer: SharedWriter },
-    /// Shared view, single typist. At most one holder; `None` = unheld / claimable.
-    /// `pending_request` is the in-flight request-and-grant request (US2).
-    SingleTypist { holder: Option<ParticipantId>, pending_request: Option<PendingRequest> },
     /// Collaborative free-for-all. Every attached participant may type; no
     /// distinguished holder.
     FreeForAll,
-}
-
-/// Feature 015 (T018): an in-flight request-and-grant control request awaiting the
-/// approver's (current holder, or owner) decision. Only ever `Some` under
-/// `control_acquisition = RequestAndGrant`.
-pub struct PendingRequest {
-    /// The participant asking for control (the `ControlGrant` target).
-    pub requester: ParticipantId,
 }
 
 /// Feature 015 (T006, D3): the one terminal grid the session's PTY runs at, sized
@@ -989,8 +978,8 @@ pub struct WindowShare {
     pub grid: AuthoritativeGrid,
     /// Snapshot of `RemoteConfig.sharing_mode` at last mutation.
     pub mode: scribe_config::SharingMode,
-    /// Snapshot of `control_acquisition`; only meaningful in single-typist mode —
-    /// selects the free-claim vs request-and-grant hand-off policy (T018).
+    /// Snapshot of `control_acquisition`: whether a phone takes control of a
+    /// session at once or after this machine approves.
     pub control_acquisition: scribe_config::ControlAcquisition,
     /// Snapshot of `participant_limit`; `None` = unlimited (FR-018). Enforced at
     /// the join by T011.
@@ -999,10 +988,8 @@ pub struct WindowShare {
 
 impl WindowShare {
     /// Build a share holding one participant, with the initial `ControlState` for
-    /// `mode` (D2): `LegacyExclusive` for `SingleController`, a `SingleTypist` held
-    /// by the creating participant for `SharedSingleTypist` (US1 keeps input with
-    /// the machine that opened the window until US2 wires hand-off), and
-    /// `FreeForAll` for free-for-all.
+    /// `mode` (D2): `LegacyExclusive` for `SingleController` and `FreeForAll`
+    /// for free-for-all.
     fn new(
         participant: Participant,
         mode: scribe_config::SharingMode,
@@ -1013,9 +1000,6 @@ impl WindowShare {
         let control = match mode {
             scribe_config::SharingMode::SingleController => {
                 ControlState::LegacyExclusive { writer }
-            }
-            scribe_config::SharingMode::SharedSingleTypist => {
-                ControlState::SingleTypist { holder: Some(participant.id), pending_request: None }
             }
             scribe_config::SharingMode::FreeForAll => ControlState::FreeForAll,
         };
@@ -1050,11 +1034,9 @@ impl WindowShare {
         self.participants.insert(participant.id, participant);
     }
 
-    /// Remove the participant whose sink is `writer` (`Arc::ptr_eq`) — a shared-mode
-    /// viewer or holder leaving (feature 015 T010/T019). Returns the removed
-    /// participant's id. Holder loss (FR-016): if the departing participant held
-    /// `SingleTypist` control, control becomes unheld (`holder = None`) — no silent
-    /// inheritance. A `pending_request` is cleared if its requester left.
+    /// Remove the participant whose sink is `writer` (`Arc::ptr_eq`) — a
+    /// shared-mode participant leaving (feature 015 T010/T019). Returns the
+    /// removed participant's id.
     fn remove_participant_by_writer(&mut self, writer: &SharedWriter) -> Option<ParticipantId> {
         let id = self
             .participants
@@ -1062,17 +1044,6 @@ impl WindowShare {
             .find(|(_, p)| Arc::ptr_eq(&p.writer, writer))
             .map(|(id, _)| *id)?;
         self.participants.remove(&id);
-        if let ControlState::SingleTypist { holder, pending_request } = &mut self.control {
-            let holder_left = *holder == Some(id);
-            if holder_left {
-                *holder = None;
-            }
-            // Clear a pending request whose approver (the holder) or requester left
-            // (data-model FR-016 / spec Edge Case).
-            if holder_left || pending_request.as_ref().is_some_and(|r| r.requester == id) {
-                *pending_request = None;
-            }
-        }
         Some(id)
     }
 
@@ -1132,15 +1103,14 @@ impl WindowShare {
     }
 
     /// The participant treated as the window's controller for listing / routing:
-    /// the `LegacyExclusive` writer's participant, the `SingleTypist` holder, or —
-    /// unheld / free-for-all — the local owner, else any participant.
+    /// the `LegacyExclusive` writer's participant, or in a free-for-all the
+    /// local owner, else any participant.
     fn controller_participant(&self) -> Option<&Participant> {
         match &self.control {
             ControlState::LegacyExclusive { writer } => {
                 self.participants.values().find(|p| Arc::ptr_eq(&p.writer, writer))
             }
-            ControlState::SingleTypist { holder: Some(id), .. } => self.participants.get(id),
-            ControlState::SingleTypist { holder: None, .. } | ControlState::FreeForAll => self
+            ControlState::FreeForAll => self
                 .participants
                 .values()
                 .find(|p| matches!(p.identity, ControllerIdentity::Local))
@@ -1188,37 +1158,27 @@ impl WindowShare {
         self.participant_for_writer(writer).map(|p| p.id)
     }
 
-    /// The current `SingleTypist` holder id — the roster `holder` field. `None` for
-    /// `LegacyExclusive`, `FreeForAll`, or an unheld single-typist share.
-    fn holder_id(&self) -> Option<ParticipantId> {
-        match &self.control {
-            ControlState::SingleTypist { holder, .. } => *holder,
-            _ => None,
-        }
-    }
-
     /// The local owning-machine participant, if present.
     fn local_participant(&self) -> Option<&Participant> {
         self.participants.values().find(|p| matches!(p.identity, ControllerIdentity::Local))
     }
 
     /// Whether `writer`'s departure ends the whole share: the `LegacyExclusive`
-    /// writer in `SingleController`, or the local owner in a shared mode. A remote
-    /// holder/viewer leaving only removes itself (feature 015 T019).
+    /// writer in `SingleController`, or the local owner in a shared window. A
+    /// remote participant leaving only removes itself (feature 015 T019).
     fn is_owner_connection(&self, writer: &SharedWriter) -> bool {
         match &self.control {
             ControlState::LegacyExclusive { writer: w } => Arc::ptr_eq(w, writer),
-            ControlState::SingleTypist { .. } | ControlState::FreeForAll => {
+            ControlState::FreeForAll => {
                 self.local_participant().is_some_and(|p| Arc::ptr_eq(&p.writer, writer))
             }
         }
     }
 
     /// The full-state roster payload for a `ShareRoster` broadcast (feature 015
-    /// T022): every participant with its identity naming and `is_local` /
-    /// `is_holder` flags, ordered by (monotonic) participant id ≈ join order.
+    /// T022): every participant with its identity naming and `is_local` flag,
+    /// ordered by (monotonic) participant id ≈ join order.
     fn roster(&self) -> Vec<ParticipantInfo> {
-        let holder = self.holder_id();
         let mut roster: Vec<ParticipantInfo> = self
             .participants
             .values()
@@ -1229,26 +1189,11 @@ impl WindowShare {
                     device_name,
                     login_name,
                     is_local: matches!(p.identity, ControllerIdentity::Local),
-                    is_holder: holder == Some(p.id),
                 }
             })
             .collect();
         roster.sort_by_key(|p| p.participant_id);
         roster
-    }
-
-    /// One participant's roster entry (feature 015 T017/T022) — the `from` field of
-    /// a `ControlRequested`.
-    fn participant_info(&self, id: ParticipantId) -> Option<ParticipantInfo> {
-        let p = self.participants.get(&id)?;
-        let (device_name, login_name) = p.identity.participant_naming();
-        Some(ParticipantInfo {
-            participant_id: p.id,
-            device_name,
-            login_name,
-            is_local: matches!(p.identity, ControllerIdentity::Local),
-            is_holder: self.holder_id() == Some(p.id),
-        })
     }
 
     /// The remote participants' controller info for the window-list occupancy
@@ -3077,6 +3022,10 @@ pub struct RemoteControl {
     /// the US1 fields are tracked here; request-and-grant acquisition arrives with
     /// US2.
     sharing: std::sync::Mutex<SharingSnapshot>,
+    /// Every connected session-profile device (a phone or tablet) by connection
+    /// id: its name and the session it has open. Desktop windows are told this
+    /// list so the owning machine always shows who is connected.
+    devices: std::sync::Mutex<HashMap<u64, ConnectedDevice>>,
     /// Monotonic allocator for sever-registry connection ids, shared across
     /// transports so every live connection has a process-unique id.
     next_conn_id: AtomicU64,
@@ -3117,6 +3066,14 @@ pub struct RemoteControl {
     /// activation and cleared by [`deactivate_lan`](Self::deactivate_lan); read
     /// behind a short `std::sync::Mutex` critical section off the `.await` path.
     lan_peer_handle: std::sync::Mutex<Option<LanPeerHandle>>,
+}
+
+/// One session-profile connection: the device's name and the session it has
+/// open, if any.
+#[derive(Clone)]
+struct ConnectedDevice {
+    name: String,
+    session: Option<SessionId>,
 }
 
 /// The currently-bound remote listener, owned by the [`remote_supervisor`] task.
@@ -3160,6 +3117,7 @@ impl RemoteControl {
         Arc::new(Self {
             reload: tokio::sync::Notify::new(),
             sharing: std::sync::Mutex::new(SharingSnapshot::default()),
+            devices: std::sync::Mutex::new(HashMap::new()),
             next_conn_id: AtomicU64::new(0),
             tailnet: TransportControl::new(REMOTE_CONNECTION_CAP, REMOTE_PENDING_HANDSHAKE_CAP),
             lan: TransportControl::new(LAN_CONNECTION_CAP, LAN_PENDING_HANDSHAKE_CAP),
@@ -3207,6 +3165,32 @@ impl RemoteControl {
     /// The current sharing snapshot the claim path builds a new share from.
     fn sharing_snapshot(&self) -> SharingSnapshot {
         *self.sharing.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// Whether remote devices type alongside this machine instead of taking
+    /// control from it.
+    fn shares_input(&self) -> bool {
+        matches!(self.sharing_snapshot().mode, scribe_config::SharingMode::FreeForAll)
+    }
+
+    /// Record a session-profile device, or the session it now has open.
+    /// Returns whether that changed what is known about it.
+    fn track_device(&self, connection: u64, name: &str, session: Option<SessionId>) -> bool {
+        let device = ConnectedDevice { name: name.to_owned(), session };
+        let mut devices = self.devices.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        devices.insert(connection, device).is_none_or(|known| known.session != session)
+    }
+
+    fn forget_device(&self, connection: u64) {
+        self.devices.lock().unwrap_or_else(std::sync::PoisonError::into_inner).remove(&connection);
+    }
+
+    /// Connected session-profile devices, oldest connection first.
+    fn devices(&self) -> Vec<(u64, ConnectedDevice)> {
+        let devices = self.devices.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut list: Vec<_> = devices.iter().map(|(id, device)| (*id, device.clone())).collect();
+        list.sort_by_key(|(id, _)| *id);
+        list
     }
 
     /// Register an accepted connection's sever channel on `transport`, returning
@@ -3957,6 +3941,7 @@ pub async fn remote_supervisor(control: Arc<RemoteControl>, server: IpcServerSta
                 // path — demote / detach / re-broadcast per the data-model table.
                 if previous.mode != cfg.remote.sharing_mode {
                     reconcile_shares_for_mode_change(&server, control.sharing_snapshot()).await;
+                    mobile_control::sharing_changed(&server).await;
                 }
                 control.apply_tailnet(&mut tailnet_state, &cfg.remote, &server).await;
                 control
@@ -6045,7 +6030,7 @@ async fn handle_client_hello(
                 info!(%window_id, other_count = other_windows.len(), "Welcome includes other_windows — client will spawn additional processes");
             }
             // Feature 015 self-id: tell the client its own registered participant id
-            // so it can match itself in a `ShareRoster` exactly (its own `is_holder`).
+            // so it can match itself in a `ShareRoster` exactly.
             let (participant_id, beads_detail, registered_agent_api) = {
                 let shares = server.window_shares.read().await;
                 let share = shares.get(&window_id);
@@ -6226,7 +6211,11 @@ enum ClaimIntent {
 /// Pick the [`ClaimMode`] a `Hello` claim resolves under (feature 015 T010,
 /// extended by 016 for the local path).
 ///
-/// An explicit takeover always wins. With sharing OFF the two legacy arms stand:
+/// An explicit takeover wins, except a remote one while this machine shares:
+/// nobody is displaced from a shared window by another machine, so that claim
+/// joins like any other (and a share already at its participant limit refuses
+/// it again instead of being taken from everyone in it). With sharing OFF the
+/// two legacy arms stand:
 /// a remote reconnect is lost-control, a local plain claim gets a different/new
 /// window. With sharing ON, remote claims keep their additive behavior. Local
 /// claims join only when `Hello.join_window` explicitly identifies the launch
@@ -6239,11 +6228,12 @@ fn claim_mode_for(
     controller: &ControllerIdentity,
     sharing_mode: scribe_config::SharingMode,
 ) -> ClaimMode {
-    if intent == ClaimIntent::Takeover {
+    let sharing_enabled = !matches!(sharing_mode, scribe_config::SharingMode::SingleController);
+    let remote = matches!(controller, ControllerIdentity::Remote { .. });
+    if intent == ClaimIntent::Takeover && !(sharing_enabled && remote) {
         return ClaimMode::Takeover;
     }
-    let sharing_enabled = !matches!(sharing_mode, scribe_config::SharingMode::SingleController);
-    if matches!(controller, ControllerIdentity::Remote { .. }) {
+    if remote {
         return if sharing_enabled { ClaimMode::ShareJoin } else { ClaimMode::RemoteReconnect };
     }
     if sharing_enabled && intent == ClaimIntent::Join {
@@ -6503,7 +6493,7 @@ async fn claim_window(
 /// client already superseded by a newer owner must not evict it — doing so makes
 /// the window look unconnected and triggers a duplicate respawn. In `SingleController`
 /// the owner is the `LegacyExclusive` writer (byte-identical to feature 013); in a
-/// shared mode it is the local owner (a remote holder/viewer leaving is handled by
+/// shared window it is the local owner (a remote participant leaving is handled by
 /// `remove_participant_by_writer`, not here). Returns whether the registry is now
 /// empty, for settings-shutdown scheduling.
 fn release_window_if_owned(
@@ -6543,9 +6533,7 @@ async fn connection_may_attach(
     let share = shares.get(&window_id)?;
     let allowed = match share.mode {
         scribe_config::SharingMode::SingleController => share.is_controlled_by(writer),
-        scribe_config::SharingMode::SharedSingleTypist | scribe_config::SharingMode::FreeForAll => {
-            share.participant_for_writer(writer).is_some()
-        }
+        scribe_config::SharingMode::FreeForAll => share.participant_for_writer(writer).is_some(),
     };
     allowed.then_some(share.mode)
 }
@@ -6580,17 +6568,10 @@ fn requires_window_control(msg: &ClientMessage) -> bool {
 /// - `SingleController` → the legacy `Arc::ptr_eq` check against the sole holder,
 ///   including `Resize` (the legacy controller-gated grid-set); byte-identical to
 ///   feature 013.
-/// - `SharedSingleTypist` → gated actions follow the `SingleTypist` holder;
-///   `Resize` is exempt (an ungated per-participant viewport report accepted from
-///   any attached participant, D3, consumed by T014).
-/// - `FreeForAll` → interim: `KeyInput` and `Resize` are admitted from any
+/// - `FreeForAll` → `KeyInput`, `PasteInput` and `Resize` are admitted from any
 ///   attached participant; the lifecycle / focus / search actions have no control
 ///   holder to follow and fall to the owning machine (the always-present
-///   `ControllerIdentity::Local` participant), per spec Assumptions (finer split
-///   lands with T029).
-///
-/// With every foundational share built in `SingleController` mode, only the first
-/// arm executes today; the shared-mode arms are wired for US1/US4.
+///   `ControllerIdentity::Local` participant), per spec Assumptions.
 async fn connection_may_type(
     window_shares: &WindowShares,
     window_id: WindowId,
@@ -6611,18 +6592,6 @@ fn share_connection_may_type(
 ) -> bool {
     match share.mode {
         scribe_config::SharingMode::SingleController => share.is_controlled_by(writer),
-        scribe_config::SharingMode::SharedSingleTypist => {
-            // `Resize` is an ungated viewport report from any attached participant.
-            if matches!(msg, ClientMessage::Resize { .. }) {
-                return share.participant_for_writer(writer).is_some();
-            }
-            match &share.control {
-                ControlState::SingleTypist { holder: Some(holder), .. } => {
-                    share.participants.get(holder).is_some_and(|p| Arc::ptr_eq(&p.writer, writer))
-                }
-                _ => false,
-            }
-        }
         scribe_config::SharingMode::FreeForAll => {
             let Some(participant) = share.participant_for_writer(writer) else {
                 return false;
@@ -6727,7 +6696,7 @@ struct WindowDetach {
     released_controller: Option<ControllerIdentity>,
     /// The departing participant's identity, for the membership audit.
     left_identity: Option<ControllerIdentity>,
-    /// A non-owner (shared-mode viewer/holder) was removed from a surviving share.
+    /// A non-owner participant was removed from a surviving share.
     viewer_left: bool,
     /// Remote participants to notify `ShareEnded { OwnerClosed }` (owner tore down
     /// an active shared share, T032 deviation #2).
@@ -6739,9 +6708,8 @@ struct WindowDetach {
 /// Resolve a connection's departure from `window_id`'s share under the caller's
 /// write lock (feature 015). The share is torn down only when its OWNER leaves (the
 /// `LegacyExclusive` writer in `SingleController`, or the local owner in a shared
-/// mode); a stale takeover-displaced client is not the owner, so the share is left
-/// intact (FR-014); a remote holder/viewer leaving only removes itself (FR-016,
-/// holder loss handled in `remove_participant_by_writer`).
+/// window); a stale takeover-displaced client is not the owner, so the share is left
+/// intact (FR-014); a remote participant leaving only removes itself.
 fn resolve_window_detach(
     shares: &mut HashMap<WindowId, WindowShare>,
     window_id: WindowId,
@@ -6849,8 +6817,8 @@ async fn detach_client_window(
         .await;
     }
     // Feature 015 (T019/T022/T014): a participant leaving a still-running share
-    // regrows the min-of-viewports grid and re-broadcasts the roster (which reflects
-    // any holder loss) to the remaining participants.
+    // regrows the min-of-viewports grid and re-broadcasts the roster to the
+    // remaining participants.
     if detach.viewer_left {
         apply_authoritative_grid(server, window_id).await;
         broadcast_share_roster(server, window_id).await;
@@ -7110,14 +7078,6 @@ async fn dispatch_message(msg: ClientMessage, context: &mut ClientDispatchContex
             if !context.is_remote =>
         {
             dispatch_local_query_message(msg, context).await;
-        }
-        // Feature 015 (T017/T018): v3 control-transfer messages. Not in
-        // `requires_window_control`, so a viewer can send them even while its input
-        // is gated; the handler authorizes per participant/mode under the share lock.
-        msg @ (ClientMessage::ControlClaim { .. }
-        | ClientMessage::ControlRequest { .. }
-        | ClientMessage::ControlGrant { .. }) => {
-            handle_control_message(msg, context).await;
         }
         msg @ (ClientMessage::MirrorViewport { .. }
         | ClientMessage::MirrorClose { .. }
@@ -8805,9 +8765,6 @@ struct WorkspaceMoveCommit {
     target_viewers: Vec<TransferViewer>,
     attachments: Vec<(SessionId, SessionAttachment)>,
     same_window: bool,
-    /// Control requests the move discarded, one per window that gave sessions
-    /// up, applied as `ControlDenied` + audit once the guards drop.
-    denied_requests: Vec<(WindowId, ControlEffect)>,
     source_closed: bool,
 }
 
@@ -8907,7 +8864,6 @@ fn commit_tab_subtree_move(
         target_viewers: Vec::new(),
         attachments: Vec::new(),
         same_window: true,
-        denied_requests: Vec::new(),
         source_closed: false,
     }
 }
@@ -8945,24 +8901,6 @@ fn commit_cross_window_move(
             attachments.push((session_id, Arc::clone(&session.attachment)));
         }
     }
-    // A window that gave sessions up loses its in-flight control request: it
-    // was raised against a window whose contents just changed. The holder is
-    // untouched — a destination holder survives the move and a source holder
-    // keeps whatever stayed.
-    let mut denied_requests = Vec::new();
-    for window_id in [
-        Some(source_window).filter(|_| !committed.source_closed),
-        Some(target_window_id).filter(|_| !committed.target_sessions.is_empty()),
-    ]
-    .into_iter()
-    .flatten()
-    {
-        let effect =
-            shares.get_mut(&window_id).map_or(ControlEffect::None, discard_control_request);
-        if !matches!(effect, ControlEffect::None) {
-            denied_requests.push((window_id, effect));
-        }
-    }
     if committed.source_closed {
         shares.remove(&source_window);
     }
@@ -8974,7 +8912,6 @@ fn commit_cross_window_move(
         target_viewers,
         attachments,
         same_window: false,
-        denied_requests,
         source_closed: committed.source_closed,
     }
 }
@@ -8996,26 +8933,6 @@ fn sever_moved_session_routes<'a>(
     lock_resize_pacer(&session.resize_pacer).discard_pending();
 }
 
-/// Discard a window share's pending control request under the caller's write
-/// guard, returning the effect that informs and audits its requester.
-fn discard_control_request(share: &mut WindowShare) -> ControlEffect {
-    let requester_id = match &mut share.control {
-        ControlState::SingleTypist { pending_request, .. } => match pending_request.take() {
-            Some(request) => request.requester,
-            None => return ControlEffect::None,
-        },
-        ControlState::LegacyExclusive { .. } | ControlState::FreeForAll => {
-            return ControlEffect::None;
-        }
-    };
-    share.participants.get(&requester_id).map_or(ControlEffect::None, |requester| {
-        ControlEffect::Denied {
-            requester_writer: Arc::clone(&requester.writer),
-            requester: requester.identity.clone(),
-        }
-    })
-}
-
 async fn finalize_workspace_move(
     context: &mut ClientDispatchContext<'_>,
     commit: WorkspaceMoveCommit,
@@ -9030,7 +8947,6 @@ async fn finalize_workspace_move(
         target_viewers,
         attachments,
         same_window,
-        denied_requests,
         source_closed,
     } = commit;
 
@@ -9038,7 +8954,6 @@ async fn finalize_workspace_move(
         server,
         attachments,
         source_viewers.iter().chain(&target_viewers),
-        denied_requests,
         env_rebinds,
     )
     .await;
@@ -9106,7 +9021,6 @@ async fn cleanup_workspace_move_routes<'a>(
     server: &IpcServerState,
     attachments: Vec<(SessionId, SessionAttachment)>,
     viewers: impl Iterator<Item = &'a TransferViewer> + Clone,
-    denied_requests: Vec<(WindowId, ControlEffect)>,
     env_rebinds: &[EnvRebind],
 ) {
     // Both rosters are swept for every moved session, so neither window keeps
@@ -9118,10 +9032,6 @@ async fn cleanup_workspace_move_routes<'a>(
             attached_remove(viewer_attached, session_id).await;
         }
         server.env_store.drop_scheduler(session_id).await;
-    }
-
-    for (window_id, effect) in denied_requests {
-        apply_control_effect(server, window_id, effect).await;
     }
 
     for rebind in env_rebinds {
@@ -10355,9 +10265,7 @@ async fn handle_resize_message(
         shares.get(&context.window_id).map(|share| share.mode)
     };
     match mode {
-        Some(
-            scribe_config::SharingMode::SharedSingleTypist | scribe_config::SharingMode::FreeForAll,
-        ) => {
+        Some(scribe_config::SharingMode::FreeForAll) => {
             store_participant_viewport(context.server, context.window_id, context.writer, size)
                 .await;
         }
@@ -11356,7 +11264,6 @@ async fn broadcast_share_roster(server: &IpcServerState, window_id: WindowId) {
             window_id,
             participants: share.roster(),
             mode: share.mode,
-            holder: share.holder_id(),
         };
         (msg, share.all_writers())
     };
@@ -11368,8 +11275,7 @@ async fn broadcast_share_roster(server: &IpcServerState, window_id: WindowId) {
 
 /// Feature 015 (T023, FR-015): record a share-membership change on the existing 013
 /// remote-audit surface (`REMOTE_AUDIT_TARGET`) so SC-007's 100% coverage holds.
-/// `event` is `join` / `leave` / `control-transfer` / `control-request` /
-/// `control-denied`; the participant is named by its control-transition label
+/// `event` is `join` / `leave` / `mode-change`; the participant is named by its control-transition label
 /// (`local`, or `device (login)`), matching the feature-013 taxonomy.
 fn audit_membership_event(window_id: WindowId, event: &str, identity: &ControllerIdentity) {
     info!(
@@ -11379,184 +11285,7 @@ fn audit_membership_event(window_id: WindowId, event: &str, identity: &Controlle
     );
 }
 
-/// The post-lock side effects of a control-transfer message (feature 015
-/// T017–T019). Resolved under the share write lock (state mutated there), then
-/// applied — audit + broadcast + targeted sends — with no lock held (D5).
-enum ControlEffect {
-    /// Not applicable / stale / already-holder — no change, no message.
-    None,
-    /// The holder transferred: audit + broadcast the new roster.
-    Transferred { holder: ControllerIdentity },
-    /// A request-and-grant request was recorded: notify each approver.
-    Requested { approvers: Vec<SharedWriter>, from: ParticipantInfo, requester: ControllerIdentity },
-    /// A request was denied (or its requester vanished): notify the requester.
-    Denied { requester_writer: SharedWriter, requester: ControllerIdentity },
-}
-
-/// Feature 015 (T017/T018): resolve a `ControlClaim` / `ControlRequest` from
-/// `writer` against a shared window's control state, mutating it under the caller's
-/// write lock and returning the effects to apply after the lock drops. Only
-/// meaningful in `SharedSingleTypist`. Under `FreeClaim` any attached participant
-/// takes control instantly; under `RequestAndGrant` the owner (FR-007) or an unheld
-/// share yields instantly, and a non-owner claim of a held share becomes a pending
-/// request routed to the current holder and the owner.
-fn resolve_control_acquire(share: &mut WindowShare, writer: &SharedWriter) -> ControlEffect {
-    if !matches!(share.mode, scribe_config::SharingMode::SharedSingleTypist) {
-        return ControlEffect::None;
-    }
-    let Some(claimant) = share.participant_id_for_writer(writer) else {
-        return ControlEffect::None;
-    };
-    if share.holder_id() == Some(claimant) {
-        return ControlEffect::None; // already holds control
-    }
-    let is_owner = share.local_participant().is_some_and(|p| p.id == claimant);
-    let held = share.holder_id().is_some();
-    let instant = match share.control_acquisition {
-        scribe_config::ControlAcquisition::FreeClaim => true,
-        scribe_config::ControlAcquisition::RequestAndGrant => is_owner || !held,
-    };
-    if instant {
-        // Transfer control; the previous holder stays attached as a live viewer.
-        share.control =
-            ControlState::SingleTypist { holder: Some(claimant), pending_request: None };
-        let holder = share
-            .participants
-            .get(&claimant)
-            .map_or(ControllerIdentity::Local, |p| p.identity.clone());
-        return ControlEffect::Transferred { holder };
-    }
-    // Request-and-grant, non-owner, held share: record the pending request and
-    // route `ControlRequested` to the current holder and the owner (either may
-    // grant, FR-005/FR-007).
-    let Some(from) = share.participant_info(claimant) else {
-        return ControlEffect::None;
-    };
-    let requester =
-        share.participants.get(&claimant).map_or(ControllerIdentity::Local, |p| p.identity.clone());
-    let approvers = approver_writers(share);
-    if approvers.is_empty() {
-        return ControlEffect::None;
-    }
-    if let ControlState::SingleTypist { pending_request, .. } = &mut share.control {
-        *pending_request = Some(PendingRequest { requester: claimant });
-    }
-    ControlEffect::Requested { approvers, from, requester }
-}
-
-/// The writers authorized to grant a pending request: the current holder and the
-/// local owner (de-duplicated by `Arc::ptr_eq`), per FR-005/FR-007.
-fn approver_writers(share: &WindowShare) -> Vec<SharedWriter> {
-    let mut writers: Vec<SharedWriter> = Vec::new();
-    if let Some(holder) = share.holder_id()
-        && let Some(p) = share.participants.get(&holder)
-    {
-        writers.push(Arc::clone(&p.writer));
-    }
-    if let Some(owner) = share.local_participant()
-        && !writers.iter().any(|w| Arc::ptr_eq(w, &owner.writer))
-    {
-        writers.push(Arc::clone(&owner.writer));
-    }
-    writers
-}
-
-/// Feature 015 (T018): resolve a `ControlGrant` from `writer`. Honored only from
-/// the named approver (the current holder or the local owner) and only against the
-/// current pending request's requester. `accept` transfers control; otherwise the
-/// request is cleared and the requester is denied.
-fn resolve_control_grant(
-    share: &mut WindowShare,
-    writer: &SharedWriter,
-    participant_id: ParticipantId,
-    accept: bool,
-) -> ControlEffect {
-    if !matches!(share.mode, scribe_config::SharingMode::SharedSingleTypist) {
-        return ControlEffect::None;
-    }
-    let granter = share.participant_id_for_writer(writer);
-    let is_holder = granter.is_some() && granter == share.holder_id();
-    let is_owner = share.local_participant().map(|p| p.id) == granter;
-    if !(is_holder || is_owner) {
-        return ControlEffect::None; // not an authorized approver
-    }
-    let pending = match &share.control {
-        ControlState::SingleTypist { pending_request: Some(r), .. } => Some(r.requester),
-        _ => None,
-    };
-    if pending != Some(participant_id) {
-        return ControlEffect::None; // stale / no matching request
-    }
-    // Clear the pending request regardless of the decision.
-    if let ControlState::SingleTypist { pending_request, .. } = &mut share.control {
-        *pending_request = None;
-    }
-    let requester_identity = share.participants.get(&participant_id).map(|p| p.identity.clone());
-    let requester_writer = share.participants.get(&participant_id).map(|p| Arc::clone(&p.writer));
-    match (accept, requester_identity, requester_writer) {
-        (true, Some(holder), _) => {
-            share.control =
-                ControlState::SingleTypist { holder: Some(participant_id), pending_request: None };
-            ControlEffect::Transferred { holder }
-        }
-        (false, Some(requester), Some(requester_writer)) => {
-            ControlEffect::Denied { requester_writer, requester }
-        }
-        // Requester vanished between request and grant — request already cleared.
-        _ => ControlEffect::None,
-    }
-}
-
-/// Apply a resolved [`ControlEffect`] after the share lock has dropped: audit the
-/// membership change and fan out the roster / targeted notice (feature 015
-/// T017–T019/T022/T023).
-async fn apply_control_effect(server: &IpcServerState, window_id: WindowId, effect: ControlEffect) {
-    match effect {
-        ControlEffect::None => {}
-        ControlEffect::Transferred { holder } => {
-            audit_membership_event(window_id, "control-transfer", &holder);
-            broadcast_share_roster(server, window_id).await;
-        }
-        ControlEffect::Requested { approvers, from, requester } => {
-            audit_membership_event(window_id, "control-request", &requester);
-            let msg = ServerMessage::ControlRequested { window_id, from };
-            for writer in &approvers {
-                send_message(writer, &msg).await;
-            }
-        }
-        ControlEffect::Denied { requester_writer, requester } => {
-            audit_membership_event(window_id, "control-denied", &requester);
-            send_message(&requester_writer, &ServerMessage::ControlDenied { window_id }).await;
-        }
-    }
-}
-
-/// Dispatch the v3 control-transfer messages (feature 015 T017/T018). Each resolves
-/// under one share write lock, then applies its effects with no lock held.
-async fn handle_control_message(msg: ClientMessage, context: &ClientDispatchContext<'_>) {
-    let (window_id, effect) = {
-        let mut shares = context.server.window_shares.write().await;
-        match msg {
-            ClientMessage::ControlClaim { window_id }
-            | ClientMessage::ControlRequest { window_id } => {
-                let effect = shares
-                    .get_mut(&window_id)
-                    .map_or(ControlEffect::None, |s| resolve_control_acquire(s, context.writer));
-                (window_id, effect)
-            }
-            ClientMessage::ControlGrant { window_id, participant_id, accept } => {
-                let effect = shares.get_mut(&window_id).map_or(ControlEffect::None, |s| {
-                    resolve_control_grant(s, context.writer, participant_id, accept)
-                });
-                (window_id, effect)
-            }
-            _ => return,
-        }
-    };
-    apply_control_effect(context.server, window_id, effect).await;
-}
-
-/// The post-lock side effects of applying a live mode change to one active share
+/// The post-lock side effects of a live sharing-mode change on one share
 /// (feature 015 T032). Resolved under the `window_shares` write lock (state mutated
 /// there), then applied — sends + audit — with no lock held (D5).
 struct ModeChangeAction {
@@ -11565,10 +11294,8 @@ struct ModeChangeAction {
     /// `WindowTakenOver` + `ShareEnded { ModeChangedToSingleController }` and its
     /// sink is removed from the window's sessions.
     detached: Vec<SharedWriter>,
-    /// A cancelled pending request's requester, to inform with `ControlDenied`.
-    denied: Option<SharedWriter>,
-    /// Whether to re-broadcast the roster (every transition that leaves the share
-    /// in a shared mode).
+    /// Whether to re-broadcast the roster (the transition that leaves the
+    /// share shared).
     broadcast: bool,
 }
 
@@ -11600,9 +11327,6 @@ async fn reconcile_shares_for_mode_change(server: &IpcServerState, snapshot: Sha
             .await;
             detach_writer_from_window_sessions(server, window_id, writer).await;
         }
-        if let Some(denied) = &action.denied {
-            send_message(denied, &ServerMessage::ControlDenied { window_id }).await;
-        }
         if action.broadcast {
             broadcast_share_roster(server, window_id).await;
         }
@@ -11624,22 +11348,9 @@ fn apply_mode_change_to_share(
     if share.mode == snapshot.mode {
         return None; // already in the target mode; nothing to reconcile
     }
-    // Cancel any pending request across the transition (spec Edge Case), capturing
-    // the requester to inform.
-    let denied = match &share.control {
-        ControlState::SingleTypist { pending_request: Some(r), .. } => {
-            share.participants.get(&r.requester).map(|p| Arc::clone(&p.writer))
-        }
-        _ => None,
-    };
-    let mut action = ModeChangeAction { window_id, detached: Vec::new(), denied, broadcast: false };
+    let mut action = ModeChangeAction { window_id, detached: Vec::new(), broadcast: false };
     share.mode = snapshot.mode;
     match snapshot.mode {
-        scribe_config::SharingMode::SharedSingleTypist => {
-            // Demote all participants to viewers; control unheld and claimable.
-            share.control = ControlState::SingleTypist { holder: None, pending_request: None };
-            action.broadcast = true;
-        }
         scribe_config::SharingMode::FreeForAll => {
             share.control = ControlState::FreeForAll;
             action.broadcast = true;
@@ -14014,10 +13725,9 @@ fn session_has_attached_client(state: &PtyReaderState) -> bool {
 }
 
 /// Feature 015 (T030, D7/FR-013): route a session-initiated OSC 52 request to the
-/// single control-holder sink, falling back to the owning machine when control is
-/// unheld or the mode is free-for-all — this is exactly `controller_participant`'s
-/// holder→owner precedence, and it is the same participant whose `clipboard_gating`
-/// bit [`client_clipboard_gating`] already checked. A default-safe route: an
+/// window's one controller, which in a shared window is the owning machine — this
+/// is exactly `controller_participant`, and it is the same participant whose
+/// `clipboard_gating` bit [`client_clipboard_gating`] already checked. A default-safe route: an
 /// unattended viewer never gets a surprise clipboard prompt. Sends to ONE sink, not
 /// the participant fan-out; a no-op when the window has no share.
 async fn send_clipboard_to_target(state: &PtyReaderState, msg: &ServerMessage) {
@@ -19185,33 +18895,30 @@ mod tests {
             ),
             ClaimResolution::Assign { assigned, .. } if assigned != window
         ));
-        for mode in
-            [scribe_config::SharingMode::SharedSingleTypist, scribe_config::SharingMode::FreeForAll]
-        {
-            assert!(matches!(
+        let mode = scribe_config::SharingMode::FreeForAll;
+        assert!(matches!(
+            resolve_claim_against_connected(
+                Some(window),
+                window,
+                ClaimIntent::Plain,
+                &ControllerIdentity::Local,
+                mode,
+            ),
+            ClaimResolution::Assign { assigned, .. } if assigned != window
+        ));
+        assert!(
+            matches!(
                 resolve_claim_against_connected(
                     Some(window),
                     window,
-                    ClaimIntent::Plain,
+                    ClaimIntent::Join,
                     &ControllerIdentity::Local,
                     mode,
                 ),
-                ClaimResolution::Assign { assigned, .. } if assigned != window
-            ));
-            assert!(
-                matches!(
-                    resolve_claim_against_connected(
-                        Some(window),
-                        window,
-                        ClaimIntent::Join,
-                        &ControllerIdentity::Local,
-                        mode,
-                    ),
-                    ClaimResolution::AdditiveJoin { window_id } if window_id == window
-                ),
-                "{mode:?} must admit a local additive join"
-            );
-        }
+                ClaimResolution::AdditiveJoin { window_id } if window_id == window
+            ),
+            "{mode:?} must admit a local additive join"
+        );
 
         assert!(matches!(
             resolve_claim_against_connected(
@@ -19235,46 +18942,39 @@ mod tests {
         ));
     }
 
+    // @lat: [[server#Remote Control#Sharing#A remote never displaces a shared window]]
     #[test]
-    fn remote_claim_modes_are_unchanged() {
+    fn a_remote_claim_takes_over_under_take_control_and_only_joins_a_share() {
         let window = WindowId::new();
         let remote = ControllerIdentity::Remote {
             device_name: "peer".to_owned(),
             login_name: "someone".to_owned(),
         };
+        let claim = |intent, controller: &ControllerIdentity, mode| {
+            resolve_claim_against_connected(Some(window), window, intent, controller, mode)
+        };
+        let (take, share) =
+            (scribe_config::SharingMode::SingleController, scribe_config::SharingMode::FreeForAll);
 
+        // Take control: arriving lands displaced, and the explicit claim takes it.
         assert!(matches!(
-            resolve_claim_against_connected(
-                Some(window),
-                window,
-                ClaimIntent::Plain,
-                &remote,
-                scribe_config::SharingMode::SingleController,
-            ),
+            claim(ClaimIntent::Plain, &remote, take),
             ClaimResolution::LostControl { .. }
         ));
-        for mode in
-            [scribe_config::SharingMode::SharedSingleTypist, scribe_config::SharingMode::FreeForAll]
-        {
+        assert!(matches!(
+            claim(ClaimIntent::Takeover, &remote, take),
+            ClaimResolution::Takeover { window_id, .. } if window_id == window
+        ));
+        // Share: a remote joins however it asks, so no one is taken from.
+        for intent in [ClaimIntent::Plain, ClaimIntent::Takeover] {
             assert!(matches!(
-                resolve_claim_against_connected(
-                    Some(window),
-                    window,
-                    ClaimIntent::Plain,
-                    &remote,
-                    mode,
-                ),
+                claim(intent, &remote, share),
                 ClaimResolution::AdditiveJoin { window_id } if window_id == window
             ));
         }
+        // The owning machine can always take its own window back.
         assert!(matches!(
-            resolve_claim_against_connected(
-                Some(window),
-                window,
-                ClaimIntent::Takeover,
-                &remote,
-                scribe_config::SharingMode::FreeForAll,
-            ),
+            claim(ClaimIntent::Takeover, &ControllerIdentity::Local, share),
             ClaimResolution::Takeover { window_id, .. } if window_id == window
         ));
     }
@@ -20929,10 +20629,9 @@ mod tests {
         attached_ids: AttachedSessionIds,
     }
 
-    /// Flip one fixture window into a `SharedSingleTypist` share: its local
-    /// owner holds control, a remote viewer views the window's sessions, and
-    /// that viewer has an in-flight control request awaiting the holder.
-    async fn share_window_with_pending_request(
+    /// Flip one fixture window into a shared one: its local owner and a
+    /// remote participant both attached to the window's sessions.
+    async fn share_window_with_viewer(
         fixture: &MoveFixture,
         window_id: WindowId,
         session_ids: &[SessionId],
@@ -20954,17 +20653,12 @@ mod tests {
             AgentApiCapability::Unsupported,
         );
         viewer.attached_ids = Arc::clone(&attached_ids);
-        let requester = viewer.id;
         {
             let mut shares = fixture.server.window_shares.write().await;
             let share = shares.get_mut(&window_id).expect("fixture window share");
-            let holder = share.local_participant().expect("local owner").id;
             share.add_participant(viewer);
-            share.mode = scribe_config::SharingMode::SharedSingleTypist;
-            share.control = ControlState::SingleTypist {
-                holder: Some(holder),
-                pending_request: Some(PendingRequest { requester }),
-            };
+            share.mode = scribe_config::SharingMode::FreeForAll;
+            share.control = ControlState::FreeForAll;
         }
         let queue = writer.lock().await.queue();
         let live = fixture.server.live_sessions.read().await;
@@ -20995,29 +20689,12 @@ mod tests {
         assert!(extra.is_err(), "a second post-move refresh followed: {:?}", extra.ok());
     }
 
-    async fn assert_pending_request_denied(
-        reader: &mut tokio::io::ReadHalf<tokio::net::UnixStream>,
-        window_id: WindowId,
-    ) {
-        let denied = read_move_frame(reader).await;
-        assert!(
-            matches!(denied, ServerMessage::ControlDenied { window_id: denied_window }
-                if denied_window == window_id),
-            "the discarded control request was not denied: {denied:?}"
-        );
-    }
-
-    /// Assert one connection's whole post-move refresh: the discarded control
-    /// request's denial (its requester only), then exactly one full
+    /// Assert one connection's whole post-move refresh: exactly one full
     /// `SessionList` and one full `ShareRoster`, and nothing behind them.
     async fn assert_post_move_refresh(
         reader: &mut tokio::io::ReadHalf<tokio::net::UnixStream>,
         window_id: WindowId,
-        requester: bool,
     ) {
-        if requester {
-            assert_pending_request_denied(reader, window_id).await;
-        }
         let list = read_move_frame(reader).await;
         assert!(
             matches!(list, ServerMessage::SessionList { workspace_tree: Some(_), .. }),
@@ -21032,30 +20709,14 @@ mod tests {
         assert_no_further_frame(reader).await;
     }
 
-    /// Whether `window_id`'s share still carries a pending control request.
-    async fn has_pending_request(fixture: &MoveFixture, window_id: WindowId) -> bool {
-        matches!(
-            fixture.server.window_shares.read().await.get(&window_id).map(|share| &share.control),
-            Some(ControlState::SingleTypist { pending_request: Some(_), .. })
-        )
-    }
-
     // @lat: [[server#Workspace Move#Share route migration]]
     #[tokio::test]
     async fn workspace_move_swap_severs_both_sides_routes_symmetrically() {
         let mut fixture = move_fixture(2, [None; 4]).await;
-        let source_viewer = share_window_with_pending_request(
-            &fixture,
-            fixture.source_window,
-            &fixture.sessions[..2],
-        )
-        .await;
-        let target_viewer = share_window_with_pending_request(
-            &fixture,
-            fixture.target_window,
-            &fixture.sessions[2..],
-        )
-        .await;
+        let source_viewer =
+            share_window_with_viewer(&fixture, fixture.source_window, &fixture.sessions[..2]).await;
+        let target_viewer =
+            share_window_with_viewer(&fixture, fixture.target_window, &fixture.sessions[2..]).await;
         // A drag's trailing resize is still armed on a session about to leave.
         {
             let live = fixture.server.live_sessions.read().await;
@@ -21101,28 +20762,16 @@ mod tests {
             assert!(!ids.contains(&left), "a source participant still addresses a moved session");
             assert!(!ids.contains(&arrived), "a source participant adopted an arriving session");
         }
-        // Both windows gave sessions up, so both lost their pending request;
-        // neither holder travelled or changed.
-        assert!(!has_pending_request(&fixture, fixture.source_window).await);
-        assert!(!has_pending_request(&fixture, fixture.target_window).await);
     }
 
     // @lat: [[server#Workspace Move#Share route migration]]
     #[tokio::test]
     async fn workspace_move_refreshes_each_window_with_one_list_and_roster() {
         let mut fixture = move_fixture(2, [None; 4]).await;
-        let mut source_viewer = share_window_with_pending_request(
-            &fixture,
-            fixture.source_window,
-            &fixture.sessions[..2],
-        )
-        .await;
-        let mut target_viewer = share_window_with_pending_request(
-            &fixture,
-            fixture.target_window,
-            &fixture.sessions[2..],
-        )
-        .await;
+        let mut source_viewer =
+            share_window_with_viewer(&fixture, fixture.source_window, &fixture.sessions[..2]).await;
+        let mut target_viewer =
+            share_window_with_viewer(&fixture, fixture.target_window, &fixture.sessions[2..]).await;
 
         assert_eq!(
             fixture.run(111, 2, WorkspaceMoveOperation::Swap).await,
@@ -21131,13 +20780,13 @@ mod tests {
 
         let source_window = fixture.source_window;
         let target_window = fixture.target_window;
-        for (reader, window_id, requester) in [
-            (&mut fixture.source_read, source_window, false),
-            (&mut source_viewer.client_read, source_window, true),
-            (&mut fixture.target_read, target_window, false),
-            (&mut target_viewer.client_read, target_window, true),
+        for (reader, window_id) in [
+            (&mut fixture.source_read, source_window),
+            (&mut source_viewer.client_read, source_window),
+            (&mut fixture.target_read, target_window),
+            (&mut target_viewer.client_read, target_window),
         ] {
-            assert_post_move_refresh(reader, window_id, requester).await;
+            assert_post_move_refresh(reader, window_id).await;
         }
     }
 
@@ -21267,12 +20916,10 @@ mod tests {
             );
             remote.workspace_move = WorkspaceMoveCapability::Supported;
             remote.attached_ids = Arc::clone(&remote_attached);
-            let holder = remote.id;
             share.add_participant(remote);
-            // The remote peer holds input control of the source window.
-            share.mode = scribe_config::SharingMode::SharedSingleTypist;
-            share.control =
-                ControlState::SingleTypist { holder: Some(holder), pending_request: None };
+            // The remote peer took the source window over and controls it.
+            share.mode = scribe_config::SharingMode::SingleController;
+            share.control = ControlState::LegacyExclusive { writer: Arc::clone(&remote_writer) };
         }
         let snapshot = fixture.state_snapshot().await;
         let mut context = ClientDispatchContext {

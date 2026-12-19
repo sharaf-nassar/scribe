@@ -90,6 +90,7 @@ async fn cancelling_input_discards_the_stream_and_cached_control() {
             role: ControlRole::Holder,
             can_claim: true,
             refusal: None,
+            shared: false,
         },
     };
     {
@@ -108,6 +109,39 @@ async fn cancelling_input_discards_the_stream_and_cached_control() {
     assert!(!observer.control().yours());
     assert!(matches!(observer.sessions().await, Err(ClientError::Closed)));
     assert_eq!(tokio::io::AsyncReadExt::read(&mut peer, &mut [0]).await.unwrap(), 0);
+}
+
+// @lat: [[test#Test Harness#Mobile Shared Input]]
+#[tokio::test]
+async fn a_shared_session_types_with_epoch_zero_and_offers_no_claim() {
+    let (stream, mut peer) = tokio::io::duplex(1024);
+    let mut observer = Observer {
+        stream: Some(Box::new(stream)),
+        next_request: 1,
+        attachment: Some("attachment".into()),
+        control_available: true,
+        layout_available: false,
+        next_input: 0,
+        control: ControlStatus { shared: true, ..ControlStatus::default() },
+    };
+    let host = tokio::spawn(async move {
+        let received: Request = framing::read(&mut peer, REQUEST_LIMIT).await.unwrap();
+        let Request::Input { request_id, epoch: 0, sequence: 1, .. } = received else {
+            panic!("expected leaseless input, got {received:?}");
+        };
+        let reply = Response::Input { request_id, sequence: 1, outcome: InputOutcome::Written };
+        framing::write(&mut peer, &reply, RESPONSE_LIMIT).await.unwrap();
+        peer
+    });
+    let typed = observer.input(InputAction::Text { text: "ls".into(), submit: true }).await;
+    assert_eq!(typed.unwrap(), InputOutcome::Written);
+    assert!(observer.control().can_type() && !observer.control().yours());
+    // Nothing is sent for a claim the host never offered.
+    assert!(matches!(observer.claim().await, Err(ClientError::Refused(Refusal::NotReady))));
+    // A host cannot both share a session and lease it to this connection.
+    let leased = ControlStatus { shared: true, epoch: Some(3), ..ControlStatus::default() };
+    assert!(matches!(observer.receive_control(leased), Err(ClientError::Protocol)));
+    drop(host.await.unwrap());
 }
 
 #[test]
