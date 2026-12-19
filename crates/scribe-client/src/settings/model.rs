@@ -79,6 +79,10 @@ pub const REFRESH_TRUST_ACTION: &str = "action.refresh_trust";
 /// [`REFRESH_TRUST_ACTION`] in the Remote page's runtime section.
 pub const ADD_CURRENT_NETWORK_ACTION: &str = "action.add_current_network";
 
+/// Action key: copy the Android app's download link. Rendered by the window
+/// in the Remote page's "Phone app" section, beside the QR code for the link.
+pub const COPY_ANDROID_LINK_ACTION: &str = "action.copy_android_link";
+
 /// Action-key prefix for a per-row `RemoveTrustedNetwork`; the trusted-network
 /// record id is appended after the colon.
 pub const REMOVE_TRUSTED_NETWORK_PREFIX: &str = "action.remove_trusted_network:";

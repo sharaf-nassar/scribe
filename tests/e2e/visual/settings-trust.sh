@@ -28,7 +28,7 @@
 # re-laid-out without touching this file, and no production layout
 # constant exists to keep a click landing here.
 #
-# The one pointer gesture is a click on the sidebar's version footer, below the
+# The one click is on the sidebar's version footer, below the
 # scrolling nav list. It is deliberately inert — it hands the GPUI root its focus
 # handle (nothing is focused when the window opens) and resets `focus_index` to
 # 0 through `clear_keyboard_navigation`, so every phase counts its Down presses
@@ -43,7 +43,7 @@
 # for the production fingerprint to read; see `assert_seeded_gateway` below.
 #
 # Requires: visual container with SCRIBE_VISUAL_APP=settings, SCRIBE_SHARE_TAP=1,
-# SCRIBE_SEED_TRUST=1, SCRIBE_SEED_LAN_IFACE=1, xdotool, scrot, python3.
+# SCRIBE_SEED_TRUST=1, SCRIBE_SEED_LAN_IFACE=1, xdotool, xclip, scrot, python3.
 set -e
 
 RECORD="${SHARE_WIRE_RECORD:-/output/share-wire.jsonl}"
@@ -68,6 +68,10 @@ REMOTE_REFRESH_STEPS=1
 REMOTE_ADD_NETWORK_STEPS=2
 REMOTE_REMOVE_NETWORK_STEPS=3
 REMOTE_REVOKE_DEVICE_STEPS=4
+# The phone app's Copy link closes the page's runtime targets, after every
+# trust row: 5 while both seeded records are still listed.
+REMOTE_COPY_LINK_STEPS=5
+ANDROID_APK_URL="https://github.com/sharaf-nassar/scribe/releases/latest/download/scribe-mobile.apk"
 # A search that names one control leaves that control as the only target after
 # its page, so the first Down always lands on it.
 FIRST_CONTROL_STEPS=1
@@ -154,7 +158,8 @@ shot() {
 }
 
 # Give the GPUI root its focus handle and reset the keyboard traversal to its
-# first target. Nothing else is ever clicked in this script.
+# first target. Nothing else is ever clicked in this script; the one other
+# pointer use is the wheel that scrolls phase 3's screenshot into view.
 reset_focus() {
     raise_window
     xdotool mousemove --window "$WIN" "$SEED_X" "$SEED_Y"
@@ -388,7 +393,40 @@ shot /output/05-trust-refreshed.png
 echo "PHASE 2 PASS: Ctrl+K search narrows the nav to Remote and its Refresh"
 echo "              control re-issues the trust queries"
 
-# ── Phase 3: revoking the seeded approved device ──────────────────────────────
+# ── Phase 3: the phone app's download link ────────────────────────────────────
+# Run while both seeded rows still precede it, so its offset is fixed. The
+# link is local, so the copy must reach the clipboard without a single frame
+# leaving the window. The section sits below the trust lists and neither focus
+# nor a key scrolls the page, so the wheel brings the QR code into the
+# screenshot and takes the page back for the phases that follow. Only the
+# picture depends on the wheel; every assertion is on the clipboard and wire.
+# The search reads `android` for this phase: the section is drawn by the window
+# rather than listed as a control, so reaching its button through that query
+# proves the search finds the page by it.
+search_for "android"
+TOTAL_BEFORE=$(count_client_total)
+reset_focus
+activate_target "$REMOTE_COPY_LINK_STEPS"
+xdotool mousemove --window "$WIN" 700 400
+xdotool click --repeat 8 --delay 60 5
+shot /output/06-phone-app.png
+xdotool click --repeat 12 --delay 60 4
+COPIED=$(timeout 5 xclip -selection clipboard -o 2>/dev/null || true)
+if [ "$COPIED" != "$ANDROID_APK_URL" ]; then
+    echo "FAIL: Copy link left '$COPIED' on the clipboard, not the download link" >&2
+    exit 1
+fi
+TOTAL_AFTER=$(count_client_total)
+if [ "$TOTAL_AFTER" -ne "$TOTAL_BEFORE" ]; then
+    echo "FAIL: copying the link sent $(( TOTAL_AFTER - TOTAL_BEFORE )) frame(s)" >&2
+    exit 1
+fi
+echo "PHASE 3 PASS: a search for 'android' reaches the phone app's Copy link,"
+echo "              which puts the download link on the clipboard and nothing"
+echo "              on the wire"
+search_for "remote"
+
+# ── Phase 4: revoking the seeded approved device ──────────────────────────────
 # Revoked before the network is removed: the device rows follow the network rows
 # in the traversal, so shrinking the network list first would move them.
 REVOKE_BEFORE=$(count_client RevokeTrustedDevice)
@@ -399,21 +437,21 @@ assert_client_grew_once RevokeTrustedDevice "$REVOKE_BEFORE"
 assert_client_grew_once RevokeTrustedDevice "$REVOKE_MATCH_BEFORE" \
     "device_id=$SEEDED_DEVICE_ID"
 assert_client_frame RevokeTrustedDevice "device_id=$SEEDED_DEVICE_ID" >/dev/null
-shot /output/06-device-revoked.png
-echo "PHASE 3 PASS: the approved device's Revoke control sends"
+shot /output/07-device-revoked.png
+echo "PHASE 4 PASS: the approved device's Revoke control sends"
 echo "              RevokeTrustedDevice{device_id=$SEEDED_DEVICE_ID}"
 
-# ── Phase 4: removing the seeded trusted network ──────────────────────────────
+# ── Phase 5: removing the seeded trusted network ──────────────────────────────
 REMOVE_BEFORE=$(count_client RemoveTrustedNetwork)
 reset_focus
 activate_target "$REMOTE_REMOVE_NETWORK_STEPS"
 assert_grew RemoveTrustedNetwork client "$REMOVE_BEFORE"
 assert_client_frame RemoveTrustedNetwork "id=$SEEDED_NETWORK_ID" >/dev/null
-shot /output/07-network-removed.png
-echo "PHASE 4 PASS: the seeded network's Remove control sends"
+shot /output/08-network-removed.png
+echo "PHASE 5 PASS: the seeded network's Remove control sends"
 echo "              RemoveTrustedNetwork{id=$SEEDED_NETWORK_ID}"
 
-# ── Phase 5: trusting the current network ─────────────────────────────────────
+# ── Phase 6: trusting the current network ─────────────────────────────────────
 # Last of the Remote-page phases on purpose: if the container's network happens
 # to be fingerprintable the server adds a row, and no later phase may depend on
 # the length of either trust list.
@@ -421,10 +459,10 @@ ADD_BEFORE=$(count_client AddCurrentNetworkTrusted)
 reset_focus
 activate_target "$REMOTE_ADD_NETWORK_STEPS"
 assert_grew AddCurrentNetworkTrusted client "$ADD_BEFORE"
-shot /output/08-add-current-network.png
-echo "PHASE 5 PASS: AddCurrentNetworkTrusted leaves the settings window"
+shot /output/09-add-current-network.png
+echo "PHASE 6 PASS: AddCurrentNetworkTrusted leaves the settings window"
 
-# ── Phase 6: the Environment page's keystore probe ────────────────────────────
+# ── Phase 7: the Environment page's keystore probe ────────────────────────────
 # Searching for the control's own label crosses the grouped nav to a different
 # section and leaves that control as the only target after its page.
 search_for "keystore"
@@ -434,18 +472,18 @@ reset_focus
 activate_target "$FIRST_CONTROL_STEPS"
 assert_grew EnvPreflight client "$PREFLIGHT_BEFORE"
 assert_grew EnvPreflightResult server "$RESULT_BEFORE"
-shot /output/09-env-preflight.png
-echo "PHASE 6 PASS: the keystore-availability action sends EnvPreflight and the"
+shot /output/10-env-preflight.png
+echo "PHASE 7 PASS: the keystore-availability action sends EnvPreflight and the"
 echo "              server's EnvPreflightResult renders in the status line"
 
-# ── Phase 7: the toggle's ON transition is gated on the same probe ────────────
+# ── Phase 8: the toggle's ON transition is gated on the same probe ────────────
 search_for "persist environment"
 PREFLIGHT_BEFORE=$(count_client EnvPreflight)
 reset_focus
 activate_target "$FIRST_CONTROL_STEPS"
 assert_grew EnvPreflight client "$PREFLIGHT_BEFORE"
-shot /output/10-env-toggle-gated.png
-echo "PHASE 7 PASS: enabling env persistence runs the EnvPreflight gate first"
+shot /output/11-env-toggle-gated.png
+echo "PHASE 8 PASS: enabling env persistence runs the EnvPreflight gate first"
 
 echo ""
 echo "PASS: visual settings navigation/trust/preflight test"
@@ -455,9 +493,10 @@ echo "    02-focus-seeded.png        — after the inert sidebar focus seed"
 echo "    03-remote-trust.png        — Remote page with both server-fed lists"
 echo "    04-search-remote.png       — nav narrowed by the Ctrl+K search"
 echo "    05-trust-refreshed.png     — explicit refresh"
-echo "    06-device-revoked.png      — approved device revoked"
-echo "    07-network-removed.png     — trusted network removed"
-echo "    08-add-current-network.png — trust-current-network result"
-echo "    09-env-preflight.png       — manual keystore probe result"
-echo "    10-env-toggle-gated.png    — gated env-persistence toggle"
+echo "    06-phone-app.png           — the phone app's QR code and copied link"
+echo "    07-device-revoked.png      — approved device revoked"
+echo "    08-network-removed.png     — trusted network removed"
+echo "    09-add-current-network.png — trust-current-network result"
+echo "    10-env-preflight.png       — manual keystore probe result"
+echo "    11-env-toggle-gated.png    — gated env-persistence toggle"
 echo "  Wire record: test-output/share-wire.jsonl"

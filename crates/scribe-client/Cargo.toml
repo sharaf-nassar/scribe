@@ -63,6 +63,7 @@ vte.workspace = true
 # retired renderer's workspace-wide GPU stack.
 wgpu = { version = "29.0", default-features = false, features = ["vulkan"] }
 pollster = "0.4"
+qrcode = { version = "0.15", default-features = false }
 
 # X11 focus guard: reads GPUI's Xcb/Xlib window id and polls _NET_ACTIVE_WINDOW.
 # Clipboard bridge (arboard) and the zbus-backed notification dispatcher.

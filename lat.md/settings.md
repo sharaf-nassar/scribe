@@ -640,6 +640,34 @@ The remote page leads with a runtime "Local network" section — the GPUI port o
 
 The section's mutations are the three fire-and-forget frames, each followed by a refresh so the lists re-render from the server rather than from a local guess:  behind "Trust it",  behind each network row's Remove, and  behind each device row's Revoke. "Trust it" renders and enters keyboard traversal only when fresh LAN state says the current untrusted network is addable. Its pending request reports success only after refreshed trusted-network state confirms the outcome; failed or unconfirmed refreshes explain how to retry. Per-row buttons carry their record key in the action id (`action.remove_trusted_network:<id>`, `action.revoke_trusted_device:<hex>`) so they still route through the single `run_action` entry point. Because the section renders server replies rather than config keys it is built in the window, not listed in `page_controls`, and it is rendered above the page's config controls so the lists stay above the fold.
 
+### Phone app download
+
+The Remote page's runtime sections end with "Phone app": a QR code for the Android app's download link, where it is published, and a Copy link action.
+
+[[crates/scribe-client/src/settings/mobile_app.rs#ANDROID_APK_URL]] is GitHub's
+latest-release redirect for `scribe-mobile.apk`, which the release workflow
+publishes under that one name in every release, so the address never changes
+([[architecture#Build Tooling#Mobile Release]]).
+[[crates/scribe-client/src/settings/mobile_app.rs#download_code]] encodes it
+once as [[crates/scribe-client/src/settings/mobile_app.rs#DownloadCode]]:
+horizontal runs of dark modules rather than single modules, which is a third
+of the quads and leaves no edge between neighbours to show a hairline.
+
+[[crates/scribe-client/src/settings/window.rs#download_code_element]] paints
+the runs black on white at four whole pixels a module, with the standard's
+four-module light margin, whatever the theme: a scanner expects dark on light.
+The section follows the page's row grammar, words on the left and the code
+where a control would stand, with Copy link under it on the right edge every
+control on the page shares. It renders whether or not the trust state has
+loaded because nothing in it comes from the server, and a search finds the
+Remote page by it through
+[[crates/scribe-client/src/settings/mobile_app.rs#matches_search]]. Its instructions wrap
+rather than truncate, being the only place they are written, and the whole
+address is wider than the column, so the page shows only the releases
+location and leaves the rest to Copy link. Copy link is the last of
+the page's runtime focus targets, after every trust row; it writes the link to
+the clipboard and sends nothing.
+
 ### In-app entry points
 
 Three surfaces in the running terminal window open the settings window, and all three end at  — the same call the `--settings` launch makes.

@@ -55,13 +55,13 @@
 use std::{cell::Cell, ops::Range, rc::Rc, time::Duration};
 
 use gpui::{
-    AccessibleAction, Anchor, App, Bounds, Context, CursorStyle, Decorations, ElementInputHandler,
-    EntityInputHandler, FocusHandle, FontWeight, HitboxBehavior, KeyDownEvent, Keystroke,
-    Modifiers, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, PathPromptOptions,
-    Pixels, Point, ResizeEdge, Rgba, Role, ScrollHandle, Size, Subscription, Text, Tiling,
-    TitlebarOptions, Toggled, UTF16Selection, Window, WindowBackgroundAppearance, WindowBounds,
-    WindowControlArea, WindowDecorations, WindowHandle, WindowOptions, anchored, canvas, div, fill,
-    point, prelude::*, px, rgb, rgba, size,
+    AccessibleAction, Anchor, App, Bounds, ClipboardItem, Context, CursorStyle, Decorations,
+    ElementInputHandler, EntityInputHandler, FocusHandle, FontWeight, HitboxBehavior, KeyDownEvent,
+    Keystroke, Modifiers, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent,
+    PathPromptOptions, Pixels, Point, ResizeEdge, Rgba, Role, ScrollHandle, Size, Subscription,
+    Text, Tiling, TitlebarOptions, Toggled, UTF16Selection, Window, WindowBackgroundAppearance,
+    WindowBounds, WindowControlArea, WindowDecorations, WindowHandle, WindowOptions, anchored,
+    canvas, div, fill, point, prelude::*, px, rgb, rgba, size,
 };
 use scribe_common::config::{ScribeConfig, SmartSelectionActionKind, load_config};
 use scribe_common::protocol::{
@@ -80,11 +80,12 @@ use crate::scrollbar::{
     hit_test_thumb, offset_from_drag, offset_from_track_click, round_scroll_units,
 };
 use crate::settings::apply::{canonical_color_value, workspace_root_from_value};
+use crate::settings::mobile_app::{self, ANDROID_APK_URL, DownloadCode, QUIET_ZONE, download_code};
 use crate::settings::model::{
-    ADD_CURRENT_NETWORK_ACTION, Control, ControlKind, ENV_PERSISTENCE_KEY, ENV_PREFLIGHT_ACTION,
-    REFRESH_TRUST_ACTION, REMOVE_TRUSTED_NETWORK_PREFIX, REVOKE_TRUSTED_DEVICE_PREFIX,
-    SettingsPage, keybinding_actions, keybinding_label, page_controls,
-    workspace_badge_color_controls,
+    ADD_CURRENT_NETWORK_ACTION, COPY_ANDROID_LINK_ACTION, Control, ControlKind,
+    ENV_PERSISTENCE_KEY, ENV_PREFLIGHT_ACTION, REFRESH_TRUST_ACTION, REMOVE_TRUSTED_NETWORK_PREFIX,
+    REVOKE_TRUSTED_DEVICE_PREFIX, SettingsPage, keybinding_actions, keybinding_label,
+    page_controls, workspace_badge_color_controls,
 };
 use crate::settings::release_notes::{
     ReleaseNoteBlockKind, ReleasePanelItem, ReleasePanelState, adjacent_release_index,
@@ -1595,6 +1596,7 @@ impl SettingsWindow {
                     device.device_id_hex
                 ))
             }));
+            targets.push(SettingsFocusTarget::Action(COPY_ANDROID_LINK_ACTION.to_owned()));
         }
         if self.page == SettingsPage::Workspaces && self.workspace_roots_match_search() {
             targets.extend(
@@ -2033,6 +2035,7 @@ impl SettingsWindow {
                 && workspace_roots_match_query(&query, &self.config.workspaces.roots))
             || (page == SettingsPage::Terminal
                 && smart_selection_matches_query(&self.config.terminal.smart_selection, &query))
+            || (page == SettingsPage::Remote && mobile_app::matches_search(&query))
             || self.controls_for_page(page).iter().any(|control| {
                 control.label.to_lowercase().contains(&query)
                     || control.key.to_lowercase().contains(&query)
@@ -3207,6 +3210,10 @@ impl SettingsWindow {
                 let state = server_action::request_update_check(SERVER_ACTION_TIMEOUT);
                 self.status = Some(update_check_summary(&state));
             }
+            COPY_ANDROID_LINK_ACTION => {
+                cx.write_to_clipboard(ClipboardItem::new_string(ANDROID_APK_URL.to_owned()));
+                self.status = Some("Download link copied.".to_owned());
+            }
             // Unreachable from the UI: every action key the model renders has an
             // arm above. Kept loud rather than silent so a future control wired
             // to a missing key reports itself instead of looking inert.
@@ -3838,6 +3845,7 @@ impl SettingsWindow {
         // config controls follow underneath.
         if self.page == SettingsPage::Remote {
             children.extend(self.render_trust_sections(cx));
+            children.extend(self.render_phone_app_section(cx));
         }
         if self.page == SettingsPage::Workspaces && self.workspace_roots_match_search() {
             children.extend(self.render_workspace_root_sections(window, cx));
@@ -4103,10 +4111,13 @@ impl SettingsWindow {
             rows.push(self.render_smart_selection_panel(window, cx));
             smart_inserted = true;
         }
-        if rows.is_empty()
-            && !smart_inserted
-            && !(self.page == SettingsPage::Workspaces && self.workspace_roots_match_search())
-        {
+        // A runtime section the window draws itself can be what the search
+        // found: workspace roots, or the phone app.
+        let match_is_on_screen = smart_inserted
+            || (self.page == SettingsPage::Workspaces && self.workspace_roots_match_search())
+            || (self.page == SettingsPage::Remote
+                && mobile_app::matches_search(&self.search_query.trim().to_lowercase()));
+        if rows.is_empty() && !match_is_on_screen {
             rows.push(self.note_row("No settings match this search."));
         }
         rows
@@ -5883,6 +5894,88 @@ impl SettingsWindow {
         out.push(self.section_heading("Tailscale"));
         out.push(self.note_row(&self.tailnet_note()));
         out
+    }
+
+    /// The "Phone app" section that closes the Remote page's runtime surface:
+    /// where the Android app comes from, as a QR code for the phone's camera
+    /// and as a link to copy for anything else.
+    ///
+    /// It follows the row grammar of the page, words on the left and the value
+    /// on the right: the code stands where a control would, with Copy link
+    /// under it on the right edge every control on the page shares.
+    fn render_phone_app_section(&self, cx: &mut Context<Self>) -> Vec<gpui::AnyElement> {
+        let colors = self.colors;
+        let target = SettingsFocusTarget::Action(COPY_ANDROID_LINK_ACTION.to_owned());
+        let focused = self.target_is_focused(&target);
+        let copy = action_button("Copy link", &colors)
+            .id("settings-copy-android-link")
+            .when(focused, |el| el.border_color(colors.accent))
+            .focusable()
+            .tab_stop(true)
+            .role(Role::Button)
+            // The visible words first, as the trust rows name their buttons,
+            // so "click Copy link" finds it by voice.
+            .aria_label("Copy link Scribe for Android")
+            .on_click(cx.listener(move |this, _, action_window, ctx| {
+                this.begin_pointer_interaction(&target);
+                this.run_action(COPY_ANDROID_LINK_ACTION, action_window, ctx);
+            }));
+        // The whole address is far wider than the column, so the page names
+        // where the file is published and Copy link carries the rest.
+        let link = ANDROID_APK_URL.trim_start_matches("https://");
+        let source = link.split_once("/latest").map_or(link, |(releases, _)| releases);
+        let words = div()
+            .flex_1()
+            .min_w(px(0.0))
+            .flex()
+            .flex_col()
+            .gap(px(3.0))
+            .child(row_label("Scribe for Android", colors.text).flex_none())
+            // Wrapped, not cut like a control's one-line note: this is the
+            // only place the instructions are written.
+            .child(
+                div()
+                    .font_family(UI_FONT)
+                    .text_size(px(12.0))
+                    .text_color(colors.quiet_text)
+                    .child(Text::new_inaccessible(PHONE_APP_NOTE.into())),
+            )
+            .child(
+                div()
+                    .id("settings-android-link")
+                    .role(Role::Note)
+                    .aria_label(ANDROID_APK_URL)
+                    .pt(px(6.0))
+                    .font_family(DATA_FONT)
+                    .text_size(px(11.0))
+                    .text_color(colors.dim_text)
+                    .truncate()
+                    .child(Text::new_inaccessible(source.into())),
+            );
+        let row = div()
+            .id("settings-phone-app")
+            .role(Role::Group)
+            .aria_label("Scribe for Android")
+            .aria_description(PHONE_APP_NOTE)
+            .flex_none()
+            .flex()
+            .items_start()
+            .gap_6()
+            .pb(px(12.0))
+            .child(words)
+            .child(
+                div()
+                    .w(px(VALUE_COLUMN_WIDTH))
+                    .flex_none()
+                    .flex()
+                    .flex_col()
+                    .items_end()
+                    .gap(px(10.0))
+                    .children(download_code().map(download_code_element))
+                    .child(copy),
+            )
+            .into_any_element();
+        vec![self.section_heading("Phone app"), row]
     }
 
     /// The read-only tailnet line under the Remote page (UX-003, FR-015).
@@ -7910,6 +8003,47 @@ fn hsv_color(hue: f32, saturation: f32, value: f32) -> Rgba {
 
 fn color_hex(color: Rgba) -> String {
     scribe_common::theme::rgba_to_hex([color.r, color.g, color.b, color.a])
+}
+
+/// What the Remote page says beside the download code.
+const PHONE_APP_NOTE: &str = "Scan with your phone's camera to download the latest version. \
+     Android will ask you to allow installs from your browser, because the app is not from the \
+     Play Store.";
+
+/// Logical pixels to one module of the download code: large enough that a
+/// phone reads it off the screen from arm's length.
+const QR_MODULE: f32 = 4.0;
+
+/// The download code, drawn black on white whatever the theme: a scanner
+/// expects dark modules on a light ground with a light margin around them.
+fn download_code_element(code: &'static DownloadCode) -> gpui::AnyElement {
+    div()
+        .id("settings-android-qr")
+        .role(Role::Image)
+        .aria_label("QR code for the Android app's download link")
+        .flex_none()
+        .size(px(f32::from(code.padded_side()) * QR_MODULE))
+        .child(
+            canvas(
+                |_bounds, _window, _cx| (),
+                move |bounds, (), window, _cx| {
+                    window.paint_quad(fill(bounds, gpui::white()));
+                    for run in &code.runs {
+                        let cell = Bounds {
+                            origin: point(
+                                bounds.origin.x
+                                    + px(f32::from(run.column + QUIET_ZONE) * QR_MODULE),
+                                bounds.origin.y + px(f32::from(run.row + QUIET_ZONE) * QR_MODULE),
+                            ),
+                            size: size(px(f32::from(run.len) * QR_MODULE), px(QR_MODULE)),
+                        };
+                        window.paint_quad(fill(cell, gpui::black()));
+                    }
+                },
+            )
+            .size_full(),
+        )
+        .into_any_element()
 }
 
 fn paint_color_palette(bounds: Bounds<Pixels>, window: &mut Window, hue: f32) {
