@@ -6,7 +6,7 @@ use std::str::FromStr as _;
 
 use scribe_common::ids::{SessionId, WindowId, WorkspaceId};
 use scribe_common::protocol::{
-    CiRunDelta, ClientMessage, REMOTE_PROTOCOL_VERSION, RemoteRefusal, ServerMessage,
+    CiRunDelta, ClientMessage, LanRefusal, REMOTE_PROTOCOL_VERSION, ServerMessage,
     WorkspaceMoveOperation, WorkspaceMoveRefusal, WorkspaceMoveResult, WorkspaceTreeEdge,
 };
 use scribe_common::terminal_images::{
@@ -446,11 +446,9 @@ fn insert_remote_fixtures(values: &mut BTreeMap<String, Vec<u8>>) -> Result<(), 
         insert_named(
             values,
             name,
-            &ServerMessage::RemoteHandshakeReply {
-                accepted: false,
-                refusal: Some(RemoteRefusal::IncompatibleVersion),
-                server_remote_protocol_version: server_version,
-                server_scribe_version: "fixture".to_owned(),
+            &ServerMessage::LanApprovalResult {
+                approved: false,
+                refusal: Some(LanRefusal::IncompatibleVersion),
                 version_mismatch: RemoteProtocolMismatch::between(client_version, server_version),
             },
         )?;

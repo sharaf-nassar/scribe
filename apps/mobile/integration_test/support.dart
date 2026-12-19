@@ -7,6 +7,10 @@ import 'package:scribe_mobile/windows_screen.dart';
 /// tunnels a physical device to it.
 const testHost = String.fromEnvironment('TEST_HOST', defaultValue: '10.0.2.2');
 
+/// Whether the fixture is reached over Tailscale: the app then adds it by
+/// that method, which checks the phone's VPN and dials the Tailscale address.
+const testTailscale = bool.fromEnvironment('TEST_TAILSCALE');
+
 /// Wait for an iPhone simulator to finish starting the app. Flutter turns
 /// accessibility on in every simulator a moment after launch, and a test
 /// that was already running when it did is failed for a handle it never
@@ -84,6 +88,8 @@ Future<void> addFixtureHost(
   );
   await tapVisible(tester, key('add-host'));
   await waitFor(tester, key('host-address'));
+  // Choosing the method resets the port, so it comes before the fields.
+  if (testTailscale) await tapVisible(tester, find.text('Tailscale'));
   await setField(tester, key('host-address'), testHost);
   await setField(tester, key('host-port'), port);
   await tapVisible(tester, find.text('Connect'));

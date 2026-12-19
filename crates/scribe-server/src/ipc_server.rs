@@ -37,11 +37,10 @@ use scribe_common::protocol::{
     AiLaunchSpec, AutomationAction, BEADS_BOARD_PROTOCOL_VERSION, BeadsBoardState,
     BeadsEpicGraphOutcome, BeadsIssueWrite, BeadsIssueWriteGuards, BeadsIssueWriteResult,
     CiRunDelta, ClientMessage, ControllerInfo, LanPeerInfo, LanRefusal, MAX_CI_TRACKED_HEADS,
-    ParticipantInfo, PromptMarkKind, REMOTE_PROTOCOL_VERSION, RemotePeerInfo, RemoteRefusal,
-    SearchMatch, ServerMessage, SessionInfo, ShellTool, TerminalSize, TrustedDeviceInfo,
-    TrustedNetworkInfo, WindowInfo, WorkspaceListEntry, WorkspaceMoveOperation,
-    WorkspaceMoveRefusal, WorkspaceMoveResult, WorkspaceTransferRefusal, WorkspaceTransferResult,
-    WorkspaceTreeNode,
+    ParticipantInfo, PromptMarkKind, REMOTE_PROTOCOL_VERSION, RemotePeerInfo, SearchMatch,
+    ServerMessage, SessionInfo, ShellTool, TerminalSize, TrustedDeviceInfo, TrustedNetworkInfo,
+    WindowInfo, WorkspaceListEntry, WorkspaceMoveOperation, WorkspaceMoveRefusal,
+    WorkspaceMoveResult, WorkspaceTransferRefusal, WorkspaceTransferResult, WorkspaceTreeNode,
 };
 use scribe_common::screen::{ScreenCell, ScreenSnapshot};
 use scribe_common::socket::current_uid;
@@ -644,7 +643,7 @@ pub type CiDismissals = Arc<RwLock<HashMap<PathBuf, Vec<String>>>>;
 
 /// Feature 013: identity of the client currently controlling a window under the
 /// single-writer ownership model. `Local` is a Unix-socket client on this
-/// machine; `Remote` is an authenticated tailnet peer. Tracked per window in
+/// machine; `Remote` is an approved device on either remote transport. Tracked per window in
 /// [`WindowControllers`], re-bound under the same claim path as
 /// [`ConnectedClients`] so the two never drift, and consumed by the window-list
 /// controller field (FR-009b) and the `WindowTakenOver` naming (FR-007).
@@ -652,64 +651,50 @@ pub type CiDismissals = Arc<RwLock<HashMap<PathBuf, Vec<String>>>>;
 pub enum ControllerIdentity {
     /// A local Unix-socket controller (this machine).
     Local,
-    /// A remote tailnet controller, named by device + account.
-    Remote { device_name: String, login_name: String },
+    /// A remote controller, named by the device name it advertises.
+    Remote { device_name: String },
 }
 
 impl ControllerIdentity {
     /// The window-list / picker view of this controller: `Some` only for a
-    /// remote controller (a local controller needs no device/account label).
+    /// remote controller (a local controller needs no device label).
     fn to_controller_info(&self) -> Option<ControllerInfo> {
         match self {
             ControllerIdentity::Local => None,
-            ControllerIdentity::Remote { device_name, login_name } => Some(ControllerInfo {
-                device_name: device_name.clone(),
-                login_name: login_name.clone(),
-            }),
+            ControllerIdentity::Remote { device_name } => {
+                Some(ControllerInfo { device_name: device_name.clone() })
+            }
         }
     }
 
     /// The `WindowTakenOver` frame naming this controller as the new owner, sent
     /// to a displaced client (FR-007). A local controller is named "this
-    /// machine" with no account label (the displaced peer already knows the
-    /// account is its own).
+    /// machine".
     fn window_taken_over(&self) -> ServerMessage {
-        match self {
-            ControllerIdentity::Local => ServerMessage::WindowTakenOver {
-                device_name: "this machine".to_string(),
-                login_name: String::new(),
-            },
-            ControllerIdentity::Remote { device_name, login_name } => {
-                ServerMessage::WindowTakenOver {
-                    device_name: device_name.clone(),
-                    login_name: login_name.clone(),
-                }
-            }
+        ServerMessage::WindowTakenOver {
+            device_name: self.participant_naming(),
+            login_name: scribe_common::protocol::LegacyLogin,
         }
     }
 
-    /// The `(device_name, login_name)` pair for a roster [`ParticipantInfo`]
-    /// (feature 015 T022). A local participant is named like `window_taken_over`
-    /// ("this machine", ""); the `is_local` flag carries the real distinction.
-    fn participant_naming(&self) -> (String, String) {
+    /// The device name for a roster [`ParticipantInfo`] (feature 015 T022). A
+    /// local participant is "this machine"; the `is_local` flag carries the
+    /// real distinction.
+    fn participant_naming(&self) -> String {
         match self {
-            ControllerIdentity::Local => ("this machine".to_string(), String::new()),
-            ControllerIdentity::Remote { device_name, login_name } => {
-                (device_name.clone(), login_name.clone())
-            }
+            ControllerIdentity::Local => "this machine".to_string(),
+            ControllerIdentity::Remote { device_name } => device_name.clone(),
         }
     }
 
     /// Compact identity label for the feature-013 control-transition traces
-    /// (T027): `local` for a Unix-socket controller, `device (login)` for a
+    /// (T027): `local` for a Unix-socket controller, the device name for a
     /// remote peer. Distinct from the canonical `REMOTE_AUDIT_TARGET` lines —
     /// this only annotates who holds a window across an ownership transition.
     fn transition_label(&self) -> Cow<'static, str> {
         match self {
             ControllerIdentity::Local => Cow::Borrowed("local"),
-            ControllerIdentity::Remote { device_name, login_name } => {
-                Cow::Owned(format!("{device_name} ({login_name})"))
-            }
+            ControllerIdentity::Remote { device_name } => Cow::Owned(device_name.clone()),
         }
     }
 }
@@ -1182,14 +1167,10 @@ impl WindowShare {
         let mut roster: Vec<ParticipantInfo> = self
             .participants
             .values()
-            .map(|p| {
-                let (device_name, login_name) = p.identity.participant_naming();
-                ParticipantInfo {
-                    participant_id: p.id,
-                    device_name,
-                    login_name,
-                    is_local: matches!(p.identity, ControllerIdentity::Local),
-                }
+            .map(|p| ParticipantInfo {
+                participant_id: p.id,
+                device_name: p.identity.participant_naming(),
+                is_local: matches!(p.identity, ControllerIdentity::Local),
             })
             .collect();
         roster.sort_by_key(|p| p.participant_id);
@@ -1197,13 +1178,11 @@ impl WindowShare {
     }
 
     /// The remote participants' controller info for the window-list occupancy
-    /// enrichment (feature 015 T022/T026), ordered by device then login.
+    /// enrichment (feature 015 T022/T026), ordered by device.
     fn remote_controller_infos(&self) -> Vec<ControllerInfo> {
         let mut infos: Vec<ControllerInfo> =
             self.participants.values().filter_map(|p| p.identity.to_controller_info()).collect();
-        infos.sort_by(|a, b| {
-            a.device_name.cmp(&b.device_name).then_with(|| a.login_name.cmp(&b.login_name))
-        });
+        infos.sort_by(|a, b| a.device_name.cmp(&b.device_name));
         infos
     }
 }
@@ -2047,15 +2026,16 @@ pub async fn start_ipc_server(
     }
 }
 
-// ── Feature 013: remote-control TCP transport ───────────────────────────────
+// ── Remote-control transports (features 013 and 014) ────────────────────────
 
-/// Maximum simultaneous REMOTE (TCP) connections, separate from the 32 local
-/// (`MAX_CONNECTIONS`). Excess connections are refused with a typed `Busy` after
-/// the preamble is read (contracts/remote-protocol.md Transport).
+/// Maximum simultaneous connections on the TAILNET transport, separate from
+/// the 32 local (`MAX_CONNECTIONS`). Excess connections are refused with a
+/// typed `Busy` after the preamble is read (contracts/remote-protocol.md
+/// Transport).
 const REMOTE_CONNECTION_CAP: usize = 8;
 
-/// Admission cap on pending (pre-authorization) remote connections, acquired the
-/// instant a TCP stream is accepted — before the handler is spawned — so a flood
+/// Admission cap on pending (pre-authorization) tailnet connections, acquired
+/// the instant a TCP stream is accepted — before the handler is spawned — so a flood
 /// of half-open dialers cannot spawn unbounded handshake tasks or allocate
 /// pre-auth (mirrors [`start_ipc_server`]'s pre-spawn `try_acquire_owned`). Kept
 /// generously above [`REMOTE_CONNECTION_CAP`] so in-flight handshakes never
@@ -2077,8 +2057,8 @@ const LAN_CONNECTION_CAP: usize = 8;
 /// can starve the other.
 const LAN_PENDING_HANDSHAKE_CAP: usize = 64;
 
-/// Hard size cap on the pre-auth `RemoteHandshake` preamble frame. The preamble
-/// carries only a version number plus two short strings, so a few KiB is ample;
+/// Hard size cap on the pre-approval `LanHello` preamble frame. The preamble
+/// carries only a version number plus a short string, so a few KiB is ample;
 /// bounding it far below the shared 64 MiB frame budget denies an unauthenticated
 /// dialer a large heap allocation from a forged length prefix.
 const REMOTE_PREAMBLE_MAX_BYTES: u32 = 8 * 1024;
@@ -2112,7 +2092,7 @@ const OUTPUT_QUEUE_MAX_FRAMES: usize = 8192;
 const OUTPUT_FRAME_NOMINAL_BYTES: usize = 256;
 
 /// Upper bound on how long a freshly accepted remote connection may take to send
-/// its `RemoteHandshake` preamble before it is dropped, so a silent peer cannot
+/// its `LanHello` preamble before it is dropped, so a silent peer cannot
 /// hold an accept slot open indefinitely.
 const REMOTE_HANDSHAKE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
 
@@ -2149,19 +2129,6 @@ const REMOTE_SEVER_NOTICE_TIMEOUT: std::time::Duration = std::time::Duration::fr
 /// (contracts/settings-and-config.md Audit log surface).
 const REMOTE_AUDIT_TARGET: &str = "scribe_server::remote_audit";
 
-/// How an accepted remote connection is named in the audit log. Feature 013's
-/// tailnet path logs `remote: … peer=<node> user=<login>` (kept byte-identical);
-/// feature 014's LAN path logs `lan: … device=<label> id=<short>` per
-/// contracts/settings-and-config.md, so the accepted/disconnect audit lines match
-/// the transport a connection actually arrived on.
-enum RemoteAudit {
-    /// Feature 013 tailnet peer — `remote:` audit lines.
-    Tailnet,
-    /// Feature 014 LAN device — `lan:` audit lines, tagged with the pinned
-    /// device's short id.
-    Lan { device_id_short: String },
-}
-
 /// Why the LAN transport is being taken dormant, for the `lan: dormant …` audit
 /// line (contracts/settings-and-config.md Audit log surface). Only the two
 /// user-meaningful transitions are audited; the fail-closed operational cases
@@ -2176,16 +2143,21 @@ enum LanDormantReason {
     NetworkUntrusted,
 }
 
+/// How an accepted remote connection is named in the audit log: the transport
+/// it arrived on, which is the line's prefix, and the short id of the approved
+/// device behind it. Both transports log the same fields, because both admit a
+/// device the same way.
+struct RemoteAudit {
+    transport: Transport,
+    device_id_short: String,
+}
+
 /// The identity of an accepted remote connection, carried into the shared
-/// dispatch so the accepted/disconnect audit lines can name the peer. For a
-/// tailnet peer `node_name`/`login_name` are the tailnet node + account; for a
-/// LAN device `node_name` is the peer's advertised label and `login_name` is
-/// empty (LAN carries no account). [`audit`](Self::audit) selects the audit-line
-/// format.
+/// dispatch so the accepted/disconnect audit lines can name the peer.
+/// `node_name` is the label the device advertises, shown to the user and never
+/// a trust key.
 struct RemoteContext {
     node_name: String,
-    login_name: String,
-    /// Selects the transport-specific audit-line format (feature 014).
     audit: RemoteAudit,
     /// Feature 013 (T023): fires when remote access is disabled. The shared read
     /// paths `select!` on it so a disable drops this connection out of its loop
@@ -2199,8 +2171,6 @@ struct RemoteContext {
 /// lines can still name the peer.
 struct RemoteIdentity {
     node_name: String,
-    login_name: String,
-    /// Selects the transport-specific audit-line format (feature 014).
     audit: RemoteAudit,
 }
 
@@ -2852,64 +2822,65 @@ async fn shutdown_output_queue(sink: &OutputSink, mut drain_task: tokio::task::J
 }
 
 /// Which remote transport a listener/connection belongs to (feature 014,
-/// analysis C4/S1). Feature 013's tailnet (Tailscale) path and feature 014's LAN
-/// (mutual-TLS) path each own an independent [`TransportControl`] — their own
-/// `enabled` flag, admission caps, and sever registry — so disabling or going
-/// dormant on one transport severs only that transport's connections and LAN
-/// load can never starve tailnet admission.
+/// analysis C4/S1). The two are routes to one protocol: every remote device,
+/// however it arrives, runs mutual TLS and the device-approval gate. What they
+/// keep apart is where they listen and what is theirs to switch off. Each owns
+/// an independent [`TransportControl`] — its own `enabled` flag, admission
+/// caps, and sever registry — so disabling or going dormant on one severs only
+/// that transport's connections and load on one can never starve the other.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum Transport {
-    /// Feature 013 tailnet (Tailscale) transport — behavior byte-identical to
-    /// the pre-014 single-transport `RemoteControl`.
+    /// The machine's Tailscale addresses, while `remote.enabled`.
     Tailnet,
-    /// Feature 014 LAN (mutual-TLS) transport.
+    /// The physical local network, while `remote.lan.enabled` and the network
+    /// is trusted.
     Lan,
 }
 
-/// One live accepted connection's sever handle, plus — for the LAN transport —
-/// the pinned device that owns it, so a per-device revoke can target just its
-/// connections without touching any other (feature 014, FR-010).
+impl Transport {
+    /// The prefix of this transport's audit lines.
+    fn audit(self) -> &'static str {
+        match self {
+            Self::Tailnet => "remote",
+            Self::Lan => "lan",
+        }
+    }
+}
+
+/// One live accepted connection's sever handle, plus the approved device that
+/// owns it, so a per-device revoke can target just its connections without
+/// touching any other (feature 014, FR-010).
 struct SeverHandle {
     /// Fires this connection out of its message loop and through the normal
     /// detach cleanup (owning sessions untouched, FR-016/FR-010).
     sever: tokio::sync::oneshot::Sender<()>,
-    /// The pinned LAN `device_id = SHA-256(SPKI)` this connection authenticated
-    /// as, or `None` for a tailnet connection (which carries no Scribe device
-    /// identity). Drives the LAN `device_id -> connection-id` index.
-    device_id: Option<DeviceId>,
+    /// The pinned `device_id = SHA-256(SPKI)` this connection authenticated as.
+    /// Drives the `device_id -> connection-id` index.
+    device_id: DeviceId,
 }
 
 /// A single transport's registry of live accepted connections (feature 013 T023,
 /// generalized per-transport in feature 014). Every connection registers its
 /// sever channel under a process-unique id; firing a sever drops that connection
-/// out of its loop through the normal detach path. For the LAN transport a
-/// secondary `device_id -> {connection ids}` index is maintained so a per-device
-/// revoke can later sever only that device's connections (FR-010); a tailnet
-/// connection has no device identity, so its entries carry `None` and the index
-/// stays empty. Both maps are mutated together under the enclosing `Mutex`, so
+/// out of its loop through the normal detach path. A secondary
+/// `device_id -> {connection ids}` index is maintained so a per-device revoke
+/// can later sever only that device's connections (FR-010). Both maps are
+/// mutated together under the enclosing `Mutex`, so
 /// they cannot drift. A per-device revoke queries this index by `device_id` via
 /// [`drain_device`](SeverRegistry::drain_device) (feature 014 T027).
 #[derive(Default)]
 struct SeverRegistry {
     /// connection id → its sever handle.
     by_conn: HashMap<u64, SeverHandle>,
-    /// device id → the connection ids it currently owns (LAN only; empty for the
-    /// tailnet transport).
+    /// device id → the connection ids it currently owns.
     by_device: HashMap<DeviceId, HashSet<u64>>,
 }
 
 impl SeverRegistry {
-    /// Register a connection's sever channel under `id`, additionally indexing it
-    /// by `device_id` when the connection carries one (LAN).
-    fn insert(
-        &mut self,
-        id: u64,
-        sever: tokio::sync::oneshot::Sender<()>,
-        device_id: Option<DeviceId>,
-    ) {
-        if let Some(device_id) = device_id {
-            self.by_device.entry(device_id).or_default().insert(id);
-        }
+    /// Register a connection's sever channel under `id`, indexed by the device
+    /// it authenticated as.
+    fn insert(&mut self, id: u64, sever: tokio::sync::oneshot::Sender<()>, device_id: DeviceId) {
+        self.by_device.entry(device_id).or_default().insert(id);
         self.by_conn.insert(id, SeverHandle { sever, device_id });
     }
 
@@ -2919,15 +2890,12 @@ impl SeverRegistry {
         let Some(handle) = self.by_conn.remove(&id) else {
             return;
         };
-        let Some(device_id) = handle.device_id else {
-            return;
-        };
-        let Some(ids) = self.by_device.get_mut(&device_id) else {
+        let Some(ids) = self.by_device.get_mut(&handle.device_id) else {
             return;
         };
         ids.remove(&id);
         if ids.is_empty() {
-            self.by_device.remove(&device_id);
+            self.by_device.remove(&handle.device_id);
         }
     }
 
@@ -3009,8 +2977,7 @@ impl TransportControl {
 /// disabling or going dormant on one transport severs only its own connections,
 /// plus a `device_id -> connection-id` index (inside each transport's
 /// [`SeverRegistry`]) so a per-device revoke and a per-transport disable target
-/// only the right connections (FR-010/FR-012). The tailnet path is preserved
-/// byte-for-byte.
+/// only the right connections (FR-010/FR-012).
 pub struct RemoteControl {
     /// Poked (synchronously, no await) whenever the config changes so the
     /// supervisor re-reads and re-applies the `[remote]` / `[remote.lan]` tables.
@@ -3029,13 +2996,12 @@ pub struct RemoteControl {
     /// Monotonic allocator for sever-registry connection ids, shared across
     /// transports so every live connection has a process-unique id.
     next_conn_id: AtomicU64,
-    /// Feature 013 tailnet transport (caps [`REMOTE_CONNECTION_CAP`] /
-    /// [`REMOTE_PENDING_HANDSHAKE_CAP`]); behavior byte-identical to the pre-014
-    /// single-transport `RemoteControl`.
+    /// The tailnet transport (caps [`REMOTE_CONNECTION_CAP`] /
+    /// [`REMOTE_PENDING_HANDSHAKE_CAP`]).
     tailnet: TransportControl,
-    /// Feature 014 LAN transport (its OWN caps [`LAN_CONNECTION_CAP`] /
+    /// The LAN transport (its OWN caps [`LAN_CONNECTION_CAP`] /
     /// [`LAN_PENDING_HANDSHAKE_CAP`], sever registry, and device index),
-    /// independent of tailnet. The LAN listener is wired by feature 014 T010/T011.
+    /// independent of tailnet.
     lan: TransportControl,
     /// Feature 014 LAN concurrent-pending-approval registry (a separate cap +
     /// per-hold timeout, analysis S1): correlates a pushed `LanApprovalRequest`
@@ -3062,7 +3028,7 @@ pub struct RemoteControl {
     /// `mDNS` browse while the LAN transport is active, read by the local-only
     /// `ListLanPeers` dispatch handler. `None` while the LAN transport is dormant
     /// or off, so the handler returns an empty list (fail-closed, mirroring the
-    /// tailnet `ListRemotePeers`). Published by [`start_lan`](Self::start_lan) on
+    /// tailnet `ListRemotePeers`). Published by [`apply_lan`](Self::apply_lan) on
     /// activation and cleared by [`deactivate_lan`](Self::deactivate_lan); read
     /// behind a short `std::sync::Mutex` critical section off the `.await` path.
     lan_peer_handle: std::sync::Mutex<Option<LanPeerHandle>>,
@@ -3200,13 +3166,13 @@ impl RemoteControl {
     /// [`sever_all_connections`](Self::sever_all_connections)) so each live
     /// connection drops out of its message loop and runs the normal detach
     /// cleanup. Registered before serving begins so even a pre-Hello connection is
-    /// signalable. A LAN connection passes its pinned `device_id` so a per-device
-    /// revoke can later sever just it (FR-010); a tailnet connection passes `None`.
+    /// signalable. The connection's pinned `device_id` is indexed so a per-device
+    /// revoke can later sever just it (FR-010).
     async fn register_connection(
         &self,
         transport: Transport,
         sever: tokio::sync::oneshot::Sender<()>,
-        device_id: Option<DeviceId>,
+        device_id: DeviceId,
     ) -> Option<u64> {
         // Check the transport's `enabled` flag under the same lock its
         // `sever_all_connections` drains under. `disable` clears `enabled` (via
@@ -3234,15 +3200,18 @@ impl RemoteControl {
     /// (bound strictly to this machine's tailnet addresses, never `0.0.0.0`),
     /// stop it when disabled, or rebind it when the port or address set changed.
     /// Idempotent when already matching. Fails closed — the listener stays down —
-    /// on any tailnet `LocalAPI` error. Never restarts the server (research D8).
-    /// `state` is the supervisor task's own tailnet listener state (no shared
-    /// lock). Operates solely on the tailnet transport; the LAN transport is
-    /// reconciled independently by [`apply_lan`](Self::apply_lan).
+    /// on any tailnet `LocalAPI` error and when the device identity cannot be
+    /// read, since nothing is served without mutual TLS. Never restarts the
+    /// server (research D8). `state` is the supervisor task's own tailnet
+    /// listener state (no shared lock). Operates solely on the tailnet transport;
+    /// the LAN transport is reconciled independently by
+    /// [`apply_lan`](Self::apply_lan).
     async fn apply_tailnet(
         self: &Arc<Self>,
         state: &mut RemoteListenerState,
         cfg: &scribe_config::RemoteConfig,
-        server: &IpcServerState,
+        runtime: &mut RemoteRuntime,
+        sup: RemoteSupervise<'_>,
     ) {
         if !cfg.enabled {
             self.disable(Transport::Tailnet, state).await;
@@ -3269,6 +3238,11 @@ impl RemoteControl {
             return;
         }
 
+        let Some(identity) = runtime.identity().await else {
+            self.stop(Transport::Tailnet, state);
+            return;
+        };
+
         // No-op when already bound to the same port + address set.
         if let Some(running) = &state.running
             && running.port == cfg.port
@@ -3280,7 +3254,8 @@ impl RemoteControl {
         // First start, or a port/address change: tear the old listener down and
         // rebind fresh.
         self.stop(Transport::Tailnet, state);
-        self.start(state, cfg.port, addrs, server).await;
+        let accept = self.accept_context(Transport::Tailnet, &identity, sup);
+        self.start(state, RemoteBind { port: cfg.port, addrs }, accept).await;
     }
 
     /// Reconcile the LAN transport with the `[remote.lan]` config (feature 014
@@ -3298,8 +3273,8 @@ impl RemoteControl {
         self: &Arc<Self>,
         state: &mut RemoteListenerState,
         cfg: &scribe_config::LanRemoteConfig,
-        runtime: &mut LanRuntime,
-        sup: LanSupervise<'_>,
+        runtime: &mut RemoteRuntime,
+        sup: RemoteSupervise<'_>,
     ) {
         // Off (the default): tear any LAN listener + advertising down.
         if !cfg.enabled {
@@ -3338,13 +3313,12 @@ impl RemoteControl {
 
         // Materialize the device identity lazily on first activation; fail closed
         // (dormant) if the keyring is unavailable — the private key is never written
-        // in the clear and a keyring-less host cannot be an owning-side LAN host in
-        // v1 (analysis I2).
-        if let Err(error) = runtime.ensure_identity().await {
-            warn!(%error, "LAN device identity unavailable; keeping the LAN transport dormant");
+        // in the clear and a keyring-less host cannot be an owning-side host in v1
+        // (analysis I2).
+        let Some(identity) = runtime.identity().await else {
             self.deactivate_lan(state, runtime, None).await;
             return;
-        }
+        };
 
         // No-op when already bound to the same port + physical-LAN address set —
         // advertising is already up (mirrors `apply_tailnet`).
@@ -3358,32 +3332,37 @@ impl RemoteControl {
         // First activation, or a port/address change (a roam or DHCP renew):
         // rebind fresh and re-advertise. Live LAN connections are kept across a
         // rebind — only a full disable severs them — matching the tailnet path.
-        // Assemble the per-connection accept context from the now-materialized
-        // identity (a defensive fail-closed if it is somehow still absent).
-        let Some(identity) = runtime.identity.clone() else {
-            warn!("LAN listener start requested without a device identity; staying dormant");
-            self.deactivate_lan(state, runtime, None).await;
-            return;
-        };
-        let accept = self.lan_accept_context(&identity, sup);
+        let accept = self.accept_context(Transport::Lan, &identity, sup);
         self.stop(Transport::Lan, state);
-        self.start_lan(state, LanBind { port: cfg.port, addrs }, runtime, accept).await;
+        let bound = self.start(state, RemoteBind { port: cfg.port, addrs }, accept).await;
+        if bound.is_empty() {
+            return;
+        }
+        // Advertise the bound physical-LAN address(es) so peers discover this host
+        // only while the transport is genuinely active (FR-018), then publish the
+        // now-browsing peer view so the local-only `ListLanPeers` handler reads
+        // live discovery; a missing handle (mDNS unavailable) leaves it cleared,
+        // and the handler then reports no peers.
+        runtime.advertise(&bound, cfg.port);
+        self.publish_lan_peers(runtime.peer_handle());
     }
 
-    /// Assemble the per-connection LAN accept context (feature 014 T011) from this
-    /// machine's materialized device identity plus the shared trust/network state:
-    /// the mutual-TLS layer (presenting this device's cert, pinning peers against
-    /// the LIVE trusted-device store), the server state threaded into each
-    /// accepted connection's dispatch, and the trusted-networks store (for the
-    /// approval prompt's network label). Cheap to clone per accepted connection.
-    fn lan_accept_context(
+    /// Assemble `transport`'s per-connection accept context from this machine's
+    /// materialized device identity plus the shared trust/network state: the
+    /// mutual-TLS layer (presenting this device's cert, pinning peers against the
+    /// LIVE trusted-device store), the server state threaded into each accepted
+    /// connection's dispatch, and the trusted-networks store (for the approval
+    /// prompt's network label). Cheap to clone per accepted connection.
+    fn accept_context(
         self: &Arc<Self>,
+        transport: Transport,
         identity: &DeviceIdentity,
-        sup: LanSupervise<'_>,
-    ) -> LanAccept {
+        sup: RemoteSupervise<'_>,
+    ) -> RemoteAccept {
         let pins: Arc<dyn DevicePins> =
             Arc::new(TrustedDevicePins(Arc::clone(&self.trusted_devices)));
-        LanAccept {
+        RemoteAccept {
+            transport,
             server: sup.server.clone(),
             control: Arc::clone(self),
             lan_tls: Arc::new(LanTls::new(identity.cert_chain(), identity.signing_key(), pins)),
@@ -3403,7 +3382,7 @@ impl RemoteControl {
     async fn deactivate_lan(
         &self,
         state: &mut RemoteListenerState,
-        runtime: &mut LanRuntime,
+        runtime: &mut RemoteRuntime,
         reason: Option<LanDormantReason>,
     ) {
         let was_active = state.running.is_some();
@@ -3426,7 +3405,7 @@ impl RemoteControl {
     }
 
     /// Publish (or, with `None`, clear) the LAN peer view the local-only
-    /// `ListLanPeers` handler reads. [`start_lan`](Self::start_lan) publishes the
+    /// `ListLanPeers` handler reads. [`apply_lan`](Self::apply_lan) publishes the
     /// active discovery's [`LanPeerHandle`] once browsing is up, and
     /// [`deactivate_lan`](Self::deactivate_lan) clears it on dormancy so a dormant
     /// LAN reports no peers. Runs only in the single supervisor task; the sync lock
@@ -3606,89 +3585,45 @@ impl RemoteControl {
         }
     }
 
-    /// Bind one LAN listener per physical-LAN address on `port`, spawn its accept
-    /// loop, mark the LAN transport enabled, and advertise over mDNS — the LAN
-    /// counterpart to [`start`](Self::start). Sets the LAN transport's `enabled`
-    /// only if at least one address bound. Feature 014 T010 owns the listener
-    /// lifecycle here; each accepted connection's `tokio-rustls` mutual handshake,
-    /// device-approval gate, and hand-off to [`serve_connection`] run in
-    /// [`lan_accept_loop`] → [`handle_lan_client`] (T011).
-    async fn start_lan(
+    /// Bind one listener per address of `bind` on the transport `accept` is for,
+    /// spawn its accept loop, and mark that transport enabled. Each accepted
+    /// connection's `tokio-rustls` mutual handshake, device-approval gate, and
+    /// hand-off to [`serve_connection`] run in [`remote_accept_loop`] →
+    /// [`handle_remote_client`]. Returns the addresses that bound: none means the
+    /// transport stays down and its `enabled` is left clear.
+    async fn start(
         &self,
         state: &mut RemoteListenerState,
-        bind: LanBind,
-        runtime: &mut LanRuntime,
-        accept: LanAccept,
-    ) {
-        let LanBind { port, addrs } = bind;
+        bind: RemoteBind,
+        accept: RemoteAccept,
+    ) -> Vec<IpAddr> {
+        let RemoteBind { port, addrs } = bind;
+        let transport = accept.transport;
         let mut accept_tasks = Vec::new();
         let mut bound_addrs = Vec::new();
         for ip in addrs {
             let sockaddr = SocketAddr::new(ip, port);
             match TcpListener::bind(sockaddr).await {
                 Ok(listener) => {
-                    accept_tasks.push(tokio::spawn(lan_accept_loop(listener, accept.clone())));
+                    accept_tasks.push(tokio::spawn(remote_accept_loop(listener, accept.clone())));
                     bound_addrs.push(ip);
-                    info!(%sockaddr, "LAN remote-control listener bound");
+                    info!(%sockaddr, ?transport, "remote-control listener bound");
                 }
                 Err(e) => {
-                    warn!(%sockaddr, "failed to bind LAN remote-control listener: {e}");
+                    warn!(%sockaddr, ?transport, "failed to bind remote-control listener: {e}");
                 }
             }
         }
         if accept_tasks.is_empty() {
-            warn!(
-                "LAN access enabled and trusted but every physical-LAN bind failed; LAN inactive"
-            );
-            return;
+            warn!(?transport, "remote access enabled but every bind failed; transport inactive");
+            return bound_addrs;
         }
         // Publish the accepting state only once a listener is actually up, so the
         // disable-race check never reports `enabled` for a down listener.
-        self.lan.enabled.store(true, Ordering::SeqCst);
-        // Advertise the bound physical-LAN address(es) so peers discover this host
-        // only while the transport is genuinely active (FR-018).
-        runtime.advertise(&bound_addrs, port);
-        // Publish the now-browsing peer view so the local-only `ListLanPeers`
-        // handler reads live discovery; a missing handle (mDNS unavailable) leaves
-        // it cleared, and the handler then reports no peers.
-        self.publish_lan_peers(runtime.peer_handle());
-        state.running = Some(RunningRemoteListener { port, addrs: bound_addrs, accept_tasks });
-    }
-
-    /// Bind one tailnet listener per address on `port` and spawn its accept task.
-    /// Sets the tailnet transport's `enabled` only if at least one address bound.
-    async fn start(
-        self: &Arc<Self>,
-        state: &mut RemoteListenerState,
-        port: u16,
-        addrs: Vec<IpAddr>,
-        server: &IpcServerState,
-    ) {
-        let mut accept_tasks = Vec::new();
-        let mut bound_addrs = Vec::new();
-        for ip in addrs {
-            let sockaddr = SocketAddr::new(ip, port);
-            match TcpListener::bind(sockaddr).await {
-                Ok(listener) => {
-                    let server = server.clone();
-                    let control = Arc::clone(self);
-                    accept_tasks.push(tokio::spawn(remote_accept_loop(listener, server, control)));
-                    bound_addrs.push(ip);
-                    info!(%sockaddr, "remote-control listener bound");
-                }
-                Err(e) => {
-                    warn!(%sockaddr, "failed to bind remote-control listener: {e}");
-                }
-            }
-        }
-        if accept_tasks.is_empty() {
-            warn!("remote access enabled but every tailnet bind failed; remote access inactive");
-            return;
-        }
-        // Publish the accepting state only once a listener is actually up, so the
-        // disable-race check never reports `enabled` for a down listener.
-        self.tailnet.enabled.store(true, Ordering::SeqCst);
-        state.running = Some(RunningRemoteListener { port, addrs: bound_addrs, accept_tasks });
+        self.transport_control(transport).enabled.store(true, Ordering::SeqCst);
+        state.running =
+            Some(RunningRemoteListener { port, addrs: bound_addrs.clone(), accept_tasks });
+        bound_addrs
     }
 
     /// Stop accepting on `transport`'s listener: clear that transport's `enabled`
@@ -3727,14 +3662,13 @@ impl RemoteControl {
         // transport's, via its own sever registry.
         self.stop(transport, state);
         let severed = self.sever_all_connections(transport).await;
-        // The tailnet `severed` audit line is preserved byte-for-byte (feature
-        // 013); the LAN transport's dormant/disable audit is added with the LAN
-        // audit surface (feature 014 T022).
+        // The tailnet transport audits the sever here; the LAN transport's
+        // counterpart is the `lan: dormant …` line `deactivate_lan` emits.
         if severed > 0 && transport == Transport::Tailnet {
             info!(
                 target: REMOTE_AUDIT_TARGET,
                 "remote: severed reason={}",
-                audit_reason(RemoteRefusal::Disabled)
+                audit_refusal(LanRefusal::Disabled)
             );
             debug!(count = severed, "severed live remote connections on disable");
         }
@@ -3766,62 +3700,71 @@ impl RemoteControl {
         count
     }
 
-    /// Fire the sever signal for every live LAN connection owned by `device_id`,
-    /// returning how many were signaled. The per-device counterpart to
-    /// [`sever_all_connections`](Self::sever_all_connections): it drains only the
-    /// matched connections from the LAN transport's `device_id -> connection-id`
-    /// index (T009) so a revoked device drops out of its message loop through the
-    /// normal detach path while every other connection and the owning sessions stay
-    /// live (FR-010, SC-006). Only the LAN transport carries a device index; the
-    /// tailnet transport is never consulted. The registry is drained under its lock
-    /// and each sever is sent with the lock released, mirroring
+    /// Fire the sever signal for every live connection owned by `device_id`, on
+    /// either transport, returning how many were signaled. The per-device
+    /// counterpart to [`sever_all_connections`](Self::sever_all_connections): it
+    /// drains only the matched connections from each transport's
+    /// `device_id -> connection-id` index (T009) so a revoked device drops out of
+    /// its message loop through the normal detach path while every other
+    /// connection and the owning sessions stay live (FR-010, SC-006). A device is
+    /// approved once for both transports, so a revoke that left its Tailscale
+    /// connection up would revoke nothing while the device is away from home.
+    /// Each registry is drained under its lock and each sever is sent with the
+    /// lock released, mirroring
     /// [`sever_all_connections`](Self::sever_all_connections).
     async fn sever_device_connections(&self, device_id: &DeviceId) -> usize {
-        let severs = {
-            let mut conns = self.lan.connections.lock().await;
-            conns.drain_device(device_id)
-        };
+        let mut severs = Vec::new();
+        for transport in [Transport::Tailnet, Transport::Lan] {
+            let mut conns = self.transport_control(transport).connections.lock().await;
+            severs.append(&mut conns.drain_device(device_id));
+        }
         let count = severs.len();
         for sever in severs {
             // Same harmless race as the bulk sever: a receiver whose serve task is
             // already tearing down makes `send` return `Err`.
             if sever.send(()).is_err() {
-                debug!("LAN revoke sever target already gone");
+                debug!("revoke sever target already gone");
             }
         }
         count
     }
 }
 
-/// The LAN transport's supervisor-owned runtime, built lazily on first
+/// The remote transports' supervisor-owned runtime, built lazily on first
 /// activation and carried across apply cycles (feature 014 T010). It holds the
-/// persistent per-install [`DeviceIdentity`] — materialized only when the LAN
-/// transport actually goes active, since generating/sealing it needs an
-/// interactive keyring (analysis I2) — and the active mDNS [`LanDiscovery`]
-/// handle, which is torn down (sending an mDNS goodbye) whenever the transport
-/// goes dormant. Lives in the [`remote_supervisor`] task, off the shared
-/// [`RemoteControl`], so nothing here is touched by the dispatch or accept paths.
+/// persistent per-install [`DeviceIdentity`] both transports present —
+/// materialized only when one actually goes active, since generating/sealing it
+/// needs an interactive keyring (analysis I2) — and the LAN transport's active
+/// mDNS [`LanDiscovery`] handle, which is torn down (sending an mDNS goodbye)
+/// whenever that transport goes dormant. Lives in the [`remote_supervisor`]
+/// task, off the shared [`RemoteControl`], so nothing here is touched by the
+/// dispatch or accept paths.
 #[derive(Default)]
-struct LanRuntime {
+struct RemoteRuntime {
     /// The device identity, generated and keyring-sealed on first activation and
-    /// then kept for the process. `None` until the LAN transport first goes
-    /// active. Held in an `Arc` so the per-listener [`LanTls`] can share it
-    /// cheaply across every accepted connection's handshake.
+    /// then kept for the process. `None` until a transport first goes active.
+    /// Held in an `Arc` so each listener's [`LanTls`] can share it cheaply across
+    /// every accepted connection's handshake.
     identity: Option<Arc<DeviceIdentity>>,
-    /// The mDNS advertise + browse handle, present only while the transport is
-    /// active. Dropping it sends the mDNS goodbye and shuts the daemon down.
+    /// The mDNS advertise + browse handle, present only while the LAN transport
+    /// is active. Dropping it sends the mDNS goodbye and shuts the daemon down.
     discovery: Option<LanDiscovery>,
 }
 
-impl LanRuntime {
-    /// Ensure the device identity exists, generating and sealing it on first use.
-    /// Fails closed (leaving `identity` `None`) when the state dir or keyring is
-    /// unavailable, so the caller keeps the LAN transport dormant.
-    async fn ensure_identity(&mut self) -> Result<(), crate::lan::identity::IdentityError> {
+impl RemoteRuntime {
+    /// The device identity, generated and sealed on first use. `None` — with the
+    /// reason logged — when the state dir or keyring is unavailable, so the
+    /// caller keeps its transport down: nothing is served without mutual TLS.
+    async fn identity(&mut self) -> Option<Arc<DeviceIdentity>> {
         if self.identity.is_none() {
-            self.identity = Some(Arc::new(crate::lan::identity::load_or_generate().await?));
+            match crate::lan::identity::load_or_generate().await {
+                Ok(identity) => self.identity = Some(Arc::new(identity)),
+                Err(error) => {
+                    warn!(%error, "device identity unavailable; keeping remote access down");
+                }
+            }
         }
-        Ok(())
+        self.identity.clone()
     }
 
     /// Advertise this machine on the LAN over mDNS with the bound physical-LAN
@@ -3893,8 +3836,8 @@ impl LanRuntime {
 /// tailnet and LAN listeners purely from config (feature 013 T032; feature 014
 /// T029). A handoff carries no remote/LAN listener or connection state, no
 /// device identity, and no trust stores (see [`crate::handoff::HandoffState`]):
-/// the LAN transport re-materializes its device identity from the keyring/disk
-/// via [`LanRuntime::ensure_identity`] and reads the trust stores that
+/// each transport re-materializes the device identity from the keyring/disk
+/// via [`RemoteRuntime::identity`] and reads the trust stores that
 /// [`RemoteControl::new`] reloads from disk, so the keypair on disk/keyring need
 /// not cross the wire and the reconstituted server keeps the SAME pinned
 /// identity. The old server's remote/LAN connections drop when it exits and the
@@ -3905,10 +3848,10 @@ pub async fn remote_supervisor(control: Arc<RemoteControl>, server: IpcServerSta
     // disturbs the other.
     let mut tailnet_state = RemoteListenerState { running: None };
     let mut lan_state = RemoteListenerState { running: None };
-    // The LAN transport's lazily-built runtime (device identity + mDNS handle),
-    // owned by this task so the identity is only materialized once the LAN
+    // The lazily-built runtime both transports share (device identity + mDNS
+    // handle), owned by this task so the identity is only materialized once a
     // transport actually goes active.
-    let mut lan_runtime = LanRuntime::default();
+    let mut runtime = RemoteRuntime::default();
     // The trusted-networks store backs the LAN activation gate (`apply_lan`), the
     // network-change watcher, AND the local-only add/remove/list handlers, so it
     // lives on the shared `RemoteControl` (loaded from disk in `RemoteControl::new`,
@@ -3943,15 +3886,9 @@ pub async fn remote_supervisor(control: Arc<RemoteControl>, server: IpcServerSta
                     reconcile_shares_for_mode_change(&server, control.sharing_snapshot()).await;
                     mobile_control::sharing_changed(&server).await;
                 }
-                control.apply_tailnet(&mut tailnet_state, &cfg.remote, &server).await;
-                control
-                    .apply_lan(
-                        &mut lan_state,
-                        &cfg.remote.lan,
-                        &mut lan_runtime,
-                        LanSupervise { networks: &control.trusted_networks, server: &server },
-                    )
-                    .await;
+                let sup = RemoteSupervise { networks: &control.trusted_networks, server: &server };
+                control.apply_tailnet(&mut tailnet_state, &cfg.remote, &mut runtime, sup).await;
+                control.apply_lan(&mut lan_state, &cfg.remote.lan, &mut runtime, sup).await;
             }
             Err(e) => {
                 warn!("remote supervisor: config load failed ({e}); listeners left unchanged");
@@ -3972,97 +3909,48 @@ fn addr_set_matches(a: &[IpAddr], b: &[IpAddr]) -> bool {
     b.iter().all(|ip| set.contains(ip))
 }
 
-/// Accept loop for one bound tailnet listener. Spawned per address by
-/// [`RemoteControl::start`] and aborted on disable/rebind. Every accepted stream
-/// is handed to [`handle_remote_client`], which runs the preamble.
-async fn remote_accept_loop(
-    listener: TcpListener,
-    server: IpcServerState,
-    control: Arc<RemoteControl>,
-) {
-    loop {
-        match listener.accept().await {
-            Ok((stream, peer_addr)) => {
-                // Admission control (FR-013 hardening): reserve a pending-handshake
-                // permit the instant the stream is accepted — BEFORE spawning any
-                // handler or reading a byte — so a flood of half-open dialers cannot
-                // spawn unbounded pre-auth work (mirrors `start_ipc_server`). Excess
-                // dialers are dropped immediately; the stream closes with the scope.
-                let Ok(handshake_permit) =
-                    Arc::clone(&control.tailnet.handshake_limit).try_acquire_owned()
-                else {
-                    debug!(
-                        %peer_addr,
-                        cap = REMOTE_PENDING_HANDSHAKE_CAP,
-                        "pending-handshake admission cap reached; dropping remote connection"
-                    );
-                    continue;
-                };
-                // Match the local socket's latency profile for keystroke traffic.
-                if let Err(e) = stream.set_nodelay(true) {
-                    debug!(%peer_addr, "failed to set TCP_NODELAY on remote connection: {e}");
-                }
-                // Defense-in-depth: OS keepalive so a vanished peer is eventually
-                // detected at the TCP layer (the app idle-read timeout is the
-                // primary reclamation — see `REMOTE_IDLE_READ_TIMEOUT`).
-                enable_tcp_keepalive(&stream, peer_addr);
-                let server = server.clone();
-                let control = Arc::clone(&control);
-                tokio::spawn(async move {
-                    // `Box::pin` the large handshake future so it lives on the heap
-                    // rather than bloating this spawned task's stack frame.
-                    Box::pin(handle_remote_client(stream, peer_addr, server, control)).await;
-                    drop(handshake_permit);
-                });
-            }
-            Err(e) => {
-                error!("remote accept error: {e}");
-                // A network listener can surface persistent accept errors (e.g.
-                // EMFILE); a brief pause avoids a hot error loop.
-                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
-            }
-        }
-    }
-}
-
-/// The supervisor-owned cross-cutting dependencies threaded into the LAN
-/// reconcile path beyond the listener state + config: the shared trusted-networks
-/// store and the IPC server state. Borrowed as one `Copy` handle so
-/// [`RemoteControl::apply_lan`] stays under Clippy's argument threshold (mirrors
-/// [`ConnState`]).
+/// The supervisor-owned cross-cutting dependencies threaded into both
+/// reconcile paths beyond the listener state + config: the shared
+/// trusted-networks store and the IPC server state. Borrowed as one `Copy`
+/// handle so [`RemoteControl::apply_lan`] stays under Clippy's argument
+/// threshold (mirrors [`ConnState`]).
 #[derive(Clone, Copy)]
-struct LanSupervise<'a> {
+struct RemoteSupervise<'a> {
     networks: &'a SharedTrustedNetworks,
     server: &'a IpcServerState,
 }
 
-/// One LAN listener generation's bind target — the port plus the physical-LAN
-/// addresses to bind. Bundled so [`RemoteControl::start_lan`] stays under
-/// Clippy's argument threshold.
-struct LanBind {
+/// One listener generation's bind target — the port plus the addresses to
+/// bind. Bundled so [`RemoteControl::start`] stays under Clippy's argument
+/// threshold.
+struct RemoteBind {
     port: u16,
     addrs: Vec<IpAddr>,
 }
 
-/// The per-connection LAN accept context (feature 014 T011): everything the
-/// accept loop + handler need to run a mutual-TLS handshake, gate approval, and
-/// hand off to [`serve_connection`]. Built once per listener generation by
-/// [`RemoteControl::lan_accept_context`] and cloned per accepted connection (all
+/// The per-connection accept context (feature 014 T011): everything the accept
+/// loop + handler need to run a mutual-TLS handshake, gate approval, and hand
+/// off to [`serve_connection`]. Built once per listener generation by
+/// [`RemoteControl::accept_context`] and cloned per accepted connection (all
 /// fields are `Arc`/`Clone`, so cloning is cheap). Bundled so the accept loop,
 /// handler, and gate stay under Clippy's argument threshold.
 #[derive(Clone)]
-struct LanAccept {
+struct RemoteAccept {
+    /// The transport the listener is bound for: whose caps and sever registry
+    /// the connection is charged to, and what its audit lines and approval
+    /// prompt call the network.
+    transport: Transport,
     /// IPC server state threaded into the shared 013 dispatch and used to raise
     /// the approval prompt on the owning machine's own local clients.
     server: IpcServerState,
-    /// The remote-control supervisor handle: the LAN admission caps, sever
-    /// registry + `device_id` index, and the pending-approval + trusted-device
-    /// stores.
+    /// The remote-control supervisor handle: the admission caps, sever registry
+    /// + `device_id` index, and the pending-approval + trusted-device stores.
     control: Arc<RemoteControl>,
     /// The mutual-TLS layer presenting this device's cert and pinning peers by
     /// `device_id` against the live trusted-device store.
     lan_tls: Arc<LanTls>,
-    /// The trusted-networks store, read for the approval prompt's network label.
+    /// The trusted-networks store, read for the approval prompt's network label
+    /// on the LAN transport.
     networks: SharedTrustedNetworks,
 }
 
@@ -4080,46 +3968,49 @@ impl DevicePins for TrustedDevicePins {
     }
 }
 
-/// Accept loop for one bound LAN (mutual-TLS) listener (feature 014 T011).
-/// Spawned per physical-LAN address by [`RemoteControl::start_lan`] and aborted
-/// on disable/dormancy or a rebind (dropping the listener + closing its socket).
-/// Every accepted stream reserves the LAN transport's OWN pending-handshake
-/// permit the instant it is accepted — before any TLS work — so a flood of
-/// half-open TLS dialers cannot spawn unbounded pre-auth tasks (mirrors the
-/// tailnet [`remote_accept_loop`]); the permit is held for the connection's life.
-async fn lan_accept_loop(listener: TcpListener, accept: LanAccept) {
+/// Accept loop for one bound mutual-TLS listener (feature 014 T011), on either
+/// transport. Spawned per address by [`RemoteControl::start`] and aborted on
+/// disable/dormancy or a rebind (dropping the listener + closing its socket).
+/// Every accepted stream reserves its transport's OWN pending-handshake permit
+/// the instant it is accepted — before any TLS work — so a flood of half-open
+/// TLS dialers cannot spawn unbounded pre-auth tasks (mirrors
+/// `start_ipc_server`); the permit is held for the connection's life.
+async fn remote_accept_loop(listener: TcpListener, accept: RemoteAccept) {
+    let transport = accept.transport;
     loop {
         match listener.accept().await {
             Ok((stream, peer_addr)) => {
-                // Reserve a LAN pending-handshake permit up front (analysis
-                // C4/S1); excess dialers are dropped as the stream closes.
+                // Reserve a pending-handshake permit up front (analysis C4/S1);
+                // excess dialers are dropped as the stream closes.
                 let Ok(handshake_permit) =
-                    Arc::clone(&accept.control.lan.handshake_limit).try_acquire_owned()
+                    Arc::clone(&accept.control.transport_control(transport).handshake_limit)
+                        .try_acquire_owned()
                 else {
                     debug!(
                         %peer_addr,
-                        cap = LAN_PENDING_HANDSHAKE_CAP,
-                        "LAN pending-handshake admission cap reached; dropping connection"
+                        ?transport,
+                        "pending-handshake admission cap reached; dropping connection"
                     );
                     continue;
                 };
                 // Match the local socket's latency profile for keystroke traffic
                 // and enable OS keepalive so a vanished peer is eventually torn
-                // down at the TCP layer (mirrors the tailnet accept loop).
+                // down at the TCP layer (the app idle-read timeout is the primary
+                // reclamation — see `REMOTE_IDLE_READ_TIMEOUT`).
                 if let Err(e) = stream.set_nodelay(true) {
-                    debug!(%peer_addr, "failed to set TCP_NODELAY on LAN connection: {e}");
+                    debug!(%peer_addr, "failed to set TCP_NODELAY on remote connection: {e}");
                 }
                 enable_tcp_keepalive(&stream, peer_addr);
                 let accept = accept.clone();
                 tokio::spawn(async move {
                     // `Box::pin` the large handshake future so it lives on the heap
                     // rather than bloating this spawned task's stack frame.
-                    Box::pin(handle_lan_client(stream, peer_addr, accept)).await;
+                    Box::pin(handle_remote_client(stream, peer_addr, accept)).await;
                     drop(handshake_permit);
                 });
             }
             Err(e) => {
-                error!("LAN remote accept error: {e}");
+                error!(?transport, "remote accept error: {e}");
                 // A network listener can surface persistent accept errors (e.g.
                 // EMFILE); a brief pause avoids a hot error loop.
                 tokio::time::sleep(std::time::Duration::from_millis(20)).await;
@@ -4128,34 +4019,40 @@ async fn lan_accept_loop(listener: TcpListener, accept: LanAccept) {
     }
 }
 
-/// Whether the LAN device-approval gate cleared a connection to proceed to the
+/// Whether the device-approval gate cleared a connection to proceed to the
 /// version gate + attach, or refused it (the `LanApprovalResult` refusal has
 /// already been written, so the caller just closes).
-enum LanGate {
+enum ApprovalGate {
     Proceed,
     Refused,
 }
 
-/// Handle one accepted LAN (mutual-TLS) connection per contracts/lan-protocol.md.
-/// Sequence: `tokio-rustls` mutual handshake (SPKI-pinning verifier) → read the
-/// `LanHello` preamble → device-approval gate (a pinned device proceeds; an
-/// unknown device is held pending the owning user's explicit decision, revealing
-/// NO window/session data) → exact protocol-version gate → hand the encrypted
-/// stream to the shared 013 [`serve_connection`] dispatch with a bounded
-/// bounded output queue and a `Remote(device label)` controller. The
-/// connection is registered in the LAN sever registry + `device_id` index so a
-/// per-device revoke / per-transport disable can sever just it (FR-010/FR-012). A
-/// failed TLS handshake or a malformed preamble closes bare (no channel to
-/// answer). The `lan: accepted`/`disconnect` audit lines are emitted by
-/// `serve_connection`; refusals log `lan: refused` here.
-async fn handle_lan_client(stream: TcpStream, peer_addr: SocketAddr, accept: LanAccept) {
+/// Handle one accepted remote connection per contracts/lan-protocol.md, on
+/// either transport. Sequence: `tokio-rustls` mutual handshake (SPKI-pinning
+/// verifier) → read the `LanHello` preamble → device-approval gate (a pinned
+/// device proceeds; an unknown device is held pending the owning user's explicit
+/// decision, revealing NO window/session data) → exact protocol-version gate →
+/// hand the encrypted stream to the shared [`serve_connection`] dispatch with a
+/// bounded output queue and a `Remote(device label)` controller. The connection
+/// is registered in its transport's sever registry + `device_id` index so a
+/// per-device revoke / per-transport disable can sever just it (FR-010/FR-012).
+/// A failed TLS handshake or a malformed preamble closes bare (no channel to
+/// answer). The `accepted`/`disconnect` audit lines are emitted by
+/// `serve_connection`; refusals are logged here.
+///
+/// Tailscale once had a handler of its own: plain TCP, and a rule that the
+/// peer be on this machine's Tailscale account. A tagged machine has no
+/// account, so it admitted nobody. One handler now serves both transports,
+/// and who gets in is the same question on each.
+async fn handle_remote_client(stream: TcpStream, peer_addr: SocketAddr, accept: RemoteAccept) {
+    let transport = accept.transport;
+    let prefix = transport.audit();
     // 1. Mutual-TLS handshake. A failure (reset, unparseable cert, bad handshake
-    //    signature) has no secure channel to answer on — close bare, no audit
-    //    (mirrors the tailnet bare-close on a malformed preamble).
+    //    signature) has no secure channel to answer on — close bare, no audit.
     let (tls_stream, peer) = match accept.lan_tls.accept(stream).await {
         Ok(accepted) => accepted,
         Err(error) => {
-            debug!(%peer_addr, %error, "LAN TLS handshake failed; closing");
+            debug!(%peer_addr, ?transport, %error, "remote TLS handshake failed; closing");
             return;
         }
     };
@@ -4163,56 +4060,58 @@ async fn handle_lan_client(stream: TcpStream, peer_addr: SocketAddr, accept: Lan
 
     // 2. `LanHello` preamble (bounded + timed). A malformed / non-`LanHello` /
     //    timed-out first frame closes bare.
-    let Some(hello) = read_lan_preamble(&mut reader).await else {
+    let Some(hello) = read_preamble(&mut reader).await else {
         return;
     };
-    let device_name = hello.device_name.clone();
+    let refusal = Refusal { transport, hello: &hello };
 
     // 3. Device-approval gate (contract step 4). A pinned device proceeds; an
     //    unknown device is held pending the owning user's decision, revealing NO
     //    data (SEC-001). A refusal is already written by the gate.
-    if let LanGate::Refused = lan_approval_gate(&accept, &peer, &device_name, &mut write_half).await
-    {
+    if let ApprovalGate::Refused = approval_gate(&accept, &peer, refusal, &mut write_half).await {
         return;
     }
 
     // 4. Exact protocol-version gate (contract step 5, research D3).
     if !hello.compatible(REMOTE_PROTOCOL_VERSION) {
-        refuse_lan(&mut write_half, &device_name, LanRefusal::IncompatibleVersion).await;
+        refusal.send(&mut write_half, LanRefusal::IncompatibleVersion).await;
         return;
     }
 
-    // 5. Connection cap — the LAN transport's OWN slot, wholly independent of
-    //    tailnet (analysis C4/S1). Held for the connection's life.
-    let Ok(permit) = Arc::clone(&accept.control.lan.conn_limit).try_acquire_owned() else {
-        refuse_lan(&mut write_half, &device_name, LanRefusal::Busy).await;
+    // 5. Connection cap — this transport's OWN slot, wholly independent of the
+    //    other's (analysis C4/S1). Held for the connection's life.
+    let Ok(permit) =
+        Arc::clone(&accept.control.transport_control(transport).conn_limit).try_acquire_owned()
+    else {
+        refusal.send(&mut write_half, LanRefusal::Busy).await;
         return;
     };
 
-    // 6. Register the sever channel under the LAN `device_id` index BEFORE
+    // 6. Register the sever channel under the `device_id` index BEFORE
     //    admitting, re-checking the disable flag under the sever lock so a
     //    connection that raced a live disable is refused (`Disabled`) instead of
-    //    admitted then silently dropped (FR-016; mirrors the tailnet path).
+    //    admitted then silently dropped (FR-016).
     let (sever_tx, sever_rx) = tokio::sync::oneshot::channel();
     let Some(conn_id) =
-        accept.control.register_connection(Transport::Lan, sever_tx, Some(peer.device_id)).await
+        accept.control.register_connection(transport, sever_tx, peer.device_id).await
     else {
-        refuse_lan(&mut write_half, &device_name, LanRefusal::Disabled).await;
+        refusal.send(&mut write_half, LanRefusal::Disabled).await;
         drop(permit);
         return;
     };
 
-    // 7. Admit: tell the dialer to proceed to `Hello`, then drive the shared 013
+    // 7. Admit: tell the dialer to proceed to `Hello`, then drive the shared
     //    dispatch over the encrypted stream. The bounded output queue (T029) keeps
-    //    a slow LAN link off the fan-out hot path exactly as for tailnet.
-    if !send_lan_result(&mut write_half, true, None).await {
+    //    a slow link off the fan-out hot path.
+    if !send_lan_result(&mut write_half, None, None).await {
         // The dialer vanished before it could be admitted; unwind the slot.
-        accept.control.deregister_connection(Transport::Lan, conn_id).await;
+        accept.control.deregister_connection(transport, conn_id).await;
         drop(permit);
         return;
     }
+    let device_name = hello.device_name;
     if hello.session_profile.is_some() {
-        info!(target: REMOTE_AUDIT_TARGET, device = %device_name, "lan: accepted session observer");
+        info!(target: REMOTE_AUDIT_TARGET, device = %device_name, "{prefix}: accepted session observer");
         session_access::serve(
             reader,
             write_half,
@@ -4224,8 +4123,8 @@ async fn handle_lan_client(stream: TcpStream, peer_addr: SocketAddr, accept: Lan
             },
         )
         .await;
-        accept.control.deregister_connection(Transport::Lan, conn_id).await;
-        info!(target: REMOTE_AUDIT_TARGET, device = %device_name, "lan: session observer disconnected");
+        accept.control.deregister_connection(transport, conn_id).await;
+        info!(target: REMOTE_AUDIT_TARGET, device = %device_name, "{prefix}: session observer disconnected");
         return;
     }
     let (sink, drain_task) =
@@ -4233,41 +4132,81 @@ async fn handle_lan_client(stream: TcpStream, peer_addr: SocketAddr, accept: Lan
     let writer: SharedWriter = Arc::new(Mutex::new(ClientSink::new(sink.clone())));
     let ctx = RemoteContext {
         node_name: device_name,
-        login_name: String::new(),
-        audit: RemoteAudit::Lan { device_id_short: short_device_id(&peer.device_id) },
+        audit: RemoteAudit { transport, device_id_short: short_device_id(&peer.device_id) },
         sever: sever_rx,
     };
-    // `serve_connection`/`finish_served_connection` emit the `lan: accepted …` and
-    // `lan: disconnect …` audit lines via the `RemoteAudit::Lan` branch.
+    // `serve_connection`/`finish_served_connection` emit the `accepted …` and
+    // `disconnect …` audit lines.
     serve_connection(reader, writer, accept.server.clone(), Some(ctx), None).await;
     // Flush any final frame (e.g. the sever `RemoteDisconnect`), stop the drain
     // task, then release the sever registration + connection slot.
     shutdown_output_queue(&sink, drain_task).await;
-    accept.control.deregister_connection(Transport::Lan, conn_id).await;
+    accept.control.deregister_connection(transport, conn_id).await;
     drop(permit);
 }
 
-/// The LAN device-approval gate (contract step 4). A pinned device is already
-/// trusted and proceeds immediately. An unknown device reserves a bounded, timed
-/// pending-approval hold, tells the dialer it is waiting (`LanApprovalPending`),
-/// raises the prompt on the owning machine's own local client(s)
-/// (`LanApprovalRequest`), and holds with NO window/session data until the owning
-/// user decides or the hold times out. On approve it persists a `TrustedDevice`
-/// and proceeds; on decline/timeout (or a full pending cap) it writes the
-/// `LanApprovalResult` refusal and returns [`LanGate::Refused`].
-async fn lan_approval_gate<W>(
-    accept: &LanAccept,
+/// What a refusal is answered and audited with: the transport the dialer came
+/// in on and the preamble it sent. Bundled so the gate and the handler refuse
+/// through one place and stay under Clippy's argument threshold.
+#[derive(Clone, Copy)]
+struct Refusal<'a> {
+    transport: Transport,
+    hello: &'a RemoteHello,
+}
+
+impl Refusal<'_> {
+    /// Refuse the dialer: write the typed `LanApprovalResult` refusal and emit
+    /// the `refused …` audit line (contracts/settings-and-config.md). A desktop
+    /// refused for its version is told both versions and which side to update.
+    /// The caller closes the connection afterward.
+    async fn send<W>(self, write_half: &mut W, refusal: LanRefusal)
+    where
+        W: tokio::io::AsyncWrite + Unpin,
+    {
+        let mismatch = (refusal == LanRefusal::IncompatibleVersion
+            && self.hello.session_profile.is_none())
+        .then(|| {
+            scribe_common::terminal_images::RemoteProtocolMismatch::between(
+                self.hello.desktop_version,
+                REMOTE_PROTOCOL_VERSION,
+            )
+        })
+        .flatten();
+        send_lan_result(write_half, Some(refusal), mismatch).await;
+        info!(
+            target: REMOTE_AUDIT_TARGET,
+            "{}: refused device={} reason={}",
+            self.transport.audit(),
+            self.hello.device_name,
+            audit_refusal(refusal)
+        );
+    }
+}
+
+/// The device-approval gate (contract step 4). A pinned device is already
+/// trusted and proceeds immediately, whichever transport it was approved on. An
+/// unknown device reserves a bounded, timed pending-approval hold, tells the
+/// dialer it is waiting (`LanApprovalPending`), raises the prompt on the owning
+/// machine's own local client(s) (`LanApprovalRequest`), and holds with NO
+/// window/session data until the owning user decides or the hold times out. On
+/// approve it persists a `TrustedDevice` and proceeds; on decline/timeout (or a
+/// full pending cap) it writes the `LanApprovalResult` refusal and returns
+/// [`ApprovalGate::Refused`].
+async fn approval_gate<W>(
+    accept: &RemoteAccept,
     peer: &PeerIdentity,
-    device_name: &str,
+    refusal: Refusal<'_>,
     write_half: &mut W,
-) -> LanGate
+) -> ApprovalGate
 where
     W: tokio::io::AsyncWrite + Unpin,
 {
     // A pinned device is already approved — straight to the version gate.
     if peer.decision == PinDecision::Known {
-        return LanGate::Proceed;
+        return ApprovalGate::Proceed;
     }
+    let device_name = refusal.hello.device_name.as_str();
+    let prefix = accept.transport.audit();
 
     // Unknown device: reserve a pending-approval hold. A full cap refuses `Busy`
     // so unapproved dialers can neither accumulate holds nor occupy a slot across
@@ -4275,16 +4214,15 @@ where
     let ticket = match accept.control.pending_approvals.begin() {
         Ok(ticket) => ticket,
         Err(_cap_reached) => {
-            refuse_lan(write_half, device_name, LanRefusal::Busy).await;
-            return LanGate::Refused;
+            refusal.send(write_half, LanRefusal::Busy).await;
+            return ApprovalGate::Refused;
         }
     };
     let request_id = ticket.request_id();
 
     // Assemble the approval request from the completed handshake + advertised
-    // name. The network label is resolved off the async runtime (a rare
-    // first-pairing path); `name_collision` is an informational hint only.
-    let (network_label, network_id) = current_network_label(&accept.networks).await;
+    // name. `name_collision` is an informational hint only.
+    let (network_label, network_id) = arrival_network(accept).await;
     let name_collision = accept
         .control
         .trusted_devices
@@ -4304,7 +4242,7 @@ where
     // owning machine's own local client(s) — never over a remote transport.
     if !send_lan_pending(write_half).await {
         // The dialer vanished; the ticket drops here, releasing the hold.
-        return LanGate::Refused;
+        return ApprovalGate::Refused;
     }
     push_lan_approval_request(&accept.server, request_id, &request).await;
 
@@ -4316,40 +4254,50 @@ where
     match outcome {
         ApprovalOutcome::Approved => {
             persist_trusted_device(&accept.control, &request).await;
-            // Decision-axis audit line, paired with the `lan: accepted …` line the
+            // Decision-axis audit line, paired with the `accepted …` line the
             // shared dispatch emits once a window is attached
             // (contracts/settings-and-config.md Audit log surface).
             info!(
                 target: REMOTE_AUDIT_TARGET,
-                "lan: approved device={device_name} id={} network={}",
+                "{prefix}: approved device={device_name} id={} network={}",
                 short_device_id(&peer.device_id),
                 request.network_label
             );
-            LanGate::Proceed
+            ApprovalGate::Proceed
         }
         ApprovalOutcome::Declined | ApprovalOutcome::TimedOut => {
             // Decision-axis audit line: an approval timeout collapses into the same
             // `Declined` outcome the data-model state and the wire refusal use, so it
             // is audited identically. The paired connection-axis line is the
-            // `lan: refused … reason=declined` that `refuse_lan` emits next.
+            // `refused … reason=declined` that the refusal emits next.
             info!(
                 target: REMOTE_AUDIT_TARGET,
-                "lan: declined device={device_name} id={}",
+                "{prefix}: declined device={device_name} id={}",
                 short_device_id(&peer.device_id)
             );
-            refuse_lan(write_half, device_name, LanRefusal::Declined).await;
-            LanGate::Refused
+            refusal.send(write_half, LanRefusal::Declined).await;
+            ApprovalGate::Refused
         }
+    }
+}
+
+/// What the approval prompt calls the network a request arrived on, and the
+/// trusted-network record it is remembered against. A device arriving over
+/// Tailscale is on no local network: the prompt says so, and the approval is
+/// tied to no network record.
+async fn arrival_network(accept: &RemoteAccept) -> (String, Option<String>) {
+    match accept.transport {
+        Transport::Tailnet => (String::from("Tailscale"), None),
+        Transport::Lan => current_network_label(&accept.networks).await,
     }
 }
 
 /// Read the mandatory `LanHello` preamble as the first frame after the mutual-TLS
 /// handshake, bounded in size ([`REMOTE_PREAMBLE_MAX_BYTES`]) and time
-/// ([`REMOTE_HANDSHAKE_TIMEOUT`]) exactly as the tailnet preamble. Returns the
-/// peer's advertised display name + `remote_protocol_version`, or `None` for any
-/// oversized / malformed / non-`LanHello` / timed-out / EOF first frame (all
-/// close bare).
-async fn read_lan_preamble<R>(reader: &mut R) -> Option<RemoteHello>
+/// ([`REMOTE_HANDSHAKE_TIMEOUT`]). Returns the peer's advertised display name +
+/// `remote_protocol_version`, or `None` for any oversized / malformed /
+/// timed-out / EOF first frame (all close bare).
+async fn read_preamble<R>(reader: &mut R) -> Option<RemoteHello>
 where
     R: tokio::io::AsyncRead + Unpin,
 {
@@ -4362,16 +4310,12 @@ where
                 session_profile,
             })
         }
-        Ok(Ok(other)) => {
-            debug!(?other, "LAN first frame was not LanHello; closing");
-            None
-        }
         Ok(Err(e)) => {
-            debug!("LAN preamble read failed: {e}");
+            debug!("remote preamble read failed: {e}");
             None
         }
         Err(_) => {
-            debug!("LAN preamble timed out; closing");
+            debug!("remote preamble timed out; closing");
             None
         }
     }
@@ -4393,14 +4337,19 @@ where
     }
 }
 
-/// Write the terminal `ServerMessage::LanApprovalResult` to the dialer: `approved
-/// = true` clears it to send `Hello`, otherwise `refusal` names the typed reason
-/// and the caller closes. Returns whether the write landed.
-async fn send_lan_result<W>(write_half: &mut W, approved: bool, refusal: Option<LanRefusal>) -> bool
+/// Write the terminal `ServerMessage::LanApprovalResult` to the dialer: no
+/// `refusal` clears it to send `Hello`, otherwise the refusal names the typed
+/// reason and the caller closes. Returns whether the write landed.
+async fn send_lan_result<W>(
+    write_half: &mut W,
+    refusal: Option<LanRefusal>,
+    version_mismatch: Option<scribe_common::terminal_images::RemoteProtocolMismatch>,
+) -> bool
 where
     W: tokio::io::AsyncWrite + Unpin,
 {
-    let msg = ServerMessage::LanApprovalResult { approved, refusal };
+    let msg =
+        ServerMessage::LanApprovalResult { approved: refusal.is_none(), refusal, version_mismatch };
     match write_message(write_half, &msg).await {
         Ok(()) => true,
         Err(e) => {
@@ -4410,25 +4359,10 @@ where
     }
 }
 
-/// Refuse a LAN dialer: write the typed `LanApprovalResult` refusal and emit the
-/// `lan: refused …` audit line (contracts/settings-and-config.md). The caller
-/// closes the connection afterward.
-async fn refuse_lan<W>(write_half: &mut W, device_name: &str, refusal: LanRefusal)
-where
-    W: tokio::io::AsyncWrite + Unpin,
-{
-    send_lan_result(write_half, false, Some(refusal)).await;
-    info!(
-        target: REMOTE_AUDIT_TARGET,
-        "lan: refused device={device_name} reason={}",
-        audit_lan_refusal(refusal)
-    );
-}
-
-/// Canonical audit reason token for a LAN refusal, mirroring the wire
-/// [`LanRefusal`] taxonomy exactly (contracts/settings-and-config.md Audit log
-/// surface) so the log and the wire never drift.
-fn audit_lan_refusal(refusal: LanRefusal) -> &'static str {
+/// Canonical audit reason token for a refusal, mirroring the wire [`LanRefusal`]
+/// taxonomy exactly (contracts/settings-and-config.md Audit log surface) so the
+/// log and the wire never drift.
+fn audit_refusal(refusal: LanRefusal) -> &'static str {
     match refusal {
         LanRefusal::Declined => "declined",
         LanRefusal::NotTrustedNetwork => "not-trusted-network",
@@ -4441,7 +4375,7 @@ fn audit_lan_refusal(refusal: LanRefusal) -> &'static str {
 /// Canonical audit reason token for a LAN dormancy transition, mirroring the
 /// `lan: dormant reason=<network-untrusted|disabled>` taxonomy exactly
 /// (contracts/settings-and-config.md Audit log surface). Deliberately distinct
-/// from [`audit_lan_refusal`]'s `not-trusted-network` token — a refusal and a
+/// from [`audit_refusal`]'s `not-trusted-network` token — a refusal and a
 /// dormancy are different events with different reason vocabularies, so they do
 /// not share a token function and cannot silently drift.
 fn audit_dormant_reason(reason: LanDormantReason) -> &'static str {
@@ -4578,217 +4512,6 @@ fn enable_tcp_keepalive(stream: &TcpStream, peer_addr: SocketAddr) {
     }
 }
 
-/// Handle one accepted remote (TCP) connection per contracts/remote-protocol.md:
-/// read the `RemoteHandshake` preamble FIRST (bounded), resolve + authorize the
-/// tailnet identity, gate the protocol version and the connection cap, ALWAYS
-/// answer a typed `RemoteHandshakeReply`, and — only on acceptance — hand the
-/// stream to the shared per-connection dispatch. A malformed or non-preamble
-/// first frame closes bare (nothing protocol-aware to answer).
-async fn handle_remote_client(
-    stream: TcpStream,
-    peer_addr: SocketAddr,
-    server: IpcServerState,
-    control: Arc<RemoteControl>,
-) {
-    let (mut reader, mut write_half) = tokio::io::split(stream);
-
-    let Some(hello) = read_remote_preamble(&mut reader).await else {
-        // Malformed / non-`RemoteHandshake` first frame, timeout, or EOF: bare
-        // close, no reply (FR-003 — nothing protocol-aware to answer).
-        return;
-    };
-
-    let client_version = hello.desktop_version;
-    match authorize_remote(&control, peer_addr, hello.compatible(REMOTE_PROTOCOL_VERSION)).await {
-        Ok((identity, permit)) => {
-            // Reserve the sever-channel registration — which re-checks the disable
-            // flag under the same lock `sever_all_connections` drains under — BEFORE
-            // answering the handshake. This closes the disable race: a connection
-            // that raced a live disable between authorization and here is refused
-            // with a typed `Disabled` reply instead of being told `accepted` and
-            // then silently dropped (FR-016; contracts/remote-protocol.md Disable
-            // semantics). Registered before serving so even a pre-Hello connection
-            // is signalable; deregistered once the connection is fully done.
-            let (sever_tx, sever_rx) = tokio::sync::oneshot::channel();
-            let Some(conn_id) =
-                control.register_connection(Transport::Tailnet, sever_tx, None).await
-            else {
-                send_handshake_reply(
-                    &mut write_half,
-                    client_version,
-                    Some(RemoteRefusal::Disabled),
-                )
-                .await;
-                info!(
-                    target: REMOTE_AUDIT_TARGET,
-                    "remote: refused peer={} reason={}",
-                    identity.node_name,
-                    audit_reason(RemoteRefusal::Disabled)
-                );
-                // The cap permit drops with this scope.
-                return;
-            };
-            send_handshake_reply(&mut write_half, client_version, None).await;
-            if hello.session_profile.is_some() {
-                info!(target: REMOTE_AUDIT_TARGET, peer = %identity.node_name, "remote: accepted session observer");
-                session_access::serve(
-                    reader,
-                    write_half,
-                    &server,
-                    sever_rx,
-                    session_access::ObserverIdentity {
-                        connection: crate::session_control::ConnectionId(conn_id),
-                        label: &identity.node_name,
-                    },
-                )
-                .await;
-                control.deregister_connection(Transport::Tailnet, conn_id).await;
-                info!(target: REMOTE_AUDIT_TARGET, peer = %identity.node_name, "remote: session observer disconnected");
-                return;
-            }
-            // Feature 013 (T029, research D5): interpose a bounded per-connection
-            // output queue between the fan-out hot path and this (possibly slow)
-            // tailnet link. The drain task owns the TCP write half; the
-            // `SharedWriter` only enqueues, so a stalled remote consumer can never
-            // block the server's authoritative `Term` or the other clients.
-            let (sink, drain_task) =
-                spawn_output_queue(write_half, Arc::clone(&server.live_sessions));
-            let writer: SharedWriter = Arc::new(Mutex::new(ClientSink::new(sink.clone())));
-            let ctx = RemoteContext {
-                node_name: identity.node_name,
-                login_name: identity.login_name,
-                audit: RemoteAudit::Tailnet,
-                sever: sever_rx,
-            };
-            serve_connection(reader, writer, server, Some(ctx), None).await;
-            // Flush any final frame (e.g. the sever `RemoteDisconnect`) and stop the
-            // drain task before releasing the connection slot.
-            shutdown_output_queue(&sink, drain_task).await;
-            control.deregister_connection(Transport::Tailnet, conn_id).await;
-            // Release the connection-cap slot once the connection is fully done.
-            drop(permit);
-        }
-        Err(reject) => {
-            send_handshake_reply(&mut write_half, client_version, Some(reject.refusal)).await;
-            let detail = if reject.tagged { " detail=tagged" } else { "" };
-            info!(
-                target: REMOTE_AUDIT_TARGET,
-                "remote: refused peer={} reason={}{}",
-                reject.peer_label,
-                audit_reason(reject.refusal),
-                detail
-            );
-        }
-    }
-}
-
-/// A typed refusal decided by [`authorize_remote`], with the audit peer label
-/// and the tagged-node qualifier.
-struct RemoteReject {
-    refusal: RemoteRefusal,
-    /// Peer label for the audit line: the tailnet node name when known,
-    /// otherwise the connecting address.
-    peer_label: String,
-    /// Whether an `Unauthorized` refusal was specifically a tagged/identity-less
-    /// node (audit `detail=tagged`).
-    tagged: bool,
-}
-
-/// Resolve and gate an accepted remote connection after its preamble is read:
-/// disable-race → identity/authorization (fail closed) → exact version match →
-/// connection cap. Returns the authorized identity plus the held cap permit, or
-/// a typed [`RemoteReject`].
-async fn authorize_remote(
-    control: &Arc<RemoteControl>,
-    peer_addr: SocketAddr,
-    protocol_compatible: bool,
-) -> Result<(crate::tailnet::TailnetIdentity, tokio::sync::OwnedSemaphorePermit), RemoteReject> {
-    // Disable race: `remote.enabled` flipped off between accept and here.
-    if !control.tailnet.enabled.load(Ordering::SeqCst) {
-        return Err(RemoteReject {
-            refusal: RemoteRefusal::Disabled,
-            peer_label: peer_addr.ip().to_string(),
-            tagged: false,
-        });
-    }
-
-    // Identity + same-account authorization; any LocalAPI failure fails closed.
-    let identity = match crate::tailnet::authorize_peer(peer_addr).await {
-        Ok(identity) => identity,
-        Err(crate::tailnet::PeerAuthError::Unauthorized { identity, tagged }) => {
-            return Err(RemoteReject {
-                refusal: RemoteRefusal::Unauthorized,
-                peer_label: identity.node_name,
-                tagged,
-            });
-        }
-        Err(crate::tailnet::PeerAuthError::IdentityUnavailable(e)) => {
-            debug!(%peer_addr, "remote identity unavailable: {e}");
-            return Err(RemoteReject {
-                refusal: RemoteRefusal::IdentityUnavailable,
-                peer_label: peer_addr.ip().to_string(),
-                tagged: false,
-            });
-        }
-    };
-
-    // Exact protocol-version gate (v1 policy, research D3).
-    if !protocol_compatible {
-        return Err(RemoteReject {
-            refusal: RemoteRefusal::IncompatibleVersion,
-            peer_label: identity.node_name,
-            tagged: false,
-        });
-    }
-
-    // Connection cap: reserve a slot, held for the connection's life.
-    match Arc::clone(&control.tailnet.conn_limit).try_acquire_owned() {
-        Ok(permit) => Ok((identity, permit)),
-        Err(_) => Err(RemoteReject {
-            refusal: RemoteRefusal::Busy,
-            peer_label: identity.node_name,
-            tagged: false,
-        }),
-    }
-}
-
-/// Read the mandatory `RemoteHandshake` preamble as the first frame, bounded in
-/// both size ([`REMOTE_PREAMBLE_MAX_BYTES`], far below the shared 64 MiB frame
-/// budget so a forged length prefix cannot force a large pre-auth allocation) and
-/// time ([`REMOTE_HANDSHAKE_TIMEOUT`]). Returns the dialer's
-/// `remote_protocol_version`, or `None` for any oversized / malformed /
-/// non-preamble / timed-out / EOF first frame (all of which close bare).
-async fn read_remote_preamble<R>(reader: &mut R) -> Option<RemoteHello>
-where
-    R: tokio::io::AsyncRead + Unpin,
-{
-    let read = read_bounded_handshake(reader);
-    match tokio::time::timeout(REMOTE_HANDSHAKE_TIMEOUT, read).await {
-        Ok(Ok(Preamble::RemoteHandshake {
-            remote_protocol_version,
-            device_name,
-            session_profile,
-            ..
-        })) => Some(RemoteHello {
-            device_name,
-            desktop_version: remote_protocol_version,
-            session_profile,
-        }),
-        Ok(Ok(other)) => {
-            debug!(?other, "remote first frame was not RemoteHandshake; closing");
-            None
-        }
-        Ok(Err(e)) => {
-            debug!("remote handshake read failed: {e}");
-            None
-        }
-        Err(_) => {
-            debug!("remote handshake preamble timed out; closing");
-            None
-        }
-    }
-}
-
 /// Read one length-prefixed `MessagePack` `ClientMessage` frame under a small
 /// pre-auth size cap ([`REMOTE_PREAMBLE_MAX_BYTES`]) — deliberately NOT the shared
 /// 64 MiB [`read_message`] budget, so an unauthenticated dialer's forged length
@@ -4811,60 +4534,19 @@ where
     rmp_serde::from_slice(&buf).map_err(Into::into)
 }
 
-/// Write the mandatory `RemoteHandshakeReply` (accepted when `refusal` is `None`,
-/// otherwise the typed refusal). Always carries the server's remote-protocol and
-/// Scribe versions for the client's mismatch copy.
-async fn send_handshake_reply<W>(
-    writer: &mut W,
-    client_version: u32,
-    refusal: Option<RemoteRefusal>,
-) where
-    W: tokio::io::AsyncWrite + Unpin,
-{
-    let reply = ServerMessage::RemoteHandshakeReply {
-        accepted: refusal.is_none(),
-        refusal,
-        server_remote_protocol_version: REMOTE_PROTOCOL_VERSION,
-        server_scribe_version: env!("CARGO_PKG_VERSION").to_owned(),
-        version_mismatch: (refusal == Some(RemoteRefusal::IncompatibleVersion))
-            .then(|| {
-                scribe_common::terminal_images::RemoteProtocolMismatch::between(
-                    client_version,
-                    REMOTE_PROTOCOL_VERSION,
-                )
-            })
-            .flatten(),
-    };
-    if let Err(e) = write_message(writer, &reply).await {
-        debug!("failed to write remote handshake reply: {e}");
-    }
-}
-
 /// Best-effort, time-bounded final `ServerMessage::RemoteDisconnect` sent to a
 /// remote client the server is severing on disable (T023). The socket closes
 /// immediately afterward whether or not this frame lands; a wedged link is capped
 /// by [`REMOTE_SEVER_NOTICE_TIMEOUT`] so the 2-second disable budget holds. A lost
 /// notice is contract-safe: the client falls back to the reconnect path and the
 /// vanished listener yields the combined connection-failure copy.
-async fn send_remote_disconnect(writer: &SharedWriter, reason: RemoteRefusal) {
+async fn send_remote_disconnect(writer: &SharedWriter, reason: LanRefusal) {
     let msg = ServerMessage::RemoteDisconnect { reason };
     if tokio::time::timeout(REMOTE_SEVER_NOTICE_TIMEOUT, try_send_message(writer, &msg))
         .await
         .is_err()
     {
         debug!("best-effort RemoteDisconnect send timed out during sever");
-    }
-}
-
-/// Canonical audit reason token for a refusal, mirroring the wire `RemoteRefusal`
-/// taxonomy exactly (contracts/settings-and-config.md Audit log surface).
-fn audit_reason(refusal: RemoteRefusal) -> &'static str {
-    match refusal {
-        RemoteRefusal::Disabled => "disabled",
-        RemoteRefusal::Unauthorized => "unauthorized",
-        RemoteRefusal::IdentityUnavailable => "identity-unavailable",
-        RemoteRefusal::IncompatibleVersion => "version",
-        RemoteRefusal::Busy => "busy",
     }
 }
 
@@ -5061,10 +4743,10 @@ async fn handle_client(
 }
 
 /// Drive the post-handshake per-connection protocol over any framed stream —
-/// shared verbatim by the local Unix-socket path and the feature-013 remote TCP
-/// path. `remote` is `Some` only for accepted remote connections: it gates the
+/// shared verbatim by the local Unix-socket path and both remote transports.
+/// `remote` is `Some` only for accepted remote connections: it gates the
 /// transient no-Hello actions off (they are local-socket only) and carries the
-/// tailnet identity for the accepted/disconnect audit lines. Local connections
+/// device's name for the accepted/disconnect audit lines. Local connections
 /// (`None`) behave exactly as before.
 ///
 /// `local` is the mirror image: `Some` only for local Unix-socket connections,
@@ -5088,26 +4770,18 @@ async fn serve_connection<R>(
     // read paths so a disable can drop this connection out of its loop). Local
     // Unix-socket connections carry neither.
     let (remote_identity, mut sever_rx) = match remote {
-        Some(ctx) => (
-            Some(RemoteIdentity {
-                node_name: ctx.node_name,
-                login_name: ctx.login_name,
-                audit: ctx.audit,
-            }),
-            Some(ctx.sever),
-        ),
+        Some(ctx) => {
+            (Some(RemoteIdentity { node_name: ctx.node_name, audit: ctx.audit }), Some(ctx.sever))
+        }
         None => (None, None),
     };
 
     // The connection's controller identity — `Local` for the Unix socket,
-    // `Remote { device, account }` for an authenticated tailnet peer. Threaded
+    // `Remote { device }` for an approved remote device. Threaded
     // into the claim path so a takeover can name the new controller and the window
     // list can surface who holds each window (FR-007, FR-009b).
     let controller = remote_identity.as_ref().map_or(ControllerIdentity::Local, |id| {
-        ControllerIdentity::Remote {
-            device_name: id.node_name.clone(),
-            login_name: id.login_name.clone(),
-        }
+        ControllerIdentity::Remote { device_name: id.node_name.clone() }
     });
 
     let conn = ConnState { server: &server, writer: &writer, attached_ids: &attached_ids };
@@ -5129,18 +4803,14 @@ async fn serve_connection<R>(
     };
 
     if let Some(id) = &remote_identity {
-        match &id.audit {
-            // Feature 013 tailnet line, preserved byte-for-byte.
-            RemoteAudit::Tailnet => info!(
-                target: REMOTE_AUDIT_TARGET,
-                "remote: accepted peer={} user={} window={window_id}", id.node_name, id.login_name
-            ),
-            // Feature 014 LAN line (contracts/settings-and-config.md).
-            RemoteAudit::Lan { device_id_short } => info!(
-                target: REMOTE_AUDIT_TARGET,
-                "lan: accepted device={} id={device_id_short} window={window_id}", id.node_name
-            ),
-        }
+        // contracts/settings-and-config.md, the same fields on both transports.
+        info!(
+            target: REMOTE_AUDIT_TARGET,
+            "{}: accepted device={} id={} window={window_id}",
+            id.audit.transport.audit(),
+            id.node_name,
+            id.audit.device_id_short
+        );
     }
 
     let exit = Box::pin(run_client_message_loop(&mut reader, window_id, conn, sever_rx)).await;
@@ -5179,24 +4849,18 @@ async fn finish_served_connection(
 ) {
     let severed = matches!(exit, LoopExit::Severed);
     if severed {
-        send_remote_disconnect(conn.writer, RemoteRefusal::Disabled).await;
+        send_remote_disconnect(conn.writer, LanRefusal::Disabled).await;
     }
 
     detach_client_window(window_id, conn.server, conn.attached_ids, conn.writer, severed).await;
 
     if let (Some(id), LoopExit::Disconnected) = (remote_identity, exit) {
-        match &id.audit {
-            // Feature 013 tailnet line, preserved byte-for-byte.
-            RemoteAudit::Tailnet => info!(
-                target: REMOTE_AUDIT_TARGET,
-                "remote: disconnect peer={} window={window_id}", id.node_name
-            ),
-            // Feature 014 LAN line (contracts/settings-and-config.md).
-            RemoteAudit::Lan { .. } => info!(
-                target: REMOTE_AUDIT_TARGET,
-                "lan: disconnect device={} window={window_id}", id.node_name
-            ),
-        }
+        info!(
+            target: REMOTE_AUDIT_TARGET,
+            "{}: disconnect device={} window={window_id}",
+            id.audit.transport.audit(),
+            id.node_name
+        );
     }
 }
 
@@ -5549,8 +5213,8 @@ async fn establish_local_first_frame(
         }
         ClientMessage::ListRemotePeers => {
             // Feature 013 transient local-only action (contracts/remote-protocol
-            // Local helper messages): enumerate this machine's own same-account
-            // tailnet peers for the connect picker, reply once, close. Local-
+            // Local helper messages): enumerate the machines on this one's
+            // tailnet for the connect picker, reply once, close. Local-
             // socket only by construction — remote (TCP) connections never reach
             // here because a non-Hello first frame is refused in
             // `establish_client_window`, satisfying "refused over TCP" (a remote
@@ -5559,9 +5223,9 @@ async fn establish_local_first_frame(
             None
         }
         ClientMessage::GetRemoteEnv => {
-            // Feature 013 transient local-only action: report this machine's
-            // signed-in tailnet account + whether Tailscale is detected for the
-            // Settings → Remote section, reply once, close. Local-socket only by
+            // Feature 013 transient local-only action: report whether
+            // Tailscale is detected for the Settings → Remote section, reply
+            // once, close. Local-socket only by
             // the same construction as `ListRemotePeers` — a non-Hello first
             // frame is refused over TCP in `establish_client_window`, so a remote
             // peer cannot read a third machine's tailnet identity.
@@ -5701,9 +5365,8 @@ async fn handle_transient_list_releases(server: &IpcServerState, writer: &Shared
     send_message(writer, &ServerMessage::ReleaseList { state }).await;
 }
 
-/// Feature 013: serve a transient `ListRemotePeers` — this machine's own
-/// same-account tailnet peers for the connect picker, resolved from `LocalAPI`
-/// status. Any `LocalAPI` failure yields an empty list (the picker falls back to
+/// Feature 013: serve a transient `ListRemotePeers` — the machines on this
+/// one's tailnet for the connect picker, resolved from `LocalAPI` status. Any `LocalAPI` failure yields an empty list (the picker falls back to
 /// manual host entry); the server never blocks local serving on tailscaled.
 /// Offline peers are kept with `online = false` so the picker can grey them.
 async fn handle_transient_list_remote_peers(writer: &SharedWriter) {
@@ -5712,7 +5375,6 @@ async fn handle_transient_list_remote_peers(writer: &SharedWriter) {
         Ok(status) => status
             .peers
             .into_iter()
-            .filter(|peer| peer.same_account)
             .map(|peer| RemotePeerInfo {
                 name: peer.name,
                 addr: peer.addr.to_string(),
@@ -5798,27 +5460,21 @@ async fn handle_transient_revoke_trusted_device(server: &IpcServerState, device_
     server.remote_control.revoke_trusted_device(device_id).await;
 }
 
-/// Feature 013: serve a transient `GetRemoteEnv` — this machine's signed-in
-/// tailnet account name and whether Tailscale is detected at all, for the
-/// Settings → Remote section (UX-003). Resolved from `LocalAPI` status. Any
-/// `LocalAPI` failure fails closed to `{ account: None, tailscale_detected:
-/// false }` (FR-015), which drives the passive "Tailscale not detected" notice;
-/// the server never blocks local serving on tailscaled. An empty login name (a
-/// signed-in node should always carry one) is normalised to `None` so the
-/// statement keeps its generic account placeholder instead of rendering a blank.
+/// Feature 013: serve a transient `GetRemoteEnv` — whether Tailscale is
+/// detected at all, for the Settings → Remote section. Resolved from `LocalAPI`
+/// status. Any `LocalAPI` failure fails closed to `tailscale_detected: false`
+/// (FR-015), which drives the passive "Tailscale not detected" notice; the
+/// server never blocks local serving on tailscaled.
 async fn handle_transient_get_remote_env(writer: &SharedWriter) {
     info!("transient client requested remote env");
-    let (account, tailscale_detected) = match crate::tailnet::fetch_status().await {
-        Ok(status) => {
-            let login = status.self_identity.login_name;
-            ((!login.is_empty()).then_some(login), true)
-        }
+    let tailscale_detected = match crate::tailnet::fetch_status().await {
+        Ok(_) => true,
         Err(e) => {
             debug!("remote env unavailable: {e}");
-            (None, false)
+            false
         }
     };
-    send_message(writer, &ServerMessage::RemoteEnv { account, tailscale_detected }).await;
+    send_message(writer, &ServerMessage::RemoteEnv { tailscale_detected }).await;
 }
 
 /// Feature 014: serve a transient `GetLanEnv` — this machine's OWN LAN identity
@@ -15883,23 +15539,24 @@ mod tests {
     #[tokio::test]
     async fn remote_version_mismatch_returns_the_typed_refusal() {
         let (mut server, mut client) = tokio::io::duplex(4096);
-        send_handshake_reply(
-            &mut server,
-            REMOTE_PROTOCOL_VERSION - 1,
-            Some(RemoteRefusal::IncompatibleVersion),
-        )
-        .await;
+        let older = RemoteHello {
+            device_name: "laptop".to_owned(),
+            desktop_version: REMOTE_PROTOCOL_VERSION - 1,
+            session_profile: None,
+        };
+        Refusal { transport: Transport::Tailnet, hello: &older }
+            .send(&mut server, LanRefusal::IncompatibleVersion)
+            .await;
 
         let reply: ServerMessage = read_message(&mut client).await.expect("handshake reply");
         assert!(matches!(
             reply,
-            ServerMessage::RemoteHandshakeReply {
-                accepted: false,
-                refusal: Some(RemoteRefusal::IncompatibleVersion),
-                server_remote_protocol_version,
-                version_mismatch: Some(_),
-                ..
-            } if server_remote_protocol_version == REMOTE_PROTOCOL_VERSION
+            ServerMessage::LanApprovalResult {
+                approved: false,
+                refusal: Some(LanRefusal::IncompatibleVersion),
+                version_mismatch: Some(mismatch),
+            } if mismatch.server_version == REMOTE_PROTOCOL_VERSION
+                && mismatch.client_version == REMOTE_PROTOCOL_VERSION - 1
         ));
     }
 
@@ -16138,10 +15795,7 @@ mod tests {
         );
         share.add_participant(Participant::new(
             &remote,
-            ControllerIdentity::Remote {
-                device_name: "peer".to_owned(),
-                login_name: "viewer".to_owned(),
-            },
+            ControllerIdentity::Remote { device_name: "peer".to_owned() },
             ParticipantTransport::Remote,
             false,
             AgentApiCapability::Unsupported,
@@ -16182,10 +15836,7 @@ mod tests {
         );
         share.add_participant(Participant::new(
             &remote,
-            ControllerIdentity::Remote {
-                device_name: "peer".to_owned(),
-                login_name: "viewer".to_owned(),
-            },
+            ControllerIdentity::Remote { device_name: "peer".to_owned() },
             ParticipantTransport::Remote,
             false,
             AgentApiCapability::Unsupported,
@@ -17611,10 +17262,7 @@ mod tests {
 
         let remote = Participant::new(
             &writer,
-            ControllerIdentity::Remote {
-                device_name: String::from("remote-device"),
-                login_name: String::from("remote-account"),
-            },
+            ControllerIdentity::Remote { device_name: String::from("remote-device") },
             ParticipantTransport::Remote,
             false,
             AgentApiCapability::Unsupported,
@@ -18946,10 +18594,7 @@ mod tests {
     #[test]
     fn a_remote_claim_takes_over_under_take_control_and_only_joins_a_share() {
         let window = WindowId::new();
-        let remote = ControllerIdentity::Remote {
-            device_name: "peer".to_owned(),
-            login_name: "someone".to_owned(),
-        };
+        let remote = ControllerIdentity::Remote { device_name: "peer".to_owned() };
         let claim = |intent, controller: &ControllerIdentity, mode| {
             resolve_claim_against_connected(Some(window), window, intent, controller, mode)
         };
@@ -19749,10 +19394,7 @@ mod tests {
             Arc::new(Mutex::new(HashSet::from([fixture.left_session, fixture.right_session])));
         let mut viewer = Participant::new(
             &writer,
-            ControllerIdentity::Remote {
-                device_name: String::from("viewer"),
-                login_name: String::from("test"),
-            },
+            ControllerIdentity::Remote { device_name: String::from("viewer") },
             ParticipantTransport::Remote,
             false,
             AgentApiCapability::Unsupported,
@@ -20579,10 +20221,7 @@ mod tests {
                 .get_mut(&fixture.target_window)
                 .and_then(|share| share.participant_for_writer_mut(&fixture.target_writer))
                 .expect("target participant")
-                .identity = ControllerIdentity::Remote {
-                device_name: String::from("remote"),
-                login_name: String::from("test"),
-            };
+                .identity = ControllerIdentity::Remote { device_name: String::from("remote") };
         }
         let control_snapshot = fixture.state_snapshot().await;
         assert_eq!(
@@ -20644,10 +20283,7 @@ mod tests {
             Arc::new(Mutex::new(session_ids.iter().copied().collect()));
         let mut viewer = Participant::new(
             &writer,
-            ControllerIdentity::Remote {
-                device_name: String::from("viewer"),
-                login_name: String::from("test"),
-            },
+            ControllerIdentity::Remote { device_name: String::from("viewer") },
             ParticipantTransport::Remote,
             false,
             AgentApiCapability::Unsupported,
@@ -20906,10 +20542,7 @@ mod tests {
             let share = shares.get_mut(&fixture.source_window).expect("source share");
             let mut remote = Participant::new(
                 &remote_writer,
-                ControllerIdentity::Remote {
-                    device_name: String::from("peer"),
-                    login_name: String::from("test"),
-                },
+                ControllerIdentity::Remote { device_name: String::from("peer") },
                 ParticipantTransport::Remote,
                 false,
                 AgentApiCapability::Unsupported,

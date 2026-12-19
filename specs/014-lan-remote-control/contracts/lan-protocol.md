@@ -5,6 +5,15 @@
 handshake, and the wire additions — plus what stays identical to 013.
 Grounded in [research.md](./research.md) D1–D7.
 
+> **Amended 2026-12-19.** The handshake below is now the only remote
+> handshake. Feature 013's Tailscale listener speaks it too, on the machine's
+> Tailscale addresses and `remote.port`, with no discovery and no
+> trusted-network gate; its approval prompt names the network "Tailscale".
+> `LanApprovalResult` gained an optional `version_mismatch` naming both
+> versions and which side to update, and `LanRefusal` is also the reason in
+> `RemoteDisconnect`. Where this document says a message is "never sent on
+> the tailnet transport", read "never sent on the local Unix socket".
+
 ## Discovery (mDNS / DNS-SD)
 
 - Service type `_scribe._tcp.local.`; control port in the SRV record.

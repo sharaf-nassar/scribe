@@ -302,10 +302,8 @@ mod tests {
             session_count: 1,
             connected: true,
             workspace_names: Vec::new(),
-            controller: controller.map(|device_name| ControllerInfo {
-                device_name: device_name.to_owned(),
-                login_name: "alex".to_owned(),
-            }),
+            controller: controller
+                .map(|device_name| ControllerInfo { device_name: device_name.to_owned() }),
             participants: Vec::new(),
             mode: None,
             participant_count: 0,

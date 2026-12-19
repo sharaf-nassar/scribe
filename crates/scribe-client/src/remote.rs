@@ -1,8 +1,11 @@
 //! Feature 013/014/015 remote-connect surface, ported into the GPUI rebuild.
 //!
 //! Owns the transport-free picker state machine that lets a user reach a Scribe
-//! window on another of their machines over either transport — the 013 tailnet
-//! path or the 014 direct-LAN path — plus the 013 auto-reconnect overlay. The
+//! window on another machine by either route — its Tailscale address (013) or
+//! its local-network one (014) — plus the 013 auto-reconnect overlay. The
+//! routes differ in where a machine is found and on which port; the dial is one
+//! ([`crate::lan_dial`]), and the machine dialed decides whether to admit this
+//! device. The
 //! module is the rendering-independent core of the winit client's
 //! [`remote_connect.rs`](../../scribe-client/src/remote_connect.rs): the merge /
 //! dedup / step-transition logic and the typed [`RemoteConnectAction`] intents
@@ -11,23 +14,24 @@
 //!
 //! The picker only produces intents; the app layer turns each into a
 //! `ListRemotePeers` request, a window-list probe, or a spawned remote-control
-//! client process (via the [`crate::remote_handshake`] dial-env spawn).
+//! client process (via the [`crate::remote_dial`] dial-env spawn).
 
-use scribe_common::config::RemoteConfig;
+use scribe_common::config::{LanRemoteConfig, RemoteConfig};
 use scribe_common::ids::WindowId;
 use scribe_common::protocol::{
-    LanPeerInfo, LanRefusal, REMOTE_PROTOCOL_VERSION, RemotePeerInfo, RemoteRefusal, WindowInfo,
+    LanPeerInfo, LanRefusal, REMOTE_PROTOCOL_VERSION, RemotePeerInfo, WindowInfo,
 };
 
-/// Which transport a merged peer row dials over (feature 014, T024). A UX label
-/// and a routing tag — NOT a trust identity: the LAN (`device_id = SHA-256(SPKI)`)
-/// and tailnet (`MagicDNS`) namespaces are distinct and are matched only
-/// heuristically by machine name (a best-effort convenience, analysis C3).
+/// Which route a merged peer row dials by (feature 014, T024). A UX label and a
+/// routing tag — NOT a trust identity, and not a protocol: both routes run
+/// mutual TLS and device approval. The mDNS and `MagicDNS` namespaces a machine
+/// is found in are distinct and are matched only heuristically by machine name
+/// (a best-effort convenience, analysis C3).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PeerTransport {
-    /// The feature 013 tailnet path (`MagicDNS` / IP over plain TCP).
+    /// The machine's Tailscale address (a `MagicDNS` name or IP).
     Tailnet,
-    /// The feature 014 LAN path (mDNS-discovered, mutual TLS + device approval).
+    /// The machine's local-network address (mDNS-discovered).
     Lan,
 }
 
@@ -42,6 +46,15 @@ impl PeerTransport {
         }
     }
 
+    /// The port a machine listens on for this route unless told otherwise.
+    #[must_use]
+    pub fn default_port(self) -> u16 {
+        match self {
+            Self::Tailnet => RemoteConfig::default().port,
+            Self::Lan => LanRemoteConfig::default().port,
+        }
+    }
+
     /// Stable sort rank so the preferred (LAN) path leads a same-named pair.
     fn rank(self) -> u8 {
         match self {
@@ -51,27 +64,13 @@ impl PeerTransport {
     }
 }
 
-/// Feature 013 (T009): typed outcome of a remote (tailnet) dial + preamble
-/// handshake, folded into the picker as the dial settles. `Accepted` keeps the
-/// window step loading until the list arrives; `Refused` / `ConnectionFailure`
-/// map to distinct UX-002 failure copy.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum RemoteConnectOutcome {
-    /// Preamble accepted; the connection now behaves exactly like a local one.
-    Accepted,
-    /// The server answered with a typed refusal.
-    Refused(RemoteRefusal),
-    /// Connect refused/timed out, or the link closed before a reply arrived.
-    ConnectionFailure,
-}
-
-/// Feature 014 (T015): typed outcome of a LAN dial — the mutual-TLS handshake,
-/// the `LanHello` preamble, and the owning side's device-approval gate. The LAN
-/// analogue of [`RemoteConnectOutcome`], differing only in that a refusal carries
-/// a [`LanRefusal`].
+/// Typed outcome of a remote dial — the mutual-TLS handshake, the `LanHello`
+/// preamble, and the owning side's device-approval gate — folded into the
+/// picker as the dial settles. Named for the transport it was built for
+/// (feature 014, T015); a dial over Tailscale settles the same way.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum LanConnectOutcome {
-    /// Approved (or an already-trusted device); the link behaves like a remote one.
+    /// Approved (or an already-trusted device); the link behaves like a local one.
     Accepted,
     /// The peer refused with a typed [`LanRefusal`].
     Refused(LanRefusal),
@@ -173,7 +172,7 @@ enum Stage {
 pub struct RemoteConnect {
     active: bool,
     stage: Stage,
-    /// Same-account tailnet peers from the local server (013).
+    /// The tailnet's machines, from the local server (013).
     peers: Vec<RemotePeerInfo>,
     /// mDNS-discovered LAN peers from the local server (feature 014, T014).
     lan_peers: Vec<LanPeerInfo>,
@@ -257,7 +256,7 @@ impl RemoteConnect {
     /// with update guidance; they do not consume a usable same-name tailnet row.
     /// Online peers sort first, then by name, then LAN before tailnet.
     fn rebuild_rows(&mut self) {
-        let tailnet_port = RemoteConfig::default().port;
+        let tailnet_port = PeerTransport::Tailnet.default_port();
         let mut tailnet: Vec<(&RemotePeerInfo, bool)> =
             self.peers.iter().map(|peer| (peer, false)).collect();
 
@@ -340,41 +339,25 @@ impl RemoteConnect {
         self.selected = 0;
     }
 
-    /// Fold a tailnet dial outcome from the window-list probe into the picker.
-    /// Only failures matter here; an accepted probe keeps the step loading.
-    pub fn on_dial_outcome(&mut self, outcome: RemoteConnectOutcome) {
-        if !self.active {
-            return;
-        }
-        match outcome {
-            RemoteConnectOutcome::Accepted => {}
-            RemoteConnectOutcome::Refused(reason) => {
-                self.fail(refusal_lines(reason, &self.peer_label()));
-            }
-            RemoteConnectOutcome::ConnectionFailure => {
-                self.fail(connection_failure_lines(&self.peer_label()));
-            }
-        }
-    }
-
-    /// Fold a LAN dial outcome (TLS + device-approval gate) into the picker
-    /// (feature 014, T014) — the LAN analogue of [`Self::on_dial_outcome`].
-    pub fn on_lan_dial_outcome(&mut self, outcome: LanConnectOutcome) {
+    /// Fold a dial outcome (TLS + device-approval gate) from the window-list
+    /// probe into the picker. Only failures matter here; an accepted probe keeps
+    /// the step loading.
+    pub fn on_dial_outcome(&mut self, outcome: LanConnectOutcome) {
         if !self.active {
             return;
         }
         match outcome {
             LanConnectOutcome::Accepted => {}
             LanConnectOutcome::Refused(reason) => {
-                self.fail(lan_refusal_lines(reason, &self.peer_label()));
+                self.fail(refusal_lines(reason, &self.peer_label()));
             }
             LanConnectOutcome::ConnectionFailure => {
-                self.fail(lan_connection_failure_lines(&self.peer_label()));
+                self.fail(connection_failure_lines(self.dial_route(), &self.peer_label()));
             }
         }
     }
 
-    /// The owning LAN peer is holding this connection pending the user's device
+    /// The owning peer is holding this connection pending the user's device
     /// approval (feature 014, T019). Swap the window step's loading note for the
     /// cancelable "Waiting for approval…" overlay. Ignored once the list arrived.
     pub fn on_awaiting_approval(&mut self) {
@@ -388,13 +371,13 @@ impl RemoteConnect {
 
     /// A peer delivered a `RemoteDisconnect` sever notice. Lets the picker state
     /// the disable as fact rather than inferring it from a cold connect failure.
-    pub fn on_severed(&mut self, reason: RemoteRefusal) {
+    pub fn on_severed(&mut self, reason: LanRefusal) {
         if !self.active {
             return;
         }
         let label = self.peer_label();
         match reason {
-            RemoteRefusal::Disabled => self.fail(vec![format!(
+            LanRefusal::Disabled => self.fail(vec![format!(
                 "Remote access was turned off on {label} — connection closed."
             )]),
             other => self.fail(refusal_lines(other, &label)),
@@ -440,8 +423,9 @@ impl RemoteConnect {
     }
 
     /// Enter on the peer step: a typed manual target wins over the highlighted
-    /// device. Manual entry keeps the 013 tailnet transport; a picked row dials
-    /// over the transport its merge chose (feature 014, T024).
+    /// device. Manual entry is taken as a Tailscale address, which sets its
+    /// default port; a picked row dials by the route its merge chose (feature
+    /// 014, T024).
     fn confirm_peer(&mut self) -> RemoteConnectAction {
         if let Some((host, port)) = parse_host_port(&self.manual) {
             self.enter_windows_stage(host.clone(), port, PeerTransport::Tailnet);
@@ -561,6 +545,15 @@ impl RemoteConnect {
             row.name.clone()
         } else {
             String::from("the remote machine")
+        }
+    }
+
+    /// The route the dial in progress is taking: the chosen peer's, or the
+    /// manual entry's, which is taken as a Tailscale address.
+    fn dial_route(&self) -> PeerTransport {
+        match &self.stage {
+            Stage::Windows { transport, .. } => *transport,
+            _ => PeerTransport::Tailnet,
         }
     }
 
@@ -752,15 +745,15 @@ impl ReconnectOverlay {
     /// combined connection-failure copy (offline / not running / disabled).
     #[must_use]
     pub fn settled_unreachable(peer: String) -> Self {
-        let lines = connection_failure_lines(&peer);
+        let lines = connection_failure_lines(PeerTransport::Tailnet, &peer);
         Self { peer, stage: ReconnectStage::Settled { lines } }
     }
 
     /// Build the settled state after an authoritative refusal / sever notice.
     #[must_use]
-    pub fn settled_refused(peer: String, reason: RemoteRefusal) -> Self {
+    pub fn settled_refused(peer: String, reason: LanRefusal) -> Self {
         let lines = match reason {
-            RemoteRefusal::Disabled => {
+            LanRefusal::Disabled => {
                 vec![format!("Remote access was turned off on {peer} — connection closed.")]
             }
             other => refusal_lines(other, &peer),
@@ -916,46 +909,17 @@ fn window_row(row: &WindowRow) -> PickerRow {
 /// needed to say it.
 const SHARED_LABEL: &str = "shared";
 
-/// Map a typed [`RemoteRefusal`] to its distinct UX-002 failure copy.
-fn refusal_lines(reason: RemoteRefusal, peer: &str) -> Vec<String> {
-    match reason {
-        RemoteRefusal::Disabled => vec![
-            format!("Remote access is turned off on {peer}."),
-            String::from("Enable it in Scribe Settings on that machine."),
-        ],
-        RemoteRefusal::Unauthorized => vec![format!(
-            "{peer} refused: this device isn't signed in as the same Tailscale account."
-        )],
-        RemoteRefusal::IdentityUnavailable => vec![format!(
-            "{peer} can't verify device identity right now (Tailscale unavailable there)."
-        )],
-        RemoteRefusal::IncompatibleVersion => vec![format!(
-            "Scribe versions don't match between this machine ({}) and {peer}. Update the older one.",
-            env!("CARGO_PKG_VERSION")
-        )],
-        RemoteRefusal::Busy => {
-            vec![format!("{peer} has too many remote connections right now.")]
-        }
-    }
-}
-
-/// The combined FR-004 connection-failure copy: a disabled peer has no listener,
-/// so offline / not-running / disabled are deliberately indistinguishable here.
-fn connection_failure_lines(peer: &str) -> Vec<String> {
-    vec![format!(
-        "Can't reach {peer} — it may be offline, Scribe may not be running, or remote access may be turned off there."
-    )]
-}
-
-/// Map a typed [`LanRefusal`] to its distinct UX-002 failure copy — the LAN
-/// analogue of [`refusal_lines`].
-fn lan_refusal_lines(reason: LanRefusal, peer: &str) -> Vec<String> {
+/// Map a typed [`LanRefusal`] to its distinct UX-002 failure copy.
+fn refusal_lines(reason: LanRefusal, peer: &str) -> Vec<String> {
     match reason {
         LanRefusal::Declined => vec![format!("{peer} declined this device.")],
         LanRefusal::NotTrustedNetwork => {
             vec![format!("{peer} isn't accepting local connections on this network.")]
         }
-        LanRefusal::Disabled => vec![format!("Local remote access is turned off on {peer}.")],
+        LanRefusal::Disabled => vec![
+            format!("Remote access is turned off on {peer}."),
+            String::from("Enable it in Scribe Settings on that machine."),
+        ],
         LanRefusal::IncompatibleVersion => vec![format!(
             "Scribe versions don't match between this machine ({}) and {peer}. Update the older one.",
             env!("CARGO_PKG_VERSION")
@@ -966,19 +930,25 @@ fn lan_refusal_lines(reason: LanRefusal, peer: &str) -> Vec<String> {
     }
 }
 
-/// The LAN connection-failure copy: a dormant or absent peer leaves nothing
-/// listening, so offline / asleep / off-network are indistinguishable (FR-004).
-fn lan_connection_failure_lines(peer: &str) -> Vec<String> {
-    vec![format!(
-        "Can't reach {peer} on the local network — it may be offline, asleep, or not on this network."
-    )]
+/// The FR-004 connection-failure copy for a dial by `route`. Nothing answers
+/// for a disabled, dormant or absent peer, so the causes are deliberately
+/// indistinguishable; what differs by route is which causes are worth naming.
+fn connection_failure_lines(route: PeerTransport, peer: &str) -> Vec<String> {
+    vec![match route {
+        PeerTransport::Tailnet => format!(
+            "Can't reach {peer} — it may be offline, Scribe may not be running, or remote access may be turned off there."
+        ),
+        PeerTransport::Lan => format!(
+            "Can't reach {peer} on the local network — it may be offline, asleep, or not on this network."
+        ),
+    }]
 }
 
 /// Parse a manual `host` or `host:port` entry, defaulting the port to the
 /// configured remote port. Mirrors the `SCRIBE_REMOTE_DIAL` env parser so a bare
 /// IPv6 literal falls through to the default port and is dialed verbatim.
 fn parse_host_port(input: &str) -> Option<(String, u16)> {
-    crate::remote_handshake::parse_dial_target(input, RemoteConfig::default().port)
+    crate::remote_dial::parse_dial_target(input, PeerTransport::Tailnet.default_port())
 }
 
 #[cfg(test)]

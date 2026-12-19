@@ -32,6 +32,10 @@ void main() {
       final restored = SavedState();
       await restored.load();
       expect(restored.hosts.single.pin, pin);
+      // The same computer answering at its Tailscale address is recognised
+      // by its key; any other key is still a computer never seen.
+      expect(restored.knows(pin), isTrue);
+      expect(restored.knows(List.filled(64, 'b').join()), isFalse);
       expect(restored.credential!.privateKey, [3, 4]);
       expect(utf8.decode(phone.state!), isNot(contains('terminal')));
 

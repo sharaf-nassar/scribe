@@ -535,9 +535,11 @@ e2e-visual-lan-approval: e2e-visual-image-current
 # Run the feature-013 tailnet remote-control visual E2E. The wire tap records
 # the Unix socket (the startup remote probe and the reclaim leave on it) and
 # injects the takeover / severance notices a second machine would have caused;
-# `scribe-test remote-peer` terminates the TCP dial for the handshake half.
+# `scribe-test lan-peer` terminates the mutual-TLS dial for the handshake half,
+# and SCRIBE_KEYRING=1 starts a session keyring so the server can seal the
+# device identity that dial presents.
 e2e-visual-remote-control: e2e-visual-image-current
-    docker run --rm --network none {{ gpu_flags }} -e TEST_TIMEOUT=300 -e SCRIBE_SHARE_TAP=1 -e SCRIBE_EXTRA_CONFIG="$(cat tests/e2e/visual/remote-control-config.toml)" -v ./tests/e2e:/tests:ro {{ e2e_output }} scribe-test-visual /tests/visual/remote-control.sh
+    docker run --rm --network none {{ gpu_flags }} -e TEST_TIMEOUT=300 -e SCRIBE_SHARE_TAP=1 -e SCRIBE_KEYRING=1 -e SCRIBE_EXTRA_CONFIG="$(cat tests/e2e/visual/remote-control-config.toml)" -v ./tests/e2e:/tests:ro {{ e2e_output }} scribe-test-visual /tests/visual/remote-control.sh
 
 # Run either update-surface visual E2E, or both when no script is named. The
 # optional selector lets the aggregate report each script independently while

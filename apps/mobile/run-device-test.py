@@ -8,6 +8,14 @@ simulator shares its Mac's loopback, so it reaches the fixture directly.
 command each, with the fixture counting PTY bytes and this driver sampling the
 app's PSS to reject monotonic growth. `--share` sets the fixture host to share
 its sessions, so the same flows type without taking control.
+
+`--tailscale ADDRESS` binds the fixture to this machine's Tailscale address and
+has the app add it as a computer reached over Tailscale, so a phone on mobile
+data with Tailscale up runs the same flows over the real tailnet.
+
+On Android the app under test is its own package: debug and profile builds
+install as `dev.scribe.scribe_mobile.test`, beside the app a person uses, and
+only that package's state is cleared.
 """
 
 import argparse
@@ -20,7 +28,8 @@ import subprocess
 import threading
 import time
 
-PACKAGE = "dev.scribe.scribe_mobile"
+# The debug and profile builds this driver installs, never the released app.
+PACKAGE = "dev.scribe.scribe_mobile.test"
 BUNDLE = "com.scribeterminal.mobile"
 
 
@@ -68,18 +77,25 @@ def main():
                         help="the host shares its sessions: typing without taking control")
     parser.add_argument("--lan", metavar="ADDRESS",
                         help="bind the fixture to this LAN address so the phone connects over Wi-Fi")
+    parser.add_argument("--tailscale", metavar="ADDRESS",
+                        help="bind the fixture to this Tailscale address; the phone adds it as "
+                             "a computer reached over Tailscale")
     parser.add_argument("--profile", action="store_true",
                         help="run a profile build through flutter drive, for memory figures")
     parser.add_argument("--physical", action="store_true",
-                        help="allow a USB device; its Scribe mobile app state is cleared")
+                        help="allow a USB device; the test build's own state is cleared")
     parser.add_argument("--simulator", metavar="UDID",
                         help="run on this booted iPhone simulator; its copy of the app is removed")
     args = parser.parse_args()
     ios = args.simulator is not None
     if ios:
-        if args.soak or args.profile or args.physical or args.lan:
+        if args.soak or args.profile or args.physical or args.lan or args.tailscale:
             parser.error("--simulator runs the viewer and latency tests only")
         args.device = args.simulator
+    if args.lan and args.tailscale:
+        parser.error("--lan and --tailscale each name the one address the fixture binds")
+    # Either names the address the phone dials instead of an adb tunnel.
+    direct = args.lan or args.tailscale
     physical = not ios and not args.device.startswith("emulator-")
     if physical and not args.physical:
         parser.error("this driver resets its test app; pass --physical to allow a real device")
@@ -105,8 +121,8 @@ def main():
         env["SCRIBE_MOBILE_SOAK"] = str(args.soak)
     elif args.latency:
         env["SCRIBE_MOBILE_ECHO"] = "1"
-    if args.lan:
-        env["SCRIBE_MOBILE_BIND"] = args.lan
+    if direct:
+        env["SCRIBE_MOBILE_BIND"] = direct
     if args.share:
         env["SCRIBE_MOBILE_SHARE"] = "1"
     if ios:
@@ -130,8 +146,10 @@ def main():
             fixture = json.loads(metadata.read_text())
             tunnel = f"tcp:{fixture['port']}"
             host = []
-            if args.lan:
-                host = [f"--dart-define=TEST_HOST={args.lan}"]
+            if direct:
+                host = [f"--dart-define=TEST_HOST={direct}"]
+                if args.tailscale:
+                    host.append("--dart-define=TEST_TAILSCALE=true")
             elif ios:
                 host = ["--dart-define=TEST_HOST=127.0.0.1"]
             elif physical:
@@ -177,7 +195,7 @@ def main():
                 subprocess.run(["xcrun", "simctl", "terminate", args.device, BUNDLE], check=False)
             else:
                 adb(args.device, "shell", "am", "force-stop", PACKAGE)
-            if physical and not args.lan and metadata.exists():
+            if physical and not direct and metadata.exists():
                 port = json.loads(metadata.read_text())["port"]
                 adb(args.device, "reverse", "--remove", f"tcp:{port}")
             stop.set()

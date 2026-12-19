@@ -35,7 +35,11 @@ async fn a_trusted_device_is_admitted_without_a_pending_frame() {
         let name = expect_lan_hello(&mut peer).await;
         write_message(
             &mut peer,
-            &ServerMessage::LanApprovalResult { approved: true, refusal: None },
+            &ServerMessage::LanApprovalResult {
+                approved: true,
+                refusal: None,
+                version_mismatch: None,
+            },
         )
         .await
         .expect("result");
@@ -62,6 +66,7 @@ async fn an_unknown_device_reports_waiting_then_settles_on_the_decision() {
             &ServerMessage::LanApprovalResult {
                 approved: false,
                 refusal: Some(LanRefusal::Declined),
+                version_mismatch: None,
             },
         )
         .await
@@ -93,7 +98,8 @@ async fn outcome_against(reply: Option<ServerMessage>) -> LanConnectOutcome {
 #[tokio::test]
 async fn a_reasonless_refusal_or_an_unexpected_frame_fails_closed() {
     // A refusal with no reason is a protocol violation, not a cause to invent.
-    let reasonless = ServerMessage::LanApprovalResult { approved: false, refusal: None };
+    let reasonless =
+        ServerMessage::LanApprovalResult { approved: false, refusal: None, version_mismatch: None };
     assert_eq!(outcome_against(Some(reasonless)).await, LanConnectOutcome::ConnectionFailure);
 
     // A peer that answers something other than the gate is equally a failure:

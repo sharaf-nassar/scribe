@@ -4,6 +4,23 @@
 **Scope**: Everything that crosses the TCP link, plus the protocol deltas
 visible to local clients. Grounded in research.md D1–D6.
 
+> **Amended 2026-12-19.** Tailscale is now only a route to this machine. A
+> device arriving over it runs the same mutual TLS and device approval as one
+> on the local network (feature 014), and one approval covers both. The
+> plaintext `RemoteHandshake`, the WhoIs lookup and the rule that a device be
+> on this machine's own tailnet account are gone: Tailscale removes a tagged
+> machine's account, and tagged servers are ordinary, so that rule refused
+> every device there, the owner's included. Text below that describes the
+> account rule, WhoIs, `RemoteRefusal` or an account name beside a device is
+> history. The reasons are in [research.md](./research.md) D2.
+>
+> What crosses the link today is feature 014's
+> [lan-protocol.md](../../014-lan-remote-control/contracts/lan-protocol.md),
+> on this transport's addresses and port: TCP → mutual TLS → `LanHello` →
+> `LanApprovalPending`? → `LanApprovalResult` → the catalogue below.
+> `RemoteDisconnect.reason` is a `LanRefusal`, and `WindowTakenOver`,
+> `ControllerInfo` and `ParticipantInfo` carry a device name only.
+
 ## Transport
 
 - Listener: TCP, bound ONLY to the machine's Tailscale addresses (v4/v6),

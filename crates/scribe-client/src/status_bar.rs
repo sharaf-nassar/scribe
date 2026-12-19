@@ -527,15 +527,7 @@ fn push_remote_status(spans: &mut Vec<Span>, colors: &StatusBarColors, data: &St
     }
 
     if let Some(summary) = build_remote_control_summary(data.remote.controllers) {
-        // The band names devices; hovering adds the account behind each.
-        let mut accounts: Vec<String> = Vec::new();
-        for controller in data.remote.controllers {
-            let line = format!("{} ({})", controller.device_name, controller.login_name);
-            if !accounts.contains(&line) {
-                accounts.push(line);
-            }
-        }
-        spans.push(Span::new(summary, colors.accent).with_tooltip(accounts.join("\n")));
+        spans.push(Span::new(summary, colors.accent));
         spans.push(Span::new("  ", colors.text));
     }
 
@@ -1888,13 +1880,12 @@ mod tests {
             (span.tooltip.clone().unwrap(), span.color)
         }
         let colors = colors();
-        let controllers =
-            [ControllerInfo { device_name: "laptop".to_owned(), login_name: "a@b".to_owned() }];
+        let controllers = [ControllerInfo { device_name: "laptop".to_owned() }];
         let mut d = data();
         d.remote = RemoteStatusData { enabled: true, controllers: &controllers };
         d.share_presence = Some(SharePresenceData {
             participant_count: 2,
-            roster: vec!["this machine".to_owned(), "laptop (a@b)".to_owned()],
+            roster: vec!["this machine".to_owned(), "laptop".to_owned()],
         });
         d.devices = Some(DevicePresenceData {
             badge: "Pixel has control".to_owned(),
@@ -1903,8 +1894,13 @@ mod tests {
         });
         let mut spans = Vec::new();
         push_remote_status(&mut spans, &colors, &d);
-        assert_eq!(hover(&spans, "laptop controls 1 window").0, "laptop (a@b)");
-        assert_eq!(hover(&spans, "2 attached").0, "this machine\nlaptop (a@b)");
+        // The band already names the device, so it has nothing to add on hover.
+        assert!(
+            spans
+                .iter()
+                .any(|span| { span.text == "laptop controls 1 window" && span.tooltip.is_none() })
+        );
+        assert_eq!(hover(&spans, "2 attached").0, "this machine\nlaptop");
         // A session this machine cannot type in takes the warning colour.
         let (listed, color) = hover(&spans, "Pixel has control");
         assert_eq!(listed, "Pixel has control of zsh\nTablet is connected");
@@ -1924,9 +1920,9 @@ mod tests {
     fn remote_control_summary_tallies_windows_per_device() {
         assert_eq!(build_remote_control_summary(&[]), None);
         let controllers = vec![
-            ControllerInfo { device_name: "laptop".to_owned(), login_name: "a@b".to_owned() },
-            ControllerInfo { device_name: "laptop".to_owned(), login_name: "a@b".to_owned() },
-            ControllerInfo { device_name: "phone".to_owned(), login_name: "a@b".to_owned() },
+            ControllerInfo { device_name: "laptop".to_owned() },
+            ControllerInfo { device_name: "laptop".to_owned() },
+            ControllerInfo { device_name: "phone".to_owned() },
         ];
         assert_eq!(
             build_remote_control_summary(&controllers).unwrap(),

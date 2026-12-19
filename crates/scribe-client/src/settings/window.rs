@@ -183,7 +183,7 @@ struct TrustState {
     /// This machine's own LAN identity plus whether the current network is
     /// addable, from `GetLanEnv`.
     lan: LanEnvOutcome,
-    /// This machine's signed-in tailnet account and whether Tailscale was
+    /// Whether Tailscale was
     /// detected at all, from `GetRemoteEnv` (feature 013, UX-003 / FR-015).
     remote: RemoteEnvOutcome,
     /// Trusted networks from `ListTrustedNetworks`.
@@ -5978,22 +5978,24 @@ impl SettingsWindow {
         vec![self.section_heading("Phone app"), row]
     }
 
-    /// The read-only tailnet line under the Remote page (UX-003, FR-015).
+    /// The read-only tailnet line under the Remote page (UX-003, FR-015): who
+    /// may connect over Tailscale, which is whoever this machine has approved,
+    /// the same as on the local network.
     ///
-    /// `GetRemoteEnv` fails closed to `{ account: None, tailscale_detected:
-    /// false }` on any transport error, which is exactly the shape that drives
-    /// the passive "not detected" copy — so an unreachable server and an absent
-    /// `tailscaled` say the same true thing rather than showing a spinner.
+    /// It once named the Tailscale account this machine was signed in to, when
+    /// that account was the rule. A tagged machine has none, and the line named
+    /// a placeholder there.
+    ///
+    /// `GetRemoteEnv` fails closed to `tailscale_detected: false` on any
+    /// transport error, which is exactly the shape that drives the passive "not
+    /// detected" copy — so an unreachable server and an absent `tailscaled` say
+    /// the same true thing rather than showing a spinner.
     fn tailnet_note(&self) -> String {
-        let remote = &self.trust.remote;
-        if !remote.tailscale_detected {
-            return "Tailscale not detected — remote control over the tailnet is unavailable."
-                .to_owned();
+        if self.trust.remote.tailscale_detected {
+            "Tailscale detected. Devices approved above can connect over it.".to_owned()
+        } else {
+            "Tailscale not detected — remote control over the tailnet is unavailable.".to_owned()
         }
-        remote.account.as_ref().map_or_else(
-            || "Tailscale detected; the signed-in account is unknown.".to_owned(),
-            |account| format!("Signed in to Tailscale as {account}."),
-        )
     }
 
     /// The three read-only status lines under the trust actions: whether the

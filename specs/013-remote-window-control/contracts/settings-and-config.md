@@ -4,6 +4,24 @@
 **Scope**: TOML schema, settings-webview section, client UI states, log
 surface. Grounded in research.md D7–D9.
 
+> **Amended 2026-12-19.** Tailscale is now only a route to this machine. A
+> device arriving over it runs the same mutual TLS and device approval as one
+> on the local network (feature 014), and one approval covers both. The
+> plaintext `RemoteHandshake`, the WhoIs lookup and the rule that a device be
+> on this machine's own tailnet account are gone: Tailscale removes a tagged
+> machine's account, and tagged servers are ordinary, so that rule refused
+> every device there, the owner's included. Text below that describes the
+> account rule, WhoIs, `RemoteRefusal` or an account name beside a device is
+> history. The reasons are in [research.md](./research.md) D2.
+>
+> The settings line under the toggle now reads "Tailscale detected. Devices
+> approved above can connect over it." The displaced banner reads "Controlled
+> by <device>". Audit lines carry the same fields as feature 014's with the
+> `remote:` prefix: `accepted device=<name> id=<short> window=<id>`,
+> `refused device=<name> reason=<declined|disabled|version|busy>`,
+> `disconnect device=<name> window=<id>`, `approved`, `declined`, and the
+> bulk `severed reason=disabled`.
+
 ## TOML schema (`[remote]` table)
 
 ```toml

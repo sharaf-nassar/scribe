@@ -20,7 +20,7 @@
 //!   fingerprint, current-network addability) and which peers are reachable on
 //!   it.
 //! * **Dialing side.** When the client itself dialed a peer
-//!   ([`crate::lan_dial`]), the approval gate's
+//!   ([`crate::lan_dial`]) over either route, the approval gate's
 //!   [`LanApprovalPending`](scribe_common::protocol::ServerMessage::LanApprovalPending)
 //!   → [`LanApprovalResult`](scribe_common::protocol::ServerMessage::LanApprovalResult)
 //!   pair moves [`LanDialStatus`] from waiting to settled.
@@ -37,14 +37,15 @@ use crate::lan_approval::LanApprovalDialog;
 // module rather than through [`crate::remote`], whose remaining surface is the
 // (still unported) connect picker.
 pub use crate::remote::LanConnectOutcome;
+use crate::remote::PeerTransport;
 
-/// Where a LAN dial this client started has got to.
+/// Where a remote dial this client started has got to.
 ///
-/// Only ever leaves [`Idle`](Self::Idle) on a client launched against a LAN
+/// Only ever leaves [`Idle`](Self::Idle) on a client launched against a remote
 /// peer; a normal local-socket client stays idle for its whole life.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum LanDialStatus {
-    /// No LAN dial was attempted (the local Unix-socket client).
+    /// No remote dial was attempted (the local Unix-socket client).
     #[default]
     Idle,
     /// The peer answered `LanApprovalPending`: an unknown device is held while
@@ -87,8 +88,11 @@ pub struct LanChrome {
     peers: Vec<LanPeerInfo>,
     /// This machine's own LAN environment, once probed.
     env: Option<LanEnvSummary>,
-    /// Where this client's own LAN dial has got to.
+    /// Where this client's own remote dial has got to.
     dial: LanDialStatus,
+    /// The route that dial took. It names the connection in failure copy, and
+    /// a window reached over Tailscale says so on its status bar.
+    route: Option<PeerTransport>,
 }
 
 impl LanChrome {
@@ -166,6 +170,20 @@ impl LanChrome {
         self.env.as_ref()
     }
 
+    /// Record the route this client's own dial is taking, before it starts.
+    pub fn begin_dial(&mut self, route: PeerTransport) {
+        self.route = Some(route);
+    }
+
+    /// The status bar's controlling-side transport label (feature 014 T025):
+    /// present only on a client that itself reached its window over Tailscale.
+    #[must_use]
+    pub fn transport_label(&self) -> Option<&'static str> {
+        (self.route == Some(PeerTransport::Tailnet)
+            && self.dial == LanDialStatus::Settled(LanConnectOutcome::Accepted))
+        .then(|| PeerTransport::Tailnet.label())
+    }
+
     /// Move the dial to "held pending approval on the peer".
     pub fn awaiting_approval(&mut self) {
         self.dial = LanDialStatus::AwaitingApproval;
@@ -176,7 +194,7 @@ impl LanChrome {
         self.dial = LanDialStatus::Settled(outcome);
     }
 
-    /// Where this client's own LAN dial has got to.
+    /// Where this client's own remote dial has got to.
     #[must_use]
     pub fn dial(&self) -> LanDialStatus {
         self.dial
@@ -189,7 +207,9 @@ impl LanChrome {
             LanDialStatus::AwaitingApproval => {
                 return Some(String::from("Waiting for approval on the peer…"));
             }
-            LanDialStatus::Settled(outcome) => return dial_outcome_line(outcome),
+            LanDialStatus::Settled(outcome) => {
+                return dial_outcome_line(self.route.unwrap_or(PeerTransport::Lan), outcome);
+            }
             LanDialStatus::Idle => {}
         }
         let env = self.env.as_ref()?;
@@ -202,26 +222,27 @@ impl LanChrome {
     }
 }
 
-/// User-facing copy for a settled LAN dial, one distinct line per typed refusal
-/// so a user can tell "you declined me" from "we disagree about versions".
-fn dial_outcome_line(outcome: LanConnectOutcome) -> Option<String> {
+/// User-facing copy for a settled dial over `route`, one distinct line per
+/// typed refusal so a user can tell "you declined me" from "we disagree about
+/// versions".
+fn dial_outcome_line(route: PeerTransport, outcome: LanConnectOutcome) -> Option<String> {
+    let route = route.label();
     match outcome {
         LanConnectOutcome::Accepted => None,
-        LanConnectOutcome::ConnectionFailure => {
-            Some(String::from("Local network connection failed"))
-        }
+        LanConnectOutcome::ConnectionFailure => Some(format!("{route} connection failed")),
         LanConnectOutcome::Refused(reason) => {
-            Some(format!("Local network connection refused: {}", refusal_text(reason)))
+            Some(format!("{route} connection refused: {}", refusal_text(reason)))
         }
     }
 }
 
-/// Short human text for a typed [`LanRefusal`].
-fn refusal_text(reason: LanRefusal) -> &'static str {
+/// Short human text for a typed [`LanRefusal`], shared by the dial copy and the
+/// severed-link copy ([`crate::remote_chrome`]) so the two never drift.
+pub(crate) fn refusal_text(reason: LanRefusal) -> &'static str {
     match reason {
         LanRefusal::Declined => "the owner declined this device",
         LanRefusal::NotTrustedNetwork => "the peer is not on a trusted network",
-        LanRefusal::Disabled => "local network access is off on the peer",
+        LanRefusal::Disabled => "remote access is off on the peer",
         LanRefusal::IncompatibleVersion => "the peer runs an incompatible version",
         LanRefusal::Busy => "the peer's connection limit was reached",
     }

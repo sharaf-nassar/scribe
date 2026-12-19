@@ -241,14 +241,13 @@ class Connection extends ChangeNotifier with WidgetsBindingObserver {
               : 'Turn on Tailscale to reach this computer.',
         );
       }
-      final credential = target.tailnet ? null : await _credential();
+      final credential = await _credential();
       if (_disposed || generation != _generation || !_foreground) return;
       final dial = Dial();
       _dial = dial;
       _set(() {
-        status = target.tailnet
-            ? 'Authenticating'
-            : 'Authenticating. Approve this phone on ${target.label} if it asks.';
+        status =
+            'Authenticating. Approve this phone on ${target.label} if it asks.';
       });
       final remote = await dial.connect(
         options: ConnectionOptions(
@@ -297,12 +296,18 @@ class Connection extends ChangeNotifier with WidgetsBindingObserver {
       _closeRemote();
       if (failure.code == FailureCode.verifyHost &&
           failure.fingerprint != null) {
-        _set(() {
-          busy = false;
-          status = 'Check this computer\'s identity';
-        });
-        final trusted =
-            await confirmHost?.call(target, failure.fingerprint!) ?? false;
+        // A computer reached at a new address, over Tailscale after the local
+        // network or the other way round, shows the key it was trusted by, and
+        // only its holder can: asking again would be asking about nothing new.
+        var trusted = saved.knows(failure.fingerprint!);
+        if (!trusted) {
+          _set(() {
+            busy = false;
+            status = 'Check this computer\'s identity';
+          });
+          trusted =
+              await confirmHost?.call(target, failure.fingerprint!) ?? false;
+        }
         if (_disposed || generation != _generation || !_foreground) return;
         if (trusted) {
           await connect(target.withPin(failure.fingerprint!), resume: resume);

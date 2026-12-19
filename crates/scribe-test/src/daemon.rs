@@ -245,7 +245,6 @@ macro_rules! unused_server_message {
             | ServerMessage::ClipboardPromptRequest { .. }
             | ServerMessage::ClipboardBridgeWrite { .. }
             | ServerMessage::ClipboardBridgeReadRequest { .. }
-            | ServerMessage::RemoteHandshakeReply { .. }
             | ServerMessage::WindowTakenOver { .. }
             | ServerMessage::RemoteDisconnect { .. }
             | ServerMessage::RemotePeerList { .. }
@@ -2562,12 +2561,7 @@ mod tests {
     use super::*;
 
     fn participant(participant_id: u64, is_local: bool) -> ParticipantInfo {
-        ParticipantInfo {
-            participant_id,
-            device_name: "local".to_owned(),
-            login_name: String::new(),
-            is_local,
-        }
+        ParticipantInfo { participant_id, device_name: "local".to_owned(), is_local }
     }
 
     #[tokio::test]

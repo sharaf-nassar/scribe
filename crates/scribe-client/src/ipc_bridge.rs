@@ -1883,7 +1883,7 @@ impl IpcSink {
         self.enqueue(ClientMessage::AgentPromptResponse { prompt_id, decision })
     }
 
-    /// Asks the local server which same-account tailnet peers are online,
+    /// Asks the local server which machines are on its tailnet,
     /// answered with a single `RemotePeerList` (feature 013).
     ///
     /// Served from THIS machine's own `LocalAPI` view and refused over any

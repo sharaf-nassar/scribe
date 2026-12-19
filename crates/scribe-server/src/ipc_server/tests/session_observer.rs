@@ -177,16 +177,27 @@ async fn device_application(
 }
 
 /// Bind the loopback listener, publish its metadata for the driver, and return
-/// the accept context the production LAN handler needs.
-async fn device_listener(fixture: &TransferFixture) -> (TcpListener, LanAccept) {
+/// the accept context the production remote handler needs.
+async fn device_listener(fixture: &TransferFixture) -> (TcpListener, RemoteAccept) {
     use rustls::pki_types::{CertificateDer, PrivatePkcs8KeyDer};
     let host = scribe_remote_core::client::generate_credential().unwrap();
     let host_id =
         crate::lan::tls::device_id_from_cert(&CertificateDer::from(host.certificate.clone()))
             .unwrap();
+    // Loopback unless a run deliberately names an address of this machine,
+    // so a phone can be measured over Wi-Fi, or reach the fixture over
+    // Tailscale, instead of through an adb tunnel.
+    let bind = std::env::var("SCRIBE_MOBILE_BIND").unwrap_or_else(|_| "127.0.0.1".into());
+    // Bound to a Tailscale address, the fixture is the Tailscale listener.
+    let transport = if bind.parse().is_ok_and(scribe_remote_core::client::is_tailnet_address) {
+        Transport::Tailnet
+    } else {
+        Transport::Lan
+    };
     let control = RemoteControl::new();
-    control.lan.enabled.store(true, Ordering::SeqCst);
-    let accept = LanAccept {
+    control.transport_control(transport).enabled.store(true, Ordering::SeqCst);
+    let accept = RemoteAccept {
+        transport,
         server: fixture.server.clone(),
         control: Arc::clone(&control),
         networks: Arc::clone(&control.trusted_networks),
@@ -196,9 +207,6 @@ async fn device_listener(fixture: &TransferFixture) -> (TcpListener, LanAccept) 
             Arc::new(FixturePhones),
         )),
     };
-    // Loopback unless a latency run deliberately names a LAN address, so a
-    // phone can be measured over Wi-Fi instead of through an adb tunnel.
-    let bind = std::env::var("SCRIBE_MOBILE_BIND").unwrap_or_else(|_| "127.0.0.1".into());
     let listener = TcpListener::bind((bind.as_str(), 0)).await.unwrap();
     let metadata = serde_json::json!({
         "port": listener.local_addr().unwrap().port(),
@@ -260,7 +268,7 @@ async fn mobile_device_fixture() {
         // As the production accept loop does; without it back-to-back replies
         // wait about 40 ms on Nagle and inflate every latency figure.
         socket.set_nodelay(true).unwrap();
-        tokio::time::timeout(wait, handle_lan_client(socket, address, accept.clone()))
+        tokio::time::timeout(wait, handle_remote_client(socket, address, accept.clone()))
             .await
             .unwrap();
     }
@@ -471,8 +479,17 @@ impl crate::lan::tls::DevicePins for ApprovedPhone {
     }
 }
 
-#[tokio::test]
-async fn authenticated_lan_observer_uses_real_client_and_honors_sever() {
+/// A phone approved once, attached through the production handler on
+/// `transport` with the real client, and the handles a test severs it by.
+struct AttachedPhone {
+    fixture: TransferFixture,
+    control: Arc<RemoteControl>,
+    phone_id: crate::lan::tls::DeviceId,
+    viewer: scribe_remote_core::client::Observer,
+    worker: tokio::task::JoinHandle<()>,
+}
+
+async fn attached_phone(transport: Transport) -> AttachedPhone {
     use rustls::pki_types::{CertificateDer, PrivatePkcs8KeyDer};
     use scribe_remote_core::client::{Observer, generate_credential};
     let fixture = transfer_fixture([None, None]).await;
@@ -485,8 +502,9 @@ async fn authenticated_lan_observer_uses_real_client_and_honors_sever() {
         crate::lan::tls::device_id_from_cert(&CertificateDer::from(phone.certificate.clone()))
             .unwrap();
     let control = RemoteControl::new();
-    control.lan.enabled.store(true, Ordering::SeqCst);
-    let accept = LanAccept {
+    control.transport_control(transport).enabled.store(true, Ordering::SeqCst);
+    let accept = RemoteAccept {
+        transport,
         server: fixture.server.clone(),
         control: Arc::clone(&control),
         networks: Arc::clone(&control.trusted_networks),
@@ -500,19 +518,50 @@ async fn authenticated_lan_observer_uses_real_client_and_honors_sever() {
     let address = listener.local_addr().unwrap();
     let worker = tokio::spawn(async move {
         let (socket, peer) = listener.accept().await.unwrap();
-        handle_lan_client(socket, peer, accept).await;
+        handle_remote_client(socket, peer, accept).await;
     });
     let mut viewer = Observer::lan(address, phone, Some(host_id)).await.unwrap();
     assert_eq!(viewer.sessions().await.unwrap().len(), 2);
     viewer.attach(fixture.left_session.to_full_string()).await.unwrap();
     let frame = viewer.frame(0, false).await.unwrap();
     assert_eq!((frame.columns, frame.rows), (80, 24));
-    assert_eq!(control.sever_all_connections(Transport::Lan).await, 1);
-    tokio::time::timeout(std::time::Duration::from_secs(3), worker).await.unwrap().unwrap();
-    assert!(viewer.frame(0, false).await.is_err());
-    assert_eq!(fixture.server.live_sessions.read().await.len(), 2);
-    assert_eq!(fixture.server.window_shares.read().await.len(), 1);
-    assert_eq!(control.lan.conn_limit.available_permits(), LAN_CONNECTION_CAP);
+    AttachedPhone { fixture, control, phone_id, viewer, worker }
+}
+
+impl AttachedPhone {
+    /// The connection is gone, the host's sessions are not, and the slot it
+    /// held on `transport` is free again.
+    async fn assert_severed(mut self, transport: Transport, cap: usize) {
+        tokio::time::timeout(std::time::Duration::from_secs(3), self.worker)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(self.viewer.frame(0, false).await.is_err());
+        assert_eq!(self.fixture.server.live_sessions.read().await.len(), 2);
+        assert_eq!(self.fixture.server.window_shares.read().await.len(), 1);
+        let control = self.control.transport_control(transport);
+        assert_eq!(control.conn_limit.available_permits(), cap);
+    }
+}
+
+#[tokio::test]
+async fn authenticated_lan_observer_uses_real_client_and_honors_sever() {
+    let phone = attached_phone(Transport::Lan).await;
+    assert_eq!(phone.control.sever_all_connections(Transport::Lan).await, 1);
+    phone.assert_severed(Transport::Lan, LAN_CONNECTION_CAP).await;
+}
+
+/// Tailscale is a route to the same handler: the phone approved for the local
+/// network attaches over it with the same key and no second approval. Turning
+/// the local network off leaves it connected, and revoking the device does
+/// not, which a revoke that looked only at the local network would not do.
+// @lat: [[test#Test Harness#Mobile Session Observer]]
+#[tokio::test]
+async fn an_approved_phone_attaches_over_tailscale_and_a_revoke_reaches_it() {
+    let phone = attached_phone(Transport::Tailnet).await;
+    assert_eq!(phone.control.sever_all_connections(Transport::Lan).await, 0);
+    assert_eq!(phone.control.sever_device_connections(&phone.phone_id).await, 1);
+    phone.assert_severed(Transport::Tailnet, REMOTE_CONNECTION_CAP).await;
 }
 
 pub(super) async fn response(stream: &mut DuplexStream) -> Response {
@@ -529,24 +578,14 @@ pub(super) async fn request(stream: &mut DuplexStream, request: &Request) -> Res
 
 /// Decode one preamble's wire bytes into the negotiation view a server builds.
 fn negotiated(bytes: &[u8]) -> Hello {
-    let decoded: Preamble = rmp_serde::from_slice(bytes).unwrap();
-    let (Preamble::RemoteHandshake {
-        device_name, remote_protocol_version, session_profile, ..
-    }
-    | Preamble::LanHello { device_name, remote_protocol_version, session_profile }) = decoded;
+    let Preamble::LanHello { device_name, remote_protocol_version, session_profile } =
+        rmp_serde::from_slice(bytes).unwrap();
     Hello { device_name, desktop_version: remote_protocol_version, session_profile }
 }
 
 #[test]
 fn session_offer_still_refuses_on_a_legacy_server() {
-    let tailnet_offer = rmp_serde::to_vec_named(&Preamble::RemoteHandshake {
-        remote_protocol_version: 0,
-        scribe_version: "test".into(),
-        device_name: "phone".into(),
-        session_profile: Some(Offer::v1()),
-    })
-    .unwrap();
-    let lan_offer = rmp_serde::to_vec_named(&Preamble::LanHello {
+    let offer = rmp_serde::to_vec_named(&Preamble::LanHello {
         device_name: "phone".into(),
         remote_protocol_version: 0,
         session_profile: Some(Offer::v1()),
@@ -554,34 +593,23 @@ fn session_offer_still_refuses_on_a_legacy_server() {
     .unwrap();
     // An old server decodes the offer through its legacy message type and
     // sees reserved desktop version zero, which it refuses as a mismatch.
-    let as_legacy: ClientMessage = rmp_serde::from_slice(&tailnet_offer).unwrap();
-    assert!(matches!(as_legacy, ClientMessage::RemoteHandshake { remote_protocol_version: 0, .. }));
-    let lan_as_legacy: ClientMessage = rmp_serde::from_slice(&lan_offer).unwrap();
-    assert!(matches!(lan_as_legacy, ClientMessage::LanHello { remote_protocol_version: 0, .. }));
-    // A new server selects the session profile on both transports.
-    for offer in [&tailnet_offer, &lan_offer] {
-        let hello = negotiated(offer);
-        assert!(hello.compatible(REMOTE_PROTOCOL_VERSION));
-        assert_ne!(hello.desktop_version, REMOTE_PROTOCOL_VERSION);
-        assert!(hello.session_profile.is_some());
-    }
-    // An old desktop client without the offer keeps exact-match negotiation
-    // when decoded through the new preamble type on both transports.
-    let old_tailnet = ClientMessage::RemoteHandshake {
-        remote_protocol_version: REMOTE_PROTOCOL_VERSION,
-        scribe_version: "old".into(),
-        device_name: "laptop".into(),
-    };
-    let old_lan = ClientMessage::LanHello {
+    let as_legacy: ClientMessage = rmp_serde::from_slice(&offer).unwrap();
+    assert!(matches!(as_legacy, ClientMessage::LanHello { remote_protocol_version: 0, .. }));
+    // A new server selects the session profile.
+    let session = negotiated(&offer);
+    assert!(session.compatible(REMOTE_PROTOCOL_VERSION));
+    assert_ne!(session.desktop_version, REMOTE_PROTOCOL_VERSION);
+    assert!(session.session_profile.is_some());
+    // A desktop client, which sends no offer, keeps exact-match negotiation
+    // when decoded through the preamble type.
+    let desktop = ClientMessage::LanHello {
         device_name: "laptop".into(),
         remote_protocol_version: REMOTE_PROTOCOL_VERSION,
     };
-    for old in [old_tailnet, old_lan] {
-        let hello = negotiated(&rmp_serde::to_vec_named(&old).unwrap());
-        assert!(hello.session_profile.is_none());
-        assert!(hello.compatible(REMOTE_PROTOCOL_VERSION));
-        assert!(!hello.compatible(REMOTE_PROTOCOL_VERSION + 1));
-    }
+    let hello = negotiated(&rmp_serde::to_vec_named(&desktop).unwrap());
+    assert!(hello.session_profile.is_none());
+    assert!(hello.compatible(REMOTE_PROTOCOL_VERSION));
+    assert!(!hello.compatible(REMOTE_PROTOCOL_VERSION + 1));
 }
 
 // @lat: [[test#Test Harness#Mobile Session Observer]]

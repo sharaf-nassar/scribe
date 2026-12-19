@@ -1,9 +1,17 @@
-//! Minimal Tailscale `LocalAPI` client and identity policy for feature 013
-//! (remote window control over Tailscale).
+//! Minimal Tailscale `LocalAPI` client for feature 013 (remote window control
+//! over Tailscale).
 //!
-//! This module hand-rolls the one or two `LocalAPI` endpoints the remote-control
-//! listener needs, avoiding a third-party dependency on a thin wrapper crate
-//! (research D2). It talks to the local `tailscaled` daemon:
+//! Tailscale is a route here and nothing more: which addresses to listen on,
+//! and which machines to offer in the connect picker. Who may connect is
+//! decided the same way on every route, by the device approval in
+//! [`crate::lan`], and never by anything Tailscale says about accounts. An
+//! earlier rule admitted devices of this machine's own Tailscale account,
+//! which no device can be on a tagged machine: Tailscale takes a tagged
+//! machine's account away, so an ordinary tagged server refused its owner.
+//!
+//! This module hand-rolls the one `LocalAPI` endpoint that needs, avoiding a
+//! third-party dependency on a thin wrapper crate (research D2). It talks to
+//! the local `tailscaled` daemon:
 //!
 //! - Linux: a plain HTTP/1.1 request over the daemon's Unix socket
 //!   (`/var/run/tailscale/tailscaled.sock`).
@@ -11,23 +19,11 @@
 //!   and auth token are discovered through the `sameuserproof` mechanism the
 //!   Tailscale CLI uses; requests carry HTTP Basic auth.
 //!
-//! Two endpoints are consumed:
-//!
-//! - `GET /localapi/v0/status` — this machine's own identity (tailnet user id,
-//!   tailnet IPs, device name) plus the same-account peer list for the connect
-//!   picker.
-//! - `GET /localapi/v0/whois?addr=ip:port` — the tailnet identity behind an
-//!   accepted connection.
-//!
-//! On top of the transport, [`check_policy`] and [`authorize_peer`] implement
-//! the same-account authorization rule: a peer is authorized iff it carries a
-//! concrete tailnet user id equal to this machine's own and is not tagged.
-//! Tagged / identity-less peers are refused (carrying a `tagged` flag for audit
-//! detail), and ANY `LocalAPI` failure fails closed — the accept path maps that
-//! to an `IdentityUnavailable` refusal (research D2, data-model `TailnetIdentity`).
+//! `GET /localapi/v0/status` yields this machine's own tailnet addresses, plus
+//! the tailnet's machines for the connect picker. ANY `LocalAPI` failure fails closed: no addresses, so no listener.
 
 use std::collections::HashMap;
-use std::net::{IpAddr, SocketAddr};
+use std::net::IpAddr;
 use std::time::Duration;
 
 use serde::Deserialize;
@@ -54,18 +50,12 @@ const REQUEST_TIMEOUT: Duration = Duration::from_secs(5);
 /// us allocate without limit.
 const MAX_RESPONSE_BYTES: usize = 4 * 1024 * 1024;
 
-/// A stable tailnet account id, as reported by the `LocalAPI`. Authorization
-/// compares this (never display names). Mirrors Tailscale's `UserID` (`int64`);
-/// `0` is the "no user" sentinel, treated as identity-less.
-pub type UserId = i64;
-
 // ---------------------------------------------------------------------------
 // Errors
 // ---------------------------------------------------------------------------
 
 /// A failure talking to the Tailscale `LocalAPI`. Every variant is a fail-closed
-/// condition: the accept path maps all of them to an `IdentityUnavailable`
-/// refusal.
+/// condition: the listener stays down and the picker lists no machines.
 #[derive(Debug, thiserror::Error)]
 pub enum TailnetError {
     /// The daemon could not be reached (socket missing, connection refused,
@@ -86,25 +76,8 @@ pub enum TailnetError {
 // Domain types
 // ---------------------------------------------------------------------------
 
-/// This machine's own tailnet identity, derived from `LocalAPI` `status`.
-#[derive(Debug, Clone)]
-pub struct SelfIdentity {
-    /// Stable tailnet account id used as the authorization anchor.
-    pub user_id: UserId,
-    /// Short `MagicDNS` device name, for status/banner display.
-    pub device_name: String,
-    /// The signed-in tailnet account's login name (e.g. `user@example.com`),
-    /// resolved from the `LocalAPI` `User` map via this node's `UserID`. Empty
-    /// when the daemon omits the profile. Display-only — authorization always
-    /// keys off `user_id`, never this. Feeds the Settings → Remote
-    /// "signed in as <account>" statement (UX-003).
-    pub login_name: String,
-    /// The machine's tailnet IP addresses — the ONLY addresses the remote
-    /// listener may bind to (never `0.0.0.0`).
-    pub tailnet_ips: Vec<IpAddr>,
-}
-
-/// A same-tailnet peer, as surfaced to the connect picker (research D7).
+/// A machine on this one's tailnet, as surfaced to the connect picker
+/// (research D7). Listing one admits nothing: it still approves this device.
 #[derive(Debug, Clone)]
 pub struct TailnetPeer {
     /// Short `MagicDNS` name; also usable as a manual-entry target.
@@ -113,144 +86,49 @@ pub struct TailnetPeer {
     pub addr: IpAddr,
     /// Whether the peer is currently connected to the control plane.
     pub online: bool,
-    /// The peer's tailnet account id.
-    pub user_id: UserId,
-    /// Whether the peer belongs to the same account as this machine and is not
-    /// tagged (the picker lists only these).
-    pub same_account: bool,
 }
 
-/// This machine's status: own identity plus the same-tailnet peer list.
+/// This machine's view of its tailnet: its own addresses plus the tailnet's
+/// machines.
 #[derive(Debug, Clone)]
 pub struct TailnetStatus {
-    pub self_identity: SelfIdentity,
+    /// The machine's tailnet IP addresses — the ONLY addresses the remote
+    /// listener may bind to (never `0.0.0.0`).
+    pub tailnet_ips: Vec<IpAddr>,
     pub peers: Vec<TailnetPeer>,
-}
-
-/// The tailnet identity behind a single accepted connection, from `whois`.
-#[derive(Debug, Clone)]
-pub struct TailnetIdentity {
-    /// Short `MagicDNS` name, shown in banners/indicators.
-    pub node_name: String,
-    /// The peer's tailnet account id (`0` if the peer is identity-less).
-    pub user_id: UserId,
-    /// Account login name, for display and audit only.
-    pub login_name: String,
-    /// Whether the peer is a tagged node (no user identity).
-    pub is_tagged: bool,
-}
-
-/// Outcome of the pure same-account authorization policy.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum PolicyDecision {
-    /// Peer is the same account and not tagged.
-    Authorized,
-    /// Peer is refused. `tagged` marks a tagged/identity-less node, carried as
-    /// audit `detail=tagged`.
-    Refused { tagged: bool },
-}
-
-/// Why [`authorize_peer`] refused a connecting peer. Maps 1:1 onto the wire
-/// refusal taxonomy at the accept path.
-#[derive(Debug, thiserror::Error)]
-pub enum PeerAuthError {
-    /// Same-account policy refused the peer (wrong account, tagged, or
-    /// identity-less). Maps to `RemoteRefusal::Unauthorized`; `tagged` becomes
-    /// the audit `detail=tagged` qualifier.
-    #[error("remote peer refused by same-account policy (tagged={tagged})")]
-    Unauthorized { identity: TailnetIdentity, tagged: bool },
-
-    /// A `LocalAPI` failure — fail closed. Maps to
-    /// `RemoteRefusal::IdentityUnavailable`.
-    #[error("tailnet identity unavailable: {0}")]
-    IdentityUnavailable(#[from] TailnetError),
 }
 
 // ---------------------------------------------------------------------------
 // Public API
 // ---------------------------------------------------------------------------
 
-/// Fetch this machine's tailnet status: own identity plus the same-account,
-/// online peer list. Fails closed on any `LocalAPI` error.
+/// Fetch this machine's view of its tailnet: its own addresses plus the
+/// tailnet's machines. Fails closed on any `LocalAPI` error.
 pub async fn fetch_status() -> Result<TailnetStatus, TailnetError> {
     let dto: StatusDto = localapi_json(STATUS_PATH).await?;
 
     let self_dto = dto.self_node.ok_or_else(|| TailnetError::Parse {
         reason: "tailscale status is missing the Self identity".to_string(),
     })?;
-    let self_user_id =
-        self_dto.user_id.filter(|id| *id != 0).ok_or_else(|| TailnetError::Parse {
-            reason: "tailscale status Self carries no tailnet user id".to_string(),
-        })?;
-
     // The node's own tailnet IPs live at the top level; fall back to the Self
     // entry if the top-level list is absent.
     let top_ips = dto.tailscale_ips.unwrap_or_default();
-    let self_ips = self_dto.tailscale_ips.clone().unwrap_or_default();
-    let ip_source = if top_ips.is_empty() { self_ips } else { top_ips };
+    let ip_source =
+        if top_ips.is_empty() { self_dto.tailscale_ips.unwrap_or_default() } else { top_ips };
     let tailnet_ips = parse_ips(&ip_source);
 
-    let device_name = short_name(self_dto.host_name.as_deref(), self_dto.dns_name.as_deref());
-    let login_name = self_login_name(dto.users.as_ref(), self_user_id);
-    let self_identity =
-        SelfIdentity { user_id: self_user_id, device_name, login_name, tailnet_ips };
+    let peers: Vec<TailnetPeer> =
+        dto.peers.unwrap_or_default().into_values().filter_map(map_peer).collect();
 
-    let peers: Vec<TailnetPeer> = dto
-        .peers
-        .unwrap_or_default()
-        .into_values()
-        .filter_map(|peer| map_peer(peer, self_user_id))
-        .collect();
-
-    debug!(
-        peers = peers.len(),
-        tailnet_ips = self_identity.tailnet_ips.len(),
-        "fetched tailnet status"
-    );
-    Ok(TailnetStatus { self_identity, peers })
+    debug!(peers = peers.len(), tailnet_ips = tailnet_ips.len(), "fetched tailnet status");
+    Ok(TailnetStatus { tailnet_ips, peers })
 }
 
 /// Enumerate the machine's tailnet IP addresses for the remote listener to bind
 /// to. Fails closed on any `LocalAPI` error (research D2; the listener must never
 /// fall back to a wildcard bind).
 pub async fn bind_addresses() -> Result<Vec<IpAddr>, TailnetError> {
-    Ok(fetch_status().await?.self_identity.tailnet_ips)
-}
-
-/// Resolve the tailnet identity behind `peer_addr` via `LocalAPI` `whois`.
-pub async fn whois(peer_addr: SocketAddr) -> Result<TailnetIdentity, TailnetError> {
-    let mut path = String::from("/localapi/v0/whois?addr=");
-    path.push_str(&percent_encode(&peer_addr.to_string()));
-    let dto: WhoIsDto = localapi_json(&path).await?;
-    Ok(map_identity(dto))
-}
-
-/// The pure same-account authorization policy: authorize iff the peer carries a
-/// concrete tailnet user id equal to `self_user_id` and is not tagged.
-#[must_use]
-pub fn check_policy(peer: &TailnetIdentity, self_user_id: UserId) -> PolicyDecision {
-    if peer.is_tagged {
-        return PolicyDecision::Refused { tagged: true };
-    }
-    if peer.user_id != 0 && peer.user_id == self_user_id {
-        PolicyDecision::Authorized
-    } else {
-        PolicyDecision::Refused { tagged: false }
-    }
-}
-
-/// Resolve and authorize a connecting peer end-to-end: read this machine's own
-/// identity and the peer's `whois`, then apply [`check_policy`]. Any `LocalAPI`
-/// failure fails closed as [`PeerAuthError::IdentityUnavailable`]; a policy
-/// refusal is [`PeerAuthError::Unauthorized`] carrying the resolved identity and
-/// the tagged qualifier for audit.
-pub async fn authorize_peer(peer_addr: SocketAddr) -> Result<TailnetIdentity, PeerAuthError> {
-    let status = fetch_status().await?;
-    let identity = whois(peer_addr).await?;
-    match check_policy(&identity, status.self_identity.user_id) {
-        PolicyDecision::Authorized => Ok(identity),
-        PolicyDecision::Refused { tagged } => Err(PeerAuthError::Unauthorized { identity, tagged }),
-    }
+    Ok(fetch_status().await?.tailnet_ips)
 }
 
 // ---------------------------------------------------------------------------
@@ -265,11 +143,6 @@ struct StatusDto {
     tailscale_ips: Option<Vec<String>>,
     #[serde(rename = "Peer")]
     peers: Option<HashMap<String, PeerStatusDto>>,
-    /// `LocalAPI` `User` map (tailnet `UserID` → profile). Used to resolve THIS
-    /// node's own signed-in login name via `Self.UserID` for the Settings →
-    /// Remote statement; the ids are stringified in Tailscale's JSON.
-    #[serde(rename = "User")]
-    users: Option<HashMap<String, UserProfileDto>>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -278,74 +151,33 @@ struct PeerStatusDto {
     host_name: Option<String>,
     #[serde(rename = "DNSName")]
     dns_name: Option<String>,
-    #[serde(rename = "UserID")]
-    user_id: Option<i64>,
     #[serde(rename = "TailscaleIPs")]
     tailscale_ips: Option<Vec<String>>,
-    #[serde(rename = "Tags")]
-    tags: Option<Vec<String>>,
     #[serde(rename = "Online")]
     online: Option<bool>,
-}
-
-#[derive(Debug, Deserialize)]
-struct WhoIsDto {
-    #[serde(rename = "Node")]
-    node: Option<NodeDto>,
-    #[serde(rename = "UserProfile")]
-    user_profile: Option<UserProfileDto>,
-}
-
-#[derive(Debug, Default, Deserialize)]
-struct NodeDto {
-    #[serde(rename = "User")]
-    user: Option<i64>,
-    #[serde(rename = "Tags")]
-    tags: Option<Vec<String>>,
-    #[serde(rename = "ComputedName")]
-    computed_name: Option<String>,
-    #[serde(rename = "Name")]
-    name: Option<String>,
-}
-
-#[derive(Debug, Deserialize)]
-struct UserProfileDto {
-    #[serde(rename = "LoginName")]
-    login_name: Option<String>,
+    /// Set on the stand-in Tailscale lists for a person this machine is shared
+    /// with: it names no machine that could be dialed.
+    #[serde(rename = "ShareeNode")]
+    sharee_node: Option<bool>,
 }
 
 // ---------------------------------------------------------------------------
 // DTO → domain mapping
 // ---------------------------------------------------------------------------
 
-fn map_peer(dto: PeerStatusDto, self_user_id: UserId) -> Option<TailnetPeer> {
+/// A machine the picker can offer: every peer with an address, tagged servers
+/// and other people's machines included, since the machine dialed decides who
+/// it admits. Only the stand-ins for people this machine is shared with are
+/// left out.
+fn map_peer(dto: PeerStatusDto) -> Option<TailnetPeer> {
+    if dto.sharee_node.unwrap_or(false) {
+        return None;
+    }
     let ips = parse_ips(&dto.tailscale_ips.unwrap_or_default());
     let addr = preferred_addr(&ips)?;
-    let user_id = dto.user_id.unwrap_or(0);
-    let tagged = dto.tags.as_ref().is_some_and(|tags| !tags.is_empty());
     let name = short_name(dto.host_name.as_deref(), dto.dns_name.as_deref());
     let online = dto.online.unwrap_or(false);
-    let same_account = !tagged && user_id != 0 && user_id == self_user_id;
-    Some(TailnetPeer { name, addr, online, user_id, same_account })
-}
-
-fn map_identity(dto: WhoIsDto) -> TailnetIdentity {
-    let node = dto.node.unwrap_or_default();
-    let user_id = node.user.unwrap_or(0);
-    let is_tagged = node.tags.as_ref().is_some_and(|tags| !tags.is_empty());
-    let node_name = short_name(node.computed_name.as_deref(), node.name.as_deref());
-    let login_name = dto.user_profile.and_then(|profile| profile.login_name).unwrap_or_default();
-    TailnetIdentity { node_name, user_id, login_name, is_tagged }
-}
-
-/// Resolve THIS node's own account login name from the `LocalAPI` `User` map by
-/// its `UserID`. Empty when the map is absent or omits the profile — the
-/// Settings → Remote statement then keeps its generic account placeholder.
-fn self_login_name(users: Option<&HashMap<String, UserProfileDto>>, user_id: UserId) -> String {
-    users
-        .and_then(|users| users.get(&user_id.to_string()))
-        .and_then(|profile| profile.login_name.clone())
-        .unwrap_or_default()
+    Some(TailnetPeer { name, addr, online })
 }
 
 /// Prefer the short host name; otherwise the first label of the `MagicDNS` name.
@@ -547,30 +379,6 @@ fn find_subslice(haystack: &[u8], needle: &[u8]) -> Option<usize> {
     haystack.windows(needle.len()).position(|window| window == needle)
 }
 
-/// Percent-encode a string for use as a URL query value (RFC 3986 unreserved
-/// set kept verbatim; everything else `%`-escaped). Keeps `ip:port` — including
-/// bracketed IPv6 — valid in the `whois?addr=` query.
-fn percent_encode(input: &str) -> String {
-    let mut out = String::with_capacity(input.len());
-    for &byte in input.as_bytes() {
-        if byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'.' | b'_' | b'~') {
-            out.push(byte as char);
-        } else {
-            out.push('%');
-            out.push(hex_digit(byte >> 4));
-            out.push(hex_digit(byte & 0x0f));
-        }
-    }
-    out
-}
-
-fn hex_digit(nibble: u8) -> char {
-    match nibble {
-        0..=9 => (b'0' + nibble) as char,
-        _ => (b'A' + (nibble - 10)) as char,
-    }
-}
-
 // ---------------------------------------------------------------------------
 // macOS: sandboxed daemon discovery + TCP `LocalAPI` with Basic auth
 // ---------------------------------------------------------------------------
@@ -680,4 +488,44 @@ fn base64_encode(input: &[u8]) -> String {
         out.push(if chunk.len() > 2 { encode(b2 & 0x3f) } else { '=' });
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{PeerStatusDto, map_peer};
+
+    fn peer(json: &str) -> Option<super::TailnetPeer> {
+        map_peer(serde_json::from_str::<PeerStatusDto>(json).expect("peer parses"))
+    }
+
+    /// The picker once listed only machines of this one's own Tailscale
+    /// account, which on a tagged machine is nobody, and never listed a tagged
+    /// server. Whose a machine is no longer matters, so every one is offered.
+    #[test]
+    fn the_picker_offers_every_machine_whoever_owns_it() {
+        let server = peer(
+            r#"{"HostName":"rip","UserID":7,"Tags":["tag:server"],
+                "TailscaleIPs":["fd7a:115c:a1e0::1","100.64.0.9"],"Online":true}"#,
+        )
+        .expect("a tagged server is offered");
+        assert_eq!((server.name.as_str(), server.online), ("rip", true));
+        assert_eq!(server.addr.to_string(), "100.64.0.9");
+
+        let theirs =
+            peer(r#"{"DNSName":"mac.tail.ts.net.","UserID":9,"TailscaleIPs":["100.64.0.4"]}"#)
+                .expect("another person's machine is offered");
+        assert_eq!((theirs.name.as_str(), theirs.online), ("mac", false));
+    }
+
+    #[test]
+    fn a_stand_in_for_a_shared_to_person_and_an_addressless_peer_are_not_machines() {
+        assert!(
+            peer(
+                r#"{"HostName":"device-of-shared-to-user","ShareeNode":true,
+                    "TailscaleIPs":["100.64.0.5"]}"#
+            )
+            .is_none()
+        );
+        assert!(peer(r#"{"HostName":"ghost"}"#).is_none());
+    }
 }

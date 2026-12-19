@@ -1104,15 +1104,17 @@ The whole surface is verified against the running app, not headlessly: see .
 
 ## GPUI Remote Tailnet Surface
 
-The feature-013 tailnet surface is live in the terminal window: the account and peers are probed, a displaced window freezes under a reclaim banner, `SCRIBE_REMOTE_DIAL` reaches a peer, and automation actions round trip.
+The feature-013 tailnet surface is live in the terminal window: Tailscale and its machines are probed, a displaced window freezes under a reclaim banner, `SCRIBE_REMOTE_DIAL` reaches a peer, and automation actions round trip.
 
- is the one piece of state the IPC reader and the GPUI view share for all of it, the tailnet twin of . It holds the last `RemotePeerList`, the  from the last `RemoteEnv`, this client's own , the displaced , the typed severance reason, and the queue of inbound automation actions. Its one-line  reports only actionable warnings and errors in the window status bar; healthy peer counts stay in the picker.
+[[crates/scribe-client/src/remote_chrome.rs#RemoteChrome]] is the one piece of state the IPC reader and the GPUI view share for all of it, the tailnet twin of [[crates/scribe-client/src/lan.rs#LanChrome]]. It holds the last `RemotePeerList`, the [[crates/scribe-client/src/remote_chrome.rs#RemoteEnvSummary]] from the last `RemoteEnv`, the displaced state, the typed severance reason, and the queue of inbound automation actions. A dial this client makes is not kept here: it is the same on both routes and lives in `LanChrome`. Its one-line  reports only actionable warnings and errors in the window status bar; healthy peer counts stay in the picker.
 
-### Startup probe: account and peers
+### Startup probe: Tailscale and its machines
 
-At startup the client asks its own server which tailnet account it is signed in to and which same-account peers are online.
+At startup the client asks its own server whether Tailscale is there and which machines are on its tailnet.
 
- runs before the session connection is opened, for the same reason the LAN probe does: `GetRemoteEnv` is a pre-`Hello` first frame answered on its own transient socket.  folds the reply through the same  the live reader uses and sends  on the session connection, which the server answers only for a local one. Both are gated on `remote.enabled`, exactly as the window-list poll is. The same pair is re-requested by the command palette's Remote Connect row through , which ports the winit `request_remote_peers` seam so the picker overlay bead only has to add rendering. The Settings → Remote page reaches `GetRemoteEnv` independently, on its own transient socket, from .
+The environment probe runs before the session connection is opened, for the same reason the LAN probe does: `GetRemoteEnv` is a pre-`Hello` first frame answered on its own transient socket ([[crates/scribe-client/src/remote_dial.rs#probe_remote_env]]). The reply is folded through the same handler the live reader uses, and `ListRemotePeers` goes out on the session connection, which the server answers only for a local one. Both are gated on `remote.enabled`, exactly as the window-list poll is. The same pair is re-requested by the command palette's Remote Connect row. The Settings → Remote page reaches `GetRemoteEnv` independently, on its own transient socket.
+
+The probe once also learned the Tailscale account this machine was signed in to, when devices of that account were who could connect.
 
 ### Displacement: the frozen reclaim banner
 
@@ -1122,21 +1124,25 @@ At startup the client asks its own server which tailnet account it is signed in 
 
  clears the banner optimistically — matching the winit client, which drops the displaced connection and clears the state before its reclaiming `Hello` is answered — and puts the frozen v3 `::Claim` on the wire. Claiming rather than re-dialing is what makes the reclaim in-place: the GPUI client's connection is never torn down, so there is no visible close-and-reopen. A server that refuses the claim simply displaces this client again, which re-raises the banner.
 
-`RemoteDisconnect` is the peer's best-effort final frame before it closes a link for a policy reason. Recording its typed reason is the only chance the window has to say *why* the connection went away instead of just dying, so it outranks the dial status in the window status bar.
+`RemoteDisconnect` is the peer's best-effort final frame before it closes a link for a policy reason. Recording its typed reason is the only chance the window has to say *why* the connection went away instead of just dying, so it outranks everything else on the window status bar.
 
 ### Connecting side: the tailnet dial
 
-With `SCRIBE_REMOTE_DIAL` set,  reaches a peer over plain TCP instead of the local Unix socket. LAN wins a double-set, because the encrypted device-approved link is the preferred transport for the same machine.
+With `SCRIBE_REMOTE_DIAL` set, the client reaches a peer at its Tailscale address instead of the local Unix socket, by the same mutual TLS and device approval as a peer on the local network ([[client#Remote Control#LAN Dial]]).
+
+[[crates/scribe-client/src/remote_dial.rs#target_from_env]] reads both dial hooks and names the route each stands for. The route sets the default port (46061 for Tailscale, 46062 for the local network), what a failed dial is called on the status bar, and whether an accepted one lights the controlling-side "Tailscale" indicator ([[crates/scribe-client/src/lan.rs#LanChrome#transport_label]]). The local network wins a double-set, as the preferred route to the same machine. Everything else is one path, `run_remote_connection` in the shell.
+
+Tailscale had a dial of its own until 2026-12-19: plain TCP and a `RemoteHandshake` preamble, with no identity for this process to present because the owning side asked Tailscale's WhoIs who was calling. That rule admitted nobody on a tagged machine ([[server#Remote Control]]), so the dial went with it.
 
 ### GPUI remote connect picker
 
 The command palette's `Connect to remote machine…` row opens the GPUI picker over the live window, requests fresh tailnet and LAN peer snapshots, and gives the picker all keyboard input until it closes.
 
- resets the transport-free  state, requests both local discovery lists, and  folds the reader-owned snapshots into its peer step.  renders the picker above ordinary overlays. A LAN advertisement with another protocol version remains visible as a disabled row that names both protocol versions and tells the user which machine needs a Scribe update; it never emits a probe, and it does not hide a usable same-name Tailscale route. Selecting a compatible tailnet peer runs `RemoteHandshake` then `ListWindows`; selecting a compatible LAN peer builds its local identity, completes mutual TLS plus `LanHello` approval, then runs the same probe. Selecting a listed window launches a new client with the chosen dial environment, leaving the local window untouched. The visual E2E proves the overlay paints a discovered peer and sends the tailnet probe on the TCP wire ().
+ resets the transport-free  state, requests both local discovery lists, and  folds the reader-owned snapshots into its peer step.  renders the picker above ordinary overlays. A LAN advertisement with another protocol version remains visible as a disabled row that names both protocol versions and tells the user which machine needs a Scribe update; it never emits a probe, and it does not hide a usable same-name Tailscale route. Selecting a compatible peer by either route builds this machine's identity, completes mutual TLS plus `LanHello` approval, then sends `ListWindows`. Selecting a listed window launches a new client with the chosen dial environment, leaving the local window untouched. The visual E2E proves the overlay paints a discovered peer and sends the probe over real mutual TLS ([[test#Visual E2E Tests#Tailnet remote control]]).
 
-The picker starts its probes through  on the app-global Tokio bridge, rather than GPUI's foreground executor: TCP timers and sockets therefore always have a Tokio reactor, while every result and LAN approval notice returns through a GPUI task before changing the view. This keeps both transport handshakes asynchronous without letting a network task touch GPUI state.
+The picker starts its probes through  on the app-global Tokio bridge, rather than GPUI's foreground executor: TCP timers and sockets therefore always have a Tokio reactor, while every result and LAN approval notice returns through a GPUI task before changing the view. This keeps the handshake asynchronous without letting a network task touch GPUI state.
 
- opens the TCP connection with `TCP_NODELAY` (Nagle would coalesce keystrokes into the previous packet) and  runs the mandatory preamble. Unlike the LAN dial there is no identity to build: identity is `tailscaled`'s `WhoIs` on the owning side, never a certificate this process holds. Anything short of acceptance ends the process rather than falling back to the local server. Past the gate the stream is interchangeable with the Unix socket, so all three transports converge on  — which is also where the picker's window claim and its explicit-attach `takeover` ride the ordinary `Hello`. An accepted tailnet dial lights the status bar's controlling-side transport indicator through .
+[[crates/scribe-client/src/lan_dial.rs#LanDialer#connect]] opens the TCP connection with `TCP_NODELAY` (Nagle would coalesce keystrokes into the previous packet) and [[crates/scribe-client/src/lan_dial.rs#handshake]] runs the mandatory preamble. Anything short of acceptance ends the process rather than falling back to the local server. Past the gate the stream is interchangeable with the Unix socket, so both paths converge on the shell's `serve_connection` — which is also where the picker's window claim and its explicit-attach `takeover` ride the ordinary `Hello`. A dial over the local network once claimed as a local connection does, offering the peer one of this machine's own window ids and ignoring the window the picker chose; both routes now carry the picker's claim.
 
 ### Automation round trip
 
@@ -3881,7 +3887,8 @@ its advertised name as a display label only. An advert is an untrusted
 hint that supplies only an address and port: malformed entries are dropped and
 connecting goes through the same fingerprint verification as manual entry.
 
-LAN dialing verifies the actual server SPKI before sending a session preamble.
+Every dial, on the local network or over Tailscale, is mutual TLS that verifies
+the actual server SPKI before sending a session preamble.
 An unknown host requires fingerprint confirmation: the sheet shows the six
 words the computer's settings show beside "This device", from the same shared
 table, with every hex digit below them. The phone once showed only the hex,
@@ -3890,8 +3897,23 @@ fails until the user explicitly forgets it. Manual entry reuses a saved endpoint
 pin rather than silently treating it as a new host. Storage failure never
 falls back to plaintext or silently removes a remembered pin.
 
-The phone is asked whether a VPN is up before Tailscale dialing;
-the Rust client additionally restricts destination IPs to Tailscale node ranges.
+A computer already trusted at one address is recognised by its key at another
+(`SavedState.knows` in `apps/mobile/lib/storage.dart`): a phone paired at home
+reaches the same computer over Tailscale without being asked again, since
+only the holder of that key can present it. The computer admits the phone the
+same way, by the one approval it gave.
+
+A host saved as reached over Tailscale differs in three small ways and no
+others: its default port is the Tailscale listener's, the phone is asked
+whether a VPN is up before dialing so that "Turn on Tailscale" is what the
+user reads, and of the addresses its name resolves to the Tailscale one is
+dialed. That path was plaintext until 2026-12-19, with the computer admitting
+phones of its own Tailscale account, a rule no phone can meet on a tagged
+computer ([[server#Remote Control]]).
+
+A computer's refusal is shown as a sentence
+([[crates/scribe-remote-core/src/client.rs#refusal_words]]); the phone once
+showed the single word the computer sends.
 Backgrounding cancels an in-flight dial and closes the observer. Foreground
 reconnect uses bounded backoff and returns only to viewing, never window takeover.
 One frame request is outstanding at a time, and unchanged Rust frames and control
@@ -4081,7 +4103,7 @@ Feature 015 turns the connecting side into a live participant in a shared window
 
 ### Remote Dial
 
-When `SCRIBE_REMOTE_DIAL` is set,  dials the peer's `host:port` over TCP via  instead of the local Unix socket, running the  as the first frame before any `Hello`. The dial parameters travel as one .
+When `SCRIBE_REMOTE_DIAL` is set, the client dials the peer's `host:port` instead of the local Unix socket, over mutual TLS with the `LanHello` preamble before any `Hello` ([[client#GPUI Remote Tailnet Surface#Connecting side: the tailnet dial]]).
 
 Unlike the local path this is strictly connect-only — it never starts or upgrades the peer's server.  returns an  carrying the command sender plus, for a remote process only, a  switch.  lets other code (the reclaim path, status suppression) tell whether this process is a controlling-side window and re-dial the same peer.
 
@@ -4099,9 +4121,9 @@ The status-bar connection dot reflects the down link (see ): `server_connected` 
 
 The command palette's "Connect to remote machine…" action () opens the GPU-overlay  picker.
 
-It lists same-account online peers — fetched by a local `ListRemotePeers` request ( → ) — with a manual-entry field, then the chosen peer's window list (, workspace names and session counts) plus a "New window" option.
+It lists the tailnet's machines — fetched by a local `ListRemotePeers` request — with a manual-entry field, then the chosen peer's window list (, workspace names and session counts) plus a "New window" option.
 
-Key handling () returns a  that  turns into a  call: attaching an existing window uses `takeover = true`, creating a new one uses `takeover = false`. Each failure class maps to distinct copy per UX-002 (unreachable / disabled / unauthorized / version / busy / taken-over);  surfaces a delivered sever notice. The spawn also clears the inheritable takeover markers on the paths that must not use them —  `env_remove`s `SCRIBE_REMOTE_WINDOW` / `SCRIBE_REMOTE_TAKEOVER` on the new-window and non-takeover branches — so a child launched from an already-takeover process never inherits a stale marker and silently re-seizes a window (FR-011).
+Key handling () returns a  that  turns into a  call: attaching an existing window uses `takeover = true`, creating a new one uses `takeover = false`. Each failure class maps to distinct copy per UX-002 (unreachable / disabled / declined / version / busy / taken-over), and an unreachable peer is described by the route dialed;  surfaces a delivered sever notice. The spawn also clears the inheritable takeover markers on the paths that must not use them —  `env_remove`s `SCRIBE_REMOTE_WINDOW` / `SCRIBE_REMOTE_TAKEOVER` on the new-window and non-takeover branches — so a child launched from an already-takeover process never inherits a stale marker and silently re-seizes a window (FR-011).
 
 Feature 015 changes the default attach from a takeover to an additive share join and shows live occupancy, superseding the 013 default above:  now dials an existing window with `takeover = false` (the owning machine decides additive-join vs lost-control by its mode), reserving `takeover = true` for an explicit reclaim of a window this user lost. Each existing-window  carries a `participant_count` and `mode` from the enriched , rendering "shared · N attached" occupancy when two or more machines are attached instead of 013's binary in-use marker.
 
@@ -4109,7 +4131,7 @@ Feature 014 merges a "Local network" source into the same picker.  requests both
 
 ### Displaced and Lost Control
 
-When the server sends `WindowTakenOver`,  builds a : the last frame is dimmed and frozen under a banner naming the new controller's device and account, with one-action reclaim.
+When the server sends `WindowTakenOver`,  builds a : the last frame is dimmed and frozen under a banner naming the new controller's device, with one-action reclaim.
 
 This frozen path is what take control means between desktops: an exclusive takeover, or the owner switching from share back to take control, which detaches every remote participant. A shared join keeps every machine live and drives the roster instead.
 
@@ -4125,7 +4147,7 @@ A machine attached to a shared window stays live and types like every other. The
 
 ### LAN Dial
 
-Feature 014's LAN connecting path: when `SCRIBE_LAN_DIAL` names a peer, the client dials `host:port` over mutual TLS instead of the tailnet TCP path, running the  handshake before any `Hello`.
+The one remote dial, built as feature 014's LAN path: when a dial hook names a peer, by either route, the client dials `host:port` over mutual TLS and runs the `LanHello` handshake before any `Hello`.
 
  reads the env;  obtains this machine's own  — the client links the `scribe-server` crate's LAN identity/TLS layer rather than a separate stack — and builds the  that presents it. Crucially the identity is FETCHED from this machine's own local server over the local-socket-only  exchange () and rebuilt via , never reading the OS keyring from the client binary: on macOS the keyring's legacy `SecKeychain` per-item ACL trusts only the creating binary (`scribe-server`), so a cross-binary key read is denied and the server stays the sole keychain accessor. Any fetch failure (server down, identity unavailable, malformed reply) fails closed to a `ConnectionFailure` outcome, so the dial never proceeds without a valid identity.  drives the connection:  runs the TLS connect + `LanHello` (bundled as a ),  completes the first attach, and  hands the split TLS stream to the transport-agnostic session loop shared with the tailnet path.
 
@@ -4614,7 +4636,7 @@ Each is the transport-free core of a winit  module with the `CellInstance` paint
 
  ports the winit  picker: the tailnet/LAN merge and dedup (compatible LAN preferred, incompatible LAN rows retained with update guidance, online-first sort), the peer → windows → failed step transitions, and the typed  intents. It consumes a framework-neutral  (the GPUI view lowers a `KeyDownEvent` at the call site) and exposes a flattened  instead of quads; the auto-reconnect  ports alongside it.
 
- ports the winit dial preamble (): it sends  `RemoteHandshake` as the first frame over any framed async stream and maps the mandatory `RemoteHandshakeReply` to a . The `SCRIBE_REMOTE_DIAL` / `SCRIBE_LAN_DIAL` / `SCRIBE_REMOTE_WINDOW` dial-env spawn hooks port as  and its env wrappers, split from the env read so the grammar stays testable without mutating process env.
+[[crates/scribe-client/src/remote_dial.rs]] holds the `SCRIBE_REMOTE_DIAL` / `SCRIBE_LAN_DIAL` / `SCRIBE_REMOTE_WINDOW` dial-env spawn hooks, split from the env read so the grammar stays testable without mutating process env. It also ported the winit client's plaintext `RemoteHandshake` preamble, removed on 2026-12-19 when the Tailscale dial became the mutual-TLS one.
 
 The connect picker overlay, dial-env grammar, handshake preambles, and displaced banner are live, documented in , alongside the LAN half in .
 

@@ -29,7 +29,7 @@
 
 use crate::api::simple::*;
 use flutter_rust_bridge::for_generated::byteorder::{NativeEndian, ReadBytesExt, WriteBytesExt};
-use flutter_rust_bridge::for_generated::{Lifetimeable, Lockable, transform_result_dco};
+use flutter_rust_bridge::for_generated::{transform_result_dco, Lifetimeable, Lockable};
 use flutter_rust_bridge::{Handler, IntoIntoDart};
 
 // Section: boilerplate
@@ -1480,20 +1480,19 @@ impl SseDecode for crate::api::simple::FailureCode {
             0 => crate::api::simple::FailureCode::VerifyHost,
             1 => crate::api::simple::FailureCode::HostChanged,
             2 => crate::api::simple::FailureCode::UpdateHost,
-            3 => crate::api::simple::FailureCode::TailnetRoute,
-            4 => crate::api::simple::FailureCode::Timeout,
-            5 => crate::api::simple::FailureCode::Closed,
-            6 => crate::api::simple::FailureCode::StaleScene,
-            7 => crate::api::simple::FailureCode::Refused,
-            8 => crate::api::simple::FailureCode::Authentication,
-            9 => crate::api::simple::FailureCode::Credential,
-            10 => crate::api::simple::FailureCode::Connection,
-            11 => crate::api::simple::FailureCode::Address,
-            12 => crate::api::simple::FailureCode::Pin,
-            13 => crate::api::simple::FailureCode::InvalidText,
-            14 => crate::api::simple::FailureCode::InvalidSize,
-            15 => crate::api::simple::FailureCode::InputUncertain,
-            16 => crate::api::simple::FailureCode::Image,
+            3 => crate::api::simple::FailureCode::Timeout,
+            4 => crate::api::simple::FailureCode::Closed,
+            5 => crate::api::simple::FailureCode::StaleScene,
+            6 => crate::api::simple::FailureCode::Refused,
+            7 => crate::api::simple::FailureCode::Authentication,
+            8 => crate::api::simple::FailureCode::Credential,
+            9 => crate::api::simple::FailureCode::Connection,
+            10 => crate::api::simple::FailureCode::Address,
+            11 => crate::api::simple::FailureCode::Pin,
+            12 => crate::api::simple::FailureCode::InvalidText,
+            13 => crate::api::simple::FailureCode::InvalidSize,
+            14 => crate::api::simple::FailureCode::InputUncertain,
+            15 => crate::api::simple::FailureCode::Image,
             _ => unreachable!("Invalid variant for FailureCode: {}", inner),
         };
     }
@@ -2273,20 +2272,19 @@ impl flutter_rust_bridge::IntoDart for crate::api::simple::FailureCode {
             Self::VerifyHost => 0.into_dart(),
             Self::HostChanged => 1.into_dart(),
             Self::UpdateHost => 2.into_dart(),
-            Self::TailnetRoute => 3.into_dart(),
-            Self::Timeout => 4.into_dart(),
-            Self::Closed => 5.into_dart(),
-            Self::StaleScene => 6.into_dart(),
-            Self::Refused => 7.into_dart(),
-            Self::Authentication => 8.into_dart(),
-            Self::Credential => 9.into_dart(),
-            Self::Connection => 10.into_dart(),
-            Self::Address => 11.into_dart(),
-            Self::Pin => 12.into_dart(),
-            Self::InvalidText => 13.into_dart(),
-            Self::InvalidSize => 14.into_dart(),
-            Self::InputUncertain => 15.into_dart(),
-            Self::Image => 16.into_dart(),
+            Self::Timeout => 3.into_dart(),
+            Self::Closed => 4.into_dart(),
+            Self::StaleScene => 5.into_dart(),
+            Self::Refused => 6.into_dart(),
+            Self::Authentication => 7.into_dart(),
+            Self::Credential => 8.into_dart(),
+            Self::Connection => 9.into_dart(),
+            Self::Address => 10.into_dart(),
+            Self::Pin => 11.into_dart(),
+            Self::InvalidText => 12.into_dart(),
+            Self::InvalidSize => 13.into_dart(),
+            Self::InputUncertain => 14.into_dart(),
+            Self::Image => 15.into_dart(),
             _ => unreachable!(),
         }
     }
@@ -2680,20 +2678,19 @@ impl SseEncode for crate::api::simple::FailureCode {
                 crate::api::simple::FailureCode::VerifyHost => 0,
                 crate::api::simple::FailureCode::HostChanged => 1,
                 crate::api::simple::FailureCode::UpdateHost => 2,
-                crate::api::simple::FailureCode::TailnetRoute => 3,
-                crate::api::simple::FailureCode::Timeout => 4,
-                crate::api::simple::FailureCode::Closed => 5,
-                crate::api::simple::FailureCode::StaleScene => 6,
-                crate::api::simple::FailureCode::Refused => 7,
-                crate::api::simple::FailureCode::Authentication => 8,
-                crate::api::simple::FailureCode::Credential => 9,
-                crate::api::simple::FailureCode::Connection => 10,
-                crate::api::simple::FailureCode::Address => 11,
-                crate::api::simple::FailureCode::Pin => 12,
-                crate::api::simple::FailureCode::InvalidText => 13,
-                crate::api::simple::FailureCode::InvalidSize => 14,
-                crate::api::simple::FailureCode::InputUncertain => 15,
-                crate::api::simple::FailureCode::Image => 16,
+                crate::api::simple::FailureCode::Timeout => 3,
+                crate::api::simple::FailureCode::Closed => 4,
+                crate::api::simple::FailureCode::StaleScene => 5,
+                crate::api::simple::FailureCode::Refused => 6,
+                crate::api::simple::FailureCode::Authentication => 7,
+                crate::api::simple::FailureCode::Credential => 8,
+                crate::api::simple::FailureCode::Connection => 9,
+                crate::api::simple::FailureCode::Address => 10,
+                crate::api::simple::FailureCode::Pin => 11,
+                crate::api::simple::FailureCode::InvalidText => 12,
+                crate::api::simple::FailureCode::InvalidSize => 13,
+                crate::api::simple::FailureCode::InputUncertain => 14,
+                crate::api::simple::FailureCode::Image => 15,
                 _ => {
                     unimplemented!("");
                 }
@@ -3074,7 +3071,7 @@ mod io {
     use flutter_rust_bridge::for_generated::byteorder::{
         NativeEndian, ReadBytesExt, WriteBytesExt,
     };
-    use flutter_rust_bridge::for_generated::{Lifetimeable, Lockable, transform_result_dco};
+    use flutter_rust_bridge::for_generated::{transform_result_dco, Lifetimeable, Lockable};
     use flutter_rust_bridge::{Handler, IntoIntoDart};
 
     // Section: boilerplate
@@ -3127,7 +3124,7 @@ mod web {
     };
     use flutter_rust_bridge::for_generated::wasm_bindgen;
     use flutter_rust_bridge::for_generated::wasm_bindgen::prelude::*;
-    use flutter_rust_bridge::for_generated::{Lifetimeable, Lockable, transform_result_dco};
+    use flutter_rust_bridge::for_generated::{transform_result_dco, Lifetimeable, Lockable};
     use flutter_rust_bridge::{Handler, IntoIntoDart};
 
     // Section: boilerplate

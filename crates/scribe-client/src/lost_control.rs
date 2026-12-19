@@ -30,21 +30,19 @@ use crate::tab_bar::srgba;
 pub struct LostControlState {
     /// New controller's device name (or "this machine" for a local reclaim).
     device_name: String,
-    /// New controller's tailnet account display name.
-    login_name: String,
 }
 
 impl LostControlState {
     #[must_use]
-    pub fn new(device_name: String, login_name: String) -> Self {
-        Self { device_name, login_name }
+    pub fn new(device_name: String) -> Self {
+        Self { device_name }
     }
 
     /// Banner headline per FR-009b / settings-and-config.md:
-    /// `Controlled by <device> (<account>)`.
+    /// `Controlled by <device>`.
     #[must_use]
     pub fn headline(&self) -> String {
-        format!("Controlled by {} ({})", self.device_name, self.login_name)
+        format!("Controlled by {}", self.device_name)
     }
 
     /// The one-action reclaim hint drawn under the headline.

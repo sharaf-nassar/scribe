@@ -151,6 +151,9 @@ class SavedState {
     await device.saveState(Uint8List.fromList(bytes));
   }
 
+  /// Whether a saved computer is already trusted by this key, at any address.
+  bool knows(String pin) => hosts.any((item) => item.pin == pin);
+
   Future<void> remember(SavedHost host) async {
     if (!hosts.any((item) => item.key == host.key) && hosts.length >= 32) {
       throw const FormatException('Remove a saved host before adding another.');

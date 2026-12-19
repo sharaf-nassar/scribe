@@ -9,7 +9,7 @@ use scribe_common::protocol::{LanPeerInfo, LanRefusal};
 
 use super::{LanChrome, LanDialStatus, LanEnvSummary};
 use crate::lan_approval::LanApprovalDialog;
-use crate::remote::LanConnectOutcome;
+use crate::remote::{LanConnectOutcome, PeerTransport};
 
 fn request(id: u64) -> LanApprovalDialog {
     LanApprovalDialog::new(
@@ -123,4 +123,35 @@ fn dial_status_outranks_the_environment_line() {
 
     lan.settle_dial(LanConnectOutcome::Accepted);
     assert!(lan.status_line().is_none());
+    // A dial with no route named is the local network's, which shows no label.
+    assert!(lan.transport_label().is_none());
+}
+
+/// Both routes run one dial, so what a window says of it has to name the
+/// route: a failed Tailscale dial once read "Local network connection
+/// failed", and only a Tailscale window carries the route on its status bar.
+// @lat: [[test#GPUI Client Headless Suites#GPUI LAN chrome#A dial is named for its route]]
+#[test]
+fn a_dial_is_named_for_the_route_it_took() {
+    let mut lan = LanChrome::new();
+    lan.begin_dial(PeerTransport::Tailnet);
+    lan.settle_dial(LanConnectOutcome::ConnectionFailure);
+    assert_eq!(lan.status_line().as_deref(), Some("Tailscale connection failed"));
+    // A failed dial is not a transport this window reached anything over.
+    assert!(lan.transport_label().is_none());
+
+    lan.settle_dial(LanConnectOutcome::Refused(LanRefusal::Disabled));
+    assert_eq!(
+        lan.status_line().as_deref(),
+        Some("Tailscale connection refused: remote access is off on the peer")
+    );
+    lan.settle_dial(LanConnectOutcome::Accepted);
+    assert_eq!(lan.transport_label(), Some("Tailscale"));
+
+    let mut local = LanChrome::new();
+    local.begin_dial(PeerTransport::Lan);
+    local.settle_dial(LanConnectOutcome::ConnectionFailure);
+    assert_eq!(local.status_line().as_deref(), Some("Local network connection failed"));
+    local.settle_dial(LanConnectOutcome::Accepted);
+    assert!(local.transport_label().is_none());
 }

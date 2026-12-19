@@ -91,7 +91,7 @@ upgrade. The `Bell` row was `manual` for the same reason and has since been
 upgraded to `scripted-E2E`: FU-22 found the routed behaviour lands on the
 window's `WM_HINTS` urgency flag, which a script can read directly.
 
-## Client messages (63 variants, 57 reachable)
+## Client messages (62 variants, 56 reachable)
 
 Every `ClientMessage` variant from `crates/scribe-common/src/protocol.rs` must
 remain serializable and be emitted by the corresponding GPUI interaction.
@@ -135,10 +135,9 @@ remain serializable and be emitted by the corresponding GPUI interaction.
 | `EnvPreflight` | environment persistence | scripted-E2E | `settings/window.rs::SettingsWindow::run_action` (`action.env_preflight`) and `SettingsWindow::enable_env_persistence`, the toggle's gated ON transition — settings-window row (in-app since bead .82) | required |
 | `ClipboardPromptResponse` | OSC 52 prompt | scripted-E2E | `main.rs::TerminalView::answer_clipboard_prompt` → `clipboard::prompt_response` → `ipc_bridge::IpcSink::clipboard_answer`, from the confirmation dialog's Allow/Deny including the Esc default (FU-8) — `tests/e2e/visual/clipboard-osc52.sh` | required |
 | `ClipboardBridgeReadReply` | OSC 52 bridge | scripted-E2E | `main.rs::TerminalView::poll_clipboard` → `TerminalView::run_bridge_job` → `clipboard::read_reply` → `ipc_bridge::IpcSink::clipboard_answer`, draining the bridge's job queue on the lifecycle tick (FU-8) — `tests/e2e/visual/clipboard-osc52.sh` | required |
-| `RemoteHandshake` | tailnet connect | scripted-E2E | `main.rs::run_remote_connection` → `remote_handshake.rs::perform_remote_handshake` | required |
 | `ListRemotePeers` | remote connect picker | scripted-E2E | `main.rs::adopt_remote_surface` and `TerminalView::refresh_remote_peers` → `ipc_bridge::IpcSink::list_remote_peers` | required |
 | `GetRemoteEnv` | remote settings | scripted-E2E | `main.rs::probe_remote_env` on the startup transient socket, and `settings/window.rs::SettingsWindow::refresh_trust` → `settings/server_action.rs::request_remote_env` | required |
-| `LanHello` | mTLS LAN-dial preamble before session attachment | scripted-E2E | `main.rs::run_lan_connection` → `lan_dial.rs::handshake` | required |
+| `LanHello` | mTLS remote-dial preamble before session attachment, on either route | scripted-E2E | `main.rs::run_remote_connection` → `lan_dial.rs::handshake` | required |
 | `LanApprovalDecision` | owner-side fingerprint approval overlay | scripted-E2E | `main.rs::TerminalView::route_lan_approval_action` → `ipc_bridge.rs::IpcSink::lan_approval_decision` | required |
 | `ListLanPeers` | merged Local network source in remote connect picker | scripted-E2E | `main.rs::adopt_lan_surface` → `ipc_bridge.rs::IpcSink::list_lan_peers` | required |
 | `ListTrustedDevices` | Remote settings trusted-device list | scripted-E2E | `settings/window.rs::SettingsWindow::run_action` → `SettingsWindow::refresh_trust` — settings-window row (in-app since bead .82) | required |
@@ -162,13 +161,13 @@ remain serializable and be emitted by the corresponding GPUI interaction.
 | `BeadsIssueWrite` | workspace Beads issue detail edits | unit | — (unwired; protocol-only slice, editing pending a guard-capable bd) | required |
 | `RequestBeadsEpicGraph` | workspace Beads Flow epic dependency graph | unit | `beads_board.rs::BeadsBoards::request_card_flow` → `main.rs::TerminalView::sync_beads_board_strips` → `ipc_bridge.rs::IpcSink::request_beads_epic_graph` | required |
 
-**Reachability:** 57 of 63 rows name a live-path symbol; 6 are unwired and 0
+**Reachability:** 56 of 62 rows name a live-path symbol; 6 are unwired and 0
 are missing. Three of them — `HookEvent`, `MirrorStreamAttach` and
 `MirrorFrame` — name `scribe-hook-helper` symbols rather than client ones,
 because the hook ingress and the mirror-stream bridge are a separate binary by
 design; they are the only out-of-client rows in the whole inventory.
 
-## Server messages (80 variants, 73 reachable)
+## Server messages (79 variants, 72 reachable)
 
 Every `ServerMessage` variant from `crates/scribe-common/src/protocol.rs` must
 be handled without loss, including additive sharing and LAN variants.
@@ -246,7 +245,6 @@ erase a replacement.
 | `ClipboardPromptRequest` | OSC 52 dialog | visual-E2E | `main.rs::dispatch_server_message` → `main.rs::on_clipboard_message` → `clipboard::ClipboardBridge::park_prompt` → `TerminalView::poll_clipboard` → `dialog::ClipboardDialog` raised on the lifecycle tick (FU-8) — `tests/e2e/visual/clipboard-osc52.sh` | required |
 | `ClipboardBridgeWrite` | OSC 52 bridge | scripted-E2E | `main.rs::on_clipboard_message` → `clipboard::ClipboardBridge::push_job` → `TerminalView::poll_clipboard` → `TerminalView::run_bridge_job` → `clipboard::bridge_write` under the FR-019 focus gate (FU-8) — `tests/e2e/visual/clipboard-osc52.sh` | required |
 | `ClipboardBridgeReadRequest` | OSC 52 bridge | scripted-E2E | `main.rs::on_clipboard_message` → `clipboard::ClipboardBridge::push_job` → `TerminalView::run_bridge_job` → `clipboard::read_reply`, answered on the wire by `IpcSink::clipboard_answer` (FU-8) — `tests/e2e/visual/clipboard-osc52.sh` | required |
-| `RemoteHandshakeReply` | tailnet connect | scripted-E2E | `remote_handshake.rs::perform_remote_handshake` during the preamble; `main.rs::on_remote_message` on the live reader | required |
 | `WindowTakenOver` | remote-control landing | visual-E2E | `main.rs::on_remote_message` → `remote_chrome::RemoteChrome::displace` → `lost_control.rs::lost_control_overlay` freezes the window under the reclaim banner | required |
 | `RemoteDisconnect` | remote-control landing | visual-E2E | `main.rs::on_remote_message` → `remote_chrome::RemoteChrome::sever` → the status bar's typed reason | required |
 | `RemotePeerList` | remote connect picker | visual-E2E | `main.rs::on_remote_message` → `remote_chrome::RemoteChrome::set_peers` → picker overlay | required |
@@ -275,7 +273,7 @@ erase a replacement.
 | `BeadsEpicGraph` | workspace Beads Flow epic dependency graph reply | unit | `main.rs::dispatch_workspace_message` → `beads_board.rs::BeadsBoards::apply_epic_graph` → `beads_board.rs::flow_strip` | required |
 | `IssueFocused` | local unshared Flow live-agent issue binding | unit | `main.rs::dispatch_workspace_message` → `beads_board.rs::BeadsBoards::set_focused_issue` → `beads_flow.rs::node_dot` | required |
 
-**Reachability:** 73 of 80 rows name a live-path symbol; 7 are unwired and 0
+**Reachability:** 72 of 79 rows name a live-path symbol; 7 are unwired and 0
 are missing. (The audit's original figures at `f56ef95` were 18 reachable, 11
 unwired and 30 missing.)
 
@@ -498,20 +496,20 @@ with them. They are the launch gate's metric — not the unit-test count.
 
 | Table | Rows | Reachable | Unwired | Missing |
 | --- | --- | --- | --- | --- |
-| Client messages | 63 | 57 | 6 | 0 |
-| Server messages | 80 | 73 | 7 | 0 |
+| Client messages | 62 | 56 | 6 | 0 |
+| Server messages | 79 | 72 | 7 | 0 |
 | Input and keybinding actions | 56 | 56 | 0 | 0 |
 | Rendering and window | 6 | 6 | 0 | 0 |
 | Spec behaviour requirements | 28 | 28 | 0 | 0 |
 | Removed configuration keys | 9 | 9 | 0 | 0 |
-| **Total** | **242** | **229** | **13** | **0** |
+| **Total** | **240** | **227** | **13** | **0** |
 
 Excluding the nine removed-configuration-key rows (satisfied by *absence* of
-behaviour), the user-facing parity surface is **233 rows, of which 220 are
-reachable (94%)** and 13 are not. **3 of those 233** rows — `HookEvent`,
+behaviour), the user-facing parity surface is **231 rows, of which 218 are
+reachable (94%)** and 13 are not. **3 of those 231** rows — `HookEvent`,
 `MirrorStreamAttach` and `MirrorFrame`, whose named symbols are
 `scribe-hook-helper`'s — are out-of-client by design, so
-the in-client figure is **217 of 233**.
+the in-client figure is **215 of 231**.
 
 At the `f56ef95` audit baseline the same surface was 164 rows with 51 reachable
 (31%), against a roll-up total of 173 rows and 60 reachable; the sixth
@@ -584,7 +582,7 @@ than by a reachable client symbol.
 | `PO-8` | `Window geometry persistence` |
 | `PO-9` | `Desktop notification dispatcher` |
 | `PO-10` | `Server lifecycle management` |
-| `PO-11` | `RemoteHandshake`, `LanHello`, `GetLanDialIdentity` |
+| `PO-11` | `LanHello`, `GetLanDialIdentity` |
 
 ## LAN and sharing boundary
 

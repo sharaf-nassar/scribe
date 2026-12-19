@@ -7,12 +7,12 @@
 use scribe_common::config::SharingMode;
 use scribe_common::ids::WindowId;
 use scribe_common::protocol::{
-    LanPeerInfo, LanRefusal, REMOTE_PROTOCOL_VERSION, RemotePeerInfo, RemoteRefusal, WindowInfo,
+    LanPeerInfo, LanRefusal, REMOTE_PROTOCOL_VERSION, RemotePeerInfo, WindowInfo,
 };
 
 use super::{
     LanConnectOutcome, PeerTransport, PickerKey, ReconnectAction, ReconnectOverlay, RemoteConnect,
-    RemoteConnectAction, RemoteConnectOutcome,
+    RemoteConnectAction,
 };
 
 fn tailnet_peer(name: &str, online: bool) -> RemotePeerInfo {
@@ -166,7 +166,7 @@ fn refused_and_failed_dials_map_to_typed_copy() {
     picker.open();
     picker.set_peers(vec![tailnet_peer("alpha", true)]);
     picker.handle_key(PickerKey::Enter);
-    picker.on_dial_outcome(RemoteConnectOutcome::Refused(RemoteRefusal::Disabled));
+    picker.on_dial_outcome(LanConnectOutcome::Refused(LanRefusal::Disabled));
     let view = picker.view();
     assert_eq!(view.title, "Couldn't connect");
     assert!(view.rows.iter().any(|r| r.text.contains("Remote access is turned off")));
@@ -182,8 +182,30 @@ fn lan_declined_maps_to_lan_copy() {
     picker.open();
     picker.set_lan_peers(vec![lan_peer("alpha", "alpha", true)]);
     picker.handle_key(PickerKey::Enter);
-    picker.on_lan_dial_outcome(LanConnectOutcome::Refused(LanRefusal::Declined));
+    picker.on_dial_outcome(LanConnectOutcome::Refused(LanRefusal::Declined));
     assert!(picker.view().rows.iter().any(|r| r.text.contains("declined this device")));
+}
+
+/// One dial serves both routes, so the copy for a peer nothing answered on has
+/// to come from the route chosen: a machine dialed at its Tailscale address
+/// is not "on the local network".
+// @lat: [[test#GPUI Client Headless Suites#GPUI remote connect picker]]
+#[test]
+fn an_unreachable_peer_is_described_by_the_route_dialed() {
+    let mut picker = RemoteConnect::new();
+    picker.open();
+    picker.set_peers(vec![tailnet_peer("alpha", true)]);
+    picker.handle_key(PickerKey::Enter);
+    picker.on_dial_outcome(LanConnectOutcome::ConnectionFailure);
+    let tailnet = picker.view();
+    assert!(tailnet.rows.iter().any(|r| r.text.contains("remote access may be turned off")));
+    assert!(!tailnet.rows.iter().any(|r| r.text.contains("local network")));
+
+    picker.open();
+    picker.set_lan_peers(vec![lan_peer("alpha", "alpha", true)]);
+    picker.handle_key(PickerKey::Enter);
+    picker.on_dial_outcome(LanConnectOutcome::ConnectionFailure);
+    assert!(picker.view().rows.iter().any(|r| r.text.contains("on the local network")));
 }
 
 // @lat: [[test#GPUI Client Headless Suites#GPUI remote connect picker]]

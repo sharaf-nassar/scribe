@@ -210,8 +210,8 @@ lease and pending request, so the computer is never left locked out of a
 session it now shares. Turning it off stops leaseless input at the PTY
 boundary; the phone is back to viewing and may take control.
 
-Sharing is opt-in and applies to devices this computer already trusts: the
-same tailnet account, or a LAN device approved once. There is no per-session
+Sharing is opt-in and applies to devices this computer already trusts: those
+approved on it once, whichever route they come by. There is no per-session
 consent step in this mode, which is why the computer always shows who is
 connected (see below), and why shared typing is refused with
 `DesktopUpdateRequired` while a desktop attached to the session's window is
@@ -307,17 +307,23 @@ its title, CWD or AI conversation label.
 
 ## Connectivity, identity and platform adapters
 
-Use the installed Tailscale app and existing host-side WhoIs/same-account policy.
-Support saved MagicDNS names and Tailscale node IPs first. Never assume the phone
-has a local Scribe server or readable Tailscale LocalAPI. The plaintext tailnet
-path requires the installed VPN route; validate this on both platforms, including
-app-based exclusions. Do not dial a manual LAN/public address as plaintext merely
-because a saved entry is labeled Tailscale. Keep LAN and tailnet addresses as
-explicitly different connection methods. Do not identify trusted machines by
-matching their display names, or fall back from authenticated LAN to arbitrary
-plaintext TCP.
+Use the installed Tailscale app as the route and nothing more. Support saved
+MagicDNS names and Tailscale node IPs first. Never assume the phone has a local
+Scribe server or readable Tailscale LocalAPI. A host saved as reached over
+Tailscale requires the installed VPN route; validate this on both platforms,
+including app-based exclusions, and dial the Tailscale one of the addresses its
+name resolves to. Keep LAN and tailnet addresses as explicitly different
+connection methods: they differ in default port and in that check. Do not
+identify trusted machines by matching their display names; a computer is the
+key it presents, so one already trusted at another address is recognised
+without asking again.
 
-LAN uses the existing mutual TLS identity and host approval. Mobile creates its
+(Amended 2026-12-19. The Tailscale method was plaintext, with the host
+admitting phones of its own Tailscale account through WhoIs; a tagged host has
+no account and admitted none. See spec 013 research D2.)
+
+Both methods use the same mutual TLS identity and host approval, and one
+approval covers both. Mobile creates its
 own identity, never downloads the host's private key. On first connection, show
 and confirm the host fingerprint, then pin it. Host approval of the phone and
 phone verification of the host are separate decisions. A changed key on a saved

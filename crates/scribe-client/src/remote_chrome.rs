@@ -8,11 +8,9 @@
 //! * **Discovery / environment.** The startup remote probe's
 //!   [`RemoteEnv`](scribe_common::protocol::ServerMessage::RemoteEnv) and
 //!   [`RemotePeerList`](scribe_common::protocol::ServerMessage::RemotePeerList)
-//!   answers describe this machine's signed-in tailnet account and which
-//!   same-account peers are online.
-//! * **Dialing side.** When the client itself dialed a peer over the tailnet
-//!   ([`crate::remote_handshake`]), the preamble's typed
-//!   [`RemoteConnectOutcome`] settles [`RemoteDialStatus`].
+//!   answers say whether Tailscale is there at all and which machines are on
+//!   its tailnet. A dial this client makes is not kept here:
+//!   it is the same on both routes and lives in [`crate::lan`].
 //! * **Displacement.** A
 //!   [`WindowTakenOver`](scribe_common::protocol::ServerMessage::WindowTakenOver)
 //!   parks a [`LostControlState`] here; the window renders the frozen banner
@@ -29,14 +27,9 @@
 
 use std::collections::VecDeque;
 
-use scribe_common::protocol::{AutomationAction, RemotePeerInfo, RemoteRefusal};
+use scribe_common::protocol::{AutomationAction, LanRefusal, RemotePeerInfo};
 
 use crate::lost_control::LostControlState;
-
-// Re-exported so the shell reaches the tailnet dial's typed outcome through this
-// module rather than through [`crate::remote`], whose remaining surface is the
-// (still unported) connect picker.
-pub use crate::remote::RemoteConnectOutcome;
 
 /// How many automation requests are held for the foreground.
 ///
@@ -53,29 +46,14 @@ pub struct QueuedAction {
     pub correlation_id: Option<u64>,
 }
 
-/// Where a tailnet dial this client started has got to.
-///
-/// Only ever leaves [`Idle`](Self::Idle) on a client launched against a tailnet
-/// peer; a normal local-socket client stays idle for its whole life.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub enum RemoteDialStatus {
-    /// No tailnet dial was attempted (the local Unix-socket client).
-    #[default]
-    Idle,
-    /// The preamble produced a terminal outcome.
-    Settled(RemoteConnectOutcome),
-}
-
 /// This machine's own tailnet environment, from the last
 /// [`RemoteEnv`](scribe_common::protocol::ServerMessage::RemoteEnv).
 ///
-/// Both fields fail closed: any `LocalAPI` error on the server answers
-/// `{ account: None, tailscale_detected: false }`, which is exactly the shape
-/// that drives the passive "Tailscale not detected" copy (FR-015).
-#[derive(Debug, Clone, PartialEq, Eq, Default)]
+/// It fails closed: any `LocalAPI` error on the server answers
+/// `tailscale_detected: false`, which is exactly the shape that drives the
+/// passive "Tailscale not detected" copy (FR-015).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct RemoteEnvSummary {
-    /// Signed-in tailnet login name; `None` when unknown.
-    pub account: Option<String>,
     /// Whether the server reached `tailscaled` at all.
     pub tailscale_detected: bool,
 }
@@ -84,25 +62,23 @@ pub struct RemoteEnvSummary {
 /// renders.
 #[derive(Debug, Default)]
 pub struct RemoteChrome {
-    /// Same-account peers from the last `RemotePeerList`, in server order.
+    /// The tailnet's machines from the last `RemotePeerList`, in server order.
     peers: Vec<RemotePeerInfo>,
     /// This machine's own tailnet environment, once probed.
     env: Option<RemoteEnvSummary>,
-    /// Where this client's own tailnet dial has got to.
-    dial: RemoteDialStatus,
     /// The displaced-client state a `WindowTakenOver` raised. `Some` freezes the
     /// window: the render pass draws the banner and the key path drops every
     /// keystroke but the reclaim.
     displaced: Option<LostControlState>,
     /// The typed reason the peer severed this connection, from the last
     /// `RemoteDisconnect`.
-    severed: Option<RemoteRefusal>,
+    severed: Option<LanRefusal>,
     /// Automation actions taken off the wire and not yet run by the foreground.
     actions: VecDeque<QueuedAction>,
 }
 
 impl RemoteChrome {
-    /// Empty state: no peers, no environment, no dial, not displaced.
+    /// Empty state: no peers, no environment, not displaced.
     #[must_use]
     pub fn new() -> Self {
         Self::default()
@@ -119,7 +95,7 @@ impl RemoteChrome {
         &self.peers
     }
 
-    /// How many same-account peers are online right now. Offline-but-known peers
+    /// How many of the tailnet's machines are online right now. Offline-but-known peers
     /// are excluded, so this is what a connect affordance would offer.
     #[must_use]
     pub fn online_peer_count(&self) -> usize {
@@ -135,25 +111,6 @@ impl RemoteChrome {
     #[must_use]
     pub fn env(&self) -> Option<&RemoteEnvSummary> {
         self.env.as_ref()
-    }
-
-    /// Settle this client's own tailnet dial on a terminal outcome.
-    pub fn settle_dial(&mut self, outcome: RemoteConnectOutcome) {
-        self.dial = RemoteDialStatus::Settled(outcome);
-    }
-
-    /// Where this client's own tailnet dial has got to.
-    #[must_use]
-    pub fn dial(&self) -> RemoteDialStatus {
-        self.dial
-    }
-
-    /// The status bar's controlling-side transport label (feature 014 T025):
-    /// present only on a client that itself reached its window over the tailnet.
-    #[must_use]
-    pub fn transport_label(&self) -> Option<&'static str> {
-        matches!(self.dial, RemoteDialStatus::Settled(RemoteConnectOutcome::Accepted))
-            .then(|| crate::remote::PeerTransport::Tailnet.label())
     }
 
     /// Freeze the window under a displaced banner naming the new controller.
@@ -176,13 +133,13 @@ impl RemoteChrome {
     }
 
     /// Record the typed reason the peer severed this connection.
-    pub fn sever(&mut self, reason: RemoteRefusal) {
+    pub fn sever(&mut self, reason: LanRefusal) {
         self.severed = Some(reason);
     }
 
     /// The typed reason the peer severed this connection, if it did.
     #[must_use]
-    pub fn severed(&self) -> Option<RemoteRefusal> {
+    pub fn severed(&self) -> Option<LanRefusal> {
         self.severed
     }
 
@@ -234,41 +191,13 @@ impl RemoteChrome {
     #[must_use]
     pub fn status_line(&self) -> Option<String> {
         if let Some(reason) = self.severed {
-            return Some(format!("Remote connection closed: {}", refusal_text(reason)));
-        }
-        if let RemoteDialStatus::Settled(outcome) = self.dial {
-            return dial_outcome_line(outcome);
+            return Some(format!("Remote connection closed: {}", crate::lan::refusal_text(reason)));
         }
         let env = self.env.as_ref()?;
         if !env.tailscale_detected {
             return Some(String::from("Tailscale not detected"));
         }
         None
-    }
-}
-
-/// User-facing copy for a settled tailnet dial, one distinct line per typed
-/// refusal so a user can tell "you are not allowed" from "we disagree about
-/// versions" (UX-002).
-fn dial_outcome_line(outcome: RemoteConnectOutcome) -> Option<String> {
-    match outcome {
-        RemoteConnectOutcome::Accepted => None,
-        RemoteConnectOutcome::ConnectionFailure => Some(String::from("Tailnet connection failed")),
-        RemoteConnectOutcome::Refused(reason) => {
-            Some(format!("Tailnet connection refused: {}", refusal_text(reason)))
-        }
-    }
-}
-
-/// Short human text for a typed [`RemoteRefusal`], shared by the dial copy and
-/// the severed-link copy so the two surfaces never drift.
-fn refusal_text(reason: RemoteRefusal) -> &'static str {
-    match reason {
-        RemoteRefusal::Disabled => "remote access is off on the peer",
-        RemoteRefusal::Unauthorized => "this account is not authorized",
-        RemoteRefusal::IdentityUnavailable => "the peer could not verify your identity",
-        RemoteRefusal::IncompatibleVersion => "the peer runs an incompatible version",
-        RemoteRefusal::Busy => "the peer's connection limit was reached",
     }
 }
 

@@ -22,18 +22,13 @@ impl Offer {
     }
 }
 
-/// Same discriminator and legacy fields as the existing remote preambles.
-/// Old servers ignore the offer and refuse reserved desktop version zero.
+/// The first frame a device sends once mutual TLS is up, on the local network
+/// and over Tailscale alike. Same discriminator and legacy fields as the
+/// desktop's preamble; old servers ignore the offer and refuse reserved
+/// desktop version zero.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "type")]
 pub enum Preamble {
-    RemoteHandshake {
-        remote_protocol_version: u32,
-        scribe_version: String,
-        device_name: String,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        session_profile: Option<Offer>,
-    },
     LanHello {
         device_name: String,
         remote_protocol_version: u32,
@@ -42,7 +37,7 @@ pub enum Preamble {
     },
 }
 
-/// A decoded preamble, scoped to the transport that admitted it.
+/// A decoded preamble.
 #[derive(Debug, Clone)]
 pub struct Hello {
     pub device_name: String,

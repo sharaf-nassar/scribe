@@ -10,25 +10,20 @@ use scribe_common::protocol::{ClientMessage, ParticipantInfo, ShareEndReason};
 
 use super::{
     ControlHint, ControlIntent, HINT_DURATION, ShareChrome, ShareKey, ShareKeyOutcome, ShareState,
-    device_presence, participant_label,
+    device_presence,
 };
 
-fn participant(id: u64, device: &str, login: &str) -> ParticipantInfo {
-    ParticipantInfo {
-        participant_id: id,
-        device_name: device.to_owned(),
-        login_name: login.to_owned(),
-        is_local: false,
-    }
+fn participant(id: u64, device: &str) -> ParticipantInfo {
+    ParticipantInfo { participant_id: id, device_name: device.to_owned(), is_local: false }
 }
 
 /// A window this machine shares with one remote laptop.
 fn shared_state() -> ShareState {
-    let mut owner = participant(1, "this machine", "");
+    let mut owner = participant(1, "this machine");
     owner.is_local = true;
     ShareState {
         window_id: WindowId::new(),
-        participants: vec![owner, participant(2, "laptop", "alex")],
+        participants: vec![owner, participant(2, "laptop")],
         mode: SharingMode::FreeForAll,
     }
 }
@@ -115,13 +110,6 @@ fn a_phones_request_is_modal_until_answered_and_follows_the_inventory() {
 
 // @lat: [[test#GPUI Client Headless Suites#GPUI window sharing]]
 #[test]
-fn participant_label_omits_empty_login() {
-    assert_eq!(participant_label(&participant(1, "this machine", "")), "this machine");
-    assert_eq!(participant_label(&participant(2, "laptop", "alex")), "laptop (alex)");
-}
-
-// @lat: [[test#GPUI Client Headless Suites#GPUI window sharing]]
-#[test]
 fn fresh_hint_is_not_expired_and_keeps_text() {
     let hint = ControlHint::new(String::from("hello"));
     assert_eq!(hint.text(), "hello");
@@ -142,7 +130,7 @@ fn roster_drives_presence_and_drains_to_solo() {
     // The owner's own entry is already named "this machine" server-side, so
     // the row does not repeat the marker; a differently named local entry
     // gets it. Everyone types in a shared window, so no row claims control.
-    assert_eq!(presence.roster, ["this machine", "laptop (alex)"]);
+    assert_eq!(presence.roster, ["this machine", "laptop"]);
     let mut renamed = shared_state();
     renamed.participants[0].device_name = "desktop".to_owned();
     assert_eq!(renamed.roster_rows()[0].text(), "desktop \u{00B7} this machine");

@@ -1,15 +1,14 @@
 //! Headless tests for the shared tailnet chrome state.
 //!
-//! Cover the four directions the remote surface reaches the client from: the
-//! actionable environment feedback, the dialing
-//! side's settled outcome, the displaced-client freeze a `WindowTakenOver`
-//! raises, and the bounded automation queue a `RunAction` lands in.
+//! Cover the directions the remote surface reaches the client from: the
+//! actionable environment feedback, the reason a peer severed the link, the
+//! displaced-client freeze a `WindowTakenOver` raises, and the bounded
+//! automation queue a `RunAction` lands in.
 
-use scribe_common::protocol::{AutomationAction, RemotePeerInfo, RemoteRefusal};
+use scribe_common::protocol::{AutomationAction, LanRefusal, RemotePeerInfo};
 
-use super::{QueuedAction, RemoteChrome, RemoteDialStatus, RemoteEnvSummary};
+use super::{QueuedAction, RemoteChrome, RemoteEnvSummary};
 use crate::lost_control::LostControlState;
-use crate::remote::RemoteConnectOutcome;
 
 fn peer(name: &str, online: bool) -> RemotePeerInfo {
     RemotePeerInfo { name: name.to_owned(), addr: format!("100.64.0.{}", name.len()), online }
@@ -22,43 +21,25 @@ fn status_line_reports_actionable_tailnet_states() {
     // Nothing probed yet: no line at all rather than a misleading "0 peers".
     assert!(remote.status_line().is_none());
 
-    remote.set_env(RemoteEnvSummary { account: None, tailscale_detected: false });
+    remote.set_env(RemoteEnvSummary { tailscale_detected: false });
     assert_eq!(remote.status_line().as_deref(), Some("Tailscale not detected"));
 
-    remote.set_env(RemoteEnvSummary {
-        account: Some("user@example.com".to_owned()),
-        tailscale_detected: true,
-    });
+    remote.set_env(RemoteEnvSummary { tailscale_detected: true });
     remote.set_peers(vec![peer("desk", true), peer("old", false), peer("laptop", true)]);
     assert_eq!(remote.online_peer_count(), 2);
     assert_eq!(remote.peers().len(), 3);
     assert!(remote.status_line().is_none());
 }
 
-// @lat: [[test#GPUI Client Headless Suites#GPUI remote chrome#Dial and severance outrank the environment]]
+// @lat: [[test#GPUI Client Headless Suites#GPUI remote chrome#Severance outranks the environment]]
 #[test]
-fn dial_and_severance_outrank_the_environment_line() {
+fn severance_outranks_the_environment_line() {
     let mut remote = RemoteChrome::new();
-    remote.set_env(RemoteEnvSummary {
-        account: Some("user@example.com".to_owned()),
-        tailscale_detected: true,
-    });
-    assert_eq!(remote.dial(), RemoteDialStatus::Idle);
-    assert!(remote.transport_label().is_none());
+    remote.set_env(RemoteEnvSummary { tailscale_detected: false });
+    assert_eq!(remote.status_line().as_deref(), Some("Tailscale not detected"));
 
-    remote.settle_dial(RemoteConnectOutcome::Refused(RemoteRefusal::Unauthorized));
-    let refused = remote.status_line().expect("a refused dial says why");
-    assert!(refused.contains("not authorized"), "{refused}");
-    // A refused dial is not a transport this window reached anything over.
-    assert!(remote.transport_label().is_none());
-
-    remote.settle_dial(RemoteConnectOutcome::Accepted);
-    assert!(remote.status_line().is_none());
-    assert_eq!(remote.transport_label(), Some("Tailscale"));
-
-    // A severed link is more urgent than the dial that established it.
-    remote.sever(RemoteRefusal::Disabled);
-    assert_eq!(remote.severed(), Some(RemoteRefusal::Disabled));
+    remote.sever(LanRefusal::Disabled);
+    assert_eq!(remote.severed(), Some(LanRefusal::Disabled));
     let severed = remote.status_line().expect("a severed link always says something");
     assert!(severed.contains("remote access is off"), "{severed}");
 }
@@ -72,11 +53,11 @@ fn displacement_freezes_and_reclaims_exactly_once() {
     // banner that was never up.
     assert!(!remote.reclaim());
 
-    remote.sever(RemoteRefusal::Busy);
-    remote.displace(LostControlState::new("desk-mini".to_owned(), "user@example.com".to_owned()));
+    remote.sever(LanRefusal::Busy);
+    remote.displace(LostControlState::new("desk-mini".to_owned()));
     assert_eq!(
         remote.displaced().map(LostControlState::headline).as_deref(),
-        Some("Controlled by desk-mini (user@example.com)")
+        Some("Controlled by desk-mini")
     );
     // Displacement has its own banner; the status bar keeps the severance reason.
     assert!(remote.status_line().is_some_and(|line| line.contains("connection limit")));

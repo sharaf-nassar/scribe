@@ -1,6 +1,8 @@
-//! LAN peer stand-in for the feature-014 mutual-TLS dial.
+//! Remote peer stand-in for the mutual-TLS dial, named for the transport the
+//! dial was built for; a client dialing by the Tailscale route meets the same
+//! peer.
 //!
-//! The connecting half of LAN remote control cannot be exercised by one machine:
+//! The connecting half of remote control cannot be exercised by one machine:
 //! `LanHello`, `LanApprovalPending`, and `LanApprovalResult` only exist once a
 //! client has completed a pinned mutual-TLS handshake with a *second* machine's
 //! LAN listener. This is the analogue of [`crate::share_tap`] for that gap — it
@@ -133,7 +135,12 @@ async fn serve(
         Verdict::Approve => (true, None),
         Verdict::Decline => (false, Some(LanRefusal::Declined)),
     };
-    send(&mut stream, record, ServerMessage::LanApprovalResult { approved, refusal }).await?;
+    send(
+        &mut stream,
+        record,
+        ServerMessage::LanApprovalResult { approved, refusal, version_mismatch: None },
+    )
+    .await?;
     if !approved {
         stream.shutdown().await.ok();
         return Ok(());

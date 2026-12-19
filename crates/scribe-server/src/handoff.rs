@@ -24,7 +24,7 @@
 //! the trusted-device / trusted-network stores all re-derive from config plus
 //! on-disk state after a handoff — never from the wire. The receiver's
 //! `remote_supervisor` reconciles the `[remote.lan]` transport from config and
-//! re-materializes the device identity via `LanRuntime::ensure_identity`, whose
+//! re-materializes the device identity via `RemoteRuntime::identity`, whose
 //! `load_or_generate` reads the keyring-sealed private key and on-disk cert, so
 //! the reconstituted server presents the SAME pinned identity and a reconnecting
 //! client's TLS pin still matches. `RemoteControl::new` reloads both trust stores

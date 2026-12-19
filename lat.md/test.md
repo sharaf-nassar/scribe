@@ -193,7 +193,7 @@ reads is the one sent after.
 
 ## Mobile Connection Trust
 
-The portable client must verify a saved LAN host key before sending session data and invalidate failed streams without retrying requests. Plaintext dialing rejects non-Tailscale addresses before opening a socket.
+The portable client must verify a saved host key before sending session data, on either route, and invalidate failed streams without retrying requests.
 
 `crates/scribe-remote-core/src/client/tests.rs` uses a real local mutual-TLS peer.
 Unknown and changed pins close before any LAN preamble; a matching pin proceeds
@@ -201,7 +201,13 @@ through approval and session welcome. Dropping a reply invalidates the connectio
 so subsequent requests cannot silently reappear on a new link. Each RPC owns its
 stream while awaiting I/O; cancellation drops it and clears cached input control.
 The phone's
-platform adapter must additionally verify its VPN route before tailnet dialing.
+platform adapter must additionally verify its VPN route before dialing a host
+saved as reached over Tailscale, and `is_tailnet_address` is held to
+Tailscale's ranges because it picks which of a name's addresses that dial
+uses. `apps/mobile/test/storage_test.dart` holds that a computer trusted at
+one address is known by its key at another and that any other key is not, and
+[[crates/scribe-remote-core/src/client/tests.rs#a_refusal_reaches_the_phone_as_a_sentence]]
+keeps the one-word reason a computer sends off the phone's screen.
 
 ## Mobile Session Observer
 
@@ -226,7 +232,7 @@ The explicitly ignored `mobile_device_fixture` opens a loopback-only TLS peer ov
 two test PTYs for `apps/mobile/run-device-test.py`. Its test-only pin adapter accepts
 fixture phone certificates without writing user trust stores. The driver runs
 on an emulator, or on a USB phone given the explicit `--physical` flag and an
-`adb reverse` tunnel to the loopback fixture. It clears only its own app, adds the fixture by address, verifies the real Flutter fingerprint sheet,
+`adb reverse` tunnel to the loopback fixture. It clears only its own app, which is a package of its own: debug and profile builds install as `dev.scribe.scribe_mobile.test`, beside the app a person uses, so a run on a real phone cannot wipe that app's saved computers or the identity they approved. Until 2026-12-19 a test build installed over the app and the driver cleared it. It adds the fixture by address, verifies the real Flutter fingerprint sheet,
 selects a session and reads the canonical viewport plus Android encrypted state.
 Its control phase plays the on-screen keyboard through a stub: uncommitted IME text stays local, committed text
 plus Enter go straight to the session, Ctrl+C comes from the sheet of extra keys, a latched Ctrl is applied to one typed character,
@@ -296,7 +302,7 @@ about the figures; they are evidence only from a profile build on a real device.
 `--lan ADDRESS` binds the fixture to that address through `SCRIBE_MOBILE_BIND`
 so the phone connects over Wi-Fi; an `adb reverse` tunnel adds tens of
 milliseconds to back-to-back exchanges and is not valid latency evidence.
-Without the flag the fixture stays loopback-only. The fixture sets
+Without the flag the fixture stays loopback-only. `--tailscale ADDRESS` binds it to this machine's Tailscale address instead: the fixture then accepts as the Tailscale listener does, and the app adds it as a computer reached over Tailscale, so a phone with Tailscale up runs the same flows over the real tailnet, VPN check and address choice included. The fixture sets
 `TCP_NODELAY` on accepted sockets as the production accept loop does.
 
 ## Mobile Window Layout
@@ -3643,7 +3649,7 @@ Both PTY comparisons squeeze out spaces, because 我 is double-width and the sna
 
 `tests/e2e/visual/share-control.sh` is the app-level oracle for the feature-015 share rows: it drives the real client against the real server and asserts both the pixels and the wire.
 
-Multi-machine sharing needs a second machine, so the run interposes  (`scribe-test share-tap`, enabled with `SCRIBE_SHARE_TAP=1`) between the client and `scribe-server`: the entrypoint renames the real socket to `server-upstream.sock` and the tap binds the original path, so the client's `Hello` handshake, its `SessionList`, and every byte of pane output still come from the real server over the real framed protocol. The tap records every frame in both directions to `/output/share-wire.jsonl` and injects the four notices a remote participant would have caused via  (`scribe-test share-inject`). The daemon connects before the tap is interposed, so the client under test is the tap's newest connection and therefore the injection target.
+Multi-machine sharing needs a second machine, so the run interposes  (`scribe-test share-tap`, enabled with `SCRIBE_SHARE_TAP=1`) between the client and `scribe-server`: the entrypoint renames the real socket to `server-upstream.sock` and the tap binds the original path, so the client's `Hello` handshake, its `SessionList`, and every byte of pane output still come from the real server over the real framed protocol. The tap records every frame in both directions to `/output/share-wire.jsonl` and injects the four notices a remote participant would have caused via  (`scribe-test share-inject`). The daemon connects before the tap is interposed, so the client under test is the injection target. The target is the connection that most recently sent `Hello` ([[crates/scribe-test/src/share_tap.rs#InjectTarget]]), not the newest one: a client also opens short-lived connections for one question each, and the connect picker's dial asks for this machine's device identity that way. When the target was simply the newest connection, that question took it, and every notice injected after a picker dial reached nobody.
 
 The script walks the surface in five phases, screenshotting each: a `ShareRoster` raises the roster panel and the presence badge; a session-control inventory listing a phone puts the device span in the status bar; an inventory carrying that phone's request opens the modal prompt, swallows an ordinary keystroke, and Esc puts `SessionControlDecision { accept: false }` on the wire; an inventory without the request takes the prompt with it; and `ShareEnded` tears the roster down. The wire assertions read the recorded JSONL, so they prove the client emitted the frame rather than that a test constructed it.
 
@@ -3798,15 +3804,21 @@ Phase 1's baselines are sampled before the relaunch, because the LAN probe runs 
 
 ### Tailnet remote control
 
-`tests/e2e/visual/remote-control.sh` is the app-level oracle for the eleven feature-013 tailnet rows: it drives the real client against the real server and asserts both the pixels and two separate wires.
+`tests/e2e/visual/remote-control.sh` is the app-level oracle for the feature-013 tailnet rows: it drives the real client against the real server and asserts both the pixels and two separate wires.
 
  and  passed their headless suites for months while both modules sat outside `main.rs`'s import closure, which is exactly the failure mode this script exists to catch — so every assertion is either a frame recorded leaving the real client or a pixel change in the real window.
 
-Two rigs stand in for what one machine cannot supply. The  wire tap (`SCRIBE_SHARE_TAP=1`) relays the Unix socket, recording every frame in both directions; `WindowTakenOver`, `RemoteDisconnect` and the viewer `ShareRoster` are injected through it because the owning server only produces them for a real second machine.  (`scribe-test remote-peer`) stands in for the second machine's tailnet listener — a much smaller rig than its LAN twin, because the tailnet transport is plain TCP and identity is `tailscaled`'s `WhoIs` on the owning side, so there is nothing to borrow and nothing to pin. It refuses any first frame but `RemoteHandshake`, answers the mandatory reply, and splices an accepted connection directly to the tap's upstream server socket so the GPUI client remains the tap's injection target.
+Two rigs stand in for what one machine cannot supply. The  wire tap (`SCRIBE_SHARE_TAP=1`) relays the Unix socket, recording every frame in both directions; `WindowTakenOver`, `RemoteDisconnect` and the viewer `ShareRoster` are injected through it because the owning server only produces them for a real second machine.  `scribe-test lan-peer` stands in for the second machine's listener, the same stand-in the LAN script uses, because a machine dialed at its Tailscale address is reached exactly as one on the local network is: it terminates real mutual TLS with an identity borrowed from the real server (which is why the recipe starts a session keyring), refuses any first frame but `LanHello`, answers the approval gate, and splices an approved connection directly to the tap's upstream server socket so the GPUI client remains the tap's injection target. Until 2026-12-19 a separate `remote-peer` stood in for a plain-TCP listener that asked Tailscale's WhoIs who was calling; it went with that rule.
 
-Six phases run after the same daemon-stop-and-relaunch preamble  documents. The startup probe's `GetRemoteEnv` and `ListRemotePeers` are asserted on the wire together with the real server's `RemoteEnv` and `RemotePeerList` answers — no injection is involved, and a container with no tailnet legitimately produces the fail-closed `tailscale_detected = false` and an empty peer list, which is precisely why the phase asserts the client's own log lines rather than the payloads. The next phase opens the command-palette picker in the real window, injects one discovered peer, screenshots its visible row, proves Enter sends `RemoteHandshake`, `ListWindows`, and receives `WindowList` on the stand-in's TCP wire, then dismisses both picker stages before later palette input. An injected `WindowTakenOver` must then change the window's body pixels, a plain letter must add no `KeyInput` to the wire while the window is frozen, and Enter must redial, putting a `Hello` with `takeover = true` for the same window on the wire, and repaint. An injected `RemoteDisconnect` must surface its typed reason. A roster seating the client as a guest then makes a palette "New Tab" row leave as `DispatchAction` and come back as `ActionDispatched`, and an injected `RunAction` must open a real tab. Finally a client launched with `SCRIBE_REMOTE_DIAL` must land a real `RemoteHandshake` on the stand-in peer's TCP wire, accept its reply, and send `Hello` over the tailnet link.
+Six phases run after the same daemon-stop-and-relaunch preamble  documents. The startup probe's `GetRemoteEnv` and `ListRemotePeers` are asserted on the wire together with the real server's `RemoteEnv` and `RemotePeerList` answers — no injection is involved, and a container with no tailnet legitimately produces the fail-closed `tailscale_detected = false` and an empty peer list, which is precisely why the phase asserts the client's own log lines rather than the payloads. The next phase opens the command-palette picker in the real window, injects one discovered peer, screenshots its visible row, proves Enter sends `LanHello`, `ListWindows`, and receives `WindowList` over the stand-in's mutual TLS, then dismisses both picker stages before later palette input. An injected `WindowTakenOver` must then change the window's body pixels, a plain letter must add no `KeyInput` to the wire while the window is frozen, and Enter must redial, putting a `Hello` with `takeover = true` for the same window on the wire, and repaint. An injected `RemoteDisconnect` must surface its typed reason. A roster seating the client as a guest then makes a palette "New Tab" row leave as `DispatchAction` and come back as `ActionDispatched`, and an injected `RunAction` must open a real tab. Finally a client launched with `SCRIBE_REMOTE_DIAL` must log that it dialed by the Tailscale route, land a real `LanHello` on the stand-in peer over mutual TLS, accept its approval, and send `Hello` over the link.
 
 Phase 1's baselines are sampled before the relaunch, for the same reason the LAN script's are: the remote probe runs as part of connecting. The suppressed-keystroke assertion is a *count* on the recorded wire rather than a screenshot, because "nothing happened" is exactly what a screenshot cannot distinguish from an idle pane.
+
+### Older windows against a newer server
+
+[[crates/scribe-common/src/protocol.rs#LegacyLogin]] is held by decoding today's frames into the shapes a window built before protocol 14 has: a participant, a controller and a takeover must each still carry a login name it can read.
+
+The shapes are written out in the test, because the point is a binary that no longer exists in the tree. A companion test reads a takeover from an older server, which names an account, and one with no such field, as the visual scripts inject. Removing the field outright passed every suite, since each builds client and server together; it showed only when the dev server was upgraded under windows that were already running.
 
 ### Settings trust and preflight controls
 
@@ -5181,7 +5193,7 @@ These suites run under `just test` (and the `Dockerfile.func` image's Rust toolc
 | URL/OSC8 detection | | hover/status-bar preview/open surface |
 | IPC bridge ordering | | Executor-model ordering risk |
 | Remote connect picker | | `ListRemotePeers`, `ListLanPeers`, `RemotePeerList` remote connect picker |
-| Remote handshake | | `RemoteHandshake` preamble + dial-env spawn |
+| Remote handshake | | dial-env spawn grammar |
 | Lost control banner | | `WindowTakenOver` displaced-client reclaim |
 | LAN device approval | | `LanApprovalRequest`/`LanApprovalDecision` prompt |
 | LAN chrome | | `LanApprovalRequest`, `LanPeerList`, `LanEnv` shared state |
@@ -6363,19 +6375,19 @@ Locally-controlled windows carry no controller and contribute nothing, so an all
 
 Verifies the ported  picker state machine — the transport-free core of the winit  — so the multi-machine connect flow behaves identically over the frozen IPC protocol.
 
-The suite drives  and  to assert the tailnet/LAN merge: a dual-reachable machine collapses to one LAN-preferred row with an "also Tailscale" hint, an incompatible-version LAN peer remains as one dimmed row, and online peers sort before offline. It then walks the step transitions through  — a manual `host:port` entry winning over the highlighted peer, a probe dialing over the row's transport, and the window step producing `Attach`/`NewWindow`  intents with feature-015 share occupancy. Finally it checks the typed failure copy for tailnet/LAN refusals, the awaiting-approval overlay swap, and the  key/click actions, all read back through the flattened .
+The suite drives  and  to assert the tailnet/LAN merge: a dual-reachable machine collapses to one LAN-preferred row with an "also Tailscale" hint, an incompatible-version LAN peer remains as one dimmed row, and online peers sort before offline. It then walks the step transitions through  — a manual `host:port` entry winning over the highlighted peer, a probe dialing over the row's transport, and the window step producing `Attach`/`NewWindow`  intents with feature-015 share occupancy. Finally it checks the typed failure copy for refusals and for a peer nothing answered on, which is described by the route dialed, the awaiting-approval overlay swap, and the  key/click actions, all read back through the flattened .
 
 ### GPUI remote handshake
 
-Exercises the ported dial preamble  over an in-memory `tokio::io::duplex` pair against a scripted fake server, proving the frozen `RemoteHandshake` / `RemoteHandshakeReply` exchange maps to the right .
+Locks the grammar of the dial hooks a remote-control process is launched with, without mutating process env.
 
-The scripted server reads the client's first frame, asserts it is a well-formed  `RemoteHandshake` at the negotiated version, then replies: an accepted reply yields `Accepted`, a typed refusal propagates, a reason-less refusal and any non-reply frame and an EOF all merge into `ConnectionFailure`. Companion parser cases lock the  grammar (`host`, `host:port`, bad-port fallback, bare IPv6 literal) and the `SCRIBE_REMOTE_WINDOW` / takeover-flag parsing without mutating process env.
+[[crates/scribe-client/src/remote_dial.rs#parse_dial_target]] is held to `host`, `host:port`, the bad-port fallback and a bare IPv6 literal, and the `SCRIBE_REMOTE_WINDOW` / takeover-flag parsing to their spellings. The suite once also scripted the plaintext `RemoteHandshake` exchange a Tailscale dial made; that dial is now the mutual-TLS one [[test#GPUI Client Headless Suites#GPUI LAN dial]] covers.
 
 ### GPUI lost control banner
 
 Confirms the ported  — the transport-agnostic displaced-client state from the winit  — names the new controller and gates reclaim to Enter only.
 
-The suite asserts  renders `Controlled by <device> (<account>)` and that reclaim fires on `Enter` while every other key stays suppressed, matching the FR-009b banner copy and one-action reclaim obligation.
+The suite asserts the headline renders `Controlled by <device>` and that reclaim fires on `Enter` while every other key stays suppressed, matching the FR-009b banner copy and one-action reclaim obligation.
 
 ### GPUI LAN device approval
 
@@ -6387,7 +6399,7 @@ The suite asserts Decline is the initial focus (so an unexpected prompt never si
 
 Confirms  — the state the IPC reader folds every feature-014 answer into and the window renders from — hands an approval prompt to the foreground exactly once and derives actionable status feedback.
 
-The suite is the headless half of a hand-off that spans two threads, so the take-once rule is what it asserts hardest: a parked prompt is returned by the first  and never again, so a later tick cannot raise a duplicate modal for a `request_id` already being answered, and a second request arriving before the first is raised replaces it rather than stacking. It also asserts the derived line: nothing for routine healthy state, the dormancy note with the server's own reason when the current network cannot be fingerprinted, and pending/refused dial feedback.
+The suite is the headless half of a hand-off that spans two threads, so the take-once rule is what it asserts hardest: a parked prompt is returned by the first  and never again, so a later tick cannot raise a duplicate modal for a `request_id` already being answered, and a second request arriving before the first is raised replaces it rather than stacking. It also asserts the derived line: nothing for routine healthy state, the dormancy note with the server's own reason when the current network cannot be fingerprinted, and pending/refused dial feedback named for the route dialed.
 
 #### Approval hand-off is take-once
 
@@ -6407,21 +6419,27 @@ An unfingerprintable network yields the server's dormancy reason; routine peer c
 
 #### Dial status outranks the environment
 
-A client waiting on — or refused by — a peer reports that warning, and each typed  maps to its own copy; acceptance renders nothing.
+A client waiting on — or refused by — a peer reports that warning, and each typed refusal maps to its own copy; acceptance renders nothing.
+
+#### A dial is named for its route
+
+Both routes run one dial, so its copy has to say which was taken: a failed Tailscale dial reads "Tailscale connection failed", never the local network's line.
+
+Only a window that reached its peer over Tailscale carries the route on its status bar, and only once the dial is accepted. The label lived with the Tailscale dial's own state until that dial was removed.
 
 ### GPUI remote chrome
 
 Confirms  — the state the IPC reader folds every feature-013 answer into and the window renders from — derives actionable feedback, freezes and reclaims exactly once, and bounds its automation queue.
 
-The suite is the headless half of two cross-thread hand-offs. The displacement one is asserted hardest: a window is frozen until  returns `true` exactly once, so the key path can never start a second reclaim for a banner that is already gone, and it returns `false` when nothing was displaced so an Enter on a normal window is not mistaken for a reclaim. The automation one asserts FIFO order and the overflow rule: past the bound the OLDEST request is dropped, because the newest is the one the user just typed and a wedged window must not replay a minute of stale actions. It also asserts that healthy peer discovery is silent while missing Tailscale, refusal, and severance remain visible.
+The suite is the headless half of two cross-thread hand-offs. The displacement one is asserted hardest: a window is frozen until  returns `true` exactly once, so the key path can never start a second reclaim for a banner that is already gone, and it returns `false` when nothing was displaced so an Enter on a normal window is not mistaken for a reclaim. The automation one asserts FIFO order and the overflow rule: past the bound the OLDEST request is dropped, because the newest is the one the user just typed and a wedged window must not replay a minute of stale actions. It also asserts that healthy peer discovery is silent while missing Tailscale and severance remain visible.
 
 #### Status line reports actionable tailnet states
 
 An unprobed or healthy environment yields no line; a fail-closed reply keeps the actionable "Tailscale not detected" warning.
 
-#### Dial and severance outrank the environment
+#### Severance outranks the environment
 
-A client refused by a peer reports the typed reason, a severed link outranks the dial that established it, and an accepted dial stays silent while lighting the transport indicator.
+A severed link's typed reason replaces the "Tailscale not detected" line: it is the only chance the window has to say why the connection went away.
 
 #### Displacement freezes and reclaims once
 

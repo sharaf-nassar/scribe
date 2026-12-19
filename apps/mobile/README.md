@@ -3,17 +3,23 @@
 Android-first Flutter client with a portable Rust connection core. Development
 status: session observation and explicit text/key input under validation.
 Input lifecycle and device verification remain release gates. This is separate from the installed
-`Scribe Probe` diagnostic app; its Android package is `dev.scribe.scribe_mobile`.
+`Scribe Probe` diagnostic app; its Android package is `dev.scribe.scribe_mobile`,
+and `dev.scribe.scribe_mobile.test` for the debug and profile builds tests run.
 
 ## Current behavior
 
 - Connect through an existing Scribe LAN or Tailscale listener after updating the
   host to a session-profile-aware build. Older hosts refuse cleanly; the app never
   falls back to taking over a desktop window.
-- Verify LAN host fingerprints before session data flows. Device certificates and
+- Verify the computer's fingerprint before session data flows, on the local
+  network and over Tailscale alike: both are mutual TLS to a computer that has
+  approved this phone, and one approval covers both. A computer already trusted
+  at one address is recognised by its key at another, so reaching it over
+  Tailscale after pairing at home asks nothing again. Device certificates and
   saved hosts are encrypted with Android Keystore AES-GCM in no-backup storage.
-- Require an active OS VPN and a Tailscale-range destination for plaintext tailnet
-  dialing. The user must enable Tailscale and include Scribe in its app routing.
+- A computer saved as reached over Tailscale is dialed at its Tailscale address
+  and needs the OS VPN up: the user must enable Tailscale and include Scribe in
+  its app routing. Tailscale is only the route; its accounts decide nothing.
 - Three screens: computers, one computer's windows, one session. Each window
   lists its workspaces as entries and draws the chosen one beneath them as
   the desktop draws it: a bar of tabs over the pane cards of the showing tab,
@@ -119,7 +125,11 @@ For the full Android UI integration test, start a dedicated emulator and run
 `python3 apps/mobile/run-device-test.py --device emulator-5554` from the repository
 root. The driver clears its test app's state, so a physical device needs the
 explicit `--physical` flag; the phone then reaches the fixture through an
-`adb reverse` tunnel. It launches an ignored, loopback-only server fixture with two in-memory
+`adb reverse` tunnel. The test app is a package of its own: debug and profile
+builds install as `dev.scribe.scribe_mobile.test`, beside the released app,
+whose saved computers a test run therefore never touches. Add `--tailscale
+ADDRESS` with this machine's Tailscale address to run the same flows over the
+real tailnet, from a phone that has Tailscale up. It launches an ignored, loopback-only server fixture with two in-memory
 PTYs, then verifies the real host fingerprint sheet, session list, viewport,
 explicit control, directly typed text, Ctrl+C, release and Android encrypted state.
 The fixture checks exact input bytes on a raw slave without executing a shell.

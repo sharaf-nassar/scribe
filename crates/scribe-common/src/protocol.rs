@@ -13,12 +13,11 @@ use crate::terminal_images::{
     TerminalImageLiveMessage, TerminalImageReplayMessage,
 };
 
-/// Version of the remote-only wire protocol. Exchanged in the tailnet
-/// [`ClientMessage::RemoteHandshake`] preamble (feature 013) and the LAN
-/// [`ClientMessage::LanHello`] preamble (feature 014), and gated by an
-/// exact-match check answered in [`ServerMessage::RemoteHandshakeReply`]
-/// (tailnet) or reported as [`LanRefusal::IncompatibleVersion`] inside
-/// [`ServerMessage::LanApprovalResult`] (LAN); bump on ANY change to
+/// Version of the remote-only wire protocol. Exchanged in the
+/// [`ClientMessage::LanHello`] preamble every remote device sends, on the
+/// local network and over Tailscale alike, and gated by an exact-match check
+/// reported as [`LanRefusal::IncompatibleVersion`] inside
+/// [`ServerMessage::LanApprovalResult`]; bump on ANY change to
 /// remote-visible message semantics. Never used on the local Unix socket, where
 /// client and server always ship together.
 ///
@@ -59,7 +58,14 @@ use crate::terminal_images::{
 /// Bumped to `13` when sharing became two modes: the take-turns mode went,
 /// and with it the control claim, request, grant and denial messages and
 /// the roster's holder. (`12` added per-session control notices.)
-pub const REMOTE_PROTOCOL_VERSION: u32 = 13;
+///
+/// Bumped to `14` when Tailscale stopped being a protocol of its own. A
+/// device reaching a machine over Tailscale now runs the same mutual TLS and
+/// device approval as one on the local network, so the plaintext
+/// `RemoteHandshake` preamble, its reply and the Tailscale-account refusals
+/// are gone, and a v13 peer dialing over Tailscale would speak a preamble
+/// nothing answers.
+pub const REMOTE_PROTOCOL_VERSION: u32 = 14;
 
 /// One desktop paste protected against input-control handoff, including large prompts.
 /// Larger pastes are refused before any bytes reach the PTY.
@@ -190,31 +196,85 @@ pub enum AutomationAction {
 
 /// Feature 013: identity of the controller currently holding a window,
 /// surfaced in window-listing / picker / indicator UIs (FR-005, FR-009b,
-/// SC-006). Present on a [`WindowInfo`] only while a REMOTE tailnet peer
-/// controls the window; a locally-controlled or unconnected window carries
-/// `None` (the owning machine needs no device/account label for itself).
-/// Mirrors the `device_name` / `login_name` pair of
-/// [`ServerMessage::WindowTakenOver`] so the two identity surfaces never drift.
+/// SC-006). Present on a [`WindowInfo`] only while a REMOTE device controls
+/// the window; a locally-controlled or unconnected window carries `None` (the
+/// owning machine needs no device label for itself). Mirrors the `device_name`
+/// of [`ServerMessage::WindowTakenOver`] so the two identity surfaces never
+/// drift. A device is named by what it advertises: no transport gives the
+/// owner an account to show beside it.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(into = "ControllerWire")]
 pub struct ControllerInfo {
-    /// Controller's `MagicDNS` short device name.
+    /// The name the controlling device advertises.
     pub device_name: String,
-    /// Controller's tailnet account display (login) name.
-    pub login_name: String,
+}
+
+/// The account name that once stood beside a device's name, as it is still
+/// written: empty. A window is a process that outlives a server upgrade, and
+/// a client built before the name went cannot decode a frame without it. Its
+/// reader ends the connection on a frame it cannot decode, so such a window
+/// would reconnect, be sent the same roster, and reconnect again without end.
+/// Nothing reads it. It can go once no client older than remote protocol 14
+/// can still be running against a newer server.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct LegacyLogin;
+
+impl Serialize for LegacyLogin {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_str("")
+    }
+}
+
+impl<'de> Deserialize<'de> for LegacyLogin {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        serde::de::IgnoredAny::deserialize(deserializer).map(|_| Self)
+    }
+}
+
+/// [`ControllerInfo`] as it is written, with [`LegacyLogin`].
+#[derive(Serialize)]
+struct ControllerWire {
+    device_name: String,
+    login_name: LegacyLogin,
+}
+
+impl From<ControllerInfo> for ControllerWire {
+    fn from(info: ControllerInfo) -> Self {
+        Self { device_name: info.device_name, login_name: LegacyLogin }
+    }
+}
+
+/// [`ParticipantInfo`] as it is written, with [`LegacyLogin`].
+#[derive(Serialize)]
+struct ParticipantWire {
+    participant_id: u64,
+    device_name: String,
+    login_name: LegacyLogin,
+    is_local: bool,
+}
+
+impl From<ParticipantInfo> for ParticipantWire {
+    fn from(info: ParticipantInfo) -> Self {
+        Self {
+            participant_id: info.participant_id,
+            device_name: info.device_name,
+            login_name: LegacyLogin,
+            is_local: info.is_local,
+        }
+    }
 }
 
 /// Feature 015: one attached participant in a shared window, as broadcast in a
 /// [`ServerMessage::ShareRoster`] (contracts/remote-protocol-v3.md). Reuses the
-/// `device_name` / `login_name` identity pair of [`ControllerInfo`] so the
-/// identity surface never drifts, plus the roster-only `is_local` flag.
+/// `device_name` of [`ControllerInfo`] so the identity surface never drifts,
+/// plus the roster-only `is_local` flag.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(into = "ParticipantWire")]
 pub struct ParticipantInfo {
     /// Server-monotonic participant id, stable for the connection's lifetime.
     pub participant_id: u64,
     /// Participant's short device name.
     pub device_name: String,
-    /// Participant's account display (login) name.
-    pub login_name: String,
     /// `true` for the owning (local) machine's own participant.
     pub is_local: bool,
 }
@@ -1115,39 +1175,28 @@ pub enum ClientMessage {
         request_id: PromptId,
         payload: Result<String, BridgeError>,
     },
-    /// Feature 013 remote-only preamble — the FIRST frame a remote (TCP) client
-    /// sends. NEVER sent on the local Unix socket. Carries no window or session
-    /// data so identity, authorization, and version can all be checked and a
-    /// typed refusal issued before any window state is revealed (FR-003).
-    RemoteHandshake {
-        /// [`REMOTE_PROTOCOL_VERSION`] of the dialer; gated by exact match.
-        remote_protocol_version: u32,
-        /// Human-readable Scribe version of the dialer, for mismatch copy.
-        scribe_version: String,
-        /// Dialer's short device name, display-only (banner / audit).
-        device_name: String,
-    },
-    /// Feature 013 local-only request: enumerate the user's own online tailnet
-    /// peers for the connect picker. Served from THIS machine's own `LocalAPI`
-    /// view; refused (like any non-`RemoteHandshake` first frame) over TCP so a
-    /// remote peer cannot enumerate a third machine's tailnet view.
+    /// Feature 013 local-only request: enumerate the machines on this one's
+    /// tailnet for the connect picker. Served from THIS machine's own `LocalAPI`
+    /// view; refused (like any non-`LanHello` first frame) on a remote
+    /// transport so a remote peer cannot enumerate a third machine's tailnet
+    /// view.
     ListRemotePeers,
-    /// Feature 013 local-only settings request: report this machine's remote
-    /// environment for the Settings → Remote section — the signed-in tailnet
-    /// account name and whether Tailscale is detected at all. The server replies
-    /// with exactly one [`ServerMessage::RemoteEnv`]. Like [`ListRemotePeers`]
-    /// it is served from THIS machine's own `LocalAPI` view and refused as a
-    /// non-`RemoteHandshake` first frame over TCP, so a remote peer can never
-    /// read a third machine's tailnet identity. No fields.
+    /// Feature 013 local-only settings request: report whether Tailscale is
+    /// detected on this machine, for the Settings → Remote section. The server
+    /// replies with exactly one [`ServerMessage::RemoteEnv`]. Like
+    /// [`ListRemotePeers`] it is served from THIS machine's own `LocalAPI`
+    /// view and refused as a non-`LanHello` first frame on a remote transport.
+    /// No fields.
     GetRemoteEnv,
-    /// Feature 014 LAN preamble — the FIRST frame a LAN (TLS) client sends once
-    /// the mutual-TLS handshake completes, before any `Hello`. NEVER sent on the
-    /// local Unix socket or the tailnet transport. Identity is the pinned TLS
-    /// client certificate (`device_id = SHA-256(SPKI)`), NOT this message; the
-    /// `device_name` is the peer's advertised display label only. Carries no
-    /// window or session data so the owning side can run the device-approval and
-    /// exact-match version gates before any state is revealed (SEC-001,
-    /// contracts/lan-protocol.md).
+    /// The remote preamble — the FIRST frame a remote (TLS) client sends once
+    /// the mutual-TLS handshake completes, before any `Hello`, on the local
+    /// network and over Tailscale alike. NEVER sent on the local Unix socket.
+    /// Named for the transport it was built for (feature 014). Identity is the
+    /// pinned TLS client certificate (`device_id = SHA-256(SPKI)`), NOT this
+    /// message; the `device_name` is the peer's advertised display label only.
+    /// Carries no window or session data so the owning side can run the
+    /// device-approval and exact-match version gates before any state is
+    /// revealed (SEC-001, contracts/lan-protocol.md).
     LanHello {
         /// Peer's advertised display name (banner / approval prompt / audit).
         device_name: String,
@@ -1168,7 +1217,7 @@ pub enum ClientMessage {
     },
     /// Feature 014 local-only request: enumerate LAN peers discovered via mDNS on
     /// the current network for the connect picker. Served from THIS machine's own
-    /// discovery view and refused (like any non-`LanHello` / non-`RemoteHandshake`
+    /// discovery view and refused (like any non-`LanHello`
     /// first frame) over a remote transport. Answered with exactly one
     /// [`ServerMessage::LanPeerList`]. No fields.
     ListLanPeers,
@@ -1206,7 +1255,7 @@ pub enum ClientMessage {
     /// out-of-band MITM compare (FR-006), and whether the CURRENT network can be
     /// fingerprinted as a trusted network (drives the "Add current network"
     /// control's enabled/disabled state and explanatory note). Served from THIS
-    /// machine's own view and refused as a non-`LanHello` / non-`RemoteHandshake`
+    /// machine's own view and refused as a non-`LanHello`
     /// first frame over any remote transport, exactly like [`GetRemoteEnv`], so a
     /// remote peer can never read a third machine's identity. Answered with
     /// exactly one [`ServerMessage::LanEnv`]. No fields.
@@ -1725,24 +1774,6 @@ pub enum ServerMessage {
         request_id: PromptId,
         selection: ClipboardSelection,
     },
-    /// Feature 013 reply to [`ClientMessage::RemoteHandshake`]. Always sent
-    /// after the preamble is read so every refusal reaches the dialer as a
-    /// typed outcome (UX-002). On `accepted = false` the server closes the
-    /// connection after sending this frame.
-    RemoteHandshakeReply {
-        accepted: bool,
-        /// Present iff `!accepted`; names the typed refusal reason.
-        #[serde(default)]
-        refusal: Option<RemoteRefusal>,
-        /// Server's [`REMOTE_PROTOCOL_VERSION`], named for mismatch copy.
-        server_remote_protocol_version: u32,
-        /// Server's human-readable Scribe version, named for mismatch copy.
-        server_scribe_version: String,
-        /// Present for `IncompatibleVersion`; old remote peers are already
-        /// refused by exact version before this additive field matters.
-        #[serde(default)]
-        version_mismatch: Option<RemoteProtocolMismatch>,
-    },
     /// Feature 013: sent to a client whose window was claimed by another
     /// controller. The displaced client stops sending input for that window,
     /// freezes and dims its last frame under a banner naming the new
@@ -1750,33 +1781,30 @@ pub enum ServerMessage {
     WindowTakenOver {
         /// New controller's device name (or "this machine" for a local reclaim).
         device_name: String,
-        /// New controller's account display name.
-        login_name: String,
+        /// Written empty for clients that still require it.
+        #[serde(default)]
+        login_name: LegacyLogin,
     },
     /// Feature 013 best-effort final frame before the server closes a remote
     /// connection for a policy reason (v1: remote access disabled). The close
     /// follows regardless of whether this frame is delivered.
     RemoteDisconnect {
-        reason: RemoteRefusal,
+        reason: LanRefusal,
     },
-    /// Feature 013 reply to [`ClientMessage::ListRemotePeers`] — this machine's
-    /// same-account tailnet peers for the connect picker. Local socket only.
+    /// Feature 013 reply to [`ClientMessage::ListRemotePeers`] — the machines
+    /// on this one's tailnet for the connect picker. Local socket only.
     RemotePeerList {
         peers: Vec<RemotePeerInfo>,
     },
     /// Feature 013 reply to [`ClientMessage::GetRemoteEnv`] — this machine's
-    /// remote environment for the Settings → Remote section (UX-003, FR-015).
-    /// `account` is the signed-in tailnet login name, absent when unknown;
+    /// remote environment for the Settings → Remote section (FR-015).
     /// `tailscale_detected` is `false` when the `LocalAPI` could not be reached
-    /// at all, which drives the passive "Tailscale not detected" notice. Any
-    /// `LocalAPI` error fails closed to `{ account: None, tailscale_detected:
-    /// false }`. Local socket only.
+    /// at all, which drives the passive "Tailscale not detected" notice; any
+    /// `LocalAPI` error fails closed to it. Local socket only.
     RemoteEnv {
-        #[serde(default)]
-        account: Option<String>,
         tailscale_detected: bool,
     },
-    /// Feature 014: owning → connecting notice that the LAN connection is held
+    /// Owning → connecting notice that the connection is held
     /// pending device approval on the owning machine. MUST be sent before any
     /// window data so the connecting client can show a "waiting for approval on
     /// <peer>" state (FR-014, US2.5). No window or session data flows until a
@@ -1793,6 +1821,10 @@ pub enum ServerMessage {
         /// Present iff `!approved`; names the typed refusal reason.
         #[serde(default)]
         refusal: Option<LanRefusal>,
+        /// Present for [`LanRefusal::IncompatibleVersion`]: both versions and
+        /// which side to update, so the refusal is more than "incompatible".
+        #[serde(default)]
+        version_mismatch: Option<RemoteProtocolMismatch>,
     },
     /// Feature 014: owning server → its OWN local client — an unknown LAN device
     /// has completed the mutual-TLS handshake and is pending the user's approval.
@@ -2630,29 +2662,10 @@ pub enum EnvStatusState {
     Degraded { reason: String },
 }
 
-/// Feature 013: canonical remote-refusal taxonomy. One enum shared by the wire
-/// ([`ServerMessage::RemoteHandshakeReply`] `refusal`,
-/// [`ServerMessage::RemoteDisconnect`] `reason`) and the server audit log, so
-/// refusal reasons never drift between the two surfaces. Each variant maps 1:1
-/// to the distinct UX-002 failure copy.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum RemoteRefusal {
-    /// Remote access is off (races with a live disable).
-    Disabled,
-    /// Wrong tailnet account, a tagged/identity-less node, or unknown identity.
-    Unauthorized,
-    /// tailscaled / `WhoIs` unavailable — fail closed (FR-015).
-    IdentityUnavailable,
-    /// Exact [`REMOTE_PROTOCOL_VERSION`] match failed (both versions in reply).
-    IncompatibleVersion,
-    /// The remote-connection cap (8) is reached.
-    Busy,
-}
-
-/// Feature 013: one same-account tailnet peer for the connect picker, resolved
-/// from THIS machine's own `LocalAPI` status and carried in
-/// [`ServerMessage::RemotePeerList`].
+/// Feature 013: one machine on this one's tailnet for the connect picker,
+/// resolved from THIS machine's own `LocalAPI` status and carried in
+/// [`ServerMessage::RemotePeerList`]. Being listed admits nothing: the machine
+/// dialed still has to approve this device.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RemotePeerInfo {
     /// `MagicDNS` short name; shown in the picker and usable as a dial target.
@@ -2663,9 +2676,9 @@ pub struct RemotePeerInfo {
     pub online: bool,
 }
 
-/// Feature 014: canonical LAN-refusal taxonomy, mirroring 013's
-/// [`RemoteRefusal`] for the LAN transport. Carried in
-/// [`ServerMessage::LanApprovalResult`] `refusal` and the server audit log so
+/// The canonical remote-refusal taxonomy, for both remote transports. Carried
+/// in [`ServerMessage::LanApprovalResult`] `refusal`, in
+/// [`ServerMessage::RemoteDisconnect`] `reason`, and in the server audit log, so
 /// refusal reasons never drift between the wire and the log. Each variant maps
 /// 1:1 to the distinct failure copy (contracts/settings-and-config.md). There is
 /// deliberately NO `IdentityChanged` variant: trust is keyed by
@@ -2678,11 +2691,12 @@ pub enum LanRefusal {
     Declined,
     /// The owning machine raced leaving a trusted network (now dormant).
     NotTrustedNetwork,
-    /// LAN access was turned off mid-handshake.
+    /// Access on the transport dialed was turned off, mid-handshake or under a
+    /// live connection.
     Disabled,
     /// Exact [`REMOTE_PROTOCOL_VERSION`] match failed (both versions named).
     IncompatibleVersion,
-    /// The LAN connection cap was reached.
+    /// The connection cap of the transport dialed was reached.
     Busy,
 }
 
@@ -3699,13 +3713,16 @@ mod tests {
     /// decode session metadata or live AI state that carries it, and again when
     /// sharing became two modes: a v12 peer still sends the control claim,
     /// request and grant frames and reads a roster holder that no longer exist.
+    /// And again when Tailscale took the pairing handshake: a v13 peer still
+    /// dials it with the plaintext preamble no listener answers.
     #[test]
-    fn remote_protocol_advances_for_background_wait_and_two_sharing_modes() {
-        assert_eq!(REMOTE_PROTOCOL_VERSION, 13);
+    fn remote_protocol_advances_for_background_wait_sharing_modes_and_pairing() {
+        assert_eq!(REMOTE_PROTOCOL_VERSION, 14);
     }
 
-    /// The bump must keep the refusal legible: a v8 dialer meeting this server
-    /// is told both versions and which side to update, not just "incompatible".
+    /// The bump must keep the refusal legible: an older dialer meeting this
+    /// server is told both versions and which side to update, not just
+    /// "incompatible".
     #[test]
     fn version_mismatch_refusal_names_both_versions() {
         let dialer_version = REMOTE_PROTOCOL_VERSION - 1;
@@ -3714,11 +3731,9 @@ mod tests {
         assert_eq!(mismatch.client_version, dialer_version);
         assert_eq!(mismatch.server_version, REMOTE_PROTOCOL_VERSION);
 
-        let reply = ServerMessage::RemoteHandshakeReply {
-            accepted: false,
-            refusal: Some(RemoteRefusal::IncompatibleVersion),
-            server_remote_protocol_version: REMOTE_PROTOCOL_VERSION,
-            server_scribe_version: "0.1.0".into(),
+        let reply = ServerMessage::LanApprovalResult {
+            approved: false,
+            refusal: Some(LanRefusal::IncompatibleVersion),
             version_mismatch: Some(mismatch),
         };
         let bytes = rmp_serde::to_vec_named(&reply).expect("serialize mismatch refusal");
@@ -3726,14 +3741,11 @@ mod tests {
             rmp_serde::from_slice(&bytes).expect("deserialize mismatch refusal");
         assert!(matches!(
             decoded,
-            ServerMessage::RemoteHandshakeReply {
-                accepted: false,
-                refusal: Some(RemoteRefusal::IncompatibleVersion),
-                server_remote_protocol_version,
+            ServerMessage::LanApprovalResult {
+                approved: false,
+                refusal: Some(LanRefusal::IncompatibleVersion),
                 version_mismatch: Some(decoded_mismatch),
-                ..
-            } if server_remote_protocol_version == REMOTE_PROTOCOL_VERSION
-                && decoded_mismatch.client_version == dialer_version
+            } if decoded_mismatch.client_version == dialer_version
                 && decoded_mismatch.server_version == REMOTE_PROTOCOL_VERSION
         ));
 
@@ -3741,6 +3753,92 @@ mod tests {
             RemoteProtocolMismatch::between(REMOTE_PROTOCOL_VERSION, REMOTE_PROTOCOL_VERSION),
             None
         );
+    }
+
+    /// A window built before the account name went is still running when
+    /// its server is upgraded under it, and it gives up its connection on a
+    /// frame it cannot decode. These are that window's shapes: every frame
+    /// that named an account must still decode into them.
+    #[test]
+    fn frames_that_named_an_account_still_decode_in_an_older_window() {
+        #[derive(Deserialize)]
+        struct OldParticipant {
+            device_name: String,
+            login_name: String,
+            is_local: bool,
+        }
+        #[derive(Deserialize)]
+        struct OldController {
+            device_name: String,
+            login_name: String,
+        }
+        #[derive(Deserialize)]
+        #[serde(tag = "type")]
+        enum OldMessage {
+            WindowTakenOver { device_name: String, login_name: String },
+        }
+
+        let roster =
+            ParticipantInfo { participant_id: 7, device_name: "laptop".to_owned(), is_local: true };
+        let roster_bytes = rmp_serde::to_vec_named(&roster).expect("participant encodes");
+        let participant: OldParticipant =
+            rmp_serde::from_slice(&roster_bytes).expect("an older window decodes a participant");
+        assert_eq!(participant.device_name, "laptop");
+        assert_eq!(participant.login_name, "");
+        assert!(participant.is_local);
+        assert_eq!(
+            rmp_serde::from_slice::<ParticipantInfo>(&roster_bytes).expect("round trip"),
+            roster
+        );
+
+        let controller_bytes =
+            rmp_serde::to_vec_named(&ControllerInfo { device_name: "phone".to_owned() })
+                .expect("controller encodes");
+        let controller: OldController =
+            rmp_serde::from_slice(&controller_bytes).expect("an older window decodes a controller");
+        assert_eq!(
+            (controller.device_name.as_str(), controller.login_name.as_str()),
+            ("phone", "")
+        );
+
+        let taken_bytes = rmp_serde::to_vec_named(&ServerMessage::WindowTakenOver {
+            device_name: "desk".to_owned(),
+            login_name: LegacyLogin,
+        })
+        .expect("takeover encodes");
+        let OldMessage::WindowTakenOver { device_name, login_name } =
+            rmp_serde::from_slice(&taken_bytes).expect("an older window decodes a takeover");
+        assert_eq!((device_name.as_str(), login_name.as_str()), ("desk", ""));
+    }
+
+    /// The other way round: an older server still names an account, and a
+    /// frame with no such field at all (an injected test frame) reads the same.
+    #[test]
+    fn a_takeover_is_read_whether_or_not_it_names_an_account() {
+        #[derive(Serialize)]
+        #[serde(tag = "type")]
+        enum Sent {
+            WindowTakenOver { device_name: &'static str, login_name: &'static str },
+        }
+        #[derive(Serialize)]
+        #[serde(tag = "type", rename = "WindowTakenOver")]
+        struct Bare {
+            device_name: &'static str,
+        }
+
+        let named = Sent::WindowTakenOver { device_name: "desk", login_name: "alex" };
+        let frames = [
+            rmp_serde::to_vec_named(&named).expect("named encodes"),
+            rmp_serde::to_vec_named(&Bare { device_name: "desk" }).expect("bare encodes"),
+        ];
+        for frame in frames {
+            let decoded: ServerMessage =
+                rmp_serde::from_slice(&frame).expect("a named account is ignored");
+            assert!(matches!(
+                decoded,
+                ServerMessage::WindowTakenOver { device_name, .. } if device_name == "desk"
+            ));
+        }
     }
 
     #[test]

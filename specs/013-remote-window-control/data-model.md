@@ -33,6 +33,11 @@ Resolved by `tailnet.rs` from LocalAPI (D2); never persisted.
 self.user_id`, peer is not tagged, and lookup succeeded; any LocalAPI
 failure ⇒ refuse (FR-015, fail closed).
 
+**Removed 2026-12-19.** There is no `TailnetIdentity`: a connection is
+identified by feature 014's `TrustedDevice` (its pinned `device_id`) on
+this transport too, and by the device name it advertises for display. See
+research D2.
+
 ## RemotePeer (runtime, connecting side)
 
 Picker entries from LocalAPI `status` (D7).

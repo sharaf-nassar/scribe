@@ -7,9 +7,9 @@ use super::{LostControlState, ReclaimKey};
 
 // @lat: [[test#GPUI Client Headless Suites#GPUI lost control banner]]
 #[test]
-fn headline_names_controller_and_account() {
-    let state = LostControlState::new("workstation".to_owned(), "alex".to_owned());
-    assert_eq!(state.headline(), "Controlled by workstation (alex)");
+fn headline_names_the_controller() {
+    let state = LostControlState::new("workstation".to_owned());
+    assert_eq!(state.headline(), "Controlled by workstation");
     assert!(!LostControlState::hint().is_empty());
 }
 

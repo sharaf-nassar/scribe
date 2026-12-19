@@ -153,3 +153,16 @@ fn tailnet_addresses_do_not_include_plain_lan_or_public_hosts() {
         assert!(!is_tailnet_address(ip.parse().unwrap()));
     }
 }
+
+/// The phone shows this text as it stands, so a refusal must say what is
+/// wrong in words, never the one-word reason the computer sends.
+#[test]
+fn a_refusal_reaches_the_phone_as_a_sentence() {
+    for reason in ["disabled", "busy", "declined", "not_trusted_network"] {
+        let shown = auth_error(Some(reason.to_owned())).to_string();
+        assert!(shown.contains("that computer") || shown.contains("That computer"), "{shown}");
+        assert!(!shown.contains(reason), "{shown}");
+    }
+    let shown = auth_error(Some("declined".to_owned())).to_string();
+    assert!(shown.contains("not approved"), "{shown}");
+}

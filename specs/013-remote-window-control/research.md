@@ -227,6 +227,35 @@ the pre-spec recommendation above.
   easy to outgrow); shelling out to `tailscale whois` (process-per-connect
   latency, parsing fragility); app-capability grants via ACL `CapMap`
   (deferred until cross-user sharing is in scope).
+- **Superseded 2026-12-19.** The decision assumed the host has a user. A
+  tagged host does not: Tailscale removes user identity when a node is
+  tagged and reports a placeholder user, so the comparison refused every
+  device, the owner's phone included. Tagged hosts are ordinary (a Tailscale
+  Service host must be tagged) and no LocalAPI field says who set one up.
+  What replaced it: the tailnet listener speaks feature 014's protocol,
+  mutual TLS with a per-device key and an approval the owner gives once on
+  the host, the same approval as on the local network. WhoIs is no longer
+  called and `tailnet.rs` reads only `status`, for bind addresses and the
+  picker's machine list.
+  Considered and rejected:
+  - *An ACL app-capability grant* read from WhoIs `CapMap`, which is what
+    Tailscale's own web interface does on a tagged node
+    (<https://github.com/tailscale/tailscale/blob/main/client/web/auth.go>,
+    <https://tailscale.com/kb/1537/grants-app-capabilities>). Correct, and
+    built first, but it makes the owner edit the tailnet policy file before
+    their own phone can connect.
+  - *Treating reachability as permission* (the golink / tclip model). The
+    default tailnet policy lets every member reach every port, and a shared
+    machine is reachable by the people it is shared with, so this would hand
+    them a terminal.
+  - *Inferring the owner* from the tailnet's name or a node capability.
+    Undocumented, and Tailscale's own code avoids it.
+  - *A list of allowed logins in Scribe's config.* A second policy store
+    beside the tailnet's, still keyed on Tailscale accounts.
+  The cost accepted: two desktops on one account no longer connect with no
+  step at all; each is approved once on the other. The "accepted security
+  posture" above still holds for what it says about the tunnel. Rule 2
+  (tagged nodes denied) and rule 3 (same-account policy) no longer apply.
 
 ### D3 — Protocol versioning & compatibility policy
 

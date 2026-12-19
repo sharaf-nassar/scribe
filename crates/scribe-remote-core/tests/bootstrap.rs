@@ -21,16 +21,15 @@ fn session_negotiation_never_silently_becomes_window_negotiation() {
     assert!(wrong.compatible(11));
     assert!(!wrong.compatible(12));
 
-    let wire = Preamble::RemoteHandshake {
-        remote_protocol_version: 0,
-        scribe_version: "test".into(),
+    let wire = Preamble::LanHello {
         device_name: "phone".into(),
+        remote_protocol_version: 0,
         session_profile: Some(Offer::v1()),
     };
     let bytes = rmp_serde::to_vec_named(&wire).unwrap();
     let decoded: Preamble = rmp_serde::from_slice(&bytes).unwrap();
     assert!(matches!(
         decoded,
-        Preamble::RemoteHandshake { remote_protocol_version: 0, session_profile: Some(_), .. }
+        Preamble::LanHello { remote_protocol_version: 0, session_profile: Some(_), .. }
     ));
 }

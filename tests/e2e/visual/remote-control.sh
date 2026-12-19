@@ -3,8 +3,8 @@
 # Visual + scripted E2E: the feature-013 tailnet surface of the GPUI client,
 # asserted on the real wire (fix unit FU-16).
 #
-# Eleven protocol rows make up tailnet remote control and none of them can be
-# shown by a headless test. `remote_handshake.rs` and `lost_control.rs` passed
+# The protocol rows that make up tailnet remote control cannot be shown by a
+# headless test. The dial and `lost_control.rs` passed
 # their unit tests for months while sitting outside `main.rs`'s import closure,
 # which is exactly the failure mode this script exists to catch: every assertion
 # below is either a frame recorded leaving the real client, or a pixel change in
@@ -22,10 +22,12 @@
 #     trips with the real server, which answers the fail-closed
 #     `tailscale_detected = false` a container legitimately has.
 #
-#   * `scribe-test remote-peer` stands in for the second machine's tailnet
-#     listener. It refuses any first frame but `RemoteHandshake`, records the one
-#     the client actually sent, answers the mandatory `RemoteHandshakeReply`, and
-#     splices an accepted connection to the real local server.
+#   * `scribe-test lan-peer` stands in for the second machine's listener. A
+#     machine dialed at its Tailscale address is reached exactly as one on the
+#     local network is, so it is the same stand-in `lan-approval.sh` uses: it
+#     terminates real mutual TLS, refuses any first frame but `LanHello`,
+#     records the one the client actually sent, answers the approval gate, and
+#     splices an approved connection to the real local server.
 #
 # Phases:
 #   0. hand the client a live pane (see window-lifecycle.sh for why);
@@ -37,11 +39,13 @@
 #   3. an injected RemoteDisconnect names the typed reason on the status bar;
 #   4. a shared window guest's palette row leaves as DispatchAction and comes back as
 #      ActionDispatched, and an injected RunAction is executed by the window;
-#   5. a client launched with SCRIBE_REMOTE_DIAL puts a real RemoteHandshake on
-#      the stand-in peer's TCP wire and acts on its reply.
+#   5. a client launched with SCRIBE_REMOTE_DIAL completes mutual TLS with the
+#      stand-in peer, puts a real LanHello on its wire and acts on its reply.
 #
-# Requires: visual container with SCRIBE_SHARE_TAP=1 and SCRIBE_EXTRA_CONFIG
-# enabling `[remote]`; xdotool, scrot, python3, imagemagick.
+# Requires: visual container with SCRIBE_SHARE_TAP=1, SCRIBE_KEYRING=1 (the
+# dial presents this machine's device identity, which is sealed in a keyring)
+# and SCRIBE_EXTRA_CONFIG enabling `[remote]`; xdotool, scrot, python3,
+# imagemagick.
 set -e
 
 RECORD="${SHARE_WIRE_RECORD:-/output/share-wire.jsonl}"
@@ -304,16 +308,19 @@ echo "client window id: $WIN (own participant id $SELF, injected peer $PEER)"
 # ── Phase 1b: the real-window remote picker dials a selected peer ──────────
 # The local server has no tailnet inside this container, so inject one discovery
 # reply only after the palette has opened the picker. The selected address points
-# at the real TCP stand-in below: its handshake and WindowList flow are recorded.
+# at the real TLS stand-in below: its handshake and WindowList flow are recorded.
 : >"$PEER_RECORD"
-scribe-test remote-peer \
+scribe-test lan-peer \
     --listen "127.0.0.1:$REMOTE_PORT" \
     --upstream "$SCRIBE_RUNTIME_DIR/server-upstream.sock" \
     --record "$PEER_RECORD" \
     --hold-ms 300 >/output/remote-peer.log 2>&1 &
 REMOTE_PEER_PID=$!
-sleep 1.0
-kill -0 "$REMOTE_PEER_PID" 2>/dev/null || fail "PHASE 1b: the stand-in peer did not start"
+sleep 2.0
+if ! kill -0 "$REMOTE_PEER_PID" 2>/dev/null; then
+    cat /output/remote-peer.log >&2 || true
+    fail "PHASE 1b: the stand-in peer did not start (it needs SCRIBE_KEYRING=1 to borrow a device identity)"
+fi
 
 focus
 measure_window
@@ -331,10 +338,10 @@ assert_pixels_changed /output/01b-before-picker-body.png /output/01c-picker-peer
 grep -q "opened remote-connect picker" "$CLIENT_LOG" \
     || fail "PHASE 1b: palette did not open the remote picker"
 
-PICKER_DIAL_BEFORE=$(count_peer_client RemoteHandshake)
+PICKER_DIAL_BEFORE=$(count_peer_client LanHello)
 send_keys Return
-wait_for "$PEER_RECORD" client "$PICKER_DIAL_BEFORE" 20 RemoteHandshake \
-    || fail "PHASE 1b: selecting the peer sent no RemoteHandshake"
+wait_for "$PEER_RECORD" client "$PICKER_DIAL_BEFORE" 20 LanHello \
+    || fail "PHASE 1b: selecting the peer sent no LanHello over mutual TLS"
 wait_for "$PEER_RECORD" client 0 20 ListWindows \
     || fail "PHASE 1b: picker probe sent no ListWindows"
 wait_for "$PEER_RECORD" server 0 20 WindowList \
@@ -356,7 +363,7 @@ shot /output/01a-before-takeover.png
 crop_body /output/01a-before-takeover.png /output/01a-body.png
 KEYS_BEFORE=$(count_client KeyInput)
 CLAIM_BEFORE=$(count_client Hello takeover=true "window_id=\"$WIN\"")
-inject '{"type":"WindowTakenOver","device_name":"desk-mini","login_name":"alex@example.com"}'
+inject '{"type":"WindowTakenOver","device_name":"desk-mini"}'
 sleep 1.5
 shot /output/02-taken-over.png
 crop_body /output/02-taken-over.png /output/02-body.png
@@ -406,8 +413,8 @@ PEER=$((SELF + 1))
 roster=$(cat <<JSON
 {"type":"ShareRoster","window_id":"$WIN","mode":"free_for_all",
  "participants":[
-   {"participant_id":$PEER,"device_name":"desk-mini","login_name":"alex","is_local":true},
-   {"participant_id":$SELF,"device_name":"this machine","login_name":"","is_local":false}
+   {"participant_id":$PEER,"device_name":"desk-mini","is_local":true},
+   {"participant_id":$SELF,"device_name":"this machine","is_local":false}
  ]}
 JSON
 )
@@ -437,27 +444,34 @@ sleep 1.0
 shot /output/07-run-action-tab.png
 echo "PHASE 4 PASS: DispatchAction/ActionDispatched round tripped and RunAction ran"
 
-# ── Phase 5: the tailnet dial preamble against the same stand-in peer ───────
+# ── Phase 5: the tailnet dial against the same stand-in peer ────────────────
+# The dial hook names the Tailscale route; what crosses the wire is the mutual
+# TLS and `LanHello` every remote dial makes.
 kill "${SCRIBE_CLIENT_PID:-0}" 2>/dev/null || true
 pkill -f 'scribe-client' 2>/dev/null || true
 wait_for_client_exit 15 || fail "PHASE 5: the local client did not exit"
+DIAL_BEFORE=$(count_peer_client LanHello)
+APPROVED_BEFORE=$(count_peer_server LanApprovalResult "approved=true")
 SCRIBE_REMOTE_DIAL="127.0.0.1:$REMOTE_PORT" scribe-client >/output/remote-client.log 2>&1 &
 xdotool search --sync --name "Scribe" >/dev/null 2>&1 || true
 sleep 2.0
 focus
-wait_for "$PEER_RECORD" client 0 25 RemoteHandshake \
-    || fail "PHASE 5: no RemoteHandshake reached the peer over TCP"
-wait_for "$PEER_RECORD" server 0 25 RemoteHandshakeReply "accepted=true" \
-    || fail "PHASE 5: the peer never accepted the handshake"
-grep -q "remote handshake accepted" /output/remote-client.log \
-    || fail "PHASE 5: the client never acted on the RemoteHandshakeReply"
+DIALS=$(grep -c "dialing a remote peer instead of the local socket.*Tailnet" \
+    /output/remote-client.log || true)
+[ "$DIALS" -gt 0 ] || fail "PHASE 5: SCRIBE_REMOTE_DIAL did not dial by the Tailscale route"
+wait_for "$PEER_RECORD" client "$DIAL_BEFORE" 25 LanHello \
+    || fail "PHASE 5: no LanHello reached the peer over mutual TLS"
+wait_for "$PEER_RECORD" server "$APPROVED_BEFORE" 25 LanApprovalResult "approved=true" \
+    || fail "PHASE 5: the peer never approved the dial"
+grep -q "LAN device approval accepted" /output/remote-client.log \
+    || fail "PHASE 5: the client never acted on the approval result"
 HELLO_ON_TAILNET=$(count_peer_client Hello)
 [ "$HELLO_ON_TAILNET" -gt 0 ] \
     || fail "PHASE 5: the accepted client never sent Hello over the tailnet link"
 sleep 1.5
 shot /output/08-tailnet-attached.png
 kill "$REMOTE_PEER_PID" 2>/dev/null || true
-echo "PHASE 5 PASS: RemoteHandshake crossed a real TCP link and its reply was accepted"
+echo "PHASE 5 PASS: LanHello crossed real mutual TLS on the Tailscale route and was approved"
 
 echo ""
 echo "PASS: visual remote-control test"

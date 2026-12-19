@@ -31,8 +31,13 @@ use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::net::{UnixListener, UnixStream};
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
 
-/// The injection target: the sender of the most recently accepted client
-/// connection, which under the E2E entrypoint is the client under test.
+/// The injection target: the sender of the client connection that most
+/// recently sent `Hello`, which under the E2E entrypoint is the client under
+/// test. Opening a connection is not enough: a client also opens short-lived
+/// ones for a single question (its device identity before a remote dial, its
+/// environment), and a notice injected into one of those reaches nobody. The
+/// connect picker's dial asked such a question once it became the mutual-TLS
+/// one, and every notice injected after it was lost.
 type InjectTarget = Arc<Mutex<Option<UnboundedSender<ServerMessage>>>>;
 
 /// Optional delay for `SessionCreated` delivery through the test relay.
@@ -70,7 +75,8 @@ fn session_created_delay(raw: Option<&OsStr>, message: &ServerMessage) -> Durati
 /// Runs until killed: an E2E entrypoint backgrounds it for the life of the
 /// container. Several connections may be relayed at once (the harness daemon and
 /// the client under test both speak to the same socket); an injected notice goes
-/// to the most recent one, which the entrypoint arranges to be the client.
+/// to the one that most recently sent `Hello`, which the entrypoint arranges to
+/// be the client.
 ///
 /// # Errors
 /// Returns the underlying I/O error when a socket cannot be bound, accepted, or
@@ -96,11 +102,16 @@ pub async fn run(
         // Everything bound for this client funnels through one channel so an
         // injected notice can never interleave inside a relayed frame.
         let (to_client, to_client_rx) = unbounded_channel::<ServerMessage>();
-        if let Ok(mut slot) = target.lock() {
-            *slot = Some(to_client.clone());
-        }
-        tokio::spawn(relay(client, server, record.to_path_buf(), to_client, to_client_rx));
+        let link = Link { to_client, target: Arc::clone(&target) };
+        tokio::spawn(relay(client, server, record.to_path_buf(), link, to_client_rx));
     }
+}
+
+/// One client connection's way back to its client, and the shared slot that
+/// names the connection injections go to.
+struct Link {
+    to_client: UnboundedSender<ServerMessage>,
+    target: InjectTarget,
 }
 
 /// Pump one client connection against one upstream server connection until
@@ -109,12 +120,14 @@ async fn relay(
     client: UnixStream,
     server: UnixStream,
     record: PathBuf,
-    to_client: UnboundedSender<ServerMessage>,
+    link: Link,
     mut to_client_rx: UnboundedReceiver<ServerMessage>,
 ) {
     let (mut client_reader, mut client_writer) = client.into_split();
     let (mut server_reader, mut server_writer) = server.into_split();
     let record_down = record.clone();
+    let Link { to_client, target } = link;
+    let injected = to_client.clone();
 
     let uplink = tokio::spawn(async move {
         loop {
@@ -122,6 +135,11 @@ async fn relay(
                 return;
             };
             record_frame(&record, "client", &message);
+            if matches!(message, ClientMessage::Hello { .. })
+                && let Ok(mut slot) = target.lock()
+            {
+                *slot = Some(injected.clone());
+            }
             if write_message(&mut server_writer, &message).await.is_err() {
                 return;
             }

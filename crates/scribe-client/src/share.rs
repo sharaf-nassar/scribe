@@ -95,7 +95,7 @@ impl ShareState {
     pub fn roster_rows(&self) -> Vec<RosterRow> {
         self.participants
             .iter()
-            .map(|p| RosterRow { label: participant_label(p), is_local: p.is_local })
+            .map(|p| RosterRow { label: p.device_name.clone(), is_local: p.is_local })
             .collect()
     }
 }
@@ -104,7 +104,7 @@ impl ShareState {
 /// whether it is this machine.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RosterRow {
-    /// `device (login)` display label.
+    /// The device's display label.
     pub label: String,
     /// `true` for the owning machine's own entry.
     pub is_local: bool,
@@ -170,18 +170,6 @@ impl RosterRow {
             text.push_str(" \u{00B7} this machine");
         }
         text
-    }
-}
-
-/// Human-readable label for a roster entry: `device (login)`, or just the device
-/// name when the account is unknown (the owner's `Local` entry is named `this
-/// machine` server-side, with an empty login).
-#[must_use]
-pub fn participant_label(p: &ParticipantInfo) -> String {
-    if p.login_name.is_empty() {
-        p.device_name.clone()
-    } else {
-        format!("{} ({})", p.device_name, p.login_name)
     }
 }
 

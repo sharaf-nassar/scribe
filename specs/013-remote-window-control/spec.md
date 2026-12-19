@@ -6,6 +6,16 @@
 
 **Status**: Draft
 
+> **Amended 2026-12-19.** Tailscale is now only a route to this machine. A
+> device arriving over it runs the same mutual TLS and device approval as one
+> on the local network (feature 014), and one approval covers both. The
+> plaintext `RemoteHandshake`, the WhoIs lookup and the rule that a device be
+> on this machine's own tailnet account are gone: Tailscale removes a tagged
+> machine's account, and tagged servers are ordinary, so that rule refused
+> every device there, the owner's included. Text below that describes the
+> account rule, WhoIs, `RemoteRefusal` or an account name beside a device is
+> history. The reasons are in [research.md](./research.md) D2.
+
 **Input**: User description: "we want to add a way to connect remotely to a scribe window and control it from another machine on our tailscale network. we can build this into scribe itself as the other machine will also have scribe installed. ensure to research what is the standard and best approach for this"
 
 Pre-spec research on the standard approach (prior art, Tailscale-native
@@ -246,12 +256,16 @@ network, reconnect, and verify the view converges to the true current state.
   While off, Scribe MUST NOT listen on or expose anything over any network.
 - **FR-002**: When enabled, remote connectivity MUST be reachable only over
   the machine's private Tailscale network — never over the local LAN, other
-  interfaces, or the public internet.
-- **FR-003**: Every incoming connection MUST be authenticated to a tailnet
-  identity before any window or session information is revealed. The default
-  authorization policy MUST be: only devices belonging to the same tailnet
-  account as the owning machine are accepted; devices without a user
-  identity and devices of other accounts MUST be refused.
+  interfaces, or the public internet. (The local network is feature 014's
+  separate opt-in.)
+- **FR-003**: Every incoming connection MUST be authenticated before any
+  window or session information is revealed, by mutual TLS to a device
+  identity the owning machine's user has approved. Being able to reach the
+  listener MUST NOT be sufficient, and nothing about the device's Tailscale
+  account, tags or tailnet membership grants or denies access. A device
+  approved on the local network is approved over Tailscale and the reverse.
+  (Amended 2026-12-19; the original rule was "only devices belonging to the
+  same tailnet account as the owning machine".)
 - **FR-004**: The connecting machine MUST let the user reach a peer machine
   by its network name, SHOULD list the user's own eligible machines for
   selection, and MUST present distinct, actionable outcomes for:
@@ -315,9 +329,11 @@ network, reconnect, and verify the view converges to the true current state.
   access bridged to the controlling machine's clipboard; paste confirmation
   is evaluated on the controlling machine; links open on the controlling
   machine.
-- **FR-015**: If tailnet identity cannot be verified (for example the
-  Tailscale service is down), remote connections MUST be refused (fail
-  closed) while local operation continues unaffected.
+- **FR-015**: If the machine's Tailscale addresses cannot be read (for
+  example the Tailscale service is down) or its device identity cannot be
+  unsealed, nothing MUST listen for Tailscale connections (fail closed) while
+  local operation continues unaffected. (Amended 2026-12-19; the original
+  failure was an identity lookup per connection.)
 - **FR-016**: Disabling remote access MUST take effect within 2 seconds of
   the setting applying: active remote connections are severed with a
   delivered notice naming the cause on the remote side and the standard
@@ -357,12 +373,13 @@ network, reconnect, and verify the view converges to the true current state.
 
 ### Key Entities
 
-- **Remote Peer**: One of the user's machines on the private Tailscale
-  network, identified by device name and owning tailnet account; may be
+- **Remote Peer**: A machine on the private Tailscale network, identified to
+  the user by its device name and to the owning machine by its approved
+  device key; may be
   reachable or unreachable; runs its own full Scribe.
 - **Remote Access Policy**: Per-machine state on the owning side — the
-  enable/disable switch plus the authorization rule (same-account devices
-  only by default) that every incoming connection is checked against.
+  enable/disable switch plus the approved-device list every incoming
+  connection is checked against.
 - **Remote Attachment**: A live control relationship between a peer's client
   and exactly one window on the owning machine, from establishment through
   release, reclaim, or disconnection. Exactly one attachment controls a
@@ -405,16 +422,15 @@ network, reconnect, and verify the view converges to the true current state.
 
 - Both machines have Scribe installed and are signed into the same Tailscale
   network; connect-by-name uses the network's standard device naming.
-- The private network's built-in encrypted transport and device identity are
-  the trust boundary; no additional transport-level secrecy is layered on in
-  this feature's first release. This matches the accepted standard for
-  tailnet-native services, including Tailscale's own remote-access products
-  (see [research.md](./research.md)).
-- Authorization is at machine-account granularity: a multi-user host shares
-  one tailnet identity, and distinguishing OS users on the connecting
-  machine is documented as out of scope for v1.
-- v1 targets the user's own devices (same tailnet account). Granting other
-  people access is a future extension with its own policy surface.
+- The private network decides who can reach the listener; the owning
+  machine decides who is admitted. Mutual TLS runs inside the network's own
+  encryption because the device key is what an approval is remembered by.
+  (Amended 2026-12-19; the first release layered nothing on the network.)
+- Authorization is at device granularity: a multi-user connecting machine
+  shares one device identity, and distinguishing its OS users is documented
+  as out of scope for v1.
+- Anyone whose device the owner approves is admitted, whoever's tailnet
+  account it is on. There is no separate policy surface for other people.
 - Versions on the two machines are expected to be close but not identical;
   FR-012 makes skew explicit rather than assumed away.
 - Machines are expected to be reachable most of the time; discovery of

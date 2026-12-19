@@ -435,9 +435,9 @@ The restore pipeline has three layers:  persists per-window snapshots and a glob
 
 ### Remote Control Path
 
-Feature 013 runs the same write/read pipeline between two machines: a connecting client dials the owning machine's tailnet TCP listener instead of the local Unix socket, exchanges the , then speaks the ordinary message catalogue.
+Features 013 and 014 run the same pipeline between two machines: a client dials the owner's Tailscale or local-network listener, completes mutual TLS and device approval ([[protocol#Remote Protocol#Preamble Handshake]]), then speaks the ordinary message catalogue.
 
-The PTY still lives only on the owning machine, so `Hello` / `KeyInput` / `PtyOutput` / `SessionReplay` cross the tailnet unchanged once the handshake's WhoIs identity check and version gate pass. The differences from the local path are three: the owning side wraps each remote writer in a bounded  queue that drops backlog and resyncs via `SessionReplay` rather than stalling the authoritative Term; single-writer window ownership gains  so a claim can displace the current controller (or land in lost control), a displacement the owner then enforces by barring the lost connection from mutating or re-attaching its old window (); and a dropped link drives the client's  instead of the local server-relaunch recovery. Terminal contents leave the device only over the tailnet's encrypted transport to the user's own authenticated machine, and only while `remote.enabled`.
+The PTY still lives only on the owning machine, so `Hello` / `KeyInput` / `PtyOutput` / `SessionReplay` cross unchanged once the owning machine has approved the device and the version gate passes. The differences from the local path are three: the owning side wraps each remote writer in a bounded  queue that drops backlog and resyncs via `SessionReplay` rather than stalling the authoritative Term; single-writer window ownership gains  so a claim can displace the current controller (or land in lost control), a displacement the owner then enforces by barring the lost connection from mutating or re-attaching its old window (); and a dropped link drives the client's  instead of the local server-relaunch recovery. Terminal contents leave the device only inside that mutual TLS, to a device this machine's user approved, and only while a transport is enabled.
 
 ### Mobile Session Path
 

@@ -42,6 +42,12 @@ android {
     }
 
     buildTypes {
+        // A build made to be tested installs beside the app, never over it.
+        // A device test wipes its app's saved state first, which on a phone
+        // someone uses is their saved computers and the identity those
+        // computers approved.
+        getByName("debug") { applicationIdSuffix = ".test" }
+        getByName("profile") { applicationIdSuffix = ".test" }
         release {
             // Without the release key this is a development build and is signed
             // like one; dist/ci/build-android-apk.sh refuses to publish that.

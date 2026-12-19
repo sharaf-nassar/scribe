@@ -101,11 +101,9 @@ use scribe_client::painted_tabs::PaintedTabs;
 use scribe_client::paste::{PasteGate, PasteGateEvent, paste_chunks};
 use scribe_client::preedit::{Ime, ImeEvent};
 use scribe_client::prompt_bar::{self, PromptBarColors, PromptBarData, PromptContextIndicator};
-use scribe_client::remote::{
-    PeerTransport, PickerKey, RemoteConnect, RemoteConnectAction, RemoteConnectOutcome,
-};
+use scribe_client::remote::{PeerTransport, PickerKey, RemoteConnect, RemoteConnectAction};
 use scribe_client::remote_chrome::{RemoteChrome, RemoteEnvSummary};
-use scribe_client::remote_handshake::{self, RemoteDialer};
+use scribe_client::remote_dial;
 use scribe_client::remote_picker::{RemotePickerColors, remote_picker_overlay};
 use scribe_client::restore_replay::{
     self, GridSize, ReplayLaunch, SessionLaunchValues, attach_dimensions_for_session,
@@ -4776,8 +4774,8 @@ impl TerminalView {
                 self.refresh_remote_peers();
                 cx.notify();
             }
-            RemoteConnectAction::ProbeWindows { host, port, transport } => {
-                Self::probe_remote_windows(host, port, transport, cx);
+            RemoteConnectAction::ProbeWindows { host, port, .. } => {
+                Self::probe_picker_windows(host, port, cx);
                 cx.notify();
             }
             RemoteConnectAction::Attach { host, port, window_id, transport } => {
@@ -4800,25 +4798,14 @@ impl TerminalView {
         }
     }
 
-    /// Probe a selected peer before opening a remote-control child process.
-    fn probe_remote_windows(
-        host: String,
-        port: u16,
-        transport: PeerTransport,
-        cx: &mut Context<Self>,
-    ) {
-        match transport {
-            PeerTransport::Lan => Self::probe_lan_picker_windows(host, port, cx),
-            PeerTransport::Tailnet => Self::probe_tailnet_picker_windows(host, port, cx),
-        }
-    }
-
-    /// Bridge the LAN picker probe onto Tokio while its approval notice remains
-    /// on GPUI's foreground executor.
-    fn probe_lan_picker_windows(host: String, port: u16, cx: &mut Context<Self>) {
+    /// Probe a selected peer before opening a remote-control child process,
+    /// bridging the dial onto Tokio while its approval notice remains on GPUI's
+    /// foreground executor. The route chose the address and port; the dial is
+    /// the same on both.
+    fn probe_picker_windows(host: String, port: u16, cx: &mut Context<Self>) {
         let (pending_tx, mut pending_rx) = unbounded_channel();
         let probe = gpui_tokio::Tokio::spawn(cx, async move {
-            probe_lan_picker_windows(host, port, pending_tx).await
+            probe_picker_windows(host, port, pending_tx).await
         });
         cx.spawn(async move |view, app| {
             while pending_rx.recv().await.is_some() {
@@ -4830,29 +4817,8 @@ impl TerminalView {
             let probe = match probe.await {
                 Ok(probe) => probe,
                 Err(error) => {
-                    tracing::warn!(%error, "Tokio LAN picker probe stopped unexpectedly");
-                    RemotePickerProbe::LanFailure(LanConnectOutcome::ConnectionFailure)
-                }
-            };
-            apply_remote_picker_probe(&view, app, probe);
-        })
-        .detach();
-    }
-
-    /// Bridge the tailnet picker probe onto Tokio, then apply its result on the
-    /// GPUI-owned view.
-    fn probe_tailnet_picker_windows(host: String, port: u16, cx: &mut Context<Self>) {
-        let probe =
-            gpui_tokio::Tokio::spawn(
-                cx,
-                async move { probe_tailnet_picker_windows(host, port).await },
-            );
-        cx.spawn(async move |view, app| {
-            let probe = match probe.await {
-                Ok(probe) => probe,
-                Err(error) => {
-                    tracing::warn!(%error, "Tokio tailnet picker probe stopped unexpectedly");
-                    RemotePickerProbe::TailnetFailure(RemoteConnectOutcome::ConnectionFailure)
+                    tracing::warn!(%error, "Tokio picker probe stopped unexpectedly");
+                    RemotePickerProbe::Failure(LanConnectOutcome::ConnectionFailure)
                 }
             };
             apply_remote_picker_probe(&view, app, probe);
@@ -5128,7 +5094,7 @@ impl TerminalView {
         }
         let request = gpui_tokio::Tokio::spawn(
             cx,
-            remote_handshake::transient_local_request(ClientMessage::DispatchAction {
+            remote_dial::transient_local_request(ClientMessage::DispatchAction {
                 window_id: None,
                 action: AutomationAction::FocusSession { session_id: tab },
             }),
@@ -14059,10 +14025,9 @@ impl TerminalView {
                 (tabs.len(), workspace_id, devices)
             });
         // Feature 013/014: the transport label is a `&'static str`, so the
-        // tailnet chrome lock is released before `build_model` borrows anything
+        // dial chrome lock is released before `build_model` borrows anything
         // else rather than being held across the whole build.
-        let remote_transport =
-            self.shared.remote.lock().ok().and_then(|remote| remote.transport_label());
+        let remote_transport = self.shared.lan.lock().ok().and_then(|lan| lan.transport_label());
         // Refresh the sparkline sampler (internally rate-limited to 2 s) and
         // build the full segment model from the live data available so far.
         let sys_stats = self.stats.maybe_refresh();
@@ -15632,8 +15597,7 @@ fn mark_remote_picker_awaiting_approval(view: &WeakEntity<TerminalView>, app: &m
 /// foreground thread that owns the GPUI view.
 enum RemotePickerProbe {
     Windows { host: String, port: u16, windows: Vec<WindowInfo> },
-    TailnetFailure(RemoteConnectOutcome),
-    LanFailure(LanConnectOutcome),
+    Failure(LanConnectOutcome),
 }
 
 /// Fold a completed remote-picker probe into the GPUI-owned picker state.
@@ -15647,35 +15611,33 @@ fn apply_remote_picker_probe(
             RemotePickerProbe::Windows { host, port, windows } => {
                 this.remote_connect.set_windows(&host, port, windows);
             }
-            RemotePickerProbe::TailnetFailure(outcome) => {
+            RemotePickerProbe::Failure(outcome) => {
                 this.remote_connect.on_dial_outcome(outcome);
-            }
-            RemotePickerProbe::LanFailure(outcome) => {
-                this.remote_connect.on_lan_dial_outcome(outcome);
             }
         }
         view_cx.notify();
     });
 }
 
-/// Probe the TLS-and-approval LAN path before presenting the peer's windows.
-async fn probe_lan_picker_windows(
+/// Probe a peer, through mutual TLS and its approval gate, before presenting
+/// its windows.
+async fn probe_picker_windows(
     host: String,
     port: u16,
     pending_tx: UnboundedSender<()>,
 ) -> RemotePickerProbe {
     let Ok(dialer) = LanDialer::build(host.clone(), port).await else {
-        return RemotePickerProbe::LanFailure(LanConnectOutcome::ConnectionFailure);
+        return RemotePickerProbe::Failure(LanConnectOutcome::ConnectionFailure);
     };
     let Ok(mut stream) = dialer.connect().await else {
-        return RemotePickerProbe::LanFailure(LanConnectOutcome::ConnectionFailure);
+        return RemotePickerProbe::Failure(LanConnectOutcome::ConnectionFailure);
     };
     let outcome = lan_dial::handshake(&mut stream, lan_dial::local_device_name(), move || {
         _ = pending_tx.send(());
     })
     .await;
     if outcome != LanConnectOutcome::Accepted {
-        return RemotePickerProbe::LanFailure(outcome);
+        return RemotePickerProbe::Failure(outcome);
     }
     let reply = async {
         write_message(&mut stream, &ClientMessage::ListWindows).await?;
@@ -15687,52 +15649,18 @@ async fn probe_lan_picker_windows(
             RemotePickerProbe::Windows { host, port, windows }
         }
         Ok(other) => {
-            tracing::warn!(?other, "unexpected LAN picker window-probe reply");
-            RemotePickerProbe::LanFailure(LanConnectOutcome::ConnectionFailure)
+            tracing::warn!(?other, "unexpected picker window-probe reply");
+            RemotePickerProbe::Failure(LanConnectOutcome::ConnectionFailure)
         }
         Err(error) => {
-            tracing::warn!(%error, "LAN picker window probe failed");
-            RemotePickerProbe::LanFailure(LanConnectOutcome::ConnectionFailure)
+            tracing::warn!(%error, "picker window probe failed");
+            RemotePickerProbe::Failure(LanConnectOutcome::ConnectionFailure)
         }
     }
 }
 
-/// Probe the tailnet path before presenting the peer's windows.
-async fn probe_tailnet_picker_windows(host: String, port: u16) -> RemotePickerProbe {
-    let dialer = RemoteDialer::new(host.clone(), port);
-    let Ok(mut stream) = dialer.connect().await else {
-        return RemotePickerProbe::TailnetFailure(RemoteConnectOutcome::ConnectionFailure);
-    };
-    let outcome = remote_handshake::perform_remote_handshake(
-        &mut stream,
-        remote_handshake::local_device_name(),
-    )
-    .await;
-    if outcome != RemoteConnectOutcome::Accepted {
-        return RemotePickerProbe::TailnetFailure(outcome);
-    }
-    let reply = async {
-        write_message(&mut stream, &ClientMessage::ListWindows).await?;
-        read_message::<ServerMessage, _>(&mut stream).await
-    }
-    .await;
-    match reply {
-        Ok(ServerMessage::WindowList { windows }) => {
-            RemotePickerProbe::Windows { host, port, windows }
-        }
-        Ok(other) => {
-            tracing::warn!(?other, "unexpected remote picker window-probe reply");
-            RemotePickerProbe::TailnetFailure(RemoteConnectOutcome::ConnectionFailure)
-        }
-        Err(error) => {
-            tracing::warn!(%error, "remote picker window probe failed");
-            RemotePickerProbe::TailnetFailure(RemoteConnectOutcome::ConnectionFailure)
-        }
-    }
-}
-
-/// Spawn the selected remote-control window with the transport markers consumed
-/// by [`run_connection`]. The picker never repurposes this local window: a
+/// Spawn the selected remote-control window with the route marker consumed by
+/// [`run_connection`]. The picker never repurposes this local window: a
 /// remote attachment is a fresh client process with its own GPUI window.
 fn spawn_remote_picker_client(
     transport: PeerTransport,
@@ -15744,20 +15672,20 @@ fn spawn_remote_picker_client(
     let mut command = std::process::Command::new(&exe);
     match transport {
         PeerTransport::Tailnet => {
-            command.env(remote_handshake::REMOTE_DIAL_ENV, format!("{host}:{port}"));
-            command.env_remove(remote_handshake::LAN_DIAL_ENV);
+            command.env(remote_dial::REMOTE_DIAL_ENV, format!("{host}:{port}"));
+            command.env_remove(remote_dial::LAN_DIAL_ENV);
         }
         PeerTransport::Lan => {
-            command.env(remote_handshake::LAN_DIAL_ENV, format!("{host}:{port}"));
-            command.env_remove(remote_handshake::REMOTE_DIAL_ENV);
+            command.env(remote_dial::LAN_DIAL_ENV, format!("{host}:{port}"));
+            command.env_remove(remote_dial::REMOTE_DIAL_ENV);
         }
     }
     if let Some(window_id) = window_id {
-        command.env(remote_handshake::REMOTE_WINDOW_ENV, window_id.to_full_string());
+        command.env(remote_dial::REMOTE_WINDOW_ENV, window_id.to_full_string());
     } else {
-        command.env_remove(remote_handshake::REMOTE_WINDOW_ENV);
+        command.env_remove(remote_dial::REMOTE_WINDOW_ENV);
     }
-    command.env_remove(remote_handshake::REMOTE_TAKEOVER_ENV);
+    command.env_remove(remote_dial::REMOTE_TAKEOVER_ENV);
     match command.spawn() {
         Ok(child) => {
             tracing::info!(pid = child.id(), %host, port, ?transport, ?window_id, "spawned remote picker client");
@@ -16039,9 +15967,8 @@ fn prepare_window_backend(
 ) -> PreparedWindowBackend {
     let WindowBackend { claim, join_intent, initial_session, initial_action_completion, fan_out } =
         window;
-    let ci_owner_controls = matches!(join_intent, LocalJoinIntent::Plain)
-        && lan_dial::target_from_env().is_none()
-        && remote_handshake::target_from_env().is_none();
+    let ci_owner_controls =
+        matches!(join_intent, LocalJoinIntent::Plain) && remote_dial::target_from_env().is_none();
     let Some(process_shutdown) = PROCESS_SHUTDOWN.get().map(Arc::clone) else {
         tracing::error!("terminal backend opened before shutdown handler installation");
         std::process::abort();
@@ -16625,8 +16552,8 @@ enum TerminalFocusLaunch {
 
 fn prepare_terminal_focus_launch(restore_child: bool) -> Result<TerminalFocusLaunch, String> {
     let explicit_join = std::env::var_os(scribe_client::share_join::JOIN_WINDOW_ENV).is_some();
-    let remote_dial = std::env::var_os(remote_handshake::REMOTE_DIAL_ENV).is_some();
-    let lan_dial = std::env::var_os(remote_handshake::LAN_DIAL_ENV).is_some();
+    let remote_dial = std::env::var_os(remote_dial::REMOTE_DIAL_ENV).is_some();
+    let lan_dial = std::env::var_os(remote_dial::LAN_DIAL_ENV).is_some();
     let required =
         terminal_singleton_required([restore_child, explicit_join, remote_dial, lan_dial]);
     match prepare_terminal_singleton(required)? {
@@ -17217,7 +17144,7 @@ const OUTBOUND_TEAR_REASON: &str = "outbound queue full; the server is not drain
 /// listener owns the socket. The reader therefore returns normally from the
 /// user's perspective, but it must not be the lifetime of the window's IPC
 /// thread: the next dial repeats the protocol handshake and lets `SessionList`
-/// rebuild the existing topology. LAN and tailnet dials retain their explicit
+/// rebuild the existing topology. Remote dials retain their explicit
 /// one-shot failure contract, because retrying a rejected peer would leave a
 /// window indefinitely aimed at the wrong machine.
 // @lat: [[client#GPUI Client Spike#Session Lifecycle#Server upgrade reconnect]]
@@ -17225,8 +17152,7 @@ async fn supervise_connection(mut ctx: IpcThread) {
     const INITIAL_RECONNECT_DELAY: Duration = Duration::from_millis(100);
     const MAX_RECONNECT_DELAY: Duration = Duration::from_secs(2);
 
-    let retry_local =
-        lan_dial::target_from_env().is_none() && remote_handshake::target_from_env().is_none();
+    let retry_local = remote_dial::target_from_env().is_none();
     let mut reconnect_delay = INITIAL_RECONNECT_DELAY;
     // Whether the dial now running was made to take a displaced window back.
     let mut reclaiming = false;
@@ -17340,24 +17266,15 @@ fn redial_for_reclaim(reclaim: &AtomicBool, reclaiming: &mut bool) -> bool {
 
 /// Establish this client's one connection and serve it until it closes.
 ///
-/// Three transports reach the same server-side protocol. The default is the
-/// local Unix socket; `SCRIBE_LAN_DIAL` instead points the client at a peer on
-/// the local network, which is reached over TCP + pinned mutual TLS and gated by
-/// the owning side's device approval before a single byte of window state flows
-/// (feature 014); `SCRIBE_REMOTE_DIAL` points it at a peer on the tailnet, which
-/// is reached over plain TCP and gated by the mandatory `RemoteHandshake`
-/// preamble (feature 013). Past those gates the streams are interchangeable, so
-/// all three paths converge on [`serve_connection`].
-///
-/// LAN wins a double-set: it is the preferred transport for the same machine
-/// (research C3), so a peer reachable both ways is dialed over the encrypted,
-/// device-approved link rather than the tailnet.
+/// The default is the local Unix socket. A dial hook
+/// ([`remote_dial::target_from_env`]) instead points the client at another
+/// machine, by its local-network address or its Tailscale one. Either way it is
+/// reached over TCP + pinned mutual TLS and gated by the owning side's device
+/// approval before a single byte of window state flows. Past that gate the
+/// streams are interchangeable, so both paths converge on [`serve_connection`].
 async fn run_connection(ctx: &mut IpcThread) -> Result<(), String> {
-    if let Some((host, port)) = lan_dial::target_from_env() {
-        return run_lan_connection(ctx, host, port).await;
-    }
-    if let Some((host, port)) = remote_handshake::target_from_env() {
-        return run_remote_connection(ctx, host, port).await;
+    if let Some((route, host, port)) = remote_dial::target_from_env() {
+        return run_remote_connection(ctx, route, host, port).await;
     }
     run_local_connection(ctx).await
 }
@@ -17368,9 +17285,7 @@ async fn run_connection(ctx: &mut IpcThread) -> Result<(), String> {
 /// exists. `GetLanEnv` and `GetRemoteEnv` are pre-`Hello` first frames the server
 /// answers on their own transient sockets, so they have to be separate
 /// connections either way; running them up front means the window has both
-/// summaries before the first frame paints, and it leaves the session connection
-/// as the last socket this process opened, which is what the E2E wire tap
-/// addresses the client by.
+/// summaries before the first frame paints.
 async fn run_local_connection(ctx: &mut IpcThread) -> Result<(), String> {
     let probes = Box::new(LocalProbes {
         lan_env: probe_lan_env().await,
@@ -17422,89 +17337,26 @@ async fn run_local_connection(ctx: &mut IpcThread) -> Result<(), String> {
     serve_connection(ctx, reader, writer, Transport::Local(probes)).await
 }
 
-/// Dial a tailnet peer over plain TCP, run the mandatory `RemoteHandshake`
-/// preamble, and only then serve the connection.
-///
-/// Every failure short of acceptance is terminal for this process, for the same
-/// reason the LAN dial's is: the client was launched to control that peer, so
-/// falling back to the local server would silently attach the user to the wrong
-/// machine. The typed refusal is published to the window before the process
-/// gives up, so the last thing on screen names why (UX-002).
-async fn run_remote_connection(ctx: &mut IpcThread, host: String, port: u16) -> Result<(), String> {
-    let remote = Arc::clone(&ctx.shared.remote);
-    let status = Arc::clone(&ctx.shared.status);
-    let generation = Arc::clone(&ctx.shared.generation);
-    tracing::info!(%host, port, "dialing a tailnet peer instead of the local socket");
-
-    let dialer = RemoteDialer::new(host, port);
-    let mut stream = dialer.connect().await.map_err(|error| error.to_string())?;
-    let outcome = remote_handshake::perform_remote_handshake(
-        &mut stream,
-        remote_handshake::local_device_name(),
-    )
-    .await;
-    publish_remote_status(
-        &remote,
-        &status,
-        &generation,
-        outcome != RemoteConnectOutcome::Accepted,
-        |chrome| {
-            chrome.settle_dial(outcome);
-        },
-    );
-    if outcome != RemoteConnectOutcome::Accepted {
-        let (peer_host, peer_port) = dialer.target();
-        return Err(format!("tailnet dial to {peer_host}:{peer_port} was not accepted"));
-    }
-
-    // Accepted: the tailnet link now behaves exactly like the local socket, and
-    // the claim the picker asked for rides the ordinary `Hello`.
-    ctx.shared.connected.store(true, Ordering::Release);
-    let (reader, writer) = tokio::io::split(stream);
-    serve_connection(
-        ctx,
-        reader,
-        writer,
-        Transport::Remote {
-            window_id: remote_handshake::remote_dial_window_from_env(),
-            takeover: remote_handshake::remote_dial_takeover_from_env(),
-        },
-    )
-    .await
-}
-
-/// Apply `mutate` to the tailnet chrome, publishing only warning/error copy.
-///
-/// The dial path runs before any [`ReaderCtx`] exists, so it holds the three
-/// shared handles directly rather than going through [`update_remote_chrome`].
-fn publish_remote_status(
-    remote: &Arc<Mutex<RemoteChrome>>,
-    status: &Arc<Mutex<String>>,
-    generation: &Arc<RedrawSignal>,
-    publish: bool,
-    mutate: impl FnOnce(&mut RemoteChrome),
-) {
-    let Ok(mut guard) = remote.lock() else {
-        tracing::warn!("remote chrome mutex poisoned; dropping dial update");
-        return;
-    };
-    mutate(&mut guard);
-    let line = publish.then(|| guard.status_line()).flatten();
-    drop(guard);
-    set_status(status, generation, line.unwrap_or_default());
-}
-
-/// Dial a LAN peer over TCP + pinned mutual TLS, run the `LanHello` preamble and
-/// the owning side's device-approval gate, and only then serve the connection.
+/// Dial a peer by `route` over TCP + pinned mutual TLS, run the `LanHello`
+/// preamble and the owning side's device-approval gate, and only then serve the
+/// connection.
 ///
 /// Every failure short of acceptance is terminal for this process: the client
 /// was launched to control that peer, so falling back to the local server would
-/// silently attach the user to the wrong machine.
-async fn run_lan_connection(ctx: &mut IpcThread, host: String, port: u16) -> Result<(), String> {
+/// silently attach the user to the wrong machine. The typed refusal is
+/// published to the window before the process gives up, so the last thing on
+/// screen names why (UX-002).
+async fn run_remote_connection(
+    ctx: &mut IpcThread,
+    route: PeerTransport,
+    host: String,
+    port: u16,
+) -> Result<(), String> {
     let lan = Arc::clone(&ctx.shared.lan);
     let status = Arc::clone(&ctx.shared.status);
     let generation = Arc::clone(&ctx.shared.generation);
-    tracing::info!(%host, port, "dialing a LAN peer instead of the local socket");
+    tracing::info!(%host, port, ?route, "dialing a remote peer instead of the local socket");
+    publish_lan_status(&lan, &status, &generation, false, |chrome| chrome.begin_dial(route));
 
     let dialer = LanDialer::build(host, port).await.map_err(|error| error.to_string())?;
     let mut stream = dialer.connect().await.map_err(|error| error.to_string())?;
@@ -17535,13 +17387,23 @@ async fn run_lan_connection(ctx: &mut IpcThread, host: String, port: u16) -> Res
     );
     if outcome != LanConnectOutcome::Accepted {
         let (peer_host, peer_port) = dialer.target();
-        return Err(format!("LAN dial to {peer_host}:{peer_port} was not accepted"));
+        return Err(format!("dial to {peer_host}:{peer_port} was not accepted"));
     }
 
-    // Approved: the encrypted link now behaves exactly like the local socket.
+    // Approved: the encrypted link now behaves exactly like the local socket,
+    // and the claim the picker asked for rides the ordinary `Hello`.
     ctx.shared.connected.store(true, Ordering::Release);
     let (reader, writer) = tokio::io::split(stream);
-    serve_connection(ctx, reader, writer, Transport::Lan).await
+    serve_connection(
+        ctx,
+        reader,
+        writer,
+        Transport::Remote {
+            window_id: remote_dial::remote_dial_window_from_env(),
+            takeover: remote_dial::remote_dial_takeover_from_env(),
+        },
+    )
+    .await
 }
 
 /// Apply `mutate` to the LAN chrome, publishing only warning/error copy.
@@ -17576,8 +17438,9 @@ struct LocalProbes {
     remote_env: Option<ServerMessage>,
 }
 
-/// Which transport carried this connection, gating the local-only LAN/tailnet
-/// queries and naming the window claim the `Hello` makes. A remote peer must
+/// Whether this connection is to this machine's own server or to another
+/// machine, gating the local-only LAN/tailnet queries and naming the window
+/// claim the `Hello` makes. A remote peer must
 /// never be asked to enumerate this machine's LAN or tailnet view — the server
 /// refuses it, and asking would put a pointless frame on the wire.
 enum Transport {
@@ -17586,9 +17449,7 @@ enum Transport {
     /// [`ServerMessage`] is far larger than the other variants' payloads and this
     /// value is moved once per process.
     Local(Box<LocalProbes>),
-    /// A LAN peer over mutual TLS.
-    Lan,
-    /// A tailnet peer over plain TCP, past an accepted `RemoteHandshake`.
+    /// Another machine over mutual TLS, by either route.
     Remote {
         /// The window to claim on the peer; `None` opens a fresh one.
         window_id: Option<scribe_common::ids::WindowId>,
@@ -17614,14 +17475,16 @@ where
     W: AsyncWriteExt + Unpin + Send + 'static,
 {
     // Handshake is queued ahead of any sink traffic on the same ordered channel.
-    // A local or LAN connection claims the window this backend was started for
-    // (see [`IpcThread::window_claim`]) — `SCRIBE_JOIN_WINDOW`'s share join, a
+    // A local connection claims the window this backend was started for (see
+    // [`IpcThread::window_claim`]) — `SCRIBE_JOIN_WINDOW`'s share join, a
     // deliberate new window's freshly minted id, a restored sibling's id, or the
-    // id a previous `Welcome` already assigned this connection. A tailnet dial
+    // id a previous `Welcome` already assigned this connection. A remote dial
     // instead carries the claim the connect picker made, including the
-    // explicit-attach takeover that may displace a connected controller.
+    // explicit-attach takeover that may displace a connected controller. A dial
+    // over the local network once claimed as a local connection does, which
+    // offered the peer a window id of this machine's and ignored the picker's.
     let (claim_window, takeover) = match &transport {
-        Transport::Local(_) | Transport::Lan => (ctx.window_claim(), false),
+        Transport::Local(_) => (ctx.window_claim(), false),
         Transport::Remote { window_id, takeover } => (*window_id, *takeover),
     };
     // A reclaim is this one handshake's to make; a later redial claims the
@@ -17805,7 +17668,7 @@ fn adopt_lan_surface(ctx: &ReaderCtx, lan_env: Option<ServerMessage>) {
 /// socket.
 ///
 /// Gated on `remote.enabled` exactly as the window-list poll is: with remote
-/// access off there is no account to report and no peer a picker could offer, so
+/// access off there is no peer a picker could offer, so
 /// the frame would be pure noise. The raw reply travels back so it can be folded
 /// through the same [`on_remote_message`] the live reader uses rather than a
 /// second, divergent parser.
@@ -17813,7 +17676,7 @@ async fn probe_remote_env() -> Option<ServerMessage> {
     if !load_config().is_ok_and(|config| config.remote.enabled) {
         return None;
     }
-    match remote_handshake::probe_remote_env().await {
+    match remote_dial::probe_remote_env().await {
         Ok(message) => Some(message),
         Err(error) => {
             tracing::warn!(%error, "remote environment probe failed");
@@ -17823,7 +17686,7 @@ async fn probe_remote_env() -> Option<ServerMessage> {
 }
 
 /// Fold the pre-probed `RemoteEnv` and ask the session connection for the
-/// same-account tailnet peer list, which the server answers only for a LOCAL
+/// tailnet's machines, which the server answers only for a LOCAL
 /// connection.
 fn adopt_remote_surface(ctx: &ReaderCtx, remote_env: Option<ServerMessage>) {
     let Some(remote_env) = remote_env else {
@@ -19152,7 +19015,6 @@ fn server_message_variant(message: &ServerMessage) -> &'static str {
         ServerMessage::ClipboardPromptRequest { .. } => "ClipboardPromptRequest",
         ServerMessage::ClipboardBridgeWrite { .. } => "ClipboardBridgeWrite",
         ServerMessage::ClipboardBridgeReadRequest { .. } => "ClipboardBridgeReadRequest",
-        ServerMessage::RemoteHandshakeReply { .. } => "RemoteHandshakeReply",
         ServerMessage::WindowTakenOver { .. } => "WindowTakenOver",
         ServerMessage::RemoteDisconnect { .. } => "RemoteDisconnect",
         ServerMessage::RemotePeerList { .. } => "RemotePeerList",
@@ -19694,8 +19556,7 @@ async fn dispatch_server_message(
         // remote surface reachable: unnamed, a `WindowTakenOver` reaches the drop
         // counter and the user keeps typing into a window someone else is
         // driving.
-        remote @ (ServerMessage::RemoteHandshakeReply { .. }
-        | ServerMessage::RemotePeerList { .. }
+        remote @ (ServerMessage::RemotePeerList { .. }
         | ServerMessage::RemoteEnv { .. }
         | ServerMessage::RemoteDisconnect { .. }
         | ServerMessage::WindowTakenOver { .. }
@@ -20544,7 +20405,7 @@ fn on_lan_message(ctx: &ReaderCtx, message: ServerMessage) {
             tracing::info!("LAN connection held pending approval on the peer");
             update_lan_chrome_and_status(ctx, LanChrome::awaiting_approval);
         }
-        ServerMessage::LanApprovalResult { approved, refusal } => {
+        ServerMessage::LanApprovalResult { approved, refusal, version_mismatch: _ } => {
             tracing::info!(approved, ?refusal, "LAN approval result");
             let outcome = lan_approval_outcome(approved, refusal);
             if outcome == LanConnectOutcome::Accepted {
@@ -20600,14 +20461,10 @@ fn lan_approval_outcome(
 /// as unhandled rather than silently dropped.
 fn on_remote_message(ctx: &ReaderCtx, message: ServerMessage) {
     match message {
-        ServerMessage::RemoteEnv { account, tailscale_detected } => {
-            tracing::info!(
-                identified = account.is_some(),
-                tailscale_detected,
-                "server tailnet environment"
-            );
+        ServerMessage::RemoteEnv { tailscale_detected } => {
+            tracing::info!(tailscale_detected, "server tailnet environment");
             let update = |remote: &mut RemoteChrome| {
-                remote.set_env(RemoteEnvSummary { account, tailscale_detected });
+                remote.set_env(RemoteEnvSummary { tailscale_detected });
             };
             if tailscale_detected {
                 update_remote_chrome(ctx, update);
@@ -20620,32 +20477,6 @@ fn on_remote_message(ctx: &ReaderCtx, message: ServerMessage) {
             tracing::info!(count = peers.len(), "server tailnet peer list");
             update_remote_chrome(ctx, |remote| remote.set_peers(peers));
         }
-        ServerMessage::RemoteHandshakeReply {
-            accepted,
-            refusal,
-            server_remote_protocol_version,
-            server_scribe_version,
-            version_mismatch: _,
-        } => {
-            // Normally consumed by `remote_handshake::perform_remote_handshake`
-            // before this reader exists; one arriving afterwards still means the
-            // same thing, so it settles the dial identically rather than being
-            // dropped as out of sequence.
-            tracing::info!(
-                accepted,
-                ?refusal,
-                server_remote_protocol_version,
-                %server_scribe_version,
-                "remote handshake reply"
-            );
-            let outcome = remote_handshake_outcome(accepted, refusal);
-            if outcome == RemoteConnectOutcome::Accepted {
-                update_remote_chrome(ctx, |remote| remote.settle_dial(outcome));
-                set_status(&ctx.status, &ctx.generation, String::new());
-            } else {
-                update_remote_chrome_and_status(ctx, |remote| remote.settle_dial(outcome));
-            }
-        }
         ServerMessage::RemoteDisconnect { reason } => {
             // Best-effort final frame: the peer closes the link right after it,
             // so recording the typed reason here is the only chance the window
@@ -20653,12 +20484,12 @@ fn on_remote_message(ctx: &ReaderCtx, message: ServerMessage) {
             tracing::info!(?reason, "remote peer severed the connection");
             update_remote_chrome_and_status(ctx, |remote| remote.sever(reason));
         }
-        ServerMessage::WindowTakenOver { device_name, login_name } => {
+        ServerMessage::WindowTakenOver { device_name, .. } => {
             // Logged because the banner is pixels only: a scripted E2E can then
             // prove the notice reached the chrome and not just the socket.
-            tracing::info!(%device_name, %login_name, "window taken over by another controller");
+            tracing::info!(%device_name, "window taken over by another controller");
             update_remote_chrome(ctx, |remote| {
-                remote.displace(LostControlState::new(device_name, login_name));
+                remote.displace(LostControlState::new(device_name));
             });
         }
         ServerMessage::RunAction { action } => {
@@ -20690,21 +20521,6 @@ fn on_remote_message(ctx: &ReaderCtx, message: ServerMessage) {
         }
         // Unreachable: the caller only routes the remote family here.
         other => unhandled_server_message(&other),
-    }
-}
-
-/// Map a decoded `RemoteHandshakeReply` onto the typed dial outcome. A refusal
-/// with no reason is a protocol violation, reported as a generic connection
-/// failure rather than inventing a cause — the same rule
-/// [`remote_handshake::perform_remote_handshake`] applies during the preamble.
-fn remote_handshake_outcome(
-    accepted: bool,
-    refusal: Option<scribe_common::protocol::RemoteRefusal>,
-) -> RemoteConnectOutcome {
-    match (accepted, refusal) {
-        (true, _) => RemoteConnectOutcome::Accepted,
-        (false, Some(reason)) => RemoteConnectOutcome::Refused(reason),
-        (false, None) => RemoteConnectOutcome::ConnectionFailure,
     }
 }
 

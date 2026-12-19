@@ -1,14 +1,15 @@
-//! Feature 014 LAN (mutual-TLS) dial, ported into the GPUI rebuild.
+//! The remote dial: mutual TLS and device approval, on either route.
 //!
-//! A LAN client reaches a peer over TCP → pinned mutual TLS →
+//! Built as feature 014's LAN dial and named for it; a peer reached over
+//! Tailscale is dialed the same way. A client reaches a peer over TCP → pinned
+//! mutual TLS →
 //! [`LanHello`](scribe_common::protocol::ClientMessage::LanHello) preamble → the
 //! owning side's device-approval gate, and only then sends the ordinary
 //! `Hello`. Past that gate the link behaves byte-identically to the local Unix
 //! socket, which is why the shell can hand the encrypted stream straight to the
 //! same reader / writer pair.
 //!
-//! Two things make this different from the tailnet dial in
-//! [`crate::remote_handshake`]:
+//! Two things shape it:
 //!
 //! * **Identity comes from the local server, not the keyring.** The dialer must
 //!   present this machine's persistent device certificate so an approval can be
@@ -42,17 +43,17 @@ use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::net::TcpStream;
 
 use crate::remote::LanConnectOutcome;
-use crate::remote_handshake::lan_dial_target_from_env;
 
-/// How long a TCP connect to a LAN peer may take before it is abandoned.
-/// Matches the tailnet dial's budget: a peer on the same subnet either answers
-/// promptly or is not there.
+/// How long a TCP connect to a peer may take before it is abandoned. A peer on
+/// the same subnet, or a `MagicDNS` name, either answers promptly or is not
+/// reachable; anything slower is indistinguishable from unreachable to a user
+/// waiting on a window.
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 
-/// The dialer-side encrypted LAN stream once the mutual-TLS handshake completes.
+/// The dialer-side encrypted stream once the mutual-TLS handshake completes.
 pub type LanStream = tokio_rustls::client::TlsStream<TcpStream>;
 
-/// Why a LAN dial could not be started or completed, in the shape the shell
+/// Why a dial could not be started or completed, in the shape the shell
 /// surfaces on the status bar.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LanDialError(String);
@@ -61,16 +62,6 @@ impl std::fmt::Display for LanDialError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str(&self.0)
     }
-}
-
-/// The `host:port` of the LAN peer to dial, from the `SCRIBE_LAN_DIAL` plumbing
-/// hook. `None` — the normal case — keeps the client on its local Unix socket.
-///
-/// Re-exported through this module so the shell never has to name
-/// [`crate::remote_handshake`], whose remaining surface is the *tailnet* dial.
-#[must_use]
-pub fn target_from_env() -> Option<(String, u16)> {
-    lan_dial_target_from_env()
 }
 
 /// This machine's advertised display name in the `LanHello` preamble.
@@ -84,7 +75,7 @@ pub fn local_device_name() -> String {
 }
 
 /// The connecting side keeps no trusted-*server* pin store: device approval is
-/// owning-side (the LAN listener gates the dialer, not the reverse), so the
+/// owning-side (the listener gates the dialer, not the reverse), so the
 /// reused verifier only has to encrypt the link and prove the peer holds its
 /// key. Every server is therefore classified as first-seen, and the
 /// classification is recorded but unused on this side.
@@ -96,7 +87,7 @@ impl DevicePins for NoServerPins {
     }
 }
 
-/// A ready-to-use LAN dialer: this machine's mutual-TLS identity plus the peer's
+/// A ready-to-use dialer: this machine's mutual-TLS identity plus the peer's
 /// address. Built once per client process and reused for the life of the dial.
 pub struct LanDialer {
     tls: LanTls,
@@ -115,10 +106,10 @@ impl LanDialer {
     pub async fn build(host: String, port: u16) -> Result<Self, LanDialError> {
         let (cert_der, key_der) = fetch_dial_identity().await?;
         let identity = DeviceIdentity::from_der(cert_der, key_der)
-            .map_err(|error| LanDialError(format!("LAN device identity is unusable: {error}")))?;
+            .map_err(|error| LanDialError(format!("device identity is unusable: {error}")))?;
         tracing::info!(
             device_id = %identity.device_id_hex(),
-            "built the LAN dial identity from the local server"
+            "built the dial identity from the local server"
         );
         Ok(Self {
             tls: LanTls::new(identity.cert_chain(), identity.signing_key(), Arc::new(NoServerPins)),
@@ -144,17 +135,17 @@ impl LanDialer {
         let address = format!("{}:{}", self.host, self.port);
         let tcp = tokio::time::timeout(CONNECT_TIMEOUT, TcpStream::connect(&address))
             .await
-            .map_err(|_| LanDialError(format!("LAN dial to {address} timed out")))?
-            .map_err(|error| LanDialError(format!("LAN dial to {address} failed: {error}")))?;
+            .map_err(|_| LanDialError(format!("dial to {address} timed out")))?
+            .map_err(|error| LanDialError(format!("dial to {address} failed: {error}")))?;
         // Nagle would coalesce keystroke frames into the previous packet, which
         // is exactly the latency the local socket never has.
         if let Err(error) = tcp.set_nodelay(true) {
-            tracing::debug!(%error, "failed to set TCP_NODELAY on the LAN connection");
+            tracing::debug!(%error, "failed to set TCP_NODELAY on the remote connection");
         }
         let (stream, _peer) = self.tls.connect(tcp).await.map_err(|error| {
-            LanDialError(format!("LAN mutual TLS handshake with {address} failed: {error}"))
+            LanDialError(format!("mutual TLS handshake with {address} failed: {error}"))
         })?;
-        tracing::info!(host = %self.host, port = self.port, "LAN mutual TLS established");
+        tracing::info!(host = %self.host, port = self.port, "mutual TLS established");
         Ok(stream)
     }
 }
@@ -199,11 +190,15 @@ where
                 tracing::info!("LAN device approval accepted");
                 return LanConnectOutcome::Accepted;
             }
-            Ok(ServerMessage::LanApprovalResult { approved: false, refusal: Some(reason) }) => {
-                tracing::info!(?reason, "LAN device approval refused");
+            Ok(ServerMessage::LanApprovalResult {
+                approved: false,
+                refusal: Some(reason),
+                version_mismatch,
+            }) => {
+                tracing::info!(?reason, ?version_mismatch, "device approval refused");
                 return LanConnectOutcome::Refused(reason);
             }
-            Ok(ServerMessage::LanApprovalResult { approved: false, refusal: None }) => {
+            Ok(ServerMessage::LanApprovalResult { approved: false, refusal: None, .. }) => {
                 // A refusal with no reason is a protocol violation; report a
                 // generic failure rather than inventing a cause.
                 tracing::warn!("LAN approval refused without a reason");
@@ -270,11 +265,11 @@ async fn fetch_dial_identity() -> Result<(Vec<u8>, Vec<u8>), LanDialError> {
 /// frames and closes afterwards, so a fresh socket per call is the protocol, not
 /// a convenience — and it keeps these off the session connection whose ordering
 /// keystrokes depend on. The transport itself lives in
-/// [`crate::remote_handshake::transient_local_request`], shared with feature
+/// [`crate::remote_dial::transient_local_request`], shared with feature
 /// 013's `GetRemoteEnv` probe so both open their sockets identically; only the
 /// error shape is this module's.
 async fn transient_local_request(request: ClientMessage) -> Result<ServerMessage, LanDialError> {
-    crate::remote_handshake::transient_local_request(request).await.map_err(LanDialError)
+    crate::remote_dial::transient_local_request(request).await.map_err(LanDialError)
 }
 
 /// Name a [`ServerMessage`] for an error string without formatting its payload

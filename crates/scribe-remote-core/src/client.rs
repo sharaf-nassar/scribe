@@ -42,7 +42,7 @@ pub enum ClientError {
     Frame(#[from] FrameError),
     #[error("connection timed out")]
     Timeout,
-    #[error("server refused the connection: {0}")]
+    #[error("{}", refusal_words(.0))]
     Authentication(String),
     #[error("server does not support this session profile")]
     Incompatible,
@@ -56,8 +56,6 @@ pub enum ClientError {
     UnverifiedHost(String),
     #[error("the saved host's identity changed; explicit re-pairing is required")]
     HostChanged,
-    #[error("plaintext dialing requires a Tailscale node address and an active VPN route")]
-    NotTailnet,
     #[error("device certificate generation failed: {0}")]
     Identity(#[from] rcgen::Error),
 }
@@ -92,7 +90,6 @@ type Link = Box<dyn Stream>;
 #[derive(Deserialize, Serialize)]
 #[serde(tag = "type")]
 enum BootstrapReply {
-    RemoteHandshakeReply { accepted: bool, refusal: Option<String> },
     LanApprovalPending,
     LanApprovalResult { approved: bool, refusal: Option<String> },
 }
@@ -123,32 +120,6 @@ pub struct Observer {
 }
 
 impl Observer {
-    /// The caller must verify OS VPN routing before invoking plaintext dialing.
-    /// Names must be resolved by the caller and every candidate address checked.
-    pub async fn tailnet(address: SocketAddr) -> Result<Self, ClientError> {
-        if !is_tailnet_address(address.ip()) {
-            return Err(ClientError::NotTailnet);
-        }
-        let mut stream = connect(address).await?;
-        let hello = Preamble::RemoteHandshake {
-            remote_protocol_version: 0,
-            scribe_version: env!("CARGO_PKG_VERSION").into(),
-            device_name: "Scribe mobile".into(),
-            session_profile: Some(Offer::v1()),
-        };
-        let operation = async {
-            framing::write(&mut stream, &hello, PREAMBLE_LIMIT).await?;
-            let reply: BootstrapReply = framing::read(&mut stream, PREAMBLE_LIMIT).await?;
-            match reply {
-                BootstrapReply::RemoteHandshakeReply { accepted: true, refusal: None } => Ok(()),
-                BootstrapReply::RemoteHandshakeReply { refusal, .. } => Err(auth_error(refusal)),
-                _ => Err(ClientError::Protocol),
-            }
-        };
-        tokio::time::timeout(IO_TIMEOUT, operation).await.map_err(|_| ClientError::Timeout)??;
-        Self::welcome(Box::new(stream)).await
-    }
-
     /// Observe and verify the server key before sending a session preamble.
     /// An unknown host returns its fingerprint and closes, requiring explicit
     /// confirmation followed by a new connection with that exact pin.
@@ -526,26 +497,35 @@ async fn approve<S: AsyncRead + Unpin>(stream: &mut S) -> Result<(), ClientError
             BootstrapReply::LanApprovalPending => {}
             BootstrapReply::LanApprovalResult { approved: true, refusal: None } => return Ok(()),
             BootstrapReply::LanApprovalResult { refusal, .. } => return Err(auth_error(refusal)),
-            BootstrapReply::RemoteHandshakeReply { .. } => return Err(ClientError::Protocol),
         }
+    }
+}
+
+/// What a refusal means to the person holding the phone. The computer sends
+/// one word; shown raw it said nothing about what to change, or where.
+fn refusal_words(reason: &str) -> &'static str {
+    match reason {
+        "disabled" => "Remote access is turned off on that computer.",
+        "busy" => "That computer has too many connections right now.",
+        "declined" => "This device was not approved on that computer.",
+        "not_trusted_network" => "That computer is not on a network it trusts.",
+        _ => "That computer refused the connection.",
     }
 }
 
 fn auth_error(reason: Option<String>) -> ClientError {
     match reason.as_deref() {
         Some("incompatible_version") => ClientError::Incompatible,
-        Some(
-            "disabled"
-            | "unauthorized"
-            | "identity_unavailable"
-            | "busy"
-            | "declined"
-            | "not_trusted_network",
-        ) => ClientError::Authentication(reason.unwrap_or_default()),
+        Some("disabled" | "busy" | "declined" | "not_trusted_network") => {
+            ClientError::Authentication(reason.unwrap_or_default())
+        }
         _ => ClientError::Protocol,
     }
 }
 
+/// Whether `address` is one Tailscale gives a device. A name can resolve to a
+/// local address as well; a host saved as reached over Tailscale is dialed at
+/// this one, which is where its Tailscale listener is.
 #[must_use]
 pub fn is_tailnet_address(address: IpAddr) -> bool {
     match address {

@@ -63,10 +63,12 @@ command dispatcher after authentication.
 
 Retain the existing four-byte big-endian length plus MessagePack framing, default
 ports, pre-auth frame limit, handshake timeout and per-transport admission caps.
-Tailnet remains host WhoIs/same-account authorization; LAN remains mutual TLS,
-host trusted-network activation and explicit device approval.
+Both transports are mutual TLS with explicit device approval on the host; LAN
+additionally activates only on a trusted network. (Until 2026-12-19 the tailnet
+was plaintext with host WhoIs/same-account authorization and its own
+`RemoteHandshake` preamble; see spec 013 research D2.)
 
-Extend the existing `RemoteHandshake` and `LanHello` preambles with an optional,
+Extend the existing `LanHello` preamble with an optional,
 serde-defaulted session-profile offer. Extend the corresponding success/refusal
 reply with a selected profile or typed unsupported-profile reason. Existing
 window clients omit the offer and retain exact `REMOTE_PROTOCOL_VERSION`

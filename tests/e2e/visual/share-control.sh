@@ -154,8 +154,8 @@ echo "client window id: $WIN (own participant id $SELF, injected peer $PEER)"
 ROSTER=$(cat <<JSON
 {"type":"ShareRoster","window_id":"$WIN","mode":"free_for_all",
  "participants":[
-   {"participant_id":$SELF,"device_name":"this machine","login_name":"","is_local":true},
-   {"participant_id":$PEER,"device_name":"laptop","login_name":"alex","is_local":false}
+   {"participant_id":$SELF,"device_name":"this machine","is_local":true},
+   {"participant_id":$PEER,"device_name":"laptop","is_local":false}
  ]}
 JSON
 )

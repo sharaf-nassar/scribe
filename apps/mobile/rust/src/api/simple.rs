@@ -28,7 +28,6 @@ pub enum FailureCode {
     VerifyHost,
     HostChanged,
     UpdateHost,
-    TailnetRoute,
     Timeout,
     Closed,
     StaleScene,
@@ -175,7 +174,6 @@ impl From<ClientError> for Failure {
             ClientError::UnverifiedHost(value) => (FailureCode::VerifyHost, Some(value.clone())),
             ClientError::HostChanged => (FailureCode::HostChanged, None),
             ClientError::Incompatible => (FailureCode::UpdateHost, None),
-            ClientError::NotTailnet => (FailureCode::TailnetRoute, None),
             ClientError::Timeout => (FailureCode::Timeout, None),
             ClientError::Closed => (FailureCode::Closed, None),
             ClientError::Refused(Refusal::StaleScene) => (FailureCode::StaleScene, None),
@@ -364,6 +362,9 @@ struct PixelCache {
 pub struct ConnectionOptions {
     pub host: String,
     pub port: u16,
+    /// Whether the computer is reached over Tailscale. It picks which of a
+    /// name's addresses to dial and nothing else: the connection is the same
+    /// mutual TLS, to a computer that must have approved this phone.
     pub tailnet: bool,
     pub credential: Option<Credential>,
     pub fingerprint: Option<String>,
@@ -422,22 +423,15 @@ async fn connect(options: ConnectionOptions) -> Result<RemoteSession, Failure> {
                 "No usable address. Check the host and network connection.",
             )
         })?;
-    let observer = if tailnet {
-        Observer::tailnet(address).await
-    } else {
-        let material = credential
-            .ok_or_else(|| failure(FailureCode::Credential, "Device identity is unavailable."))?;
-        let pin = fingerprint.map(|value| parse_pin(&value)).transpose()?;
-        Observer::lan(
-            address,
-            DeviceCredential {
-                certificate: material.certificate,
-                private_key: material.private_key,
-            },
-            pin,
-        )
-        .await
-    }
+    let material = credential
+        .ok_or_else(|| failure(FailureCode::Credential, "Device identity is unavailable."))?;
+    let pin = fingerprint.map(|value| parse_pin(&value)).transpose()?;
+    let observer = Observer::lan(
+        address,
+        DeviceCredential { certificate: material.certificate, private_key: material.private_key },
+        pin,
+    )
+    .await
     .map_err(Failure::from)?;
     let (cancelled, _) = watch::channel(false);
     Ok(RemoteSession {

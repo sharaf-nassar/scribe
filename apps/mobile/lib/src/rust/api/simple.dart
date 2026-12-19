@@ -106,6 +106,10 @@ enum AgentState {
 class ConnectionOptions {
   final String host;
   final int port;
+
+  /// Whether the computer is reached over Tailscale. It picks which of a
+  /// name's addresses to dial and nothing else: the connection is the same
+  /// mutual TLS, to a computer that must have approved this phone.
   final bool tailnet;
   final Credential? credential;
   final String? fingerprint;
@@ -438,7 +442,6 @@ enum FailureCode {
   verifyHost,
   hostChanged,
   updateHost,
-  tailnetRoute,
   timeout,
   closed,
   staleScene,

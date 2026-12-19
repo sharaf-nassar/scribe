@@ -284,8 +284,12 @@ and any active connection from it is ended.
   one-action reclaim, dimmed lost-control view, full window controls, and
   host-action gates (clipboard, paste confirmation, link opening) routed to
   the controlling machine.
-- **FR-012**: LAN remote access MUST be a SEPARATE opt-in from the existing
-  Tailscale remote access (013). The user MUST be able to enable
+- **FR-012**: (Since 2026-12-19 the two opt-ins switch on two routes to one
+  protocol: Tailscale access runs this feature's mutual TLS and device
+  approval on the machine's Tailscale addresses, and a device approved on
+  one is approved on the other. What stays separate is where the machine
+  listens and what each switch turns off.) LAN remote access MUST be a
+  SEPARATE opt-in from the existing Tailscale remote access (013). The user MUST be able to enable
   tailnet-only, LAN-only, or both independently, so tailnet access can be
   kept without making the machine discoverable or connectable on the local
   network.
@@ -304,8 +308,11 @@ and any active connection from it is ended.
 - **FR-017**: The owning machine MUST record LAN-access lifecycle events —
   approvals, declines, revocations, accepted connections, and refusals with
   reason — so the user can audit device access over time.
-- **FR-018**: LAN remote access MUST be active only while the machine is on
-  a network the user has explicitly marked trusted. On an unknown or
+- **FR-018**: (This governs the LAN listener and its advertisement. The
+  Tailscale listener of feature 013 serves the same protocol with no trusted
+  network, since a tailnet address is reachable only through Tailscale
+  wherever the machine is.) LAN remote access MUST be active only while the
+  machine is on a network the user has explicitly marked trusted. On an unknown or
   untrusted network the machine MUST be dormant even when the LAN opt-in is
   on — not discoverable, not listening, accepting no LAN connections — so an
   untrusted network (e.g. café Wi-Fi) presents no LAN attack surface. A
