@@ -5,6 +5,7 @@ import 'package:flutter/services.dart';
 
 import 'connection.dart';
 import 'key_row.dart';
+import 'src/rust/api/simple.dart';
 import 'terminal_input.dart';
 import 'terminal_view.dart';
 import 'theme.dart';
@@ -113,7 +114,7 @@ class _TerminalScreenState extends State<TerminalScreen> {
   Future<void> _paste() async {
     final text = (await Clipboard.getData(Clipboard.kTextPlain))?.text ?? '';
     if (!mounted || !_link.canType) return;
-    final problem = Connection.pasteProblem(text);
+    final problem = pasteProblem(text: text);
     if (problem != null) return _link.report(problem);
     final lines = '\n'.allMatches(text).length + 1;
     final confirmed = await showModalBottomSheet<bool>(
@@ -317,7 +318,7 @@ class _TerminalScreenState extends State<TerminalScreen> {
           StateMark(
             state.label,
             state.tone,
-            pulse: _link.selected?.state == 'Processing',
+            pulse: _link.selected?.state == AgentState.processing,
           ),
       ],
     );

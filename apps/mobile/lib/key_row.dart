@@ -5,6 +5,7 @@ import 'package:flutter/services.dart';
 
 import 'connection.dart';
 import 'keys.dart';
+import 'src/rust/api/simple.dart';
 import 'theme.dart';
 import 'widgets.dart';
 
@@ -32,9 +33,13 @@ class KeyRow extends StatelessWidget {
       _Key(
         label: 'esc',
         spoken: 'Escape',
-        onPressed: () => link.press('escape'),
+        onPressed: () => link.press(TerminalKey.escape),
       ),
-      _Key(label: 'tab', spoken: 'Tab', onPressed: () => link.press('tab')),
+      _Key(
+        label: 'tab',
+        spoken: 'Tab',
+        onPressed: () => link.press(TerminalKey.tab),
+      ),
       for (final (label, bit, spoken) in const [
         ('ctrl', modControl, 'Control'),
         ('alt', modAlt, 'Alt'),
@@ -50,17 +55,17 @@ class KeyRow extends StatelessWidget {
           toggle: true,
           onPressed: () => link.toggleModifier(bit),
         ),
-      for (final (label, name) in const [
-        ('←', 'left'),
-        ('↓', 'down'),
-        ('↑', 'up'),
-        ('→', 'right'),
+      for (final (label, key) in const [
+        ('←', TerminalKey.left),
+        ('↓', TerminalKey.down),
+        ('↑', TerminalKey.up),
+        ('→', TerminalKey.right),
       ])
         _Key(
           label: label,
-          spoken: 'Arrow $name',
-          onPressed: () => link.press(name),
-          onRepeat: () => link.press(name, 0, true),
+          spoken: 'Arrow ${key.name}',
+          onPressed: () => link.press(key),
+          onRepeat: () => link.press(key, repeat: true),
         ),
       _Key(
         key: const ValueKey('more-keys'),
@@ -222,12 +227,27 @@ const _chords = [
 ];
 
 const _named = [
-  ('home', 'home', 'Home'),
-  ('end', 'end', 'End'),
-  ('pgup', 'pageup', 'Page up'),
-  ('pgdn', 'pagedown', 'Page down'),
-  ('ins', 'insert', 'Insert'),
-  ('del', 'delete', 'Delete'),
+  ('home', TerminalKey.home, 'Home'),
+  ('end', TerminalKey.end, 'End'),
+  ('pgup', TerminalKey.pageUp, 'Page up'),
+  ('pgdn', TerminalKey.pageDown, 'Page down'),
+  ('ins', TerminalKey.insert, 'Insert'),
+  ('del', TerminalKey.delete, 'Delete'),
+];
+
+const _function = [
+  TerminalKey.f1,
+  TerminalKey.f2,
+  TerminalKey.f3,
+  TerminalKey.f4,
+  TerminalKey.f5,
+  TerminalKey.f6,
+  TerminalKey.f7,
+  TerminalKey.f8,
+  TerminalKey.f9,
+  TerminalKey.f10,
+  TerminalKey.f11,
+  TerminalKey.f12,
 ];
 
 const _symbols = ['~', '|', '/', '\\', '-', '_', '`', '&', '<', '>', '*', '\$'];
@@ -276,13 +296,13 @@ Future<void> showMoreKeys(
           ),
           _KeyGrid([
             for (final (label, key, spoken) in _chords)
-              (label, spoken, () => link.press(key, modControl)),
-            for (final (label, name, spoken) in _named)
-              (label, spoken, () => link.press(name)),
+              (label, spoken, () => link.chord(key, modControl)),
+            for (final (label, key, spoken) in _named)
+              (label, spoken, () => link.press(key)),
           ]),
           _KeyGrid([
-            for (var index = 1; index <= 12; index++)
-              ('F$index', 'F $index', () => link.press('f$index')),
+            for (final (index, key) in _function.indexed)
+              ('F${index + 1}', 'F ${index + 1}', () => link.press(key)),
           ]),
           _KeyGrid([
             for (final symbol in _symbols)

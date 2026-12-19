@@ -1,10 +1,10 @@
 import 'dart:async';
-import 'dart:convert';
 
 import 'package:flutter/foundation.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter/widgets.dart';
 
+import 'device.dart';
 import 'keys.dart';
 import 'src/rust/api/simple.dart';
 import 'storage.dart';
@@ -142,14 +142,9 @@ class Connection extends ChangeNotifier with WidgetsBindingObserver {
         status = 'Choose a computer';
       });
     } on PlatformException catch (failure) {
-      _set(() => error = failure.message);
+      _set(() => error = deviceProblem(failure));
     } on FormatException catch (failure) {
       _set(() => error = failure.message);
-    } on MissingPluginException {
-      _set(
-        () => error =
-            'Secure device storage is not implemented on this platform yet.',
-      );
     }
   }
 
@@ -237,11 +232,13 @@ class Connection extends ChangeNotifier with WidgetsBindingObserver {
       }
     });
     try {
-      if (target.tailnet &&
-          await platform.invokeMethod<bool>('vpnActive') != true) {
+      if (target.tailnet && !await device.vpnActive()) {
         throw PlatformException(
           code: 'vpn',
-          message: 'Turn on Tailscale and include Scribe in its VPN routing.',
+          // Only Android's Tailscale can leave single apps out of the VPN.
+          message: defaultTargetPlatform == TargetPlatform.android
+              ? 'Turn on Tailscale and include Scribe in its VPN routing.'
+              : 'Turn on Tailscale to reach this computer.',
         );
       }
       final credential = target.tailnet ? null : await _credential();
@@ -298,7 +295,8 @@ class Connection extends ChangeNotifier with WidgetsBindingObserver {
     } on Failure catch (failure) {
       if (_disposed || generation != _generation) return;
       _closeRemote();
-      if (failure.code == 'verify_host' && failure.fingerprint != null) {
+      if (failure.code == FailureCode.verifyHost &&
+          failure.fingerprint != null) {
         _set(() {
           busy = false;
           status = 'Check this computer\'s identity';
@@ -622,28 +620,20 @@ class Connection extends ChangeNotifier with WidgetsBindingObserver {
   Future<bool> sendText(String text, {required bool submit}) async {
     if (!_types(control) || (text.isEmpty && !submit)) return false;
     return _operate((remote) async {
-      if (text.contains('\n')) {
+      // Typed text is one line without tabs; anything else is a paste.
+      if (text.contains(RegExp(r'[\t\n\r]'))) {
         await remote.sendPaste(text: text);
-        if (submit) await remote.sendKey(name: 'enter', modifiers: 0);
+        if (submit) {
+          await remote.sendKey(
+            key: TerminalKey.enter,
+            held: const Held(shift: false, alt: false, control: false),
+          );
+        }
       } else {
         await remote.sendText(text: text, submit: submit);
       }
       return null;
     }, sendsInput: true);
-  }
-
-  /// Why [text] cannot be pasted, or null when it can.
-  static String? pasteProblem(String text) {
-    final plain = text.runes.every(
-      (rune) =>
-          {9, 10, 13}.contains(rune) ||
-          (rune >= 0x20 && (rune < 0x7f || rune >= 0xa0)),
-    );
-    if (text.isEmpty) return 'The clipboard has no text.';
-    if (!plain || utf8.encode(text).length > 4000) {
-      return 'Paste supports up to 4000 bytes of plain text.';
-    }
-    return null;
   }
 
   Future<bool> sendPaste(String text) async {
@@ -659,12 +649,14 @@ class Connection extends ChangeNotifier with WidgetsBindingObserver {
   void acknowledgeDelivery() => _set(() => deliveryWarning = null);
 
   void _operationFailed(Failure failure) {
-    if (failure.code == 'input_uncertain' ||
-        {'connection', 'timeout', 'closed'}.contains(failure.code)) {
+    if (failure.code == FailureCode.inputUncertain ||
+        linkLost(code: failure.code)) {
       _cancelConnection();
     }
     _set(() {
-      error = failure.code == 'input_uncertain' ? null : failure.message;
+      error = failure.code == FailureCode.inputUncertain
+          ? null
+          : failure.message;
       if (_remote == null) status = 'Disconnected';
     });
   }
@@ -685,19 +677,24 @@ class Connection extends ChangeNotifier with WidgetsBindingObserver {
   /// A named key from the key row or a menu, with any latched modifiers.
   /// A [repeat] from a held key is dropped while earlier strokes are still
   /// in flight, so it repeats only as fast as the link delivers.
-  void press(String name, [int modifiers = 0, bool repeat = false]) {
+  void press(TerminalKey key, {bool repeat = false}) {
     if (repeat && _strokes.isNotEmpty) return;
-    enqueue((key: name, modifiers: modifiers | _mods, literal: false));
+    enqueue((text: '', key: key, modifiers: _mods));
   }
+
+  /// One character's key with [modifiers] held, as Control and c, with any
+  /// latched modifiers.
+  void chord(String character, int modifiers) =>
+      enqueue((text: character, key: null, modifiers: modifiers | _mods));
 
   /// Text the on-screen keyboard committed. A latched modifier turns one
   /// character into a chord instead.
   void type(String text) {
     if (text.isEmpty) return;
     if (_mods != 0 && text.runes.length == 1) {
-      enqueue((key: text, modifiers: _mods, literal: false));
+      chord(text, 0);
     } else {
-      enqueue((key: text, modifiers: 0, literal: true));
+      enqueue((text: text, key: null, modifiers: 0));
     }
   }
 
@@ -736,16 +733,19 @@ class Connection extends ChangeNotifier with WidgetsBindingObserver {
         final remote = _remote;
         if (remote == null || !_types(control)) break;
         final first = _strokes.removeAt(0);
-        var text = first.key;
+        var text = first.text;
         // Consecutive typed characters travel as one write.
         while (first.literal && _strokes.isNotEmpty && _strokes.first.literal) {
-          text += _strokes.removeAt(0).key;
+          text += _strokes.removeAt(0).text;
         }
         try {
+          final key = first.key;
           if (first.literal) {
             await remote.sendText(text: text, submit: false);
+          } else if (key != null) {
+            await remote.sendKey(key: key, held: first.held);
           } else {
-            await remote.sendKey(name: first.key, modifiers: first.modifiers);
+            await remote.sendChord(character: text, held: first.held);
           }
           // Read the echo now instead of waiting out the poll timer.
           if (identical(remote, _remote)) _pollNow();
@@ -778,11 +778,11 @@ class Connection extends ChangeNotifier with WidgetsBindingObserver {
     _pollNow();
   }
 
-  void _retry(String code) {
+  void _retry(FailureCode code) {
     if (!_foreground ||
         host == null ||
         _retries >= 5 ||
-        !{'connection', 'timeout', 'closed'}.contains(code)) {
+        !linkLost(code: code)) {
       return;
     }
     final delay = Duration(milliseconds: 500 * (1 << _retries++));
@@ -858,44 +858,44 @@ class Connection extends ChangeNotifier with WidgetsBindingObserver {
     });
   }
 
+  /// How long a search of the local network listens for computers.
+  static const discoveryWindow = Duration(seconds: 3);
+
+  /// The most computers one search lists.
+  static const maxFound = 32;
+
   /// An explicit search of the local network. The advert only supplies an
   /// address; connecting still verifies the host's real fingerprint.
   Future<void> discover() async {
     if (searching) return;
     _set(() => searching = true);
     try {
-      final adverts = await platform.invokeListMethod<Map<Object?, Object?>>(
-        'discoverHosts',
+      final adverts = await device.discoverHosts(
+        scribeService,
+        discoveryWindow.inMilliseconds,
+        maxFound,
       );
       _set(() {
         found = [
-          for (final item in adverts ?? const [])
+          for (final advert in adverts.take(maxFound))
             // Adverts are untrusted: keep only well-formed endpoints.
-            if (item
-                case {
-                  'name': final String name,
-                  'address': final String address,
-                  'port': final int port,
-                }
-                when address.isNotEmpty &&
-                    address.length <= 253 &&
-                    port > 0 &&
-                    port < 65536)
+            if (advert.address.isNotEmpty &&
+                advert.address.length <= 253 &&
+                advert.port > 0 &&
+                advert.port < 65536)
               (
-                name: name,
+                name: advert.name,
                 host: SavedHost(
-                  address: address,
-                  port: port,
+                  address: advert.address,
+                  port: advert.port,
                   tailnet: false,
-                  name: SavedHost.cleanName(name),
+                  name: SavedHost.cleanName(advert.name),
                 ),
               ),
         ];
       });
     } on PlatformException catch (failure) {
-      _set(() => error = failure.message);
-    } on MissingPluginException {
-      _set(() => found = const []);
+      _set(() => error = deviceProblem(failure));
     } finally {
       _set(() => searching = false);
     }
@@ -926,7 +926,7 @@ class Connection extends ChangeNotifier with WidgetsBindingObserver {
       await change();
       _set(() {});
     } on PlatformException catch (failure) {
-      _set(() => error = failure.message);
+      _set(() => error = deviceProblem(failure));
     } on FormatException catch (failure) {
       _set(() => error = failure.message);
     }

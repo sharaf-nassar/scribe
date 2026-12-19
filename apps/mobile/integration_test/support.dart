@@ -1,3 +1,4 @@
+import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:scribe_mobile/windows_screen.dart';
@@ -5,6 +6,21 @@ import 'package:scribe_mobile/windows_screen.dart';
 /// The fixture host: the emulator's alias for its machine unless the driver
 /// tunnels a physical device to it.
 const testHost = String.fromEnvironment('TEST_HOST', defaultValue: '10.0.2.2');
+
+/// Wait for an iPhone simulator to finish starting the app. Flutter turns
+/// accessibility on in every simulator a moment after launch, and a test
+/// that was already running when it did is failed for a handle it never
+/// took. A real iPhone turns nothing on, so this gives up after a moment.
+Future<void> settleSimulator() async {
+  if (defaultTargetPlatform != TargetPlatform.iOS) return;
+  final dispatcher = WidgetsBinding.instance.platformDispatcher;
+  final deadline = DateTime.now().add(const Duration(seconds: 5));
+  while (!dispatcher.semanticsEnabled && DateTime.now().isBefore(deadline)) {
+    await Future<void>.delayed(const Duration(milliseconds: 100));
+  }
+  // The binding takes its handle in the same turn the setting arrives.
+  await Future<void>.delayed(const Duration(milliseconds: 100));
+}
 
 Future<void> waitFor(
   WidgetTester tester,
@@ -74,6 +90,11 @@ Future<void> addFixtureHost(
   await waitFor(tester, find.text('Is this your computer?'));
   final shown = tester.widget<Text>(key('fingerprint')).data!;
   expect(shown.replaceAll(RegExp(r'\s'), ''), fingerprint);
+  // And the six words the computer shows for itself, to compare by eye.
+  expect(
+    tester.widget<Text>(key('fingerprint-words')).data!.split(' '),
+    hasLength(6),
+  );
   await tapVisible(tester, key('trust-host'));
 }
 

@@ -118,7 +118,51 @@ pub struct SessionEntry {
     pub cwd: Option<String>,
     pub shell: String,
     pub workspace: Option<String>,
+    /// An [`AgentState`] by its name, so that a peer older than a state reads
+    /// it as no state it knows.
     pub ai_state: Option<String>,
+}
+
+/// What an AI agent in a session is doing, as the session list reports it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AgentState {
+    IdlePrompt,
+    Processing,
+    WaitingForInput,
+    PermissionPrompt,
+    Error,
+    WaitingForBackground,
+}
+
+impl AgentState {
+    pub const ALL: [Self; 6] = [
+        Self::IdlePrompt,
+        Self::Processing,
+        Self::WaitingForInput,
+        Self::PermissionPrompt,
+        Self::Error,
+        Self::WaitingForBackground,
+    ];
+
+    /// The name this state travels under. Fixed here, apart from how any
+    /// type is spelled in code, because phones already in use match it.
+    #[must_use]
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::IdlePrompt => "IdlePrompt",
+            Self::Processing => "Processing",
+            Self::WaitingForInput => "WaitingForInput",
+            Self::PermissionPrompt => "PermissionPrompt",
+            Self::Error => "Error",
+            Self::WaitingForBackground => "WaitingForBackground",
+        }
+    }
+
+    /// The state a name stands for, or `None` for one this build predates.
+    #[must_use]
+    pub fn named(name: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|state| state.name() == name)
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -308,5 +352,31 @@ impl Response {
             | Self::Control { request_id, .. }
             | Self::Input { request_id, .. } => Some(*request_id),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::AgentState;
+
+    /// Phones in use match these names, so they cannot change with the code.
+    #[test]
+    fn agent_states_travel_under_their_fixed_names() {
+        let names: Vec<_> = AgentState::ALL.into_iter().map(AgentState::name).collect();
+        assert_eq!(
+            names,
+            [
+                "IdlePrompt",
+                "Processing",
+                "WaitingForInput",
+                "PermissionPrompt",
+                "Error",
+                "WaitingForBackground"
+            ]
+        );
+        for state in AgentState::ALL {
+            assert_eq!(AgentState::named(state.name()), Some(state));
+        }
+        assert_eq!(AgentState::named("SomethingNewer"), None);
     }
 }

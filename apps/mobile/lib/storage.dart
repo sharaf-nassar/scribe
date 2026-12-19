@@ -2,9 +2,8 @@ import 'dart:convert';
 
 import 'package:flutter/services.dart';
 
+import 'device.dart';
 import 'src/rust/api/simple.dart';
-
-const platform = MethodChannel('scribe/platform');
 
 class SavedHost {
   const SavedHost({
@@ -83,14 +82,16 @@ class SavedHost {
   }
 }
 
-/// Android stores this entire payload with AES-GCM in no-backup storage.
-/// No terminal content or pending input is persisted here.
+/// The phone keeps this entire payload where only this app can read it, only
+/// while unlocked, and no backup takes it: a Keystore-sealed file on Android,
+/// a Keychain item on iPhone. No terminal content or pending input is
+/// persisted here.
 class SavedState {
   Credential? credential;
   List<SavedHost> hosts = [];
 
   Future<void> load() async {
-    final bytes = await platform.invokeMethod<Uint8List>('loadState');
+    final bytes = await device.loadState();
     if (bytes == null) return;
     final value = jsonDecode(utf8.decode(bytes));
     if (value is! Map<String, dynamic> ||
@@ -144,10 +145,10 @@ class SavedState {
               },
       }),
     );
-    if (bytes.length > 65536) {
+    if (bytes.length > maxStateBytes) {
       throw const FormatException('Saved host data is too large.');
     }
-    await platform.invokeMethod<void>('saveState', Uint8List.fromList(bytes));
+    await device.saveState(Uint8List.fromList(bytes));
   }
 
   Future<void> remember(SavedHost host) async {

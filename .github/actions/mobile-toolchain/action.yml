@@ -1,13 +1,20 @@
 name: Mobile toolchain
 description: >
-  Java, Flutter, Rust and the Android NDK the mobile app builds with. Shared
-  by the release job, which holds the app's permanent signing key, and the
-  pull-request check, so third-party actions are pinned to commits here.
+  Flutter and Rust for the mobile app, plus Java and the Android NDK when the
+  build is for Android. Shared by the release job, which holds the app's
+  permanent signing key, and the pull-request checks, so third-party actions
+  are pinned to commits here.
+
+inputs:
+  platform:
+    description: android, or ios on a macOS runner with Xcode
+    default: android
 
 runs:
   using: composite
   steps:
     - uses: actions/setup-java@v6
+      if: inputs.platform == 'android'
       with:
         distribution: temurin
         java-version: "17"
@@ -20,7 +27,8 @@ runs:
 
     - uses: dtolnay/rust-toolchain@79536f047a033aa558f358128a1e991ee36b3583 # 1.95.0
       with:
-        targets: aarch64-linux-android
+        # An iPhone, and the simulator on either kind of Mac.
+        targets: ${{ inputs.platform == 'ios' && 'aarch64-apple-ios,aarch64-apple-ios-sim,x86_64-apple-ios' || 'aarch64-linux-android' }}
 
     - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
       with:
@@ -32,6 +40,7 @@ runs:
     # that one to the Rust build ahead of the NDK Gradle uses. Both must be
     # the NDK this Flutter builds with.
     - name: Install the NDK
+      if: inputs.platform == 'android'
       shell: bash
       env:
         NDK_VERSION: 28.2.13676358

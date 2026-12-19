@@ -47,7 +47,7 @@ class SessionTile extends StatelessWidget {
               child: StateMark(
                 state.label,
                 state.tone,
-                pulse: item.state == 'Processing',
+                pulse: item.state == AgentState.processing,
               ),
             ),
       onTap: connection.busy ? null : () => connection.open(item),
@@ -510,7 +510,10 @@ class WorkspaceEntry extends StatelessWidget {
               Text('$tabs', style: Face.data),
               if (mark != null && mark.tone != Tone.quiet) ...[
                 const SizedBox(width: 8),
-                StatusDot(toneColor(mark.tone), pulse: state == 'Processing'),
+                StatusDot(
+                  toneColor(mark.tone),
+                  pulse: state == AgentState.processing,
+                ),
               ],
             ],
           ),

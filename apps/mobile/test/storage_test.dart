@@ -2,8 +2,11 @@ import 'dart:convert';
 
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
+import 'package:scribe_mobile/device.dart';
 import 'package:scribe_mobile/src/rust/api/simple.dart';
 import 'package:scribe_mobile/storage.dart';
+
+import 'support.dart';
 
 void main() {
   TestWidgetsFlutterBinding.ensureInitialized();
@@ -11,20 +14,7 @@ void main() {
   test(
     'saved identities and pins round-trip through the secure platform boundary',
     () async {
-      Uint8List? sealedPayload;
-      TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
-          .setMockMethodCallHandler(platform, (call) async {
-            if (call.method == 'loadState') return sealedPayload;
-            if (call.method == 'saveState') {
-              sealedPayload = call.arguments as Uint8List;
-              return null;
-            }
-            throw MissingPluginException();
-          });
-      addTearDown(
-        () => TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
-            .setMockMethodCallHandler(platform, null),
-      );
+      final phone = fakeDevice();
       final original = SavedState();
       original.credential = Credential(
         certificate: Uint8List.fromList([1, 2]),
@@ -43,12 +33,9 @@ void main() {
       await restored.load();
       expect(restored.hosts.single.pin, pin);
       expect(restored.credential!.privateKey, [3, 4]);
-      expect(utf8.decode(sealedPayload!), isNot(contains('terminal')));
+      expect(utf8.decode(phone.state!), isNot(contains('terminal')));
 
-      TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
-          .setMockMethodCallHandler(platform, (call) async {
-            throw PlatformException(code: 'storage_unavailable');
-          });
+      phone.refusal = PlatformException(code: errorStorage);
       await expectLater(
         restored.forget(restored.hosts.single),
         throwsA(isA<PlatformException>()),

@@ -2,7 +2,78 @@ import 'dart:io';
 import 'dart:typed_data';
 
 import 'package:flutter/services.dart';
+import 'package:flutter_test/flutter_test.dart';
+import 'package:scribe_mobile/device.dart';
 import 'package:scribe_mobile/src/rust/api/simple.dart';
+
+/// A phone for tests: it keeps what is saved in memory and answers as told.
+class FakeDevice extends DeviceApi {
+  Uint8List? state;
+
+  /// When set, storage refuses with this.
+  PlatformException? refusal;
+  List<HostAdvert> hosts = const [];
+
+  /// When set, a search of the network refuses with this.
+  PlatformException? searchRefusal;
+
+  /// What the last search of the network asked for.
+  (String, int, int)? searched;
+  var vpn = true;
+
+  @override
+  Future<Uint8List?> loadState() async {
+    if (refusal != null) throw refusal!;
+    return state;
+  }
+
+  @override
+  Future<void> saveState(Uint8List state) async {
+    if (refusal != null) throw refusal!;
+    this.state = state;
+  }
+
+  @override
+  Future<List<HostAdvert>> discoverHosts(
+    String serviceType,
+    int windowMs,
+    int limit,
+  ) async {
+    searched = (serviceType, windowMs, limit);
+    if (searchRefusal != null) throw searchRefusal!;
+    return hosts;
+  }
+
+  @override
+  Future<bool> vpnActive() async => vpn;
+
+  @override
+  Future<AppVersion> appVersion() async =>
+      AppVersion(name: '0.2.5', code: 2005);
+}
+
+/// Android's installer for tests: it records the file it was handed.
+class FakeInstaller extends UpdateApi {
+  List<int>? handed;
+
+  /// When set, the install fails with this.
+  PlatformException? refusal;
+
+  @override
+  Future<void> installUpdate(String path) async {
+    handed = File(path).readAsBytesSync();
+    if (refusal != null) throw refusal!;
+  }
+}
+
+/// Stand a fresh test phone in for the real one, until the test ends.
+FakeDevice fakeDevice() {
+  final real = device;
+  final fake = FakeDevice();
+  device = fake;
+  addTearDown(() => device = real);
+  return fake;
+}
 
 /// Load the bundled faces; without them every glyph is a test-font box.
 Future<void> loadFonts() async {
@@ -145,21 +216,21 @@ const sampleSessions = [
     title: 'claude · LAN approval fix',
     workspace: 'scribe',
     cwd: '/home/mamba/work/scribe',
-    state: 'PermissionPrompt',
+    state: AgentState.permissionPrompt,
   ),
   SessionRow(
     id: '0a1b2c3d-0000-4000-8000-000000000002',
     title: 'codex · release notes',
     workspace: 'quill',
     cwd: '/home/mamba/work/quill',
-    state: 'WaitingForInput',
+    state: AgentState.waitingForInput,
   ),
   SessionRow(
     id: '0a1b2c3d-0000-4000-8000-000000000003',
     title: 'claude · mobile redesign',
     workspace: 'scribe',
     cwd: '/home/mamba/work/scribe/apps/mobile',
-    state: 'Processing',
+    state: AgentState.processing,
   ),
   SessionRow(
     id: '0a1b2c3d-0000-4000-8000-000000000004',
@@ -172,7 +243,7 @@ const sampleSessions = [
     title: 'pi · beads triage',
     workspace: 'scribe',
     cwd: '/home/mamba/work/scribe',
-    state: 'WaitingForBackground',
+    state: AgentState.waitingForBackground,
   ),
   SessionRow(
     id: '9f8e7d6c-0000-4000-8000-000000000006',
@@ -185,7 +256,7 @@ const sampleSessions = [
     title: 'claude · indexer',
     workspace: 'quill',
     cwd: '/home/mamba/work/quill/crates/index',
-    state: 'IdlePrompt',
+    state: AgentState.idlePrompt,
   ),
 ];
 
@@ -333,12 +404,12 @@ Map<String, DisplayFrame> samplePreviews() => {
   ];
   const tabs = [5, 2, 3, 1, 1, 1, 2, 2, 6];
   const states = [
-    'WaitingForInput',
+    AgentState.waitingForInput,
     null,
-    'Processing',
-    'IdlePrompt',
+    AgentState.processing,
+    AgentState.idlePrompt,
     null,
-    'WaitingForBackground',
+    AgentState.waitingForBackground,
   ];
   const accents = [0xffa78bfa, 0xff5fc48c, 0xffe9b44c, 0xff6e8bff];
   final sessions = <SessionRow>[];

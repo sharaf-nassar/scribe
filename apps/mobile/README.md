@@ -62,8 +62,7 @@ every staged screen, since the app blocks device screenshots.
 Complete release compatibility, a mid-range device, a second vendor keyboard
 and validation against a live host remain open.
 Image-bearing viewports need a graphics-capable read; older text-only reads are
-refused rather than silently losing images. iOS scaffold and shared code exist, but iOS storage/build/runtime integration
-has not been verified and the user deferred iOS execution.
+refused rather than silently losing images. The iPhone app is built from the same project; see "iPhone" below.
 
 ## Build
 
@@ -78,11 +77,38 @@ app's actual Android minimum instead of the native helper's hardcoded API 35.
 cd apps/mobile
 flutter pub get
 flutter_rust_bridge_codegen generate
+dart run pigeon --input pigeons/device.dart
 flutter analyze
 cargo build --manifest-path rust/Cargo.toml --release --locked --jobs 4
 flutter test test
 flutter build apk --debug --target-platform android-arm64,android-x64 --split-per-abi
 ```
+
+Two generators run by hand and their output is committed. The first is the
+bridge to the app's Rust side. The second, Pigeon, turns
+`pigeons/device.dart` into the Dart caller and the Kotlin and Swift interfaces
+for what the app asks of the phone (saved state, the network search, the VPN
+check, its version); rerun it after changing that file. CI fails if either
+side has been edited apart from the definition.
+
+## iPhone
+
+The same app builds for iPhone under the identifier
+`com.scribeterminal.mobile`. It needs a Mac with Xcode 26 or later:
+
+```sh
+cd apps/mobile
+flutter pub get
+flutter build ios --release --no-codesign      # compiles and links, unsigned
+flutter test integration_test/device_test.dart -d <simulator>
+```
+
+The Mobile workflow's `ios` job does exactly that on every change, and is the
+only place the iPhone app is compiled. The iPhone side lives in
+`ios/Runner/Device.swift` (Keychain storage, the Bonjour search, the tailnet
+check) and `ios/Runner/PrivacyCover.swift`. Nothing is signed or distributed
+yet: there is no App Store Connect record, and the app has not run on a real
+iPhone. It does not update itself; the App Store would.
 
 FRB 2.13's native-assets backend builds and bundles the library, but its host-test
 loader still uses `rust/target/release/`. The explicit host build above supplies

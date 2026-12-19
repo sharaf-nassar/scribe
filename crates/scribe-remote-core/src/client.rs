@@ -558,10 +558,5 @@ pub fn is_tailnet_address(address: IpAddr) -> bool {
 
 #[must_use]
 pub fn hex_id(bytes: &DeviceId) -> String {
-    const HEX: &[u8] = b"0123456789abcdef";
-    bytes
-        .iter()
-        .flat_map(|byte| [byte >> 4, byte & 15])
-        .filter_map(|nibble| HEX.get(usize::from(nibble)).copied().map(char::from))
-        .collect()
+    crate::fingerprint::hex(bytes)
 }

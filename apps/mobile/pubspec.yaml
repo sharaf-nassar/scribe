@@ -20,6 +20,9 @@ dev_dependencies:
   flutter_lints: ^6.0.0
   integration_test:
     sdk: flutter
+  # Generates the phone interface from pigeons/device.dart. Both ends must
+  # come from one version, so it is pinned and its output is committed.
+  pigeon: 31.1.0
 
 flutter:
   uses-material-design: true

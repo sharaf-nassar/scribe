@@ -69,7 +69,8 @@ Android:
   developer terms still need a read before submission. F-Droid is the
   conventional channel for GPL apps and imposes no conflict.
 
-iOS (deferred by the user):
+iOS (started 2026-12-18; simulator builds only so far, no signing or
+App Store Connect record yet):
 
 - The FSF's 2010 enforcement against a GPL app on the App Store documents a
   conflict between GPLv2/v3 terms and Apple's distribution terms. Apple's
@@ -85,9 +86,25 @@ iOS (deferred by the user):
 1. Decided 2026-12-18: Android ships as a signed APK attached to every
    GitHub release, reached by the stable latest-release link the desktop
    settings window shows as a QR code. Play and F-Droid stay open for later.
-2. Decide whether to grant a dual license or App Store exception for
-   `scribe-remote-core` and `apps/mobile`, and record the contribution policy
-   that preserves that right.
+2. Decided 2026-12-18, on the rightsholder's instruction to do what makes
+   most sense: `apps/mobile` and `crates/scribe-remote-core` carry an
+   additional permission under GPLv3 section 7, the Scribe App Store
+   Exception in `LICENSE-APP-STORE-EXCEPTION`, pointed to by a
+   `LICENSE-NOTICE` in each directory. The project stays GPL-3.0-or-later
+   for everyone; the permission lets anyone, not only the rightsholder,
+   publish builds through Apple's and similar channels while the source
+   stays available under the GPL. `CONTRIBUTING.md` keeps it valid as
+   contributions arrive: a sign-off certifying the Developer Certificate of
+   Origin, contributions to the two directories licensed with the
+   exception, and no code from other GPL projects there. A dual license or
+   a contributor agreement was not needed, because no right to relicense is
+   being kept. Every commit touching the two directories is the
+   rightsholder's; the four outside commits in the repository touch
+   neither. The crate and package `license` fields stay
+   `GPL-3.0-or-later`: SPDX has no identifier for an app store exception
+   yet. The wording has not been reviewed by a lawyer. If the app ever
+   links another Scribe crate, that crate must be brought under the
+   exception first, with its outside authors' consent where it has any.
 3. Decided 2026-12-18: one RSA 4096 release key, created by the
    rightsholder's instruction, valid to 2056. Its keystore and password live
    outside the repository on the rightsholder's machine and as the

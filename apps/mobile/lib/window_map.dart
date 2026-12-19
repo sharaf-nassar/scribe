@@ -2,6 +2,7 @@ import 'dart:math' as math;
 
 import 'package:flutter/material.dart';
 
+import 'cells.dart';
 import 'src/rust/api/simple.dart';
 import 'terminal_view.dart';
 import 'theme.dart';
@@ -21,11 +22,11 @@ String workspaceTitle(
 }
 
 /// The most urgent agent state anywhere in [workspace].
-String? workspaceState(
+AgentState? workspaceState(
   WorkspaceView workspace,
   Map<String, SessionRow> sessions,
 ) {
-  String? working;
+  AgentState? working;
   for (final tab in workspace.tabs) {
     final state = tabState(tab, sessions);
     if (needsYou(state)) return state;
@@ -42,12 +43,12 @@ String tabTitle(TabView tab, Map<String, SessionRow> sessions) {
 }
 
 /// The most urgent agent state among [panes]: attention, then working.
-String? tabState(TabView tab, Map<String, SessionRow> sessions) {
-  String? working;
+AgentState? tabState(TabView tab, Map<String, SessionRow> sessions) {
+  AgentState? working;
   for (final pane in tab.panes) {
     final state = sessions[pane.sessionId]?.state;
     if (needsYou(state)) return state;
-    if (state == 'Processing') working = state;
+    if (state == AgentState.processing) working = state;
   }
   return working;
 }
@@ -229,7 +230,7 @@ class _Tab extends StatelessWidget {
   });
   final double width;
   final String title;
-  final String? state;
+  final AgentState? state;
   final bool shown;
   final bool divided;
   final Color accent;
@@ -268,7 +269,7 @@ class _Tab extends StatelessWidget {
                       if (mark != null) ...[
                         StatusDot(
                           toneColor(mark.tone),
-                          pulse: state == 'Processing',
+                          pulse: state == AgentState.processing,
                         ),
                         const SizedBox(width: 5),
                       ],
@@ -417,7 +418,7 @@ class _Pane extends StatelessWidget {
                             if (mark != null) ...[
                               StatusDot(
                                 toneColor(mark.tone),
-                                pulse: session?.state == 'Processing',
+                                pulse: session?.state == AgentState.processing,
                               ),
                               const SizedBox(width: 5),
                             ],
@@ -444,7 +445,7 @@ class _Pane extends StatelessWidget {
                         padding: const EdgeInsets.all(4),
                         child: StatusDot(
                           toneColor(mark.tone),
-                          pulse: session?.state == 'Processing',
+                          pulse: session?.state == AgentState.processing,
                         ),
                       ),
                     ),
@@ -466,7 +467,6 @@ class PreviewPainter extends CustomPainter {
   final DisplayFrame? frame;
 
   static final _advance = SessionViewport.cellFor(100).width / 100;
-  static const _ground = 0xff101216;
 
   @override
   void paint(Canvas canvas, Size size) {
@@ -496,7 +496,7 @@ class PreviewPainter extends CustomPainter {
         while (end < frame.columns && frame.background[first + end] == color) {
           end++;
         }
-        if (color != _ground) {
+        if (color != Cells.ground) {
           canvas.drawRect(
             Rect.fromLTWH(
               start * cellWidth,
@@ -512,8 +512,8 @@ class PreviewPainter extends CustomPainter {
       bool blank(int column) {
         final index = first + column;
         return frame.text[index] == ' ' ||
-            frame.styles[index] & 128 != 0 ||
-            frame.text[index].startsWith('\u{10eeee}');
+            frame.styles[index] & Cells.wideSpacer != 0 ||
+            Cells.isPlaceholder(frame.text[index]);
       }
 
       for (var start = 0; start < frame.columns;) {
@@ -537,7 +537,7 @@ class PreviewPainter extends CustomPainter {
               text: [
                 for (var column = start; column < end; column++)
                   // The second half of a wide character has no text of its own.
-                  if (frame.styles[first + column] & 128 == 0)
+                  if (frame.styles[first + column] & Cells.wideSpacer == 0)
                     frame.text[first + column],
               ].join(),
               style: style.copyWith(color: Color(color)),

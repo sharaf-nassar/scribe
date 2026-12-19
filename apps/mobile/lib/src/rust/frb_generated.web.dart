@@ -70,7 +70,13 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   String dco_decode_String(dynamic raw);
 
   @protected
+  AgentState dco_decode_agent_state(dynamic raw);
+
+  @protected
   bool dco_decode_bool(dynamic raw);
+
+  @protected
+  AgentState dco_decode_box_autoadd_agent_state(dynamic raw);
 
   @protected
   ConnectionOptions dco_decode_box_autoadd_connection_options(dynamic raw);
@@ -83,6 +89,9 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
 
   @protected
   DisplayScene dco_decode_box_autoadd_display_scene(dynamic raw);
+
+  @protected
+  Held dco_decode_box_autoadd_held(dynamic raw);
 
   @protected
   int dco_decode_box_autoadd_u_32(dynamic raw);
@@ -116,6 +125,15 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
 
   @protected
   Failure dco_decode_failure(dynamic raw);
+
+  @protected
+  FailureCode dco_decode_failure_code(dynamic raw);
+
+  @protected
+  Held dco_decode_held(dynamic raw);
+
+  @protected
+  int dco_decode_i_32(dynamic raw);
 
   @protected
   List<String> dco_decode_list_String(dynamic raw);
@@ -157,6 +175,9 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   String? dco_decode_opt_String(dynamic raw);
 
   @protected
+  AgentState? dco_decode_opt_box_autoadd_agent_state(dynamic raw);
+
+  @protected
   Credential? dco_decode_opt_box_autoadd_credential(dynamic raw);
 
   @protected
@@ -185,6 +206,9 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
 
   @protected
   TabView dco_decode_tab_view(dynamic raw);
+
+  @protected
+  TerminalKey dco_decode_terminal_key(dynamic raw);
 
   @protected
   int dco_decode_u_16(dynamic raw);
@@ -250,7 +274,13 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   String sse_decode_String(SseDeserializer deserializer);
 
   @protected
+  AgentState sse_decode_agent_state(SseDeserializer deserializer);
+
+  @protected
   bool sse_decode_bool(SseDeserializer deserializer);
+
+  @protected
+  AgentState sse_decode_box_autoadd_agent_state(SseDeserializer deserializer);
 
   @protected
   ConnectionOptions sse_decode_box_autoadd_connection_options(
@@ -269,6 +299,9 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   DisplayScene sse_decode_box_autoadd_display_scene(
     SseDeserializer deserializer,
   );
+
+  @protected
+  Held sse_decode_box_autoadd_held(SseDeserializer deserializer);
 
   @protected
   int sse_decode_box_autoadd_u_32(SseDeserializer deserializer);
@@ -302,6 +335,15 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
 
   @protected
   Failure sse_decode_failure(SseDeserializer deserializer);
+
+  @protected
+  FailureCode sse_decode_failure_code(SseDeserializer deserializer);
+
+  @protected
+  Held sse_decode_held(SseDeserializer deserializer);
+
+  @protected
+  int sse_decode_i_32(SseDeserializer deserializer);
 
   @protected
   List<String> sse_decode_list_String(SseDeserializer deserializer);
@@ -349,6 +391,11 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   String? sse_decode_opt_String(SseDeserializer deserializer);
 
   @protected
+  AgentState? sse_decode_opt_box_autoadd_agent_state(
+    SseDeserializer deserializer,
+  );
+
+  @protected
   Credential? sse_decode_opt_box_autoadd_credential(
     SseDeserializer deserializer,
   );
@@ -387,6 +434,9 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   TabView sse_decode_tab_view(SseDeserializer deserializer);
 
   @protected
+  TerminalKey sse_decode_terminal_key(SseDeserializer deserializer);
+
+  @protected
   int sse_decode_u_16(SseDeserializer deserializer);
 
   @protected
@@ -409,9 +459,6 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
 
   @protected
   WorkspaceView sse_decode_workspace_view(SseDeserializer deserializer);
-
-  @protected
-  int sse_decode_i_32(SseDeserializer deserializer);
 
   @protected
   void
@@ -459,7 +506,16 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   void sse_encode_String(String self, SseSerializer serializer);
 
   @protected
+  void sse_encode_agent_state(AgentState self, SseSerializer serializer);
+
+  @protected
   void sse_encode_bool(bool self, SseSerializer serializer);
+
+  @protected
+  void sse_encode_box_autoadd_agent_state(
+    AgentState self,
+    SseSerializer serializer,
+  );
 
   @protected
   void sse_encode_box_autoadd_connection_options(
@@ -484,6 +540,9 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
     DisplayScene self,
     SseSerializer serializer,
   );
+
+  @protected
+  void sse_encode_box_autoadd_held(Held self, SseSerializer serializer);
 
   @protected
   void sse_encode_box_autoadd_u_32(int self, SseSerializer serializer);
@@ -523,6 +582,15 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
 
   @protected
   void sse_encode_failure(Failure self, SseSerializer serializer);
+
+  @protected
+  void sse_encode_failure_code(FailureCode self, SseSerializer serializer);
+
+  @protected
+  void sse_encode_held(Held self, SseSerializer serializer);
+
+  @protected
+  void sse_encode_i_32(int self, SseSerializer serializer);
 
   @protected
   void sse_encode_list_String(List<String> self, SseSerializer serializer);
@@ -591,6 +659,12 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   void sse_encode_opt_String(String? self, SseSerializer serializer);
 
   @protected
+  void sse_encode_opt_box_autoadd_agent_state(
+    AgentState? self,
+    SseSerializer serializer,
+  );
+
+  @protected
   void sse_encode_opt_box_autoadd_credential(
     Credential? self,
     SseSerializer serializer,
@@ -633,6 +707,9 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   void sse_encode_tab_view(TabView self, SseSerializer serializer);
 
   @protected
+  void sse_encode_terminal_key(TerminalKey self, SseSerializer serializer);
+
+  @protected
   void sse_encode_u_16(int self, SseSerializer serializer);
 
   @protected
@@ -655,9 +732,6 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
 
   @protected
   void sse_encode_workspace_view(WorkspaceView self, SseSerializer serializer);
-
-  @protected
-  void sse_encode_i_32(int self, SseSerializer serializer);
 }
 
 // Section: wire_class

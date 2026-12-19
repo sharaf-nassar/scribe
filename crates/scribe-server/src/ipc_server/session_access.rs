@@ -9,7 +9,7 @@ use std::{str::FromStr as _, time::Duration};
 use scribe_remote_core::{
     bootstrap::SESSION_VERSION,
     framing::{self, REQUEST_LIMIT, RESPONSE_LIMIT, WireError},
-    session::{Refusal, Request, Response, SessionEntry},
+    session::{AgentState, Refusal, Request, Response, SessionEntry},
 };
 use tokio::io::{AsyncRead, AsyncWrite};
 
@@ -492,6 +492,21 @@ pub(super) fn display(value: &str, limit: usize) -> String {
     value.chars().filter(|character| !character.is_control()).take(limit).collect()
 }
 
+/// The state the session list reports for an agent's state. Spelled out so
+/// that a new or renamed state is a decision made here, not a change in what
+/// phones are sent.
+const fn agent_state(state: &scribe_common::ai_state::AiState) -> AgentState {
+    use scribe_common::ai_state::AiState;
+    match state {
+        AiState::IdlePrompt => AgentState::IdlePrompt,
+        AiState::Processing => AgentState::Processing,
+        AiState::WaitingForInput => AgentState::WaitingForInput,
+        AiState::PermissionPrompt => AgentState::PermissionPrompt,
+        AiState::Error => AgentState::Error,
+        AiState::WaitingForBackground => AgentState::WaitingForBackground,
+    }
+}
+
 async fn catalog(server: &IpcServerState) -> Vec<SessionEntry> {
     let staged: Vec<(SessionId, WorkspaceId, SessionEntry)> = {
         let sessions = server.live_sessions.read().await;
@@ -516,7 +531,10 @@ async fn catalog(server: &IpcServerState) -> Vec<SessionEntry> {
                         cwd: live.cwd.as_ref().map(|cwd| display(&cwd.to_string_lossy(), 1024)),
                         shell: display(&live.shell_name, 64),
                         workspace: None,
-                        ai_state: live.ai_state.as_ref().map(|state| format!("{:?}", state.state)),
+                        ai_state: live
+                            .ai_state
+                            .as_ref()
+                            .map(|state| agent_state(&state.state).name().to_owned()),
                     },
                 )
             })

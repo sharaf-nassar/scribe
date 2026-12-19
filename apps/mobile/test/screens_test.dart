@@ -3,12 +3,14 @@ import 'dart:ui' as ui;
 
 import 'package:flutter/material.dart';
 import 'package:flutter/rendering.dart';
-import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:scribe_mobile/update.dart';
 import 'package:scribe_mobile/connection.dart';
+import 'package:scribe_mobile/device.dart';
+import 'package:scribe_mobile/hosts_screen.dart';
 import 'package:scribe_mobile/main.dart';
 import 'package:scribe_mobile/src/rust/api/simple.dart';
+import 'package:scribe_mobile/src/rust/frb_generated.dart';
 import 'package:scribe_mobile/storage.dart';
 import 'package:scribe_mobile/widgets.dart';
 import 'package:scribe_mobile/window_map.dart';
@@ -116,21 +118,19 @@ Future<void> _settle(WidgetTester tester) async {
 }
 
 void main() {
-  setUpAll(loadFonts);
-  setUp(() {
-    TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
-        .setMockMethodCallHandler(platform, (call) async {
-          if (call.method != 'discoverHosts') throw MissingPluginException();
-          return [
-            {'name': 'rip', 'address': '192.168.1.51', 'port': 46062},
-            {'name': 'workbench', 'address': '192.168.1.77', 'port': 46062},
-          ];
-        });
+  setUpAll(() async {
+    await loadFonts();
+    // The fingerprint's words come from the Rust side.
+    await RustLib.init();
   });
-  tearDown(
-    () => TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
-        .setMockMethodCallHandler(platform, null),
-  );
+  late FakeDevice phone;
+  setUp(() {
+    phone = fakeDevice()
+      ..hosts = [
+        HostAdvert(name: 'rip', address: '192.168.1.51', port: 46062),
+        HostAdvert(name: 'workbench', address: '192.168.1.77', port: 46062),
+      ];
+  });
 
   testWidgets('computers: saved ones, then new ones the network advertises', (
     tester,
@@ -145,6 +145,40 @@ void main() {
     await tester.tap(find.byKey(const ValueKey('add-host')));
     await _settle(tester);
     await _shot(tester, '2-add-computer');
+  });
+
+  testWidgets('a new computer is confirmed by the words it shows for itself', (
+    tester,
+  ) async {
+    final link = _staged();
+    addTearDown(link.dispose);
+    await _pump(tester, link);
+    final fingerprint = '3fa9c1d2' * 8;
+    final answer = confirmHostSheet(
+      tester.element(find.byKey(const ValueKey('add-host'))),
+      link.saved.hosts.first,
+      fingerprint,
+    );
+    await _settle(tester);
+    // Six words to compare with the computer's settings, and every digit
+    // for anyone who would rather.
+    final words = tester.widget<Text>(
+      find.byKey(const ValueKey('fingerprint-words')),
+    );
+    expect(words.data, fingerprintWords(fingerprint: fingerprint));
+    expect(words.data!.split(' '), hasLength(6));
+    expect(find.textContaining('beside "This device"'), findsOneWidget);
+    expect(
+      tester
+          .widget<Text>(find.byKey(const ValueKey('fingerprint')))
+          .data!
+          .replaceAll(RegExp(r'\s'), ''),
+      fingerprint,
+    );
+    await _shot(tester, '2b-confirm-computer');
+    await tester.tap(find.byKey(const ValueKey('trust-host')));
+    await _settle(tester);
+    expect(await answer, isTrue);
   });
 
   testWidgets('a newer release is offered above the computers', (tester) async {
@@ -202,8 +236,7 @@ void main() {
   testWidgets('first run explains how to make a computer reachable', (
     tester,
   ) async {
-    TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
-        .setMockMethodCallHandler(platform, (call) async => const []);
+    phone.hosts = const [];
     final link = _staged()..saved.hosts = [];
     addTearDown(link.dispose);
     await _pump(tester, link);

@@ -1,5 +1,6 @@
 import 'package:flutter/material.dart';
 
+import 'src/rust/api/simple.dart';
 import 'theme.dart';
 
 enum Tone { attention, ok, quiet, error, live }
@@ -13,21 +14,30 @@ Color toneColor(Tone tone) => switch (tone) {
 };
 
 /// How a session's agent state reads on the phone, or null for a plain shell.
-({String label, Tone tone})? agentState(String? state) => switch (state) {
-  'PermissionPrompt' => (label: 'Needs approval', tone: Tone.attention),
-  'WaitingForInput' => (label: 'Waiting for you', tone: Tone.attention),
-  'Error' => (label: 'Error', tone: Tone.error),
-  'Processing' => (label: 'Working', tone: Tone.ok),
-  'WaitingForBackground' => (label: 'Background work', tone: Tone.quiet),
-  'IdlePrompt' => (label: 'Idle', tone: Tone.quiet),
+({String label, Tone tone})? agentState(AgentState? state) => switch (state) {
+  AgentState.permissionPrompt => (
+    label: 'Needs approval',
+    tone: Tone.attention,
+  ),
+  AgentState.waitingForInput => (
+    label: 'Waiting for you',
+    tone: Tone.attention,
+  ),
+  AgentState.error => (label: 'Error', tone: Tone.error),
+  AgentState.processing => (label: 'Working', tone: Tone.ok),
+  AgentState.waitingForBackground => (
+    label: 'Background work',
+    tone: Tone.quiet,
+  ),
+  AgentState.idlePrompt => (label: 'Idle', tone: Tone.quiet),
   _ => null,
 };
 
 /// Whether a session is stopped until its user acts.
-bool needsYou(String? state) =>
-    state == 'PermissionPrompt' ||
-    state == 'WaitingForInput' ||
-    state == 'Error';
+bool needsYou(AgentState? state) =>
+    state == AgentState.permissionPrompt ||
+    state == AgentState.waitingForInput ||
+    state == AgentState.error;
 
 /// A state as a dot and a word, so colour is never the only signal.
 class StateMark extends StatelessWidget {

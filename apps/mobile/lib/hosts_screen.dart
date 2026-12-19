@@ -1,8 +1,10 @@
 import 'dart:async';
 
+import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
 
 import 'connection.dart';
+import 'src/rust/api/simple.dart';
 import 'storage.dart';
 import 'theme.dart';
 import 'update.dart';
@@ -277,7 +279,12 @@ class _HostsScreenState extends State<HostsScreen> {
                       Padding(
                         padding: const EdgeInsets.fromLTRB(20, 32, 20, 0),
                         child: Text(
-                          _updater.enabled
+                          // An Android build that does not update itself
+                          // was not made by a release, and could be passed
+                          // around; an iPhone build cannot be.
+                          _updater.enabled ||
+                                  defaultTargetPlatform !=
+                                      TargetPlatform.android
                               ? 'Scribe ${_updater.installed ?? ''}'
                               : 'Development build. Not for distribution.',
                           style: Face.data,
@@ -496,7 +503,7 @@ Future<bool> confirmHostSheet(
         child: SheetBody(
           title: 'Is this your computer?',
           message:
-              'On ${host.label}, open Scribe\'s settings and go to Remote. Continue only if the fingerprint there matches this one exactly.',
+              'On ${host.label}, open Scribe\'s settings and go to Remote. Continue only if the words beside "This device" there are these.',
           children: [
             Container(
               padding: const EdgeInsets.all(16),
@@ -504,15 +511,33 @@ Future<bool> confirmHostSheet(
                 border: Border.all(color: Shade.edge),
                 borderRadius: BorderRadius.circular(4),
               ),
-              child: Text(
-                groupFingerprint(fingerprint),
-                key: const ValueKey('fingerprint'),
-                semanticsLabel: fingerprint.split('').join(' '),
-                style: Face.data.copyWith(
-                  fontSize: 15,
-                  height: 1.7,
-                  color: Shade.text,
-                ),
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  // The same six words the computer shows for itself, which
+                  // can be compared at a glance or read aloud.
+                  if (fingerprintWords(fingerprint: fingerprint)
+                      case final words?) ...[
+                    Text(
+                      words,
+                      key: const ValueKey('fingerprint-words'),
+                      style: Face.data.copyWith(
+                        fontSize: 17,
+                        height: 1.5,
+                        color: Shade.text,
+                      ),
+                    ),
+                    const SizedBox(height: 12),
+                    const Text('The full fingerprint', style: Face.caption),
+                    const SizedBox(height: 4),
+                  ],
+                  Text(
+                    groupFingerprint(fingerprint),
+                    key: const ValueKey('fingerprint'),
+                    semanticsLabel: fingerprint.split('').join(' '),
+                    style: Face.data.copyWith(fontSize: 13, height: 1.6),
+                  ),
+                ],
               ),
             ),
             const SizedBox(height: 12),

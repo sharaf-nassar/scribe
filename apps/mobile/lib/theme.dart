@@ -1,6 +1,8 @@
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 
+import 'cells.dart';
+
 /// The Console palette: one ground, hairlines instead of cards, and colour
 /// used only to report state. Shared with the desktop settings window.
 abstract final class Shade {
@@ -20,7 +22,7 @@ abstract final class Shade {
   /// The desktop's two chrome surfaces, as its default theme paints them:
   /// the pane fill terminals sit on, and the lighter ground behind panes
   /// and tab bars.
-  static const pane = Color(0xff101216);
+  static const pane = Color(Cells.ground);
   static const windowGround = Color(0xff1d1f23);
 }
 

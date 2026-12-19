@@ -19,7 +19,6 @@ import android.util.AtomicFile
 import android.view.WindowManager
 import io.flutter.embedding.android.FlutterActivity
 import io.flutter.embedding.engine.FlutterEngine
-import io.flutter.plugin.common.MethodChannel
 import java.io.File
 import java.io.IOException
 import java.net.Inet4Address
@@ -47,64 +46,71 @@ class UpdateReceiver : BroadcastReceiver() {
     }
 }
 
-class MainActivity : FlutterActivity() {
+/**
+ * Android's answers to what the app asks of a phone. The questions, their
+ * limits and the error codes are written once in pigeons/device.dart, which
+ * generates the interfaces implemented here; what a failure says to the user
+ * is decided in Dart.
+ */
+class MainActivity : FlutterActivity(), DeviceApi, UpdateApi {
     private val storageExecutor = Executors.newSingleThreadExecutor()
     private val alias = "scribe-mobile-state-v1"
-    private val maxBytes = 65536
     // The Dart call waiting to hear how installing an update went.
-    private var installing: MethodChannel.Result? = null
+    private var installing: ((Result<Unit>) -> Unit)? = null
 
     override fun configureFlutterEngine(flutterEngine: FlutterEngine) {
         super.configureFlutterEngine(flutterEngine)
         // Terminal content and device credentials must not enter screenshots or recents.
         window.addFlags(WindowManager.LayoutParams.FLAG_SECURE)
         UpdateReceiver.listener = { intent -> runOnUiThread { updateStatus(intent) } }
-        MethodChannel(flutterEngine.dartExecutor.binaryMessenger, "scribe/platform")
-            .setMethodCallHandler { call, result ->
-                if (call.method == "vpnActive") {
-                    val manager = getSystemService(ConnectivityManager::class.java)
-                    val capabilities = manager.getNetworkCapabilities(manager.activeNetwork)
-                    result.success(capabilities?.hasTransport(NetworkCapabilities.TRANSPORT_VPN) == true)
-                } else if (call.method == "discoverHosts") {
-                    discoverHosts(result)
-                } else if (call.method == "appVersion") {
-                    val info = packageManager.getPackageInfo(packageName, 0)
-                    result.success(mapOf("name" to info.versionName, "code" to versionCode(info)))
-                } else if (call.method == "installUpdate") {
-                    installUpdate(call.arguments as String, result)
-                } else if (call.method == "loadState" || call.method == "saveState") {
-                    val bytes = call.arguments as? ByteArray
-                    storageExecutor.execute {
-                        try {
-                            val value = if (call.method == "loadState") loadState() else {
-                                require(bytes != null && bytes.size <= maxBytes)
-                                saveState(bytes)
-                                null
-                            }
-                            runOnUiThread { result.success(value) }
-                        } catch (error: GeneralSecurityException) {
-                            runOnUiThread { result.error("credential_unavailable", "Unlock this device or reset its Scribe pairing.", null) }
-                        } catch (error: IOException) {
-                            runOnUiThread { result.error("storage_unavailable", "Device credential storage is unavailable.", null) }
-                        } catch (error: IllegalArgumentException) {
-                            runOnUiThread { result.error("invalid_state", "Saved device state is invalid or too large.", null) }
-                        }
-                    }
-                } else {
-                    result.notImplemented()
-                }
-            }
+        val messenger = flutterEngine.dartExecutor.binaryMessenger
+        DeviceApi.setUp(messenger, this)
+        UpdateApi.setUp(messenger, this)
     }
 
-    /**
-     * Browse the local network for Scribe hosts for three seconds and return
-     * what resolved. The advert is only a hint: the app still verifies the
-     * host's real fingerprint when connecting.
-     */
-    private fun discoverHosts(result: MethodChannel.Result) {
+    override fun vpnActive(): Boolean {
+        val manager = getSystemService(ConnectivityManager::class.java)
+        val capabilities = manager.getNetworkCapabilities(manager.activeNetwork)
+        return capabilities?.hasTransport(NetworkCapabilities.TRANSPORT_VPN) == true
+    }
+
+    override fun appVersion(): AppVersion {
+        val info = packageManager.getPackageInfo(packageName, 0)
+        return AppVersion(info.versionName ?: "", versionCode(info))
+    }
+
+    override fun loadState(callback: (Result<ByteArray?>) -> Unit) = stored(callback) { readState() }
+
+    override fun saveState(state: ByteArray, callback: (Result<Unit>) -> Unit) = stored(callback) {
+        require(state.size <= maxStateBytes)
+        writeState(state)
+    }
+
+    /** Run one storage request off the main thread and answer it on it. */
+    private fun <T> stored(callback: (Result<T>) -> Unit, work: () -> T) {
+        storageExecutor.execute {
+            val answer = try {
+                Result.success(work())
+            } catch (error: GeneralSecurityException) {
+                Result.failure(FlutterError(errorLocked))
+            } catch (error: IOException) {
+                Result.failure(FlutterError(errorStorage))
+            } catch (error: IllegalArgumentException) {
+                Result.failure(FlutterError(errorInvalidState))
+            }
+            runOnUiThread { callback(answer) }
+        }
+    }
+
+    override fun discoverHosts(
+        serviceType: String,
+        windowMs: Long,
+        limit: Long,
+        callback: (Result<List<HostAdvert>>) -> Unit,
+    ) {
         val manager = getSystemService(NsdManager::class.java)
         val main = Handler(Looper.getMainLooper())
-        val found = mutableListOf<Map<String, Any>>()
+        val found = mutableListOf<HostAdvert>()
         val waiting = ArrayDeque<NsdServiceInfo>()
         var resolving = false
         var finished = false
@@ -123,8 +129,8 @@ class MainActivity : FlutterActivity() {
                         // Prefer IPv4: a link-local IPv6 address needs a scope to dial.
                         val modern = if (Build.VERSION.SDK_INT >= 34) info.hostAddresses else emptyList()
                         val address = (modern.firstOrNull { it is Inet4Address } ?: info.host)?.hostAddress
-                        if (address != null && found.size < 32) {
-                            found.add(mapOf("name" to info.serviceName, "address" to address, "port" to info.port))
+                        if (address != null && found.size < limit) {
+                            found.add(HostAdvert(info.serviceName, address, info.port.toLong()))
                         }
                         resolving = false
                         resolveNext()
@@ -141,7 +147,7 @@ class MainActivity : FlutterActivity() {
                 main.post {
                     if (!finished) {
                         finished = true
-                        result.error("discovery_unavailable", "Local network discovery is unavailable.", null)
+                        callback(Result.failure(FlutterError(errorDiscovery)))
                     }
                 }
             }
@@ -151,14 +157,14 @@ class MainActivity : FlutterActivity() {
             override fun onServiceLost(info: NsdServiceInfo) {}
             override fun onStopDiscoveryFailed(type: String, code: Int) {}
         }
-        manager.discoverServices("_scribe._tcp", NsdManager.PROTOCOL_DNS_SD, listener)
+        manager.discoverServices(serviceType, NsdManager.PROTOCOL_DNS_SD, listener)
         main.postDelayed({
             if (!finished) {
                 finished = true
                 manager.stopServiceDiscovery(listener)
-                result.success(found)
+                callback(Result.success(found))
             }
-        }, 3000)
+        }, windowMs)
     }
 
     /**
@@ -167,12 +173,12 @@ class MainActivity : FlutterActivity() {
      * file needs no checking here. The answer comes back to [updateStatus];
      * a success never does, because replacing the app ends this process.
      */
-    private fun installUpdate(path: String, result: MethodChannel.Result) {
+    override fun installUpdate(path: String, callback: (Result<Unit>) -> Unit) {
         if (installing != null) {
-            result.error("busy", "An update is already installing.", null)
+            callback(Result.failure(FlutterError(errorBusy, "An update is already installing.")))
             return
         }
-        installing = result
+        installing = callback
         storageExecutor.execute {
             try {
                 // Android would reinstall the version already here, and a
@@ -180,7 +186,7 @@ class MainActivity : FlutterActivity() {
                 val archive = packageManager.getPackageArchiveInfo(path, 0)
                 val own = packageManager.getPackageInfo(packageName, 0)
                 if (archive == null || archive.packageName != packageName || versionCode(archive) <= versionCode(own)) {
-                    runOnUiThread { installed("install_failed", "The download is not a newer Scribe. Try again later.") }
+                    runOnUiThread { installed(errorInstallFailed, "The download is not a newer Scribe. Try again later.") }
                     return@execute
                 }
                 val installer = packageManager.packageInstaller
@@ -207,9 +213,9 @@ class MainActivity : FlutterActivity() {
                     session.commit(PendingIntent.getBroadcast(this, id, answer, flags).intentSender)
                 }
             } catch (error: IOException) {
-                runOnUiThread { installed("install_failed", "The update could not be read.") }
+                runOnUiThread { installed(errorInstallFailed, "The update could not be read.") }
             } catch (error: SecurityException) {
-                runOnUiThread { installed("install_failed", "Android did not allow the update.") }
+                runOnUiThread { installed(errorInstallFailed, "Android did not allow the update.") }
             }
         }
     }
@@ -219,7 +225,7 @@ class MainActivity : FlutterActivity() {
 
     /** Answer the Dart call that started an install, once. */
     private fun installed(code: String, message: String) {
-        installing?.error(code, message, null)
+        installing?.invoke(Result.failure(FlutterError(code, message)))
         installing = null
     }
 
@@ -233,21 +239,21 @@ class MainActivity : FlutterActivity() {
                 } else {
                     intent.getParcelableExtra(Intent.EXTRA_INTENT)
                 }
-                if (confirm == null) installed("install_failed", "Android could not ask to install the update.")
+                if (confirm == null) installed(errorInstallFailed, "Android could not ask to install the update.")
                 else startActivity(confirm)
             }
             PackageInstaller.STATUS_SUCCESS -> {
-                installing?.success(null)
+                installing?.invoke(Result.success(Unit))
                 installing = null
             }
-            PackageInstaller.STATUS_FAILURE_ABORTED -> installed("cancelled", "The update was cancelled.")
+            PackageInstaller.STATUS_FAILURE_ABORTED -> installed(errorCancelled, "The update was cancelled.")
             PackageInstaller.STATUS_FAILURE_STORAGE ->
-                installed("install_failed", "There is not enough space to install the update.")
+                installed(errorInstallFailed, "There is not enough space to install the update.")
             PackageInstaller.STATUS_FAILURE_INVALID ->
-                installed("install_failed", "The update file was damaged. Try again.")
+                installed(errorInstallFailed, "The update file was damaged. Try again.")
             PackageInstaller.STATUS_FAILURE_CONFLICT, PackageInstaller.STATUS_FAILURE_INCOMPATIBLE ->
-                installed("install_failed", "This update cannot replace the Scribe on this phone.")
-            else -> installed("install_failed", "Android could not install the update.")
+                installed(errorInstallFailed, "This update cannot replace the Scribe on this phone.")
+            else -> installed(errorInstallFailed, "Android could not install the update.")
         }
     }
 
@@ -268,10 +274,10 @@ class MainActivity : FlutterActivity() {
 
     private fun storage() = AtomicFile(File(noBackupFilesDir, "scribe-state-v1.enc"))
 
-    private fun loadState(): ByteArray? {
+    private fun readState(): ByteArray? {
         val file = storage()
         if (!file.baseFile.exists()) return null
-        require(file.baseFile.length() in 29..(maxBytes + 29).toLong())
+        require(file.baseFile.length() in 29..maxStateBytes + 29)
         val bytes = file.readFully()
         require(bytes[0] == 1.toByte())
         val cipher = Cipher.getInstance("AES/GCM/NoPadding")
@@ -280,7 +286,7 @@ class MainActivity : FlutterActivity() {
         return cipher.doFinal(bytes, 13, bytes.size - 13)
     }
 
-    private fun saveState(bytes: ByteArray) {
+    private fun writeState(bytes: ByteArray) {
         val cipher = Cipher.getInstance("AES/GCM/NoPadding")
         cipher.init(Cipher.ENCRYPT_MODE, key(true))
         cipher.updateAAD(alias.toByteArray(Charsets.UTF_8))

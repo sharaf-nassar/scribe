@@ -1,0 +1,65 @@
+Scribe App Store Exception, version 1.0
+Additional permission under GNU GPL version 3 section 7
+
+Copyright (C) 2026 Sharaf Nassar and the contributors to the Covered Files.
+
+The Covered Files listed below are part of Scribe and are licensed under the
+GNU General Public License as published by the Free Software Foundation,
+either version 3 of the License, or (at your option) any later version (the
+"GPL"). As an additional permission under section 7 of the GNU GPL version 3,
+the copyright holders of the Covered Files grant you the following.
+
+1. Definitions.
+   "Restricted Distribution Channel" means an application store, beta-testing
+   service or app-installation service operated by or under the rules of a
+   platform vendor, such as the Apple App Store, Apple TestFlight, Google
+   Play, and alternative app marketplaces or web distribution that require
+   the platform vendor's notarization or signature, whose terms of service,
+   usage rules, end user license terms, code signing or digital rights
+   management impose restrictions on recipients that the GPL would otherwise
+   forbid.
+   "Channel Terms" means the terms, rules and technical measures that the
+   operator of a Restricted Distribution Channel applies to every application
+   it distributes.
+
+2. Permission. You may convey object code of the Covered Files, or of a work
+   based on them, through a Restricted Distribution Channel. The Channel Terms
+   are not "further restrictions" under sections 7, 10 or 12 of the GPL, and
+   the channel's code signing and digital rights management are not a failure
+   to provide Installation Information under section 6, provided that:
+   a) the complete Corresponding Source of the exact version you convey is
+      available under the GPL, with or without this permission, at no charge,
+      through a means that is not a Restricted Distribution Channel and does
+      not require accepting any Channel Terms, for as long as you offer that
+      object code;
+   b) the application or its listing in the channel states that it is free
+      software under the GPL and tells the user where to obtain that
+      Corresponding Source and the text of the GPL;
+   c) you impose no restriction on recipients beyond the Channel Terms, and
+      no end user license agreement you supply restricts any right the GPL
+      grants;
+   d) instructions sufficient to build that Corresponding Source and install
+      the result on a device with the platform's generally available
+      developer tools are part of, or published with, the Corresponding
+      Source; nothing here requires anyone to disclose keys, certificates or
+      methods held by the platform operator; and
+   e) you comply with the GPL in every other respect.
+
+3. This permission does not limit any right you have under the GPL. If you
+   use the Covered Files under a later version of the GPL, this permission
+   applies to the extent that version allows additional permissions.
+
+4. As section 7 of the GPL allows, you may remove this permission from any
+   copy you convey, or from any part of it. You may extend it to material you
+   add to the Covered Files; material contributed to the Scribe project for
+   the Covered Files is contributed under the GPL with this permission (see
+   CONTRIBUTING.md).
+
+5. Covered Files. This permission applies only to:
+   - every file under apps/mobile/ in the Scribe repository, and
+   - every file under crates/scribe-remote-core/ in the Scribe repository,
+   except files that state a different license or a different copyright
+   holder who has not granted this permission, and except third-party
+   components, which keep their own licenses. It does not apply to any other
+   part of Scribe unless that file, or a notice in its directory, says it
+   does.

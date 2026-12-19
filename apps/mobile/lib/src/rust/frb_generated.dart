@@ -69,7 +69,7 @@ class RustLib extends BaseEntrypoint<RustLibApi, RustLibApiImpl, RustLibWire> {
   String get codegenVersion => '2.13.0';
 
   @override
-  int get rustContentHash => -1788419349;
+  int get rustContentHash => -1702489725;
 
   static const kDefaultExternalLibraryLoaderConfig =
       ExternalLibraryLoaderConfig(
@@ -126,10 +126,16 @@ abstract class RustLibApi extends BaseApi {
     required int rows,
   });
 
+  Future<void> crateApiSimpleRemoteSessionSendChord({
+    required RemoteSession that,
+    required String character,
+    required Held held,
+  });
+
   Future<void> crateApiSimpleRemoteSessionSendKey({
     required RemoteSession that,
-    required String name,
-    required int modifiers,
+    required TerminalKey key,
+    required Held held,
   });
 
   Future<void> crateApiSimpleRemoteSessionSendPaste({
@@ -156,9 +162,15 @@ abstract class RustLibApi extends BaseApi {
     required bool force,
   });
 
+  String? crateApiSimpleFingerprintWords({required String fingerprint});
+
   Future<void> crateApiSimpleInitApp();
 
+  bool crateApiSimpleLinkLost({required FailureCode code});
+
   Future<Credential> crateApiSimpleNewCredential();
+
+  String? crateApiSimplePasteProblem({required String text});
 
   RustArcIncrementStrongCountFnType get rust_arc_increment_strong_count_Dial;
 
@@ -567,10 +579,10 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
       );
 
   @override
-  Future<void> crateApiSimpleRemoteSessionSendKey({
+  Future<void> crateApiSimpleRemoteSessionSendChord({
     required RemoteSession that,
-    required String name,
-    required int modifiers,
+    required String character,
+    required Held held,
   }) {
     return handler.executeNormal(
       NormalTask(
@@ -580,8 +592,8 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
             that,
             serializer,
           );
-          sse_encode_String(name, serializer);
-          sse_encode_u_8(modifiers, serializer);
+          sse_encode_String(character, serializer);
+          sse_encode_box_autoadd_held(held, serializer);
           pdeCallFfi(
             generalizedFrbRustBinding,
             serializer,
@@ -593,8 +605,48 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
           decodeSuccessData: sse_decode_unit,
           decodeErrorData: sse_decode_failure,
         ),
+        constMeta: kCrateApiSimpleRemoteSessionSendChordConstMeta,
+        argValues: [that, character, held],
+        apiImpl: this,
+      ),
+    );
+  }
+
+  TaskConstMeta get kCrateApiSimpleRemoteSessionSendChordConstMeta =>
+      const TaskConstMeta(
+        debugName: "RemoteSession_send_chord",
+        argNames: ["that", "character", "held"],
+      );
+
+  @override
+  Future<void> crateApiSimpleRemoteSessionSendKey({
+    required RemoteSession that,
+    required TerminalKey key,
+    required Held held,
+  }) {
+    return handler.executeNormal(
+      NormalTask(
+        callFfi: (port_) {
+          final serializer = SseSerializer(generalizedFrbRustBinding);
+          sse_encode_Auto_Ref_RustOpaque_flutter_rust_bridgefor_generatedRustAutoOpaqueInnerRemoteSession(
+            that,
+            serializer,
+          );
+          sse_encode_terminal_key(key, serializer);
+          sse_encode_box_autoadd_held(held, serializer);
+          pdeCallFfi(
+            generalizedFrbRustBinding,
+            serializer,
+            funcId: 13,
+            port: port_,
+          );
+        },
+        codec: SseCodec(
+          decodeSuccessData: sse_decode_unit,
+          decodeErrorData: sse_decode_failure,
+        ),
         constMeta: kCrateApiSimpleRemoteSessionSendKeyConstMeta,
-        argValues: [that, name, modifiers],
+        argValues: [that, key, held],
         apiImpl: this,
       ),
     );
@@ -603,7 +655,7 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
   TaskConstMeta get kCrateApiSimpleRemoteSessionSendKeyConstMeta =>
       const TaskConstMeta(
         debugName: "RemoteSession_send_key",
-        argNames: ["that", "name", "modifiers"],
+        argNames: ["that", "key", "held"],
       );
 
   @override
@@ -623,7 +675,7 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
           pdeCallFfi(
             generalizedFrbRustBinding,
             serializer,
-            funcId: 13,
+            funcId: 14,
             port: port_,
           );
         },
@@ -663,7 +715,7 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
           pdeCallFfi(
             generalizedFrbRustBinding,
             serializer,
-            funcId: 14,
+            funcId: 15,
             port: port_,
           );
         },
@@ -699,7 +751,7 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
           pdeCallFfi(
             generalizedFrbRustBinding,
             serializer,
-            funcId: 15,
+            funcId: 16,
             port: port_,
           );
         },
@@ -735,7 +787,7 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
           pdeCallFfi(
             generalizedFrbRustBinding,
             serializer,
-            funcId: 16,
+            funcId: 17,
             port: port_,
           );
         },
@@ -773,7 +825,7 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
           pdeCallFfi(
             generalizedFrbRustBinding,
             serializer,
-            funcId: 17,
+            funcId: 18,
             port: port_,
           );
         },
@@ -795,6 +847,32 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
       );
 
   @override
+  String? crateApiSimpleFingerprintWords({required String fingerprint}) {
+    return handler.executeSync(
+      SyncTask(
+        callFfi: () {
+          final serializer = SseSerializer(generalizedFrbRustBinding);
+          sse_encode_String(fingerprint, serializer);
+          return pdeCallFfi(generalizedFrbRustBinding, serializer, funcId: 19)!;
+        },
+        codec: SseCodec(
+          decodeSuccessData: sse_decode_opt_String,
+          decodeErrorData: null,
+        ),
+        constMeta: kCrateApiSimpleFingerprintWordsConstMeta,
+        argValues: [fingerprint],
+        apiImpl: this,
+      ),
+    );
+  }
+
+  TaskConstMeta get kCrateApiSimpleFingerprintWordsConstMeta =>
+      const TaskConstMeta(
+        debugName: "fingerprint_words",
+        argNames: ["fingerprint"],
+      );
+
+  @override
   Future<void> crateApiSimpleInitApp() {
     return handler.executeNormal(
       NormalTask(
@@ -803,7 +881,7 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
           pdeCallFfi(
             generalizedFrbRustBinding,
             serializer,
-            funcId: 18,
+            funcId: 20,
             port: port_,
           );
         },
@@ -822,6 +900,29 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
       const TaskConstMeta(debugName: "init_app", argNames: []);
 
   @override
+  bool crateApiSimpleLinkLost({required FailureCode code}) {
+    return handler.executeSync(
+      SyncTask(
+        callFfi: () {
+          final serializer = SseSerializer(generalizedFrbRustBinding);
+          sse_encode_failure_code(code, serializer);
+          return pdeCallFfi(generalizedFrbRustBinding, serializer, funcId: 21)!;
+        },
+        codec: SseCodec(
+          decodeSuccessData: sse_decode_bool,
+          decodeErrorData: null,
+        ),
+        constMeta: kCrateApiSimpleLinkLostConstMeta,
+        argValues: [code],
+        apiImpl: this,
+      ),
+    );
+  }
+
+  TaskConstMeta get kCrateApiSimpleLinkLostConstMeta =>
+      const TaskConstMeta(debugName: "link_lost", argNames: ["code"]);
+
+  @override
   Future<Credential> crateApiSimpleNewCredential() {
     return handler.executeNormal(
       NormalTask(
@@ -830,7 +931,7 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
           pdeCallFfi(
             generalizedFrbRustBinding,
             serializer,
-            funcId: 19,
+            funcId: 22,
             port: port_,
           );
         },
@@ -847,6 +948,29 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
 
   TaskConstMeta get kCrateApiSimpleNewCredentialConstMeta =>
       const TaskConstMeta(debugName: "new_credential", argNames: []);
+
+  @override
+  String? crateApiSimplePasteProblem({required String text}) {
+    return handler.executeSync(
+      SyncTask(
+        callFfi: () {
+          final serializer = SseSerializer(generalizedFrbRustBinding);
+          sse_encode_String(text, serializer);
+          return pdeCallFfi(generalizedFrbRustBinding, serializer, funcId: 23)!;
+        },
+        codec: SseCodec(
+          decodeSuccessData: sse_decode_opt_String,
+          decodeErrorData: null,
+        ),
+        constMeta: kCrateApiSimplePasteProblemConstMeta,
+        argValues: [text],
+        apiImpl: this,
+      ),
+    );
+  }
+
+  TaskConstMeta get kCrateApiSimplePasteProblemConstMeta =>
+      const TaskConstMeta(debugName: "paste_problem", argNames: ["text"]);
 
   RustArcIncrementStrongCountFnType
   get rust_arc_increment_strong_count_Dial => wire
@@ -925,9 +1049,21 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
   }
 
   @protected
+  AgentState dco_decode_agent_state(dynamic raw) {
+    // Codec=Dco (DartCObject based), see doc to use other codecs
+    return AgentState.values[raw as int];
+  }
+
+  @protected
   bool dco_decode_bool(dynamic raw) {
     // Codec=Dco (DartCObject based), see doc to use other codecs
     return raw as bool;
+  }
+
+  @protected
+  AgentState dco_decode_box_autoadd_agent_state(dynamic raw) {
+    // Codec=Dco (DartCObject based), see doc to use other codecs
+    return dco_decode_agent_state(raw);
   }
 
   @protected
@@ -952,6 +1088,12 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
   DisplayScene dco_decode_box_autoadd_display_scene(dynamic raw) {
     // Codec=Dco (DartCObject based), see doc to use other codecs
     return dco_decode_display_scene(raw);
+  }
+
+  @protected
+  Held dco_decode_box_autoadd_held(dynamic raw) {
+    // Codec=Dco (DartCObject based), see doc to use other codecs
+    return dco_decode_held(raw);
   }
 
   @protected
@@ -1098,10 +1240,35 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
     if (arr.length != 3)
       throw Exception('unexpected arr length: expect 3 but see ${arr.length}');
     return Failure(
-      code: dco_decode_String(arr[0]),
+      code: dco_decode_failure_code(arr[0]),
       message: dco_decode_String(arr[1]),
       fingerprint: dco_decode_opt_String(arr[2]),
     );
+  }
+
+  @protected
+  FailureCode dco_decode_failure_code(dynamic raw) {
+    // Codec=Dco (DartCObject based), see doc to use other codecs
+    return FailureCode.values[raw as int];
+  }
+
+  @protected
+  Held dco_decode_held(dynamic raw) {
+    // Codec=Dco (DartCObject based), see doc to use other codecs
+    final arr = raw as List<dynamic>;
+    if (arr.length != 3)
+      throw Exception('unexpected arr length: expect 3 but see ${arr.length}');
+    return Held(
+      shift: dco_decode_bool(arr[0]),
+      alt: dco_decode_bool(arr[1]),
+      control: dco_decode_bool(arr[2]),
+    );
+  }
+
+  @protected
+  int dco_decode_i_32(dynamic raw) {
+    // Codec=Dco (DartCObject based), see doc to use other codecs
+    return raw as int;
   }
 
   @protected
@@ -1183,6 +1350,12 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
   }
 
   @protected
+  AgentState? dco_decode_opt_box_autoadd_agent_state(dynamic raw) {
+    // Codec=Dco (DartCObject based), see doc to use other codecs
+    return raw == null ? null : dco_decode_box_autoadd_agent_state(raw);
+  }
+
+  @protected
   Credential? dco_decode_opt_box_autoadd_credential(dynamic raw) {
     // Codec=Dco (DartCObject based), see doc to use other codecs
     return raw == null ? null : dco_decode_box_autoadd_credential(raw);
@@ -1258,7 +1431,7 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
       title: dco_decode_String(arr[1]),
       workspace: dco_decode_opt_String(arr[2]),
       cwd: dco_decode_opt_String(arr[3]),
-      state: dco_decode_opt_String(arr[4]),
+      state: dco_decode_opt_box_autoadd_agent_state(arr[4]),
     );
   }
 
@@ -1269,6 +1442,12 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
     if (arr.length != 1)
       throw Exception('unexpected arr length: expect 1 but see ${arr.length}');
     return TabView(panes: dco_decode_list_pane_view(arr[0]));
+  }
+
+  @protected
+  TerminalKey dco_decode_terminal_key(dynamic raw) {
+    // Codec=Dco (DartCObject based), see doc to use other codecs
+    return TerminalKey.values[raw as int];
   }
 
   @protected
@@ -1419,9 +1598,22 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
   }
 
   @protected
+  AgentState sse_decode_agent_state(SseDeserializer deserializer) {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    var inner = sse_decode_i_32(deserializer);
+    return AgentState.values[inner];
+  }
+
+  @protected
   bool sse_decode_bool(SseDeserializer deserializer) {
     // Codec=Sse (Serialization based), see doc to use other codecs
     return deserializer.buffer.getUint8() != 0;
+  }
+
+  @protected
+  AgentState sse_decode_box_autoadd_agent_state(SseDeserializer deserializer) {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    return (sse_decode_agent_state(deserializer));
   }
 
   @protected
@@ -1452,6 +1644,12 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
   ) {
     // Codec=Sse (Serialization based), see doc to use other codecs
     return (sse_decode_display_scene(deserializer));
+  }
+
+  @protected
+  Held sse_decode_box_autoadd_held(SseDeserializer deserializer) {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    return (sse_decode_held(deserializer));
   }
 
   @protected
@@ -1621,7 +1819,7 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
   @protected
   Failure sse_decode_failure(SseDeserializer deserializer) {
     // Codec=Sse (Serialization based), see doc to use other codecs
-    var var_code = sse_decode_String(deserializer);
+    var var_code = sse_decode_failure_code(deserializer);
     var var_message = sse_decode_String(deserializer);
     var var_fingerprint = sse_decode_opt_String(deserializer);
     return Failure(
@@ -1629,6 +1827,28 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
       message: var_message,
       fingerprint: var_fingerprint,
     );
+  }
+
+  @protected
+  FailureCode sse_decode_failure_code(SseDeserializer deserializer) {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    var inner = sse_decode_i_32(deserializer);
+    return FailureCode.values[inner];
+  }
+
+  @protected
+  Held sse_decode_held(SseDeserializer deserializer) {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    var var_shift = sse_decode_bool(deserializer);
+    var var_alt = sse_decode_bool(deserializer);
+    var var_control = sse_decode_bool(deserializer);
+    return Held(shift: var_shift, alt: var_alt, control: var_control);
+  }
+
+  @protected
+  int sse_decode_i_32(SseDeserializer deserializer) {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    return deserializer.buffer.getInt32();
   }
 
   @protected
@@ -1778,6 +1998,19 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
   }
 
   @protected
+  AgentState? sse_decode_opt_box_autoadd_agent_state(
+    SseDeserializer deserializer,
+  ) {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+
+    if (sse_decode_bool(deserializer)) {
+      return (sse_decode_box_autoadd_agent_state(deserializer));
+    } else {
+      return null;
+    }
+  }
+
+  @protected
   Credential? sse_decode_opt_box_autoadd_credential(
     SseDeserializer deserializer,
   ) {
@@ -1887,7 +2120,7 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
     var var_title = sse_decode_String(deserializer);
     var var_workspace = sse_decode_opt_String(deserializer);
     var var_cwd = sse_decode_opt_String(deserializer);
-    var var_state = sse_decode_opt_String(deserializer);
+    var var_state = sse_decode_opt_box_autoadd_agent_state(deserializer);
     return SessionRow(
       id: var_id,
       title: var_title,
@@ -1902,6 +2135,13 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
     // Codec=Sse (Serialization based), see doc to use other codecs
     var var_panes = sse_decode_list_pane_view(deserializer);
     return TabView(panes: var_panes);
+  }
+
+  @protected
+  TerminalKey sse_decode_terminal_key(SseDeserializer deserializer) {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    var inner = sse_decode_i_32(deserializer);
+    return TerminalKey.values[inner];
   }
 
   @protected
@@ -1975,12 +2215,6 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
       tabs: var_tabs,
       activeTab: var_activeTab,
     );
-  }
-
-  @protected
-  int sse_decode_i_32(SseDeserializer deserializer) {
-    // Codec=Sse (Serialization based), see doc to use other codecs
-    return deserializer.buffer.getInt32();
   }
 
   @protected
@@ -2068,9 +2302,24 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
   }
 
   @protected
+  void sse_encode_agent_state(AgentState self, SseSerializer serializer) {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    sse_encode_i_32(self.index, serializer);
+  }
+
+  @protected
   void sse_encode_bool(bool self, SseSerializer serializer) {
     // Codec=Sse (Serialization based), see doc to use other codecs
     serializer.buffer.putUint8(self ? 1 : 0);
+  }
+
+  @protected
+  void sse_encode_box_autoadd_agent_state(
+    AgentState self,
+    SseSerializer serializer,
+  ) {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    sse_encode_agent_state(self, serializer);
   }
 
   @protected
@@ -2107,6 +2356,12 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
   ) {
     // Codec=Sse (Serialization based), see doc to use other codecs
     sse_encode_display_scene(self, serializer);
+  }
+
+  @protected
+  void sse_encode_box_autoadd_held(Held self, SseSerializer serializer) {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    sse_encode_held(self, serializer);
   }
 
   @protected
@@ -2220,9 +2475,29 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
   @protected
   void sse_encode_failure(Failure self, SseSerializer serializer) {
     // Codec=Sse (Serialization based), see doc to use other codecs
-    sse_encode_String(self.code, serializer);
+    sse_encode_failure_code(self.code, serializer);
     sse_encode_String(self.message, serializer);
     sse_encode_opt_String(self.fingerprint, serializer);
+  }
+
+  @protected
+  void sse_encode_failure_code(FailureCode self, SseSerializer serializer) {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    sse_encode_i_32(self.index, serializer);
+  }
+
+  @protected
+  void sse_encode_held(Held self, SseSerializer serializer) {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    sse_encode_bool(self.shift, serializer);
+    sse_encode_bool(self.alt, serializer);
+    sse_encode_bool(self.control, serializer);
+  }
+
+  @protected
+  void sse_encode_i_32(int self, SseSerializer serializer) {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    serializer.buffer.putInt32(self);
   }
 
   @protected
@@ -2368,6 +2643,19 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
   }
 
   @protected
+  void sse_encode_opt_box_autoadd_agent_state(
+    AgentState? self,
+    SseSerializer serializer,
+  ) {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+
+    sse_encode_bool(self != null, serializer);
+    if (self != null) {
+      sse_encode_box_autoadd_agent_state(self, serializer);
+    }
+  }
+
+  @protected
   void sse_encode_opt_box_autoadd_credential(
     Credential? self,
     SseSerializer serializer,
@@ -2465,13 +2753,19 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
     sse_encode_String(self.title, serializer);
     sse_encode_opt_String(self.workspace, serializer);
     sse_encode_opt_String(self.cwd, serializer);
-    sse_encode_opt_String(self.state, serializer);
+    sse_encode_opt_box_autoadd_agent_state(self.state, serializer);
   }
 
   @protected
   void sse_encode_tab_view(TabView self, SseSerializer serializer) {
     // Codec=Sse (Serialization based), see doc to use other codecs
     sse_encode_list_pane_view(self.panes, serializer);
+  }
+
+  @protected
+  void sse_encode_terminal_key(TerminalKey self, SseSerializer serializer) {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    sse_encode_i_32(self.index, serializer);
   }
 
   @protected
@@ -2529,12 +2823,6 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
     sse_encode_f_64(self.height, serializer);
     sse_encode_list_tab_view(self.tabs, serializer);
     sse_encode_u_32(self.activeTab, serializer);
-  }
-
-  @protected
-  void sse_encode_i_32(int self, SseSerializer serializer) {
-    // Codec=Sse (Serialization based), see doc to use other codecs
-    serializer.buffer.putInt32(self);
   }
 }
 
@@ -2634,11 +2922,20 @@ class RemoteSessionImpl extends RustOpaque implements RemoteSession {
         rows: rows,
       );
 
-  Future<void> sendKey({required String name, required int modifiers}) =>
+  /// Press a character's key with modifiers held, such as Control and c.
+  Future<void> sendChord({required String character, required Held held}) =>
+      RustLib.instance.api.crateApiSimpleRemoteSessionSendChord(
+        that: this,
+        character: character,
+        held: held,
+      );
+
+  /// Press a key that is not a character.
+  Future<void> sendKey({required TerminalKey key, required Held held}) =>
       RustLib.instance.api.crateApiSimpleRemoteSessionSendKey(
         that: this,
-        name: name,
-        modifiers: modifiers,
+        key: key,
+        held: held,
       );
 
   /// An explicit paste; the host brackets it when the application asked.

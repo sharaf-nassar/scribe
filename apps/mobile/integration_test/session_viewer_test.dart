@@ -16,7 +16,10 @@ import 'support.dart';
 
 void main() {
   IntegrationTestWidgetsFlutterBinding.ensureInitialized();
-  setUpAll(() async => RustLib.init());
+  setUpAll(() async {
+    await RustLib.init();
+    await settleSimulator();
+  });
 
   testWidgets(
     'verify host, observe, explicitly control and release one session',

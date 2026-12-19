@@ -16,7 +16,11 @@ void main() {
           options: const ConnectionOptions(host: '', port: 0, tailnet: false),
         ),
         throwsA(
-          isA<Failure>().having((error) => error.code, 'code', 'address'),
+          isA<Failure>().having(
+            (error) => error.code,
+            'code',
+            FailureCode.address,
+          ),
         ),
       );
       dial.cancel();
@@ -28,7 +32,13 @@ void main() {
             tailnet: true,
           ),
         ),
-        throwsA(isA<Failure>().having((error) => error.code, 'code', 'closed')),
+        throwsA(
+          isA<Failure>().having(
+            (error) => error.code,
+            'code',
+            FailureCode.closed,
+          ),
+        ),
       );
     },
   );

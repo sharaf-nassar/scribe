@@ -3,8 +3,10 @@ import 'dart:io';
 import 'package:flutter/services.dart';
 import 'package:flutter/widgets.dart';
 import 'package:flutter_test/flutter_test.dart';
-import 'package:scribe_mobile/storage.dart';
+import 'package:scribe_mobile/device.dart';
 import 'package:scribe_mobile/update.dart';
+
+import 'support.dart';
 
 /// A stand-in for the release page: a manifest and an APK, reached through
 /// the redirect the real one answers with.
@@ -61,32 +63,17 @@ void main() {
   HttpOverrides.global = null;
 
   late _Releases releases;
-  // What the platform was handed to install, and how it answers.
-  List<int>? handed;
-  PlatformException? refusal;
+  // Android's installer: what it was handed, and how it answers.
+  late FakeInstaller android;
 
   setUp(() async {
     releases = await _Releases.start();
-    handed = null;
-    refusal = null;
-    TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
-        .setMockMethodCallHandler(platform, (call) async {
-          if (call.method == 'appVersion') {
-            return {'name': '0.2.5', 'code': 2005};
-          }
-          if (call.method == 'installUpdate') {
-            handed = File(call.arguments as String).readAsBytesSync();
-            if (refusal != null) throw refusal!;
-            return null;
-          }
-          throw MissingPluginException();
-        });
+    fakeDevice();
+    final real = installer;
+    installer = android = FakeInstaller();
+    addTearDown(() => installer = real);
   });
-  tearDown(() async {
-    TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
-        .setMockMethodCallHandler(platform, null);
-    await releases.stop();
-  });
+  tearDown(() => releases.stop());
 
   // The clock the updater reads, which a test moves.
   var clock = DateTime(2026, 12, 18, 9);
@@ -120,6 +107,32 @@ void main() {
     }
   });
 
+  test('the app reads what the release build writes, where it puts it', () {
+    // The manifest the build script prints, with values filled in as it
+    // would fill them, must be one this app can read.
+    final script = File('../../dist/ci/build-android-apk.sh')
+        .readAsStringSync();
+    final format = RegExp(r"printf '(\{.*\})\\n'").firstMatch(script)![1]!;
+    final written = format
+        .replaceFirst('%s', '1.2.3')
+        .replaceFirst('%d', '1002003')
+        .replaceFirst('%d', '42')
+        .replaceFirst('%s', 'ab' * 32);
+    final release = Release.parse(written);
+    expect(
+      (release.version, release.code, release.size),
+      ('1.2.3', 1002003, 42),
+    );
+    // Both files are published under the names the app asks for.
+    expect(script, contains('/scribe-mobile.apk"'));
+    expect(script, contains('/scribe-mobile.json"'));
+    // The link in the desktop's settings window is the same place.
+    final desktop = File(
+      '../../crates/scribe-client/src/settings/mobile_app.rs',
+    ).readAsStringSync();
+    expect(desktop, contains('"$updateBase/scribe-mobile.apk"'));
+  });
+
   test(
     'a newer release is offered, downloaded and handed to Android',
     () async {
@@ -137,7 +150,7 @@ void main() {
         if (update.progress != null) seen.add(update.progress!);
       });
       await update.install();
-      expect(handed, [1, 2, 3, 4, 5]);
+      expect(android.handed, [1, 2, 3, 4, 5]);
       expect(seen.last, 1.0);
       // Android answered without replacing the app, so nothing is in flight
       // and the downloaded file is gone.
@@ -158,7 +171,7 @@ void main() {
     await update.load();
     expect(releases.latest, 'v10');
     await update.install();
-    expect(handed, [1, 2, 3, 4, 5]);
+    expect(android.handed, [1, 2, 3, 4, 5]);
   });
 
   test('coming back to the app looks again once a day', () async {
@@ -256,7 +269,7 @@ void main() {
       ]) {
         releases.apk = wrong;
         await update.install();
-        expect(handed, isNull, reason: '$wrong');
+        expect(android.handed, isNull, reason: '$wrong');
         expect(update.message, 'The update did not download completely.');
         // The update is still on offer, to try again.
         expect(update.available, isNotNull);
@@ -272,11 +285,14 @@ void main() {
     final update = updater();
     await update.load();
 
-    refusal = PlatformException(code: 'install_failed', message: 'No space.');
+    android.refusal = PlatformException(
+      code: errorInstallFailed,
+      message: 'No space.',
+    );
     await update.install();
     expect(update.message, 'No space.');
 
-    refusal = PlatformException(code: 'cancelled');
+    android.refusal = PlatformException(code: errorCancelled);
     await update.install();
     expect(update.message, isNull);
     expect(update.available, isNotNull);

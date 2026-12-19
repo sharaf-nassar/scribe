@@ -17,7 +17,10 @@ import 'support.dart';
 /// Figures mean something only from a profile build on a real device.
 void main() {
   final binding = IntegrationTestWidgetsFlutterBinding.ensureInitialized();
-  setUpAll(() async => RustLib.init());
+  setUpAll(() async {
+    await RustLib.init();
+    await settleSimulator();
+  });
 
   testWidgets('key echo latency, frame times and reconnect recovery', (
     tester,

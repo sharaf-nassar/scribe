@@ -3814,11 +3814,11 @@ the desktop. Old local servers retain the legacy byte path.
 
 ## Mobile Session Client
 
-`apps/mobile/` is the Android-first Flutter session client backed by `scribe-remote-core`. It offers observation, typing that is shared or taken by lease as the host decides, geometry override and canonical images.
+`apps/mobile/` is the Flutter session client for Android and iPhone, backed by `scribe-remote-core`. It offers observation, typing that is shared or taken by lease as the host decides, geometry override and canonical images.
 
 [[apps/mobile/rust/src/api/simple.rs]] is the single generated-binding boundary:
-it owns the cancellable dial and session, maps shared errors to stable failure
-codes, deduplicates unchanged frames and control state, projects placements
+it owns the cancellable dial and session, maps shared errors to a
+`FailureCode` enum, deduplicates unchanged frames and control state, projects placements
 through the shared geometry module and caches canonical pixels per scene
 revision within the 8 MiB budget. `apps/mobile/lib/connection.dart` is the one
 owner of the live link: saved hosts, the dial, the session list, frame
@@ -3842,12 +3842,39 @@ Equal backgrounds merge into one rectangle per run. The viewport listens to
 the latest frame directly, so a frame that changes only terminal content
 repaints the terminal without rebuilding the surrounding controls.
 `apps/mobile/lib/storage.dart` round-trips hosts, pins and the device
-credential through the platform channel implemented by
-`apps/mobile/android/app/src/main/kotlin/dev/scribe/scribe_mobile/MainActivity.kt`.
+credential through the phone ([[client#Client#Mobile Session Client#Phone interface]]).
+
+Nothing crosses the bridge as a string the two sides must spell alike. A key
+that is not a character is a `TerminalKey`, a character pressed with
+modifiers is a chord, and the modifiers are a `Held` of three flags, so the
+bit values `apps/mobile/lib/keys.dart` combines them with stay private to
+Dart. A failure carries a `FailureCode`, and
+[[apps/mobile/rust/src/api/simple.rs#link_lost]] is the one definition of
+which codes mean the link is gone, used by the input path in Rust and the
+reconnect logic in Dart. What may be pasted is likewise decided once, by
+[[apps/mobile/rust/src/api/simple.rs#paste_problem]]. The numbers a frame
+does carry (style bits, underline kinds, the default background, the image
+placeholder glyph) are named in `apps/mobile/lib/cells.dart`, and a test
+holds each to the Rust source it comes from. An agent's state arrives as an
+`AgentState`, read from the name the session list carries; a name this app
+does not know is no state.
+
+`apps/mobile/lib/terminal_input.dart` is the on-screen keyboard's side of
+typing: a hidden text client whose buffer is padding, so that Backspace
+always has something to delete, and whose changes become text, Backspace and
+Enter for the session. Moving the keyboard's own cursor moves the terminal's.
+Android reports that as a selection change in the buffer; an iPhone reports a
+drag along its space bar as a floating cursor instead, which becomes one
+arrow per ten points of travel and never an up or down. Return differs too.
+Android's key has no action and types a line break. An iPhone has no key
+without an action (asking for none is an error there), so the app asks for
+the one that keeps the Return label, and because an iPhone may then report
+one press as both the action and the line break it types, a line break that
+follows its action at once is not sent again.
 
 The first screen lists saved computers and, below them, the ones the local
-network is advertising. Opening it or pulling to refresh asks `MainActivity.kt`
-to browse `_scribe._tcp` with Android's `NsdManager` for three seconds and
+network is advertising. Opening it or pulling to refresh asks the phone
+to browse `_scribe._tcp` for three seconds and
 lists the hosts that resolved, preferring an IPv4 address. A saved computer
 being advertised shows a solid dot; one found for the first time contributes
 its advertised name as a display label only. An advert is an untrusted
@@ -3855,13 +3882,15 @@ hint that supplies only an address and port: malformed entries are dropped and
 connecting goes through the same fingerprint verification as manual entry.
 
 LAN dialing verifies the actual server SPKI before sending a session preamble.
-An unknown host requires fingerprint confirmation; a saved host with a changed key
+An unknown host requires fingerprint confirmation: the sheet shows the six
+words the computer's settings show beside "This device", from the same shared
+table, with every hex digit below them. The phone once showed only the hex,
+which could not be compared with the words the computer shows. A saved host with a changed key
 fails until the user explicitly forgets it. Manual entry reuses a saved endpoint's
-pin rather than silently treating it as a new host. Android stores credentials
-and hosts using Keystore AES-GCM under no-backup storage; storage failure never
+pin rather than silently treating it as a new host. Storage failure never
 falls back to plaintext or silently removes a remembered pin.
 
-The native Android adapter checks for an active VPN before Tailscale dialing;
+The phone is asked whether a VPN is up before Tailscale dialing;
 the Rust client additionally restricts destination IPs to Tailscale node ranges.
 Backgrounding cancels an in-flight dial and closes the observer. Foreground
 reconnect uses bounded backoff and returns only to viewing, never window takeover.
@@ -3955,6 +3984,53 @@ Flutter's license registry, and the first screen's menu opens the standard licen
 page. `apps/mobile/generate-notices.py` rebuilds that asset from the license
 files of every crate the bridge links, grouped by identical text; rerun it
 after `rust/Cargo.lock` changes.
+
+### Phone interface
+
+What the app asks of the phone it runs on is declared once, in `apps/mobile/pigeons/device.dart`, and generated into the Dart caller and the Kotlin and Swift interfaces the two phones implement.
+
+A side that drifts from the declaration stops compiling, and CI fails when
+the committed output is not what the declaration generates. The questions
+are few: load and save the state (opaque bytes, at most 64 KiB), search the
+local network, whether a VPN is up, the app's version, and on Android
+install an update. `apps/mobile/lib/device.dart` holds the two callers, which
+tests replace.
+
+Policy lives in Dart so that it is written once. The service name, the
+search window and the result limit are passed down with each search. A phone
+answers a failure with a code alone, declared beside the questions, and
+`deviceProblem` words it; Android and iPhone therefore cannot say one failure
+two ways. Only Android's install failures still carry their own text, since
+no second platform repeats them.
+
+How each phone answers is deliberately its own:
+
+- **Saved state.** Android seals it with a Keystore AES-GCM key in a
+  no-backup file. An iPhone keeps it as one Keychain item, readable only
+  while this device is unlocked and never synced or restored elsewhere,
+  which needs no file or cipher. Keychain items outlive an app's removal, so
+  a marker file that is deleted with the app lets the next install forget
+  the earlier identity, as Android does; the item is deleted only once the
+  marker is written, so a failure to write it cannot cost the identity on
+  every launch.
+- **Search.** Android uses `NsdManager`. An iPhone uses `NWBrowser`, may
+  browse only for services its `Info.plist` declares, and resolves each
+  result with a UDP connection, which yields an address without sending the
+  computer anything. Its window opens when the browser is ready, and a
+  refusal by the user is its own code, so the app can say to allow the local
+  network. Raw mDNS from Rust was rejected: on iOS it needs an entitlement
+  Apple must grant.
+- **VPN.** Android asks whether the active network is a VPN. iOS always has
+  tunnel interfaces of its own, so an iPhone looks for one holding a tailnet
+  address (100.64.0.0/10).
+- **Screen privacy.** Android refuses capture outright. iOS cannot refuse a
+  screenshot; `PrivacyCover.swift` covers the app once it is in the
+  background, which is in time for the app switcher's picture, and while
+  the screen is recorded or mirrored.
+
+An iPhone has no installer: the App Store updates it, so the updater is
+enabled only for a released Android build and an iPhone build shows its
+version where an unreleased Android build says it is one.
 
 ### Self-update
 

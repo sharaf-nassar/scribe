@@ -14,6 +14,16 @@ time of this relicensing. The contributors have not assigned copyright or
 required a contributor license agreement; the prior permissive contributions
 are compatible with this one-way GPL-3.0-or-later relicensing.
 
+App store exception
+-------------------
+
+The files under apps/mobile/ and crates/scribe-remote-core/ carry an
+additional permission under section 7 of the GPL, the Scribe App Store
+Exception in LICENSE-APP-STORE-EXCEPTION, granted by their copyright holder
+so that the phone app built from them can be distributed through app stores.
+Contributions to them are accepted under the GPL with that permission; see
+CONTRIBUTING.md.
+
 Third-party attribution
 -----------------------
 

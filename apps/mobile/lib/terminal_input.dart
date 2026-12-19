@@ -1,6 +1,9 @@
 import 'dart:async';
 
+import 'package:flutter/foundation.dart';
 import 'package:flutter/services.dart';
+
+import 'src/rust/api/simple.dart';
 
 /// The on-screen keyboard wired straight to the session: every committed
 /// character, deletion and Enter leaves as it happens, with no draft field.
@@ -19,8 +22,8 @@ class TerminalKeyboard with TextInputClient {
   /// Committed characters, in order.
   final ValueChanged<String> onText;
 
-  /// A named key: `backspace`, `enter`, `left` or `right`.
-  final ValueChanged<String> onKey;
+  /// A key the keyboard stands for: Backspace, Enter, or an arrow.
+  final ValueChanged<TerminalKey> onKey;
 
   /// Text the keyboard is still composing; empty when there is none.
   final ValueChanged<String> onComposing;
@@ -42,11 +45,15 @@ class TerminalKeyboard with TextInputClient {
     if (!attached) {
       _connection = TextInput.attach(
         this,
-        const TextInputConfiguration(
+        TextInputConfiguration(
           // A password-style field is the one input type keyboards neither
           // predict, correct nor learn from, and it brings a number row.
           inputType: TextInputType.visiblePassword,
-          inputAction: TextInputAction.none,
+          // An iPhone has no key without an action; this one keeps the
+          // key's ordinary Return label.
+          inputAction: defaultTargetPlatform == TargetPlatform.iOS
+              ? TextInputAction.newline
+              : TextInputAction.none,
           autocorrect: false,
           enableSuggestions: false,
           enableIMEPersonalizedLearning: false,
@@ -95,7 +102,7 @@ class TerminalKeyboard with TextInputClient {
       final moved = value.selection.baseOffset - text.length;
       if (value.selection.isValid && moved != 0) {
         for (var count = moved.abs().clamp(0, 32); count > 0; count--) {
-          onKey(moved < 0 ? 'left' : 'right');
+          onKey(moved < 0 ? TerminalKey.left : TerminalKey.right);
         }
         _value = value.copyWith(
           selection: TextSelection.collapsed(offset: text.length),
@@ -111,11 +118,22 @@ class TerminalKeyboard with TextInputClient {
       same++;
     }
     for (final _ in _committed.substring(same).runes) {
-      onKey('backspace');
+      onKey(TerminalKey.backspace);
     }
     final lines = text.substring(same).split('\n');
+    // An iPhone may report one press of Return twice, as an action and as
+    // the line break it types; the action has already sent it.
+    final reported = _returned;
+    _returned = null;
+    var breaks =
+        reported != null &&
+            DateTime.now().difference(reported) < _sameReturn &&
+            lines.length > 1 &&
+            lines.first.isEmpty
+        ? -1
+        : 0;
     for (var index = 0; index < lines.length; index++) {
-      if (index > 0) onKey('enter');
+      if (index > 0 && ++breaks > 0) onKey(TerminalKey.enter);
       if (lines[index].isNotEmpty) onText(lines[index]);
     }
     _committed = text;
@@ -129,8 +147,17 @@ class TerminalKeyboard with TextInputClient {
     }
   }
 
+  /// How soon after its action a line break is the same press of Return.
+  static const _sameReturn = Duration(milliseconds: 250);
+
+  /// When Return last arrived as an action.
+  DateTime? _returned;
+
   @override
-  void performAction(TextInputAction action) => onKey('enter');
+  void performAction(TextInputAction action) {
+    if (defaultTargetPlatform == TargetPlatform.iOS) _returned = DateTime.now();
+    onKey(TerminalKey.enter);
+  }
 
   @override
   void connectionClosed() {
@@ -141,8 +168,28 @@ class TerminalKeyboard with TextInputClient {
   @override
   void performPrivateCommand(String action, Map<String, dynamic> data) {}
 
+  /// How far a finger travels along an iPhone's space bar per column.
+  static const _columnDrag = 10.0;
+
+  /// Columns already sent for the drag in progress.
+  int _dragged = 0;
+
+  /// An iPhone moves its cursor by dragging on the space bar, and reports
+  /// the drag here instead of as a selection change. It moves the terminal's
+  /// cursor along the line; a drift up or down is not a history key.
   @override
-  void updateFloatingCursor(RawFloatingCursorPoint point) {}
+  void updateFloatingCursor(RawFloatingCursorPoint point) {
+    if (point.state != FloatingCursorDragState.Update) {
+      _dragged = 0;
+      return;
+    }
+    final columns = ((point.offset?.dx ?? 0) / _columnDrag).truncate();
+    final key = columns < _dragged ? TerminalKey.left : TerminalKey.right;
+    for (var steps = (columns - _dragged).abs(); steps > 0; steps--) {
+      onKey(key);
+    }
+    _dragged = columns;
+  }
 
   @override
   void showAutocorrectionPromptRect(int start, int end) {}

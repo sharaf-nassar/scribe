@@ -58,11 +58,6 @@ const CERT_PLACEHOLDER_SAN: &str = "scribe";
 /// Device-ID shape without re-deriving the width.
 pub const DEVICE_ID_LEN: usize = 32;
 
-/// Number of leading Device-ID bytes rendered as fingerprint words. Six words
-/// (~48 bits) is a comfortable read-aloud SAS length; the full 256-bit Device
-/// ID remains the trust anchor.
-const FINGERPRINT_WORD_COUNT: usize = 6;
-
 /// Errors loading or generating the device identity. The owning-side LAN
 /// surface fails closed on any of these.
 #[derive(Debug, thiserror::Error)]
@@ -360,63 +355,10 @@ async fn keyring_set_device_key(bytes: Vec<u8>) -> Result<(), KeystoreError> {
 
 /// Lowercase hex of the Device ID, no separators.
 fn render_hex(bytes: &[u8; DEVICE_ID_LEN]) -> String {
-    bytes.iter().flat_map(|&b| [hex_digit(b >> 4), hex_digit(b & 0x0f)]).collect()
+    scribe_remote_core::fingerprint::hex(bytes)
 }
 
-/// Map a 4-bit nibble to its lowercase hex digit.
-fn hex_digit(nibble: u8) -> char {
-    let n = nibble & 0x0f;
-    char::from(if n < 10 { b'0' + n } else { b'a' + n - 10 })
-}
-
-/// Map the leading Device-ID bytes to space-separated fingerprint words
-/// (research D8). Public and pure so the trusted-device store
-/// ([`crate::lan::trust`]) renders the SAME read-aloud fingerprint for a peer's
-/// pinned `device_id` as the owning machine shows for its own identity — the
-/// word list is one shared table, never duplicated.
-pub fn fingerprint_words_for(device_id: &[u8; DEVICE_ID_LEN]) -> String {
-    device_id
-        .iter()
-        .take(FINGERPRINT_WORD_COUNT)
-        .map(|&b| WORDS.get(usize::from(b)).copied().unwrap_or(CERT_PLACEHOLDER_SAN))
-        .collect::<Vec<_>>()
-        .join(" ")
-}
-
-/// Read-aloud fingerprint word list (research D8): exactly 256 deduplicated,
-/// phonetically-distinct words, one per possible Device-ID byte value.
-#[rustfmt::skip]
-const WORDS: [&str; 256] = [
-    "acid", "agent", "alien", "angle", "april", "aspen", "atom", "axis",
-    "badge", "bamboo", "barley", "beach", "beam", "beaver", "bird", "blade",
-    "board", "bonus", "boss", "brain", "bread", "brief", "brush", "buffalo",
-    "bunny", "cactus", "canary", "canvas", "carpet", "cello", "charm", "chili",
-    "cider", "city", "clever", "clock", "coach", "coffee", "copper", "cotton",
-    "cover", "crane", "credit", "crimson", "cube", "dandy", "denim", "diamond",
-    "dingo", "diver", "domino", "dragon", "dress", "duck", "earth", "echo",
-    "egg", "elf", "emerald", "envoy", "ether", "exit", "fancy", "fence",
-    "fiction", "finch", "flame", "flint", "flute", "foggy", "fork", "frost",
-    "fungus", "galaxy", "gate", "gem", "giant", "glass", "globe", "goat",
-    "gorilla", "grape", "gravel", "grill", "guitar", "guru", "hammer", "harp",
-    "heart", "helm", "hex", "hippo", "hood", "hornet", "hound", "humble",
-    "hydra", "igloo", "ingot", "iron", "ivy", "jazz", "jet", "jordan",
-    "jumbo", "kayak", "keyhole", "kilt", "kite", "koala", "lake", "lance",
-    "lark", "laurel", "ledge", "lentil", "lilac", "linen", "llama", "locust",
-    "logic", "lucky", "lynx", "magnet", "manor", "market", "mason", "melody",
-    "mercury", "meteor", "mimic", "mist", "moose", "mound", "muse", "nacho",
-    "nectar", "nest", "nickel", "nomad", "nova", "nylon", "oats", "office",
-    "onion", "orbit", "orion", "owl", "ozone", "palm", "pansy", "parade",
-    "parsley", "patch", "peacock", "pebble", "penny", "petunia", "phoenix", "picnic",
-    "pine", "pixel", "plasma", "plum", "poet", "poppy", "pottery", "prince",
-    "proton", "puffin", "pumpkin", "puzzle", "quail", "quilt", "radar", "ragged",
-    "ranch", "raven", "redwood", "relic", "rhino", "ridge", "river", "robot",
-    "rope", "royal", "ruler", "rusty", "saffron", "salmon", "sand", "scene",
-    "scone", "sculpt", "sedan", "shadow", "shear", "shine", "shrimp", "signal",
-    "sketch", "sky", "smoke", "snow", "solid", "sorrel", "spark", "sphere",
-    "spiral", "sprite", "squid", "statue", "stellar", "stork", "strand", "studio",
-    "summit", "sweater", "syrup", "tapir", "teapot", "tent", "thunder", "timber",
-    "tomato", "tornado", "track", "tribe", "tulip", "tunnel", "turtle", "tweed",
-    "umbra", "upland", "urchin", "vanilla", "velvet", "vertex", "video", "violet",
-    "vivid", "wagon", "wander", "wattle", "weasel", "wedge", "whisk", "window",
-    "wolf", "wood", "wren", "yarn", "yield", "yogurt", "zephyr", "zinc",
-];
+/// The read-aloud fingerprint of a Device ID. One table, in the crate the
+/// phone app shares, so the trusted-device store ([`crate::lan::trust`]), the
+/// owning machine and a phone confirming a computer all show the same words.
+pub use scribe_remote_core::fingerprint::words as fingerprint_words_for;

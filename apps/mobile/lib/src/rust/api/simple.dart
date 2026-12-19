@@ -7,11 +7,27 @@ import '../frb_generated.dart';
 
 import 'package:flutter_rust_bridge/flutter_rust_bridge_for_generated.dart';
 
-// These functions are ignored because they are not marked as `pub`: `cancellation`, `connect`, `display_control`, `display_frame`, `display_placement`, `failure`, `fetch_image`, `image_key`, `indexed_color`, `input`, `parse_accent`, `parse_pin`, `request`, `resolve_color`, `scene`, `window_view`
+// These functions are ignored because they are not marked as `pub`: `cancellation`, `connect`, `display_control`, `display_frame`, `display_placement`, `failure`, `fetch_image`, `image_key`, `indexed_color`, `input`, `key`, `parse_accent`, `parse_pin`, `request`, `resolve_color`, `scene`, `window_view`
 // These types are ignored because they are neither used by any `pub` functions nor (for structs and enums) marked `#[frb(unignore)]`: `PixelCache`
-// These function are ignored because they are on traits that is not defined in current crate (put an empty `#[frb]` on it to unignore): `fmt`, `fmt`
-// These functions are ignored (category: IgnoreBecauseExplicitAttribute): `from`
+// These function are ignored because they are on traits that is not defined in current crate (put an empty `#[frb]` on it to unignore): `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `clone`, `clone`, `clone`, `clone`, `eq`, `eq`, `eq`, `eq`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`
+// These functions are ignored (category: IgnoreBecauseExplicitAttribute): `from`, `from`, `from`, `from`
 // These functions are ignored (category: IgnoreBecauseOwnerTyShouldIgnore): `default`
+
+/// Whether a failure means the link to the computer is gone, so that the
+/// request may be tried again on a new one.
+bool linkLost({required FailureCode code}) =>
+    RustLib.instance.api.crateApiSimpleLinkLost(code: code);
+
+/// The words a computer shows for itself where its fingerprint is these 64
+/// hex digits, so the two can be compared by eye or read aloud. `None` when
+/// `fingerprint` is not a fingerprint.
+String? fingerprintWords({required String fingerprint}) => RustLib.instance.api
+    .crateApiSimpleFingerprintWords(fingerprint: fingerprint);
+
+/// Why `text` cannot be pasted, or `None` when it can. A paste is plain text:
+/// tabs and line ends, but no other control characters.
+String? pasteProblem({required String text}) =>
+    RustLib.instance.api.crateApiSimplePasteProblem(text: text);
 
 Future<Credential> newCredential() =>
     RustLib.instance.api.crateApiSimpleNewCredential();
@@ -57,7 +73,11 @@ abstract class RemoteSession implements RustOpaqueInterface {
   /// restores the desktop's latest size.
   Future<void> resize({required int columns, required int rows});
 
-  Future<void> sendKey({required String name, required int modifiers});
+  /// Press a character's key with modifiers held, such as Control and c.
+  Future<void> sendChord({required String character, required Held held});
+
+  /// Press a key that is not a character.
+  Future<void> sendKey({required TerminalKey key, required Held held});
 
   /// An explicit paste; the host brackets it when the application asked.
   Future<void> sendPaste({required String text});
@@ -71,6 +91,16 @@ abstract class RemoteSession implements RustOpaqueInterface {
   /// The host's windows, or `None` when nothing changed since the last
   /// call. `force` returns them regardless.
   Future<List<WindowView>?> windows({required bool force});
+}
+
+/// What an AI agent in a session is doing.
+enum AgentState {
+  idlePrompt,
+  processing,
+  waitingForInput,
+  permissionPrompt,
+  error,
+  waitingForBackground,
 }
 
 class ConnectionOptions {
@@ -382,7 +412,7 @@ class DisplayScene {
 }
 
 class Failure implements FrbException {
-  final String code;
+  final FailureCode code;
   final String message;
   final String? fingerprint;
 
@@ -399,6 +429,52 @@ class Failure implements FrbException {
           code == other.code &&
           message == other.message &&
           fingerprint == other.fingerprint;
+}
+
+/// Why a request failed, for the app to decide what to do about it. The
+/// message beside it is what the user reads.
+enum FailureCode {
+  /// A computer not seen before: its fingerprint comes with the failure.
+  verifyHost,
+  hostChanged,
+  updateHost,
+  tailnetRoute,
+  timeout,
+  closed,
+  staleScene,
+  refused,
+  authentication,
+  credential,
+  connection,
+  address,
+  pin,
+  invalidText,
+  invalidSize,
+
+  /// Input may or may not have reached the session.
+  inputUncertain,
+  image,
+}
+
+/// The modifier keys held with a key.
+class Held {
+  final bool shift;
+  final bool alt;
+  final bool control;
+
+  const Held({required this.shift, required this.alt, required this.control});
+
+  @override
+  int get hashCode => shift.hashCode ^ alt.hashCode ^ control.hashCode;
+
+  @override
+  bool operator ==(Object other) =>
+      identical(this, other) ||
+      other is Held &&
+          runtimeType == other.runtimeType &&
+          shift == other.shift &&
+          alt == other.alt &&
+          control == other.control;
 }
 
 /// A session's current screen, for a picker. Text only.
@@ -469,7 +545,9 @@ class SessionRow {
   final String title;
   final String? workspace;
   final String? cwd;
-  final String? state;
+
+  /// None when no agent runs there, or it is in a state newer than this app.
+  final AgentState? state;
 
   const SessionRow({
     required this.id,
@@ -513,6 +591,36 @@ class TabView {
       other is TabView &&
           runtimeType == other.runtimeType &&
           panes == other.panes;
+}
+
+/// A key that is not a character.
+enum TerminalKey {
+  enter,
+  tab,
+  escape,
+  backspace,
+  up,
+  down,
+  left,
+  right,
+  home,
+  end,
+  insert,
+  delete,
+  pageUp,
+  pageDown,
+  f1,
+  f2,
+  f3,
+  f4,
+  f5,
+  f6,
+  f7,
+  f8,
+  f9,
+  f10,
+  f11,
+  f12,
 }
 
 /// One host window as rectangles, ready to draw at any size.

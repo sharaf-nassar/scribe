@@ -11,7 +11,10 @@ import 'support.dart';
 /// reached the PTY; the driver samples process memory across the run.
 void main() {
   IntegrationTestWidgetsFlutterBinding.ensureInitialized();
-  setUpAll(() async => RustLib.init());
+  setUpAll(() async {
+    await RustLib.init();
+    await settleSimulator();
+  });
 
   testWidgets('repeated reconnects stay bounded and never duplicate input', (
     tester,

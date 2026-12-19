@@ -2,14 +2,17 @@
 
 use scribe_remote_core::{
     client::{ClientError, DeviceCredential, Observer, PixelRequest},
-    frame::{CellStyle, Color, Frame, MAX_MOBILE_SCENE_BYTES, MAX_PIXEL_CHUNK_BYTES},
+    frame::{
+        CellStyle, Color, Frame, MAX_MOBILE_SCENE_BYTES, MAX_PIXEL_CHUNK_BYTES, Underline,
+        validate_size,
+    },
     image_geometry::{
         ImageGridGeometry, ImagePaintPhase, PlacementGeometry, Rect, classic_geometry,
         default_placeholder_placements, frame_placeholder_cells, image_phase, image_sort_key,
     },
     image_scene::CommittedImageScene,
-    keyboard::{KeyInput, KeyLocation, KeyState, Modifiers, token_from_key_name},
-    session::{ControlStatus, InputAction, InputOutcome, Refusal},
+    keyboard::{KeyInput, KeyLocation, KeyState, KeyToken, Modifiers, NamedKey},
+    session::{self, ControlStatus, InputAction, InputOutcome, Refusal},
     terminal_images::{
         TerminalImageDefinition, TerminalImagePlacement, TerminalImagePlacementKind,
     },
@@ -17,31 +20,171 @@ use scribe_remote_core::{
 use std::time::Duration;
 use tokio::sync::{Mutex, watch};
 
+/// Why a request failed, for the app to decide what to do about it. The
+/// message beside it is what the user reads.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FailureCode {
+    /// A computer not seen before: its fingerprint comes with the failure.
+    VerifyHost,
+    HostChanged,
+    UpdateHost,
+    TailnetRoute,
+    Timeout,
+    Closed,
+    StaleScene,
+    Refused,
+    Authentication,
+    Credential,
+    Connection,
+    Address,
+    Pin,
+    InvalidText,
+    InvalidSize,
+    /// Input may or may not have reached the session.
+    InputUncertain,
+    Image,
+}
+
 #[derive(Debug, thiserror::Error)]
 #[error("{message}")]
 pub struct Failure {
-    pub code: String,
+    pub code: FailureCode,
     pub message: String,
     pub fingerprint: Option<String>,
+}
+
+/// Whether a failure means the link to the computer is gone, so that the
+/// request may be tried again on a new one.
+#[flutter_rust_bridge::frb(sync)]
+pub fn link_lost(code: FailureCode) -> bool {
+    matches!(code, FailureCode::Connection | FailureCode::Timeout | FailureCode::Closed)
+}
+
+/// A key that is not a character.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TerminalKey {
+    Enter,
+    Tab,
+    Escape,
+    Backspace,
+    Up,
+    Down,
+    Left,
+    Right,
+    Home,
+    End,
+    Insert,
+    Delete,
+    PageUp,
+    PageDown,
+    F1,
+    F2,
+    F3,
+    F4,
+    F5,
+    F6,
+    F7,
+    F8,
+    F9,
+    F10,
+    F11,
+    F12,
+}
+
+#[flutter_rust_bridge::frb(ignore)]
+impl From<TerminalKey> for NamedKey {
+    fn from(key: TerminalKey) -> Self {
+        match key {
+            TerminalKey::Enter => Self::Enter,
+            TerminalKey::Tab => Self::Tab,
+            TerminalKey::Escape => Self::Escape,
+            TerminalKey::Backspace => Self::Backspace,
+            TerminalKey::Up => Self::ArrowUp,
+            TerminalKey::Down => Self::ArrowDown,
+            TerminalKey::Left => Self::ArrowLeft,
+            TerminalKey::Right => Self::ArrowRight,
+            TerminalKey::Home => Self::Home,
+            TerminalKey::End => Self::End,
+            TerminalKey::Insert => Self::Insert,
+            TerminalKey::Delete => Self::Delete,
+            TerminalKey::PageUp => Self::PageUp,
+            TerminalKey::PageDown => Self::PageDown,
+            TerminalKey::F1 => Self::F1,
+            TerminalKey::F2 => Self::F2,
+            TerminalKey::F3 => Self::F3,
+            TerminalKey::F4 => Self::F4,
+            TerminalKey::F5 => Self::F5,
+            TerminalKey::F6 => Self::F6,
+            TerminalKey::F7 => Self::F7,
+            TerminalKey::F8 => Self::F8,
+            TerminalKey::F9 => Self::F9,
+            TerminalKey::F10 => Self::F10,
+            TerminalKey::F11 => Self::F11,
+            TerminalKey::F12 => Self::F12,
+        }
+    }
+}
+
+/// The modifier keys held with a key.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Held {
+    pub shift: bool,
+    pub alt: bool,
+    pub control: bool,
+}
+
+#[flutter_rust_bridge::frb(ignore)]
+impl From<Held> for Modifiers {
+    fn from(held: Held) -> Self {
+        let bits = u8::from(held.shift) * Self::SHIFT
+            | u8::from(held.alt) * Self::ALT
+            | u8::from(held.control) * Self::CONTROL;
+        Self::from_bits(bits).unwrap_or_default()
+    }
+}
+
+/// The words a computer shows for itself where its fingerprint is these 64
+/// hex digits, so the two can be compared by eye or read aloud. `None` when
+/// `fingerprint` is not a fingerprint.
+#[flutter_rust_bridge::frb(sync)]
+pub fn fingerprint_words(fingerprint: String) -> Option<String> {
+    parse_pin(&fingerprint).ok().map(|id| scribe_remote_core::fingerprint::words(&id))
+}
+
+/// The most UTF-8 bytes one piece of typed or pasted text may carry.
+const MAX_TEXT_BYTES: usize = 4000;
+
+/// Why `text` cannot be pasted, or `None` when it can. A paste is plain text:
+/// tabs and line ends, but no other control characters.
+#[flutter_rust_bridge::frb(sync)]
+pub fn paste_problem(text: String) -> Option<String> {
+    let plain = |c: char| !c.is_control() || matches!(c, '\t' | '\n' | '\r');
+    if text.is_empty() {
+        Some("The clipboard has no text.".into())
+    } else if text.len() > MAX_TEXT_BYTES || !text.chars().all(plain) {
+        Some(format!("Paste supports up to {MAX_TEXT_BYTES} bytes of plain text."))
+    } else {
+        None
+    }
 }
 
 #[flutter_rust_bridge::frb(ignore)]
 impl From<ClientError> for Failure {
     fn from(error: ClientError) -> Self {
         let (code, fingerprint) = match &error {
-            ClientError::UnverifiedHost(value) => ("verify_host", Some(value.clone())),
-            ClientError::HostChanged => ("host_changed", None),
-            ClientError::Incompatible => ("update_host", None),
-            ClientError::NotTailnet => ("tailnet_route", None),
-            ClientError::Timeout => ("timeout", None),
-            ClientError::Closed => ("closed", None),
-            ClientError::Refused(Refusal::StaleScene) => ("stale_scene", None),
-            ClientError::Refused(_) => ("refused", None),
-            ClientError::Authentication(_) => ("authentication", None),
-            ClientError::Identity(_) => ("credential", None),
-            _ => ("connection", None),
+            ClientError::UnverifiedHost(value) => (FailureCode::VerifyHost, Some(value.clone())),
+            ClientError::HostChanged => (FailureCode::HostChanged, None),
+            ClientError::Incompatible => (FailureCode::UpdateHost, None),
+            ClientError::NotTailnet => (FailureCode::TailnetRoute, None),
+            ClientError::Timeout => (FailureCode::Timeout, None),
+            ClientError::Closed => (FailureCode::Closed, None),
+            ClientError::Refused(Refusal::StaleScene) => (FailureCode::StaleScene, None),
+            ClientError::Refused(_) => (FailureCode::Refused, None),
+            ClientError::Authentication(_) => (FailureCode::Authentication, None),
+            ClientError::Identity(_) => (FailureCode::Credential, None),
+            _ => (FailureCode::Connection, None),
         };
-        Self { code: code.into(), message: error.to_string(), fingerprint }
+        Self { code, message: error.to_string(), fingerprint }
     }
 }
 
@@ -55,12 +198,38 @@ pub fn new_credential() -> Result<Credential, Failure> {
     Ok(Credential { certificate: material.certificate, private_key: material.private_key })
 }
 
+/// What an AI agent in a session is doing.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AgentState {
+    IdlePrompt,
+    Processing,
+    WaitingForInput,
+    PermissionPrompt,
+    Error,
+    WaitingForBackground,
+}
+
+#[flutter_rust_bridge::frb(ignore)]
+impl From<session::AgentState> for AgentState {
+    fn from(state: session::AgentState) -> Self {
+        match state {
+            session::AgentState::IdlePrompt => Self::IdlePrompt,
+            session::AgentState::Processing => Self::Processing,
+            session::AgentState::WaitingForInput => Self::WaitingForInput,
+            session::AgentState::PermissionPrompt => Self::PermissionPrompt,
+            session::AgentState::Error => Self::Error,
+            session::AgentState::WaitingForBackground => Self::WaitingForBackground,
+        }
+    }
+}
+
 pub struct SessionRow {
     pub id: String,
     pub title: String,
     pub workspace: Option<String>,
     pub cwd: Option<String>,
-    pub state: Option<String>,
+    /// None when no agent runs there, or it is in a state newer than this app.
+    pub state: Option<AgentState>,
 }
 
 pub struct ControlState {
@@ -233,7 +402,10 @@ impl Dial {
 async fn connect(options: ConnectionOptions) -> Result<RemoteSession, Failure> {
     let ConnectionOptions { host, port, tailnet, credential, fingerprint } = options;
     if host.is_empty() || host.len() > 253 || host.chars().any(char::is_whitespace) || port == 0 {
-        return Err(failure("address", "Enter a hostname or IP address and a valid port."));
+        return Err(failure(
+            FailureCode::Address,
+            "Enter a hostname or IP address and a valid port.",
+        ));
     }
     let mut addresses = tokio::time::timeout(
         Duration::from_secs(5),
@@ -245,13 +417,16 @@ async fn connect(options: ConnectionOptions) -> Result<RemoteSession, Failure> {
     let address = addresses
         .find(|address| !tailnet || scribe_remote_core::client::is_tailnet_address(address.ip()))
         .ok_or_else(|| {
-            failure("address", "No usable address. Check the host and network connection.")
+            failure(
+                FailureCode::Address,
+                "No usable address. Check the host and network connection.",
+            )
         })?;
     let observer = if tailnet {
         Observer::tailnet(address).await
     } else {
-        let material =
-            credential.ok_or_else(|| failure("credential", "Device identity is unavailable."))?;
+        let material = credential
+            .ok_or_else(|| failure(FailureCode::Credential, "Device identity is unavailable."))?;
         let pin = fingerprint.map(|value| parse_pin(&value)).transpose()?;
         Observer::lan(
             address,
@@ -294,7 +469,11 @@ impl RemoteSession {
                 title: item.title,
                 workspace: item.workspace,
                 cwd: item.cwd,
-                state: item.ai_state,
+                state: item
+                    .ai_state
+                    .as_deref()
+                    .and_then(session::AgentState::named)
+                    .map(AgentState::from),
             })
             .collect())
     }
@@ -370,13 +549,18 @@ impl RemoteSession {
     /// Resize only the controlled session on the host; releasing control
     /// restores the desktop's latest size.
     pub async fn resize(&self, columns: u16, rows: u16) -> Result<(), Failure> {
+        // Refused here, where it is a size the session cannot take and not a
+        // broken link.
+        validate_size(columns, rows).map_err(|_| {
+            failure(FailureCode::InvalidSize, "That is more cells than a session can have.")
+        })?;
         self.request(async { self.observer.lock().await.resize(columns, rows).await }).await
     }
 
     pub async fn send_text(&self, text: String, submit: bool) -> Result<(), Failure> {
-        if text.len() > 4000 || text.chars().any(char::is_control) {
+        if text.len() > MAX_TEXT_BYTES || text.chars().any(char::is_control) {
             return Err(failure(
-                "invalid_text",
+                FailureCode::InvalidText,
                 "Use one line of at most 4000 UTF-8 bytes. Send Enter with the button.",
             ));
         }
@@ -385,25 +569,33 @@ impl RemoteSession {
 
     /// An explicit paste; the host brackets it when the application asked.
     pub async fn send_paste(&self, text: String) -> Result<(), Failure> {
-        let allowed = |c: char| !c.is_control() || matches!(c, '\t' | '\n' | '\r');
-        if text.is_empty() || text.len() > 4000 || !text.chars().all(allowed) {
-            return Err(failure(
-                "invalid_text",
-                "Paste up to 4000 bytes of plain text without control characters.",
-            ));
+        if let Some(problem) = paste_problem(text.clone()) {
+            return Err(failure(FailureCode::InvalidText, &problem));
         }
         self.input(InputAction::Paste { text }).await
     }
 
-    pub async fn send_key(&self, name: String, modifiers: u8) -> Result<(), Failure> {
-        let token = token_from_key_name(&name).ok_or_else(|| failure("key", "Unsupported key."))?;
-        let modifiers = Modifiers::from_bits(modifiers)
-            .ok_or_else(|| failure("key", "Unsupported key modifiers."))?;
+    /// Press a key that is not a character.
+    pub async fn send_key(&self, key: TerminalKey, held: Held) -> Result<(), Failure> {
+        self.key(KeyToken::Named(key.into()), held).await
+    }
+
+    /// Press a character's key with modifiers held, such as Control and c.
+    pub async fn send_chord(&self, character: String, held: Held) -> Result<(), Failure> {
+        let mut characters = character.chars();
+        match (characters.next(), characters.next()) {
+            (Some(glyph), None) => self.key(KeyToken::Char(glyph), held).await,
+            _ => Err(failure(FailureCode::InvalidText, "A chord is one character.")),
+        }
+    }
+
+    #[flutter_rust_bridge::frb(ignore)]
+    async fn key(&self, token: KeyToken, held: Held) -> Result<(), Failure> {
         let key = KeyInput {
             token,
             base: None,
             text: None,
-            modifiers,
+            modifiers: held.into(),
             location: KeyLocation::Standard,
             state: KeyState::Pressed,
         };
@@ -415,15 +607,13 @@ impl RemoteSession {
         match self.request(async { self.observer.lock().await.input(action).await }).await {
             Ok(InputOutcome::Written | InputOutcome::NoBytes) => Ok(()),
             Ok(InputOutcome::Uncertain) => Err(failure(
-                "input_uncertain",
+                FailureCode::InputUncertain,
                 "Delivery is uncertain. Check the session before sending again.",
             )),
-            Err(error) if matches!(error.code.as_str(), "connection" | "timeout" | "closed") => {
-                Err(failure(
-                    "input_uncertain",
-                    "Delivery is unconfirmed. Reconnect and check the session before sending again.",
-                ))
-            }
+            Err(error) if link_lost(error.code) => Err(failure(
+                FailureCode::InputUncertain,
+                "Delivery is unconfirmed. Reconnect and check the session before sending again.",
+            )),
             Err(error) => Err(error),
         }
     }
@@ -526,7 +716,7 @@ impl RemoteSession {
                         retained = retained.saturating_add(definition.rgba_bytes);
                         cache.images.insert(key.clone(), (image.width, image.height, image.rgba));
                     }
-                    Err(error) if error.code == "stale_scene" => {
+                    Err(error) if error.code == FailureCode::StaleScene => {
                         complete = false;
                         continue;
                     }
@@ -543,7 +733,9 @@ impl RemoteSession {
                         defaults.get(&placement.image_id).copied(),
                         grid,
                     )
-                    .map_err(|_| failure("image", "A terminal image placement is invalid."))?
+                    .map_err(|_| {
+                        failure(FailureCode::Image, "A terminal image placement is invalid.")
+                    })?
                 } else {
                     classic_geometry(placement, grid).into_iter().collect()
                 };
@@ -579,7 +771,7 @@ impl RemoteSession {
         definition: &TerminalImageDefinition,
     ) -> Result<DisplayImage, Failure> {
         let total = usize::try_from(definition.rgba_bytes)
-            .map_err(|_| failure("image", "Image exceeds this device's limits."))?;
+            .map_err(|_| failure(FailureCode::Image, "Image exceeds this device's limits."))?;
         let mut rgba = Vec::with_capacity(total);
         while rgba.len() < total {
             let remaining = total - rgba.len();
@@ -674,20 +866,20 @@ fn image_key(definition: &TerminalImageDefinition) -> String {
     format!("{}:{}", definition.generation.0, definition.id.0)
 }
 
-fn failure(code: &str, message: &str) -> Failure {
-    Failure { code: code.into(), message: message.into(), fingerprint: None }
+fn failure(code: FailureCode, message: &str) -> Failure {
+    Failure { code, message: message.into(), fingerprint: None }
 }
 
 fn parse_pin(value: &str) -> Result<[u8; 32], Failure> {
     if value.len() != 64 || !value.is_ascii() {
-        return Err(failure("pin", "Saved host fingerprint is invalid."));
+        return Err(failure(FailureCode::Pin, "Saved host fingerprint is invalid."));
     }
     let mut bytes = [0u8; 32];
     for (index, pair) in value.as_bytes().chunks_exact(2).enumerate() {
-        let hex =
-            std::str::from_utf8(pair).map_err(|_| failure("pin", "Invalid host fingerprint."))?;
-        bytes[index] =
-            u8::from_str_radix(hex, 16).map_err(|_| failure("pin", "Invalid host fingerprint."))?;
+        let hex = std::str::from_utf8(pair)
+            .map_err(|_| failure(FailureCode::Pin, "Invalid host fingerprint."))?;
+        bytes[index] = u8::from_str_radix(hex, 16)
+            .map_err(|_| failure(FailureCode::Pin, "Invalid host fingerprint."))?;
     }
     Ok(bytes)
 }
@@ -785,12 +977,22 @@ fn display_frame(frame: Frame, control: &ControlStatus) -> DisplayFrame {
         if run.cell.style.contains(CellStyle::HIDDEN) {
             fg = bg;
         }
+        // Spelled out, so that reordering the wire enum cannot quietly
+        // change what the phone draws.
+        let underline = match run.cell.underline {
+            Underline::None => 0,
+            Underline::Single => 1,
+            Underline::Double => 2,
+            Underline::Curly => 3,
+            Underline::Dotted => 4,
+            Underline::Dashed => 5,
+        };
         for _ in 0..run.count {
             result.text.push(run.cell.text.clone());
             result.foreground.push(fg);
             result.background.push(bg);
             result.styles.push(run.cell.style.0);
-            result.underlines.push(run.cell.underline as u8);
+            result.underlines.push(underline);
         }
     }
     result
@@ -814,24 +1016,112 @@ fn resolve_color(color: Color) -> u32 {
 }
 
 fn indexed_color(index: u16) -> u32 {
-    const ANSI: [u32; 16] = [
-        0xff000000, 0xffaa0000, 0xff00aa00, 0xffaa5500, 0xff0000aa, 0xffaa00aa, 0xff00aaaa,
-        0xffaaaaaa, 0xff555555, 0xffff5555, 0xff55ff55, 0xffffff55, 0xff5555ff, 0xffff55ff,
-        0xff55ffff, 0xffffffff,
-    ];
-    if let Some(color) = ANSI.get(usize::from(index)) {
-        return *color;
-    }
-    if index >= 232 {
-        let gray = 8 + 10 * u32::from(index.min(255) - 232);
-        return 0xff000000 | gray << 16 | gray << 8 | gray;
-    }
-    let level = |value: u16| if value == 0 { 0 } else { 55 + 40 * u32::from(value) };
-    let value = index - 16;
-    0xff000000 | level(value / 36) << 16 | level((value / 6) % 6) << 8 | level(value % 6)
+    let [r, g, b] = scribe_remote_core::palette::xterm_rgb(u8::try_from(index).unwrap_or(u8::MAX));
+    0xff00_0000 | u32::from(r) << 16 | u32::from(g) << 8 | u32::from(b)
 }
 
 #[flutter_rust_bridge::frb(init)]
 pub fn init_app() {
     flutter_rust_bridge::setup_default_user_utils();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use scribe_remote_core::frame::{Cell, Cursor, CursorShape, InputModes, Run};
+
+    const RED: Color = Color::Indexed(1);
+    const BLUE: Color = Color::Indexed(4);
+
+    /// What the phone is handed for a screen of one red-on-blue cell.
+    fn shown(underline: Underline, style: u16) -> DisplayFrame {
+        let cell = Cell {
+            text: "x".into(),
+            foreground: RED,
+            background: BLUE,
+            underline_color: None,
+            underline,
+            style: CellStyle(style),
+        };
+        let frame = Frame {
+            columns: 1,
+            rows: 1,
+            lines: vec![vec![Run { count: 1, cell }]],
+            cursor: Cursor { column: 0, row: 0, shape: CursorShape::Block, visible: true },
+            modes: InputModes::default(),
+            alternate_screen: false,
+            history_offset: 0,
+            available_history: 0,
+            images: None,
+        };
+        display_frame(frame, &ControlStatus::default())
+    }
+
+    #[test]
+    fn every_underline_reaches_the_phone_as_its_own_number() {
+        let kinds = [
+            Underline::None,
+            Underline::Single,
+            Underline::Double,
+            Underline::Curly,
+            Underline::Dotted,
+            Underline::Dashed,
+        ];
+        for (number, underline) in (0u8..).zip(kinds) {
+            assert_eq!(shown(underline, 0).underlines, [number]);
+        }
+    }
+
+    #[test]
+    fn inverse_and_hidden_cells_are_folded_into_their_colours() {
+        let (red, blue) = (0xffaa_0000, 0xff00_00aa);
+        let plain = shown(Underline::None, 0);
+        assert_eq!((plain.foreground[0], plain.background[0]), (red, blue));
+        let inverse = shown(Underline::None, CellStyle::INVERSE);
+        assert_eq!((inverse.foreground[0], inverse.background[0]), (blue, red));
+        let hidden = shown(Underline::None, CellStyle::HIDDEN);
+        assert_eq!((hidden.foreground[0], hidden.background[0]), (blue, blue));
+    }
+
+    #[test]
+    fn held_modifiers_become_the_bits_the_encoder_reads() {
+        let all: Modifiers = Held { shift: true, alt: true, control: true }.into();
+        assert!(all.shift() && all.alt() && all.control());
+        let control: Modifiers = Held { shift: false, alt: false, control: true }.into();
+        assert!(control.control() && !control.shift() && !control.alt());
+    }
+
+    #[test]
+    fn a_paste_is_plain_text_within_the_limit() {
+        assert!(paste_problem("ls -la\n\tcd /tmp\r\n".into()).is_none());
+        assert!(paste_problem(String::new()).is_some());
+        assert!(paste_problem("\u{1b}[2J".into()).is_some());
+        assert!(paste_problem("x".repeat(MAX_TEXT_BYTES)).is_none());
+        assert!(paste_problem("x".repeat(MAX_TEXT_BYTES + 1)).is_some());
+    }
+
+    #[test]
+    fn a_fingerprint_is_sixty_four_hex_digits() {
+        assert_eq!(parse_pin(&"0f".repeat(32)).unwrap(), [0x0f; 32]);
+        assert_eq!(parse_pin("0f").unwrap_err().code, FailureCode::Pin);
+        assert_eq!(parse_pin(&"zz".repeat(32)).unwrap_err().code, FailureCode::Pin);
+    }
+
+    #[test]
+    fn a_fingerprint_reads_as_the_words_its_computer_shows() {
+        let fingerprint = "ab".repeat(32);
+        let spoken = fingerprint_words(fingerprint).unwrap();
+        assert_eq!(spoken, scribe_remote_core::fingerprint::words(&[0xab; 32]));
+        assert_eq!(spoken.split(' ').count(), 6);
+        assert!(fingerprint_words("not one".into()).is_none());
+    }
+
+    #[test]
+    fn only_a_lost_link_is_worth_trying_again() {
+        assert!(link_lost(FailureCode::Connection));
+        assert!(link_lost(FailureCode::Timeout));
+        assert!(link_lost(FailureCode::Closed));
+        assert!(!link_lost(FailureCode::InvalidSize));
+        assert!(!link_lost(FailureCode::InputUncertain));
+    }
 }

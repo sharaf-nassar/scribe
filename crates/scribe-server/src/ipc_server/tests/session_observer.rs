@@ -248,7 +248,13 @@ async fn mobile_device_fixture() {
     // verifies that pin and uses the ordinary authenticated LAN handler.
     let reconnects = if mode == DeviceMode::Echo { 2 } else { soak.unwrap_or(1) };
     for _ in 0..=reconnects {
-        let wait = std::time::Duration::from_mins(3);
+        // How long the phone has to connect. Where the app is built only
+        // once the fixture's address is known, that build comes out of this.
+        let minutes = std::env::var("SCRIBE_MOBILE_WAIT_MINUTES")
+            .ok()
+            .and_then(|value| value.parse().ok())
+            .unwrap_or(3);
+        let wait = std::time::Duration::from_mins(minutes);
         let (socket, address) =
             tokio::time::timeout(wait, listener.accept()).await.unwrap().unwrap();
         // As the production accept loop does; without it back-to-back replies

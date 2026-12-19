@@ -5,6 +5,7 @@ import 'dart:ui' as ui;
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 
+import 'cells.dart';
 import 'src/rust/api/simple.dart';
 import 'theme.dart';
 
@@ -78,8 +79,12 @@ TextPainter _layout(String text, int color, int face, TextStyle style) {
       text: text,
       style: style.copyWith(
         color: Color(color),
-        fontWeight: face & 1 != 0 ? FontWeight.bold : FontWeight.normal,
-        fontStyle: face & 4 != 0 ? FontStyle.italic : FontStyle.normal,
+        fontWeight: face & Cells.bold != 0
+            ? FontWeight.bold
+            : FontWeight.normal,
+        fontStyle: face & Cells.italic != 0
+            ? FontStyle.italic
+            : FontStyle.normal,
         // A run must look exactly like its cells painted one by one.
         fontFeatures: const [
           FontFeature.disable('liga'),
@@ -107,9 +112,9 @@ String transcriptOf(DisplayFrame frame) => List.generate(
   frame.rows,
   (row) => List.generate(frame.columns, (column) {
     final index = row * frame.columns + column;
-    if (frame.styles[index] & 128 != 0) return '';
+    if (frame.styles[index] & Cells.wideSpacer != 0) return '';
     final glyph = frame.text[index];
-    return glyph.startsWith('\u{10eeee}') ? ' ' : glyph;
+    return Cells.isPlaceholder(glyph) ? ' ' : glyph;
   }).join().trimRight(),
 ).join('\n');
 
@@ -579,7 +584,8 @@ class _FramePainter extends CustomPainter {
   /// A single-width printable ASCII cell, which advances exactly one cell.
   bool _plain(int index) {
     final glyph = frame.text[index];
-    if (glyph.length != 1 || frame.styles[index] & (64 | 128) != 0) {
+    if (glyph.length != 1 ||
+        frame.styles[index] & (Cells.wide | Cells.wideSpacer) != 0) {
       return false;
     }
     final unit = glyph.codeUnitAt(0);
@@ -589,10 +595,11 @@ class _FramePainter extends CustomPainter {
   /// Whether cell [next] extends the text run starting at [start]: a blank,
   /// or plain text in the same colour and face.
   bool _joins(int start, int next) =>
-      frame.text[next] == ' ' && frame.styles[next] & (64 | 128) == 0 ||
+      frame.text[next] == ' ' &&
+          frame.styles[next] & (Cells.wide | Cells.wideSpacer) == 0 ||
       _plain(next) &&
           frame.foreground[next] == frame.foreground[start] &&
-          frame.styles[next] & 5 == frame.styles[start] & 5;
+          frame.styles[next] & Cells.face == frame.styles[start] & Cells.face;
 
   Offset at(int index) => Offset(
     (index % frame.columns) * cell.width,
@@ -615,7 +622,7 @@ class _FramePainter extends CustomPainter {
         while (end < frame.columns && frame.background[first + end] == color) {
           end++;
         }
-        if (color != 0xff101216) {
+        if (color != Cells.ground) {
           canvas.drawRect(
             Rect.fromLTWH(
               start * cell.width,
@@ -635,13 +642,13 @@ class _FramePainter extends CustomPainter {
     var drawn = 0;
     for (var index = 0; index < frame.text.length; index++) {
       final flags = frame.styles[index];
-      if (flags & 128 != 0) continue;
+      if (flags & Cells.wideSpacer != 0) continue;
       final origin = at(index);
       final color = Color(frame.foreground[index]);
-      final span = cell.width * (flags & 64 != 0 ? 2 : 1);
+      final span = cell.width * (flags & Cells.wide != 0 ? 2 : 1);
       final glyph = frame.text[index];
       // Kitty placeholder cells carry image identity, not visible text.
-      if (index >= drawn && glyph != ' ' && !glyph.startsWith('\u{10eeee}')) {
+      if (index >= drawn && glyph != ' ' && !Cells.isPlaceholder(glyph)) {
         // One layout per run of same-style ASCII, not one per cell: a full
         // 80x24 repaint drops from about two thousand layouts to a few dozen.
         var end = index + 1;
@@ -658,34 +665,36 @@ class _FramePainter extends CustomPainter {
         _layout(
           end == index + 1 ? glyph : frame.text.sublist(index, end).join(),
           frame.foreground[index],
-          flags & 5,
+          flags & Cells.face,
           style,
         ).paint(canvas, origin);
       }
       final paint = stroke..color = color;
       final y = origin.dy + cell.height - 2;
       final underline = frame.underlines[index];
-      if (underline == 1 || underline == 2) {
+      if (underline == Cells.underlineSingle ||
+          underline == Cells.underlineDouble) {
         canvas.drawLine(
           Offset(origin.dx, y),
           Offset(origin.dx + span, y),
           paint,
         );
-        if (underline == 2) {
+        if (underline == Cells.underlineDouble) {
           canvas.drawLine(
             Offset(origin.dx, y - 2),
             Offset(origin.dx + span, y - 2),
             paint,
           );
         }
-      } else if (underline == 3) {
+      } else if (underline == Cells.underlineCurly) {
         final path = Path()..moveTo(origin.dx, y);
         for (double x = 0; x < span; x += 2) {
           path.lineTo(origin.dx + x, y + math.sin(x * math.pi / 4));
         }
         canvas.drawPath(path, paint..style = PaintingStyle.stroke);
-      } else if (underline == 4 || underline == 5) {
-        final segment = underline == 4 ? 1.0 : 3.0;
+      } else if (underline == Cells.underlineDotted ||
+          underline == Cells.underlineDashed) {
+        final segment = underline == Cells.underlineDotted ? 1.0 : 3.0;
         for (double x = 0; x < span; x += segment + 2) {
           canvas.drawLine(
             Offset(origin.dx + x, y),
@@ -694,7 +703,7 @@ class _FramePainter extends CustomPainter {
           );
         }
       }
-      if (flags & 32 != 0) {
+      if (flags & Cells.strike != 0) {
         canvas.drawLine(
           origin + Offset(0, cell.height / 2),
           origin + Offset(span, cell.height / 2),
@@ -715,11 +724,11 @@ class _FramePainter extends CustomPainter {
         canvas.drawRect(box, Paint()..color = Shade.live);
         final index = frame.cursorRow * frame.columns + frame.cursorColumn;
         final glyph = index < frame.text.length ? frame.text[index] : ' ';
-        if (glyph != ' ' && !glyph.startsWith('\u{10eeee}')) {
+        if (glyph != ' ' && !Cells.isPlaceholder(glyph)) {
           _layout(
             glyph,
             Shade.ground.toARGB32(),
-            frame.styles[index] & 5,
+            frame.styles[index] & Cells.face,
             style,
           ).paint(canvas, box.topLeft);
         }

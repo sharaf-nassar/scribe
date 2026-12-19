@@ -403,3 +403,9 @@ The client sends `ClientMessage` (key input, resize, session operations) seriali
 Scribe is licensed under the [GNU General Public License, version 3 or
 later](LICENSE). See [NOTICE](NOTICE) for project, Zed, and GPUI
 attributions.
+
+The phone app (`apps/mobile`) and the core it shares with the desktop
+(`crates/scribe-remote-core`) carry one additional permission, the [Scribe
+App Store Exception](LICENSE-APP-STORE-EXCEPTION), so that they can be
+distributed through app stores whose terms the GPL alone would not allow.
+[CONTRIBUTING.md](CONTRIBUTING.md) says how contributions are licensed.

@@ -1,6 +1,9 @@
 #!/usr/bin/env python3
 """Run the viewer against a loopback-only server fixture on a dedicated emulator.
 
+`--simulator UDID` runs it on a booted iPhone simulator instead, on a Mac. A
+simulator shares its Mac's loopback, so it reaches the fixture directly.
+
 `--soak N` runs the reconnect soak instead: N real TLS reconnects, one marker
 command each, with the fixture counting PTY bytes and this driver sampling the
 app's PSS to reject monotonic growth. `--share` sets the fixture host to share
@@ -18,6 +21,7 @@ import threading
 import time
 
 PACKAGE = "dev.scribe.scribe_mobile"
+BUNDLE = "com.scribeterminal.mobile"
 
 
 def adb(device, *args, timeout=15):
@@ -68,8 +72,15 @@ def main():
                         help="run a profile build through flutter drive, for memory figures")
     parser.add_argument("--physical", action="store_true",
                         help="allow a USB device; its Scribe mobile app state is cleared")
+    parser.add_argument("--simulator", metavar="UDID",
+                        help="run on this booted iPhone simulator; its copy of the app is removed")
     args = parser.parse_args()
-    physical = not args.device.startswith("emulator-")
+    ios = args.simulator is not None
+    if ios:
+        if args.soak or args.profile or args.physical or args.lan:
+            parser.error("--simulator runs the viewer and latency tests only")
+        args.device = args.simulator
+    physical = not ios and not args.device.startswith("emulator-")
     if physical and not args.physical:
         parser.error("this driver resets its test app; pass --physical to allow a real device")
     root = Path(__file__).resolve().parents[2]
@@ -78,13 +89,17 @@ def main():
     metadata = output / "mobile-device-peer.json"
     metadata.unlink(missing_ok=True)
     log = output / "mobile-device-peer.log"
-    # ADB availability precedes Android package-manager readiness.
-    boot_deadline = time.monotonic() + 120
-    while adb(args.device, "shell", "getprop", "sys.boot_completed", timeout=10).stdout.strip() != "1":
-        if time.monotonic() >= boot_deadline:
-            raise TimeoutError("Android did not finish booting")
-        time.sleep(0.25)
-    adb(args.device, "shell", "pm", "clear", PACKAGE)
+    if ios:
+        # Removing the app is what makes its next launch forget saved state.
+        subprocess.run(["xcrun", "simctl", "uninstall", args.device, BUNDLE], check=False)
+    else:
+        # ADB availability precedes Android package-manager readiness.
+        boot_deadline = time.monotonic() + 120
+        while adb(args.device, "shell", "getprop", "sys.boot_completed", timeout=10).stdout.strip() != "1":
+            if time.monotonic() >= boot_deadline:
+                raise TimeoutError("Android did not finish booting")
+            time.sleep(0.25)
+        adb(args.device, "shell", "pm", "clear", PACKAGE)
     env = dict(os.environ)
     if args.soak:
         env["SCRIBE_MOBILE_SOAK"] = str(args.soak)
@@ -94,6 +109,9 @@ def main():
         env["SCRIBE_MOBILE_BIND"] = args.lan
     if args.share:
         env["SCRIBE_MOBILE_SHARE"] = "1"
+    if ios:
+        # The simulator's app is built once the fixture's address is known.
+        env["SCRIBE_MOBILE_WAIT_MINUTES"] = "20"
     with log.open("w") as server_log:
         server = subprocess.Popen([
             "cargo", "test", "-p", "scribe-server", "--lib", "mobile_device_fixture",
@@ -114,6 +132,8 @@ def main():
             host = []
             if args.lan:
                 host = [f"--dart-define=TEST_HOST={args.lan}"]
+            elif ios:
+                host = ["--dart-define=TEST_HOST=127.0.0.1"]
             elif physical:
                 # A phone reaches the loopback fixture through an adb reverse tunnel.
                 if adb(args.device, "reverse", tunnel, tunnel).returncode != 0:
@@ -132,9 +152,12 @@ def main():
             # `flutter test` only builds debug; a profile build needs the driver entry.
             # Both tools uninstall the app when they finish unless told not to,
             # and an uninstall takes its home-screen icon with it.
-            runner = ["flutter", "drive", "--profile", "--keep-app-running",
-                      "--driver=test_driver/integration_test.dart",
-                      f"--target={script}", "-d", args.device] if args.profile else [
+            # `flutter test` cannot find the app's VM on a simulator in CI; the
+            # script starts the app itself and attaches to it.
+            runner = ["ios/simulator-test.sh", args.device, script] if ios else [
+                "flutter", "drive", "--profile", "--keep-app-running",
+                "--driver=test_driver/integration_test.dart",
+                f"--target={script}", "-d", args.device] if args.profile else [
                 "flutter", "-v", "test", script, "-d", args.device, "--reporter", "expanded",
                 "--no-uninstall", "--timeout", timeout]
             subprocess.run([
@@ -145,11 +168,15 @@ def main():
                 *host,
                 *extra,
                 *(["--dart-define=SHARED=true"] if args.share else []),
-            ], cwd=root / "apps/mobile", check=True, timeout=args.soak * 15 + 300)
+            ], cwd=root / "apps/mobile", check=True,
+                timeout=1500 if ios else args.soak * 15 + 300)
             if server.wait(timeout=30) != 0:
                 raise RuntimeError(f"Server-side invariants failed; see {log}")
         finally:
-            adb(args.device, "shell", "am", "force-stop", PACKAGE)
+            if ios:
+                subprocess.run(["xcrun", "simctl", "terminate", args.device, BUNDLE], check=False)
+            else:
+                adb(args.device, "shell", "am", "force-stop", PACKAGE)
             if physical and not args.lan and metadata.exists():
                 port = json.loads(metadata.read_text())["port"]
                 adb(args.device, "reverse", "--remove", f"tcp:{port}")

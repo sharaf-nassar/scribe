@@ -34,6 +34,15 @@ implementations (TLS, image types and scene, keyboard encoder) to preserve
 caller paths; the placement geometry and placeholder table are imported from
 this crate directly, so the desktop keeps no dead shim for them. The `client` feature pulls
 in `rcgen`, `rustls` and Tokio networking; the server uses only `tls`.
+[[crates/scribe-remote-core/src/palette.rs#xterm_rgb]] is the one xterm
+256-colour table: the desktop palette is built from it before a theme replaces
+the first sixteen, and the phone resolves indexed colours through it.
+[[crates/scribe-remote-core/src/fingerprint.rs]] is how a Device ID is shown
+to people, as hex and as six read-aloud words from one table, so a computer
+names itself in the words a phone shows for it.
+[[crates/scribe-remote-core/src/session.rs#AgentState]] fixes the names agent
+states travel under in the session list; the server maps its own state to it
+explicitly, so renaming a type cannot change what phones in use are sent.
 
 ### scribe-pty
 
@@ -87,7 +96,7 @@ Integration test harness with PTY capture, IPC helpers, and assertion utilities.
 
 ## Mobile Session Client
 
-The Android-first client shares Flutter UI and portable Rust logic with a future iOS app. Session access is independent of desktop window ownership and runs over the existing authenticated LAN and Tailscale listeners.
+The phone client is one Flutter app for Android and iPhone over portable Rust logic. Session access is independent of desktop window ownership and runs over the existing authenticated LAN and Tailscale listeners.
 
 The server side is [[crates/scribe-server/src/ipc_server/session_access.rs]]
 (catalog, attach, bounded frame pull, pixel pull, detach),
@@ -106,15 +115,26 @@ connections, frame deduplication and the bounded pixel cache;
 behind its screens; `apps/mobile/lib/terminal_view.dart` paints frames and
 decoded images and handles terminal touch;
 `apps/mobile/lib/storage.dart` persists hosts and device identity through
-`MainActivity.kt`, which wraps them with Android Keystore AES-GCM, checks the
-active VPN and disables screen capture. See [[client#Mobile Session Client]],
-[[server#Mobile Session Observation]] and [[protocol#Mobile Display Frames]].
+the phone itself, asked through one generated interface that Android's
+`MainActivity.kt` and the iPhone's `Device.swift` each implement
+([[client#Client#Mobile Session Client#Phone interface]]). See
+[[client#Mobile Session Client]], [[server#Mobile Session Observation]] and
+[[protocol#Mobile Display Frames]].
 
 Verified on an isolated emulator: observation, explicit free-claim and
 request-and-grant control, IME-gated input, classic and placeholder images,
-fit-to-phone geometry with desktop restore, and a 100-reconnect soak. A signed
-build, physical-device validation, release memory measurement, licensing
-decision and iOS execution remain open under Beads epic `scribe-8wnk`.
+fit-to-phone geometry with desktop restore, and a 100-reconnect soak. The
+iPhone app is built and its phone interface tested on a simulator in CI; it
+has not run on a real iPhone, is not signed, and has no App Store Connect
+record. Those, physical-device validation and release memory measurement
+remain open under Beads epic `scribe-8wnk`.
+
+The phone app and `scribe-remote-core` carry an additional permission under
+GPLv3 section 7, `LICENSE-APP-STORE-EXCEPTION`, because an app store's terms
+forbid what the GPL requires a distributor to allow. It covers only
+`apps/mobile/` and `crates/scribe-remote-core/`, so the app must link no
+other Scribe crate without that crate being brought under it first.
+`CONTRIBUTING.md` keeps it valid as contributions arrive.
 
 `specs/031-mobile-session-client/spec.md` defines scope, extraction boundaries,
 mobile lifecycle, input control, geometry and verification gates.
@@ -134,7 +154,10 @@ until explicit commit. It tests mobile feasibility, not remote connectivity.
 The native-assets build hook respects Flutter's declared Android minimum instead
 of the helper dependency's hardcoded API 35. The artifact checker verifies 16 KiB
 APK/ELF alignment and absence of PTY/process-spawn dynamic imports in the bridge.
-The user deferred iOS execution; shared-code design does not count as an iOS build.
+For an iPhone the same hook passes cargo the oldest iOS the app supports:
+nothing else does, hooks do not see Xcode's environment, and without it Rust
+builds for its own floor while the TLS library's C builds for the newest
+SDK, and the two do not link.
 
 ## Build Tooling
 
@@ -252,7 +275,23 @@ request or a push to `main` that touches the same inputs it analyzes the app,
 runs its tests and runs the build script with `SCRIBE_ANDROID_DEV_BUILD=1`:
 the same build and page-size check without the key, the signer check or any
 output. Without it the app would first be built at tag time, where a failure
-stops the desktop release too.
+stops the desktop release too. It also regenerates the phone interface and
+fails if the committed output differs, and runs the tests of the app's Rust
+side, which is its own Cargo workspace that the repository's tests never
+reach.
+
+Its `ios` job is the only place the iPhone app is compiled, since that needs
+a Mac. On a `macos-26` runner it builds the app unsigned for a real iPhone,
+which proves the Swift, the Rust library and the app link, then boots a
+simulator and runs the phone-interface test there
+([[test#Mobile Phone Interface]]). The runner advertises a `_scribe._tcp`
+service with `dns-sd` for that test to find. It then builds the server
+fixture and runs the viewer test against it from the simulator, taking a
+picture of the simulator whenever its screen changes and keeping them as an artifact:
+iOS lets the app be pictured where Android forbids it, so these are the only
+pictures of the app running on an iPhone. The toolchain action takes a
+`platform` input, so both jobs share the same pinned Flutter and Rust. No
+iPhone build is signed or released yet.
 
 ### Lint Suppression Guard
 

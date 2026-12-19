@@ -107,6 +107,61 @@ place with no error, and the next attempt installed with no prompt at all,
 within a second. Either way the app closed and reopened as the new version
 with nothing on offer.
 
+## Mobile Phone Interface
+
+`apps/mobile/integration_test/device_test.dart` holds Android's and iPhone's answers to the phone interface to one behaviour: the same file runs on an Android emulator and on an iPhone simulator in CI.
+
+It requires state of exactly the limit to come back as written and a later
+save to replace it, one byte more to be refused with the invalid-state code
+leaving the earlier state intact, a version of the usual shape with a
+positive build number, an answer about the VPN, and a search that answers
+within its window with at most the limit of well-formed addresses. Where the
+machine running it advertises a service, as the CI Mac does, the search must
+find it and resolve it to an IPv4 address and its port.
+Each of its tests gives the phone two minutes, because tests on a device
+have no limit of their own and a phone that never answered would otherwise
+hang the run without naming what it was asked.
+
+`apps/mobile/run-device-test.py`, which runs the viewer against the server
+fixture on an Android emulator, takes `--simulator UDID` to do the same on a
+booted iPhone simulator, and CI runs it there. A simulator shares its Mac's
+loopback, so it needs no tunnel; the driver removes the app first, which is
+what makes its next launch forget saved state. Because the simulator's app
+is built only once the fixture's address is known, the driver has the
+fixture wait longer for the phone through `SCRIBE_MOBILE_WAIT_MINUTES`.
+
+Neither runs through `flutter test` on a simulator. That tool finds the
+app's Dart VM by reading the simulator's log, and on GitHub's Macs it never
+hears the app say where it is, so it waits until the job is cancelled.
+`apps/mobile/ios/simulator-test.sh` builds and starts the app itself on a
+port it chooses and has `flutter drive` attach and collect the results.
+
+Every test on a device first waits for a simulator to finish starting the
+app. Flutter turns accessibility on in every iPhone simulator a moment after
+launch, and a test already running when it does is failed for a semantics
+handle it never took, so which run failed was a matter of timing. The wait
+ends when that setting arrives, or after five seconds on a real iPhone,
+where it never does.
+
+`apps/mobile/test/device_test.dart` covers what needs no phone: every refusal
+code has its own wording, a search asks for the service, window and limit
+and does not believe a phone that answers with more, and the service name is
+the one the server advertises and the one `Info.plist` allows an iPhone to
+browse for. `apps/mobile/test/cells_test.dart` holds the numbers in a frame
+to the Rust sources that write them. The app's Rust side tests itself:
+every underline kind reaches the phone as its own number, inverse and hidden
+cells are folded into their colours, held modifiers become the bits the key
+encoder reads, a paste is plain text within the limit, a fingerprint reads as
+the words its computer shows, and only a lost link is worth trying again.
+
+What the app shares with the desktop is pinned where it cannot be shared
+outright. `scribe-remote-core` tests that agent states keep their fixed names
+and that every byte of a Device ID has its own word. `update_test.dart` fills
+in the manifest the release build script prints and requires the app to read
+it, and requires the script's asset names and the desktop's download link to
+be the ones the app asks for. A screen test requires the confirmation sheet
+to show those six words with the full fingerprint.
+
 ## Mobile Presence
 
 The desktop always shows which phones are connected and what each may do. The list covers the machine, follows every arrival, attach, control change and departure, and is described per window.

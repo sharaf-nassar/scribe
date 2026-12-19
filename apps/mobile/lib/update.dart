@@ -3,10 +3,11 @@ import 'dart:convert';
 import 'dart:io';
 import 'dart:typed_data';
 
+import 'package:flutter/foundation.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter/widgets.dart';
 
-import 'storage.dart';
+import 'device.dart';
 
 /// Whether this build looks for newer releases. Only an APK signed with the
 /// release key can install over a released one, and only the release script
@@ -69,12 +70,14 @@ class Release {
 /// Android itself decides whether the file is genuine: it installs an update
 /// only if the same key signed it as signed the app already here.
 class Updater extends ChangeNotifier with WidgetsBindingObserver {
-  Updater({
-    this.base = updateBase,
-    this.enabled = updatesEnabled,
-    this.now = DateTime.now,
-  });
+  Updater({this.base = updateBase, bool? enabled, this.now = DateTime.now})
+    : enabled =
+          enabled ??
+          (updatesEnabled && defaultTargetPlatform == TargetPlatform.android);
   final String base;
+
+  /// Whether this app looks for and installs its own updates: only a
+  /// released Android build does. The App Store updates an iPhone's.
   final bool enabled;
 
   /// The clock, which tests move.
@@ -119,24 +122,21 @@ class Updater extends ChangeNotifier with WidgetsBindingObserver {
 
   File get _download => File('${Directory.systemTemp.path}/scribe-update.apk');
 
-  /// Learn this app's version, then look for a newer one.
+  /// Learn this app's version, then look for a newer one if this build
+  /// updates itself.
   Future<void> load() async {
-    if (!enabled) return;
-    // An update that installed took this process with it, file still on disk.
-    if (_download.existsSync()) _download.deleteSync();
     try {
-      final info = await platform.invokeMapMethod<String, Object?>(
-        'appVersion',
-      );
+      final info = await device.appVersion();
       _set(() {
-        installed = info?['name'] as String?;
-        _installedCode = info?['code'] as int?;
+        installed = info.name;
+        _installedCode = info.code;
       });
     } on PlatformException {
       return;
-    } on MissingPluginException {
-      return;
     }
+    if (!enabled) return;
+    // An update that installed took this process with it, file still on disk.
+    if (_download.existsSync()) _download.deleteSync();
     WidgetsBinding.instance.addObserver(this);
     await check();
   }
@@ -264,14 +264,12 @@ class Updater extends ChangeNotifier with WidgetsBindingObserver {
       });
       // Returns only if Android did not install it: a success replaces the
       // app, and this process with it.
-      await platform.invokeMethod<void>('installUpdate', file.path);
+      await installer.installUpdate(file.path);
     } on PlatformException catch (error) {
       // Backing out of Android's own prompt is a choice, not a failure.
-      if (error.code != 'cancelled') {
+      if (error.code != errorCancelled) {
         failure = error.message ?? 'Android could not install the update.';
       }
-    } on MissingPluginException {
-      failure = 'This device cannot install updates from the app.';
     } on IOException {
       failure = 'The update did not download. Check the connection.';
     } on TimeoutException {
