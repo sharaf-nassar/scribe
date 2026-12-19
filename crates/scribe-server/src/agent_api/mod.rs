@@ -1283,6 +1283,9 @@ mod tests {
         });
         let session_id = SessionId::new();
         let (target, mut peer) = session_target(term_with_bytes(b"", 8, 2), None, None);
+        // Set while the other end is still open: macOS refuses socket options
+        // on a socket whose peer has closed.
+        peer.set_read_timeout(Some(std::time::Duration::from_secs(1))).unwrap();
         {
             let _writer = target.pty_write.lock().await;
             target
@@ -1305,7 +1308,6 @@ mod tests {
         )
         .await;
         assert!(matches!(response.response().result, Err(AgentError::ActionFailed { .. })));
-        peer.set_read_timeout(Some(std::time::Duration::from_secs(1))).unwrap();
         assert_eq!(peer.read(&mut [0u8; 8]).unwrap(), 0);
     }
 
