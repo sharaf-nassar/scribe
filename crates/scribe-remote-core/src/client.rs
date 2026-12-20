@@ -29,6 +29,9 @@ use crate::{
 };
 
 const IO_TIMEOUT: Duration = Duration::from_secs(10);
+/// Longer than the two minutes a computer holds its approval prompt, so an
+/// unanswered prompt ends with the computer's refusal and not this timeout.
+const APPROVAL_WAIT: Duration = Duration::from_secs(135);
 
 #[derive(Debug, thiserror::Error)]
 pub enum ClientError {
@@ -148,7 +151,7 @@ impl Observer {
             session_profile: Some(Offer::v1()),
         };
         framing::write(&mut stream, &hello, PREAMBLE_LIMIT).await?;
-        tokio::time::timeout(Duration::from_mins(2), approve(&mut stream))
+        tokio::time::timeout(APPROVAL_WAIT, approve(&mut stream))
             .await
             .map_err(|_| ClientError::Timeout)??;
         Self::welcome(Box::new(stream)).await

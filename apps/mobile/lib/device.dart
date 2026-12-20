@@ -1,4 +1,6 @@
+import 'package:flutter/foundation.dart';
 import 'package:flutter/services.dart';
+import 'package:flutter/widgets.dart';
 
 import 'src/device.g.dart';
 
@@ -11,6 +13,17 @@ DeviceApi device = DeviceApi();
 
 /// Android's installer for the app's own updates. An iPhone has none.
 UpdateApi installer = UpdateApi();
+
+/// What to call this device in a sentence: "this phone", or "this iPad" on
+/// one, where the app is the same and "phone" would be wrong.
+String get thisDevice {
+  final view = WidgetsBinding.instance.platformDispatcher.views.first;
+  final wide = view.physicalSize.shortestSide / view.devicePixelRatio >= 600;
+  if (!wide) return 'this phone';
+  return defaultTargetPlatform == TargetPlatform.iOS
+      ? 'this iPad'
+      : 'this tablet';
+}
 
 /// The Bonjour service a computer running Scribe advertises.
 const scribeService = '_scribe._tcp';

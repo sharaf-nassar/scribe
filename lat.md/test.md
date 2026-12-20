@@ -145,15 +145,17 @@ ends when that setting arrives, or after five seconds on a real iPhone,
 where it never does.
 
 `apps/mobile/test/device_test.dart` covers what needs no phone: every refusal
-code has its own wording, a search asks for the service, window and limit
+code has its own wording, an iPad is not called a phone while a phone on its
+side still is, a search asks for the service, window and limit
 and does not believe a phone that answers with more, and the service name is
 the one the server advertises and the one `Info.plist` allows an iPhone to
 browse for. `apps/mobile/test/cells_test.dart` holds the numbers in a frame
 to the Rust sources that write them. The app's Rust side tests itself:
 every underline kind reaches the phone as its own number, inverse and hidden
-cells are folded into their colours, held modifiers become the bits the key
+cells are folded into the phone's own ANSI colours, held modifiers become the bits the key
 encoder reads, a paste is plain text within the limit, a fingerprint reads as
-the words its computer shows, and only a lost link is worth trying again.
+the words its computer shows, a failed socket is worded without the system's
+error number, and only a lost link is worth trying again.
 
 What the app shares with the desktop is pinned where it cannot be shared
 outright. `scribe-remote-core` tests that agent states keep their fixed names
@@ -251,8 +253,9 @@ returns, and that only a real pinch changes text size. `screens_test.dart`
 stages every screen without a host: saved and newly found computers, first
 run, sessions that need a person listed first with duplicate titles kept
 distinct, the watching bar, fit-width, a dimmed disconnected frame, the key
-row with its arm, lock and clear modifier cycle, and a small phone at large
-text. With `SCRIBE_SHOTS=<dir>` it also writes a picture of each, which is how
+row with its arm, lock and clear modifier cycle, a small phone at large
+text, every screen at the largest text an iPhone offers (no overflow, with a
+picture of each), and a one-row menu as wide as its sheet. With `SCRIBE_SHOTS=<dir>` it also writes a picture of each, which is how
 the look is reviewed while the app blocks device screenshots.
 It also covers the windows screen: a window's workspaces as
 entries with only the first drawn, an entry's spoken label, a tab switched on

@@ -4,6 +4,7 @@ import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 
 import 'connection.dart';
+import 'device.dart';
 import 'key_row.dart';
 import 'src/rust/api/simple.dart';
 import 'terminal_input.dart';
@@ -176,7 +177,7 @@ class _TerminalScreenState extends State<TerminalScreen> {
       MenuRow('Select and copy text', onTap: _then(_copy)),
       if (_link.controlling) ...[
         MenuRow(
-          'Resize session to this phone',
+          'Resize session to $thisDevice',
           key: const ValueKey('fit-to-phone'),
           detail:
               'Reflows it to $columns×$rows. Its size on the computer returns when you release control.',
@@ -281,6 +282,38 @@ class _TerminalScreenState extends State<TerminalScreen> {
   Widget _headerDetail() {
     final frame = _link.frame;
     final state = agentState(_link.selected?.state);
+    final Widget? mark;
+    if (_link.controlling) {
+      mark = Semantics(
+        liveRegion: true,
+        label: 'You control this session',
+        excludeSemantics: true,
+        child: const StateMark(
+          'You control',
+          Tone.live,
+          key: ValueKey('you-control'),
+        ),
+      );
+    } else if (_link.sharing) {
+      mark = Semantics(
+        liveRegion: true,
+        label: 'Typing is shared with the computer',
+        excludeSemantics: true,
+        child: const StateMark(
+          'Shared',
+          Tone.live,
+          key: ValueKey('shared-session'),
+        ),
+      );
+    } else if (state != null) {
+      mark = StateMark(
+        state.label,
+        state.tone,
+        pulse: _link.selected?.state == AgentState.processing,
+      );
+    } else {
+      mark = null;
+    }
     return Row(
       children: [
         Flexible(
@@ -292,33 +325,14 @@ class _TerminalScreenState extends State<TerminalScreen> {
           ),
         ),
         const SizedBox(width: 10),
-        if (_link.controlling)
-          Semantics(
-            liveRegion: true,
-            label: 'You control this session',
-            excludeSemantics: true,
-            child: const StateMark(
-              'You control',
-              Tone.live,
-              key: ValueKey('you-control'),
+        if (mark != null)
+          // At the largest text sizes the state cannot push the row off the
+          // screen: it shortens and leaves the label some room.
+          ConstrainedBox(
+            constraints: BoxConstraints(
+              maxWidth: MediaQuery.sizeOf(context).width * 0.4,
             ),
-          )
-        else if (_link.sharing)
-          Semantics(
-            liveRegion: true,
-            label: 'Typing is shared with the computer',
-            excludeSemantics: true,
-            child: const StateMark(
-              'Shared',
-              Tone.live,
-              key: ValueKey('shared-session'),
-            ),
-          )
-        else if (state != null)
-          StateMark(
-            state.label,
-            state.tone,
-            pulse: _link.selected?.state == AgentState.processing,
+            child: mark,
           ),
       ],
     );

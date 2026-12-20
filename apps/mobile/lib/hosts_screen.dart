@@ -4,6 +4,7 @@ import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
 
 import 'connection.dart';
+import 'device.dart';
 import 'src/rust/api/simple.dart';
 import 'storage.dart';
 import 'theme.dart';
@@ -52,7 +53,7 @@ class _HostsScreenState extends State<HostsScreen> {
     ),
     MenuRow(
       'Forget this computer',
-      detail: 'Removes it and its saved fingerprint from this phone.',
+      detail: 'Removes it and its saved fingerprint from $thisDevice.',
       destructive: true,
       onTap: () {
         Navigator.pop(context);
@@ -158,159 +159,172 @@ class _HostsScreenState extends State<HostsScreen> {
       final ready = _link.storageReady;
       return Scaffold(
         body: SafeArea(
-          child: Column(
-            crossAxisAlignment: CrossAxisAlignment.stretch,
-            children: [
-              Expanded(
-                child: RefreshIndicator(
-                  color: Shade.text,
-                  backgroundColor: Shade.raised,
-                  onRefresh: _link.discover,
-                  child: ListView(
-                    physics: const AlwaysScrollableScrollPhysics(),
-                    padding: const EdgeInsets.only(bottom: 24),
-                    children: [
-                      Padding(
-                        padding: const EdgeInsets.fromLTRB(20, 20, 4, 4),
-                        child: Row(
-                          children: [
-                            Expanded(
-                              child: Semantics(
-                                header: true,
-                                child: const Text(
-                                  'Scribe',
-                                  style: Face.display,
+          // A column of rows, not a page: on an iPad it keeps a phone's
+          // measure in the middle instead of stretching edge to edge.
+          child: Center(
+            child: ConstrainedBox(
+              constraints: const BoxConstraints(maxWidth: 640),
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.stretch,
+                children: [
+                  Expanded(
+                    child: RefreshIndicator(
+                      color: Shade.text,
+                      backgroundColor: Shade.raised,
+                      onRefresh: _link.discover,
+                      child: ListView(
+                        physics: const AlwaysScrollableScrollPhysics(),
+                        padding: const EdgeInsets.only(bottom: 24),
+                        children: [
+                          Padding(
+                            padding: const EdgeInsets.fromLTRB(20, 20, 4, 4),
+                            child: Row(
+                              children: [
+                                Expanded(
+                                  child: Semantics(
+                                    header: true,
+                                    child: const Text(
+                                      'Scribe',
+                                      style: Face.display,
+                                    ),
+                                  ),
                                 ),
+                                IconButton(
+                                  tooltip: 'About',
+                                  onPressed: _about,
+                                  icon: const GlyphIcon(Glyph.more),
+                                ),
+                              ],
+                            ),
+                          ),
+                          ?update,
+                          if (_link.error != null)
+                            Notice(
+                              _link.error!,
+                              action: 'Dismiss',
+                              onAction: () => _link.report(null),
+                            ),
+                          if (saved.isNotEmpty) ...[
+                            const SectionLabel('Your computers'),
+                            for (final (index, host) in saved.indexed)
+                              RowTile(
+                                first: index == 0,
+                                title: host.label,
+                                detail: DataText(host.endpoint),
+                                leading: StatusDot(
+                                  seen.contains(host.key)
+                                      ? Shade.ok
+                                      : Shade.quiet,
+                                  hollow: !seen.contains(host.key),
+                                ),
+                                trailing: Text(
+                                  host.tailnet ? 'Tailscale' : 'Local network',
+                                  style: Face.tag,
+                                ),
+                                action: IconButton(
+                                  tooltip: 'Options for ${host.label}',
+                                  onPressed: () => _manage(host),
+                                  icon: const GlyphIcon(Glyph.more, size: 20),
+                                ),
+                                onTap: ready ? () => _link.connect(host) : null,
+                                onLongPress: () => _manage(host),
                               ),
-                            ),
-                            IconButton(
-                              tooltip: 'About',
-                              onPressed: _about,
-                              icon: const GlyphIcon(Glyph.more),
-                            ),
                           ],
-                        ),
-                      ),
-                      ?update,
-                      if (_link.error != null)
-                        Notice(
-                          _link.error!,
-                          action: 'Dismiss',
-                          onAction: () => _link.report(null),
-                        ),
-                      if (saved.isNotEmpty) ...[
-                        const SectionLabel('Your computers'),
-                        for (final (index, host) in saved.indexed)
-                          RowTile(
-                            first: index == 0,
-                            title: host.label,
-                            detail: DataText(host.endpoint),
-                            leading: StatusDot(
-                              seen.contains(host.key) ? Shade.ok : Shade.quiet,
-                              hollow: !seen.contains(host.key),
-                            ),
-                            trailing: Text(
-                              host.tailnet ? 'Tailscale' : 'Local network',
-                              style: Face.tag,
-                            ),
-                            action: IconButton(
-                              tooltip: 'Options for ${host.label}',
-                              onPressed: () => _manage(host),
-                              icon: const GlyphIcon(Glyph.more, size: 20),
-                            ),
-                            onTap: ready ? () => _link.connect(host) : null,
-                            onLongPress: () => _manage(host),
+                          SectionLabel(
+                            'On this network',
+                            trailing: _link.searching
+                                ? const Padding(
+                                    padding: EdgeInsets.only(right: 12),
+                                    child: Text('Searching', style: Face.tag),
+                                  )
+                                : IconButton(
+                                    key: const ValueKey('discover-hosts'),
+                                    tooltip: 'Search again',
+                                    onPressed: _link.discover,
+                                    icon: const GlyphIcon(
+                                      Glyph.refresh,
+                                      size: 18,
+                                    ),
+                                  ),
                           ),
-                      ],
-                      SectionLabel(
-                        'On this network',
-                        trailing: _link.searching
-                            ? const Padding(
-                                padding: EdgeInsets.only(right: 12),
-                                child: Text('Searching', style: Face.tag),
-                              )
-                            : IconButton(
-                                key: const ValueKey('discover-hosts'),
-                                tooltip: 'Search again',
-                                onPressed: _link.discover,
-                                icon: const GlyphIcon(Glyph.refresh, size: 18),
+                          for (final (index, item) in fresh.indexed)
+                            RowTile(
+                              first: index == 0,
+                              title: item.name,
+                              detail: DataText(item.host.endpoint),
+                              leading: const StatusDot(Shade.live),
+                              trailing: const Row(
+                                mainAxisSize: MainAxisSize.min,
+                                children: [
+                                  Text('New', style: Face.tag),
+                                  SizedBox(width: 8),
+                                  GlyphIcon(
+                                    Glyph.chevron,
+                                    size: 16,
+                                    color: Shade.quiet,
+                                  ),
+                                ],
                               ),
-                      ),
-                      for (final (index, item) in fresh.indexed)
-                        RowTile(
-                          first: index == 0,
-                          title: item.name,
-                          detail: DataText(item.host.endpoint),
-                          leading: const StatusDot(Shade.live),
-                          trailing: const Row(
-                            mainAxisSize: MainAxisSize.min,
-                            children: [
-                              Text('New', style: Face.tag),
-                              SizedBox(width: 8),
-                              GlyphIcon(
-                                Glyph.chevron,
-                                size: 16,
-                                color: Shade.quiet,
+                              onTap: ready
+                                  ? () => _link.connectTo(item.host)
+                                  : null,
+                            ),
+                          if (fresh.isEmpty && !_link.searching)
+                            Padding(
+                              padding: const EdgeInsets.fromLTRB(20, 4, 20, 0),
+                              child: Text(
+                                saved.isEmpty
+                                    ? 'No computers found yet. On your computer, open Scribe\'s settings, go to Remote and turn on local network access. Both devices need to be on the same network.'
+                                    : 'No other computers found.',
+                                style: Face.caption,
                               ),
-                            ],
+                            ),
+                          if (fresh.isNotEmpty)
+                            const Padding(
+                              padding: EdgeInsets.fromLTRB(20, 12, 20, 0),
+                              child: Text(
+                                'A new computer shows a fingerprint to compare before anything is sent.',
+                                style: Face.caption,
+                              ),
+                            ),
+                          Padding(
+                            padding: const EdgeInsets.fromLTRB(20, 32, 20, 0),
+                            child: Text(
+                              // An Android build that does not update itself
+                              // was not made by a release, and could be passed
+                              // around; an iPhone build cannot be.
+                              _updater.enabled ||
+                                      defaultTargetPlatform !=
+                                          TargetPlatform.android
+                                  ? 'Scribe ${_updater.installed ?? ''}'
+                                  : 'Development build. Not for distribution.',
+                              style: Face.data,
+                            ),
                           ),
-                          onTap: ready
-                              ? () => _link.connectTo(item.host)
-                              : null,
-                        ),
-                      if (fresh.isEmpty && !_link.searching)
-                        Padding(
-                          padding: const EdgeInsets.fromLTRB(20, 4, 20, 0),
-                          child: Text(
-                            saved.isEmpty
-                                ? 'No computers found yet. On your computer, open Scribe\'s settings, go to Remote and turn on local network access. Both devices need to be on the same network.'
-                                : 'No other computers found.',
-                            style: Face.caption,
-                          ),
-                        ),
-                      if (fresh.isNotEmpty)
-                        const Padding(
-                          padding: EdgeInsets.fromLTRB(20, 12, 20, 0),
-                          child: Text(
-                            'A new computer shows a fingerprint to compare before anything is sent.',
-                            style: Face.caption,
-                          ),
-                        ),
-                      Padding(
-                        padding: const EdgeInsets.fromLTRB(20, 32, 20, 0),
-                        child: Text(
-                          // An Android build that does not update itself
-                          // was not made by a release, and could be passed
-                          // around; an iPhone build cannot be.
-                          _updater.enabled ||
-                                  defaultTargetPlatform !=
-                                      TargetPlatform.android
-                              ? 'Scribe ${_updater.installed ?? ''}'
-                              : 'Development build. Not for distribution.',
-                          style: Face.data,
-                        ),
+                        ],
                       ),
-                    ],
+                    ),
                   ),
-                ),
-              ),
-              const Divider(height: 1, thickness: 1),
-              Padding(
-                padding: const EdgeInsets.fromLTRB(16, 12, 16, 12),
-                child: FilledButton(
-                  key: const ValueKey('add-host'),
-                  onPressed: ready ? _add : null,
-                  child: const Row(
-                    mainAxisAlignment: MainAxisAlignment.center,
-                    children: [
-                      GlyphIcon(Glyph.plus, size: 18, color: Shade.ground),
-                      SizedBox(width: 8),
-                      Text('Add a computer'),
-                    ],
+                  const Divider(height: 1, thickness: 1),
+                  Padding(
+                    padding: const EdgeInsets.fromLTRB(16, 12, 16, 12),
+                    child: FilledButton(
+                      key: const ValueKey('add-host'),
+                      onPressed: ready ? _add : null,
+                      child: const Row(
+                        mainAxisAlignment: MainAxisAlignment.center,
+                        children: [
+                          GlyphIcon(Glyph.plus, size: 18, color: Shade.ground),
+                          SizedBox(width: 8),
+                          // Wraps at the largest text sizes instead of overflowing.
+                          Flexible(child: Text('Add a computer')),
+                        ],
+                      ),
+                    ),
                   ),
-                ),
+                ],
               ),
-            ],
+            ),
           ),
         ),
       );
@@ -449,7 +463,7 @@ class _RenameSheetState extends State<_RenameSheet> {
   @override
   Widget build(BuildContext context) => SheetBody(
     title: 'Rename',
-    message: 'A name only this phone uses for ${widget.host.endpoint}.',
+    message: 'A name only $thisDevice uses for ${widget.host.endpoint}.',
     children: [
       TextField(
         controller: _name,

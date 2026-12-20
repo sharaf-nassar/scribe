@@ -182,7 +182,27 @@ impl From<ClientError> for Failure {
             ClientError::Identity(_) => (FailureCode::Credential, None),
             _ => (FailureCode::Connection, None),
         };
-        Self { code, message: error.to_string(), fingerprint }
+        let message = match &error {
+            ClientError::Io(io) => io_words(io.kind()).to_owned(),
+            _ => error.to_string(),
+        };
+        Self { code, message, fingerprint }
+    }
+}
+
+/// What a failed socket means to the person holding the phone. The system's
+/// own words for it end in an error number.
+fn io_words(kind: std::io::ErrorKind) -> &'static str {
+    use std::io::ErrorKind;
+    match kind {
+        ErrorKind::ConnectionRefused => {
+            "Nothing answered there. Check that Scribe is running on that computer with remote access on."
+        }
+        ErrorKind::ConnectionReset
+        | ErrorKind::ConnectionAborted
+        | ErrorKind::BrokenPipe
+        | ErrorKind::UnexpectedEof => "The connection to that computer was lost.",
+        _ => "Could not reach that computer. Check its address and the network.",
     }
 }
 
@@ -1009,7 +1029,31 @@ fn resolve_color(color: Color) -> u32 {
     }
 }
 
+/// The sixteen ANSI colours of the desktop's default theme, which the phone's
+/// ground and text already follow. xterm's own blue is 1.5:1 on that ground.
+const ANSI: [u32; 16] = [
+    0xff27_272a,
+    0xffef_4444,
+    0xff22_c55e,
+    0xffea_b308,
+    0xff3b_82f6,
+    0xffa8_55f7,
+    0xff06_b6d4,
+    0xffd4_d4d8,
+    0xff52_525b,
+    0xfff8_7171,
+    0xff4a_de80,
+    0xfffa_cc15,
+    0xff60_a5fa,
+    0xffc0_84fc,
+    0xff22_d3ee,
+    0xfffa_fafa,
+];
+
 fn indexed_color(index: u16) -> u32 {
+    if let Some(color) = ANSI.get(usize::from(index)) {
+        return *color;
+    }
     let [r, g, b] = scribe_remote_core::palette::xterm_rgb(u8::try_from(index).unwrap_or(u8::MAX));
     0xff00_0000 | u32::from(r) << 16 | u32::from(g) << 8 | u32::from(b)
 }
@@ -1068,7 +1112,7 @@ mod tests {
 
     #[test]
     fn inverse_and_hidden_cells_are_folded_into_their_colours() {
-        let (red, blue) = (0xffaa_0000, 0xff00_00aa);
+        let (red, blue) = (ANSI[1], ANSI[4]);
         let plain = shown(Underline::None, 0);
         assert_eq!((plain.foreground[0], plain.background[0]), (red, blue));
         let inverse = shown(Underline::None, CellStyle::INVERSE);
@@ -1108,6 +1152,20 @@ mod tests {
         assert_eq!(spoken, scribe_remote_core::fingerprint::words(&[0xab; 32]));
         assert_eq!(spoken.split(' ').count(), 6);
         assert!(fingerprint_words("not one".into()).is_none());
+    }
+
+    #[test]
+    fn a_failed_socket_reaches_the_phone_without_an_error_number() {
+        use std::io::{Error, ErrorKind};
+        let said = |kind| Failure::from(ClientError::Io(Error::from(kind)));
+        let refused = said(ErrorKind::ConnectionRefused);
+        assert_eq!(refused.code, FailureCode::Connection);
+        assert!(refused.message.contains("Scribe is running"));
+        assert!(said(ErrorKind::BrokenPipe).message.contains("was lost"));
+        // The system's own wording for an unreachable host names its errno.
+        let raw = Error::from_raw_os_error(65);
+        assert!(raw.to_string().contains("os error"));
+        assert!(!Failure::from(ClientError::Io(raw)).message.contains("os error"));
     }
 
     #[test]

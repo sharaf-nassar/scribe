@@ -547,4 +547,51 @@ void main() {
     expect(find.byTooltip('Back'), findsNothing);
     expect(find.byKey(const ValueKey('modifier-ctrl')), findsOneWidget);
   });
+
+  testWidgets('every screen survives the largest text an iPhone offers', (
+    tester,
+  ) async {
+    tester.platformDispatcher.textScaleFactorTestValue = 3.12;
+    final link = _staged();
+    addTearDown(link.dispose);
+    await _pump(tester, link, size: const Size(402, 874));
+    expect(tester.takeException(), isNull);
+    await _shot(tester, '10-largest-text-computers');
+    _connect(link);
+    link.report(null);
+    await _settle(tester);
+    expect(tester.takeException(), isNull);
+    await _shot(tester, '10-largest-text-windows');
+    _open(link, control: false);
+    link.report(null);
+    await _settle(tester);
+    expect(tester.takeException(), isNull);
+    link
+      ..control = controllingState
+      ..report(null);
+    await _settle(tester);
+    expect(tester.takeException(), isNull);
+    await _shot(tester, '10-largest-text-session');
+  });
+
+  testWidgets('a menu of one short row is as wide as its sheet', (
+    tester,
+  ) async {
+    tester.view.devicePixelRatio = 2;
+    tester.view.physicalSize = const Size(402, 874) * 2;
+    addTearDown(tester.view.reset);
+    await tester.pumpWidget(
+      MaterialApp(
+        home: Builder(
+          builder: (context) => TextButton(
+            onPressed: () => menuSheet(context, const [MenuRow('One')]),
+            child: const Text('open'),
+          ),
+        ),
+      ),
+    );
+    await tester.tap(find.text('open'));
+    await tester.pumpAndSettle();
+    expect(tester.getSize(find.byType(MenuRow)).width, 402);
+  });
 }

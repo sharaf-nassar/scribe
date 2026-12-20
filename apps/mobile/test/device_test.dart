@@ -1,5 +1,6 @@
 import 'dart:io';
 
+import 'package:flutter/foundation.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:scribe_mobile/connection.dart';
@@ -29,6 +30,22 @@ void main() {
       deviceProblem(PlatformException(code: 'vpn', message: 'Turn it on.')),
       'Turn it on.',
     );
+  });
+
+  testWidgets('an iPad is not called a phone', (tester) async {
+    addTearDown(tester.view.reset);
+    addTearDown(() => debugDefaultTargetPlatformOverride = null);
+    tester.view.devicePixelRatio = 2;
+    tester.view.physicalSize = const Size(402, 874) * 2;
+    expect(thisDevice, 'this phone');
+    // On its side a phone is still narrower than any iPad.
+    tester.view.physicalSize = const Size(874, 402) * 2;
+    expect(thisDevice, 'this phone');
+    tester.view.physicalSize = const Size(1024, 1366) * 2;
+    expect(thisDevice, 'this tablet');
+    debugDefaultTargetPlatformOverride = TargetPlatform.iOS;
+    expect(thisDevice, 'this iPad');
+    debugDefaultTargetPlatformOverride = null;
   });
 
   test('a search asks the phone for the service, window and limit', () async {

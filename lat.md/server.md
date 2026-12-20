@@ -1962,6 +1962,8 @@ The sequence every remote connection runs, named for the transport it was built 
 
 Once the hold ends, by a decision or by its timeout, [[crates/scribe-server/src/ipc_server.rs#push_lan_approval_dismiss]] withdraws the prompt from every local window that advertised `Hello.lan_approval_dismiss`, so one answer does not leave the other windows asking. A window from an older build is skipped rather than sent a frame it cannot decode. A dialer that leaves while held is not noticed until the timeout.
 
+The dialer waits a little longer than the hold lasts (`APPROVAL_WAIT` in `crates/scribe-remote-core/src/client.rs`, against the server's two-minute `APPROVAL_TIMEOUT`). With the two equal the dialer's clock, started first, ran out just before the refusal arrived, and a prompt nobody answered reached the phone as "connection timed out" instead of as not approved.
+
 ### LAN Trust Management
 
 The trusted-device and trusted-network stores are managed through local-only dispatch handlers the connecting client and Settings call on their OWN server; the GUI never touches the trust stores or the remote TLS stream directly.

@@ -4,6 +4,7 @@ import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 
 import 'connection.dart';
+import 'device.dart';
 import 'keys.dart';
 import 'src/rust/api/simple.dart';
 import 'theme.dart';
@@ -397,7 +398,8 @@ class _ComposeSheetState extends State<ComposeSheet> {
   @override
   Widget build(BuildContext context) => SheetBody(
     title: 'Compose',
-    message: 'Write here with autocorrect or dictation. It stays on this phone until you send it.',
+    message:
+        'Write here with autocorrect or dictation. It stays on $thisDevice until you send it.',
     children: [
       TextField(
         key: const ValueKey('compose-input'),

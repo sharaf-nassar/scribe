@@ -143,6 +143,11 @@ class _StatusDotState extends State<StatusDot>
   }
 }
 
+/// Whether text is at one of the phone's accessibility sizes. A row's pieces
+/// no longer fit side by side there, so rows stack them instead.
+bool largeText(BuildContext context) =>
+    MediaQuery.textScalerOf(context).scale(10) > 15;
+
 /// A small tracked capital label that opens a group of rows.
 class SectionLabel extends StatelessWidget {
   const SectionLabel(this.text, {super.key, this.trailing});
@@ -150,27 +155,38 @@ class SectionLabel extends StatelessWidget {
   final Widget? trailing;
 
   @override
-  Widget build(BuildContext context) => Padding(
-    padding: const EdgeInsets.fromLTRB(20, 20, 8, 0),
-    child: SizedBox(
-      height: 36,
-      child: Row(
-        children: [
-          Expanded(
-            child: Semantics(
-              header: true,
-              child: Text(
-                text.toUpperCase(),
-                style: Face.section,
-                semanticsLabel: text,
+  Widget build(BuildContext context) {
+    final label = Semantics(
+      header: true,
+      child: Text(
+        text.toUpperCase(),
+        style: Face.section,
+        semanticsLabel: text,
+      ),
+    );
+    return Padding(
+      padding: const EdgeInsets.fromLTRB(20, 20, 8, 0),
+      child: largeText(context)
+          // Beside the label while it fits, on a line of its own after.
+          ? SizedBox(
+              width: double.infinity,
+              child: Wrap(
+                alignment: WrapAlignment.spaceBetween,
+                crossAxisAlignment: WrapCrossAlignment.center,
+                children: [label, ?trailing],
+              ),
+            )
+          : SizedBox(
+              height: 36,
+              child: Row(
+                children: [
+                  Expanded(child: label),
+                  ?trailing,
+                ],
               ),
             ),
-          ),
-          ?trailing,
-        ],
-      ),
-    ),
-  );
+    );
+  }
 }
 
 /// A flat tappable row ruled by a hairline. Rows never sit in cards. The
@@ -197,7 +213,11 @@ class RowTile extends StatelessWidget {
   final bool first;
 
   @override
-  Widget build(BuildContext context) => DecoratedBox(
+  Widget build(BuildContext context) =>
+      // A bare glyph fits beside text of any size.
+      _build(largeText(context) && trailing is! GlyphIcon);
+
+  Widget _build(bool stacked) => DecoratedBox(
     decoration: BoxDecoration(
       border: Border(
         top: first ? const BorderSide(color: Shade.hairline) : BorderSide.none,
@@ -241,10 +261,14 @@ class RowTile extends StatelessWidget {
                               const SizedBox(height: 3),
                               detail!,
                             ],
+                            if (stacked && trailing != null) ...[
+                              const SizedBox(height: 3),
+                              trailing!,
+                            ],
                           ],
                         ),
                       ),
-                      if (trailing != null) ...[
+                      if (!stacked && trailing != null) ...[
                         const SizedBox(width: 12),
                         trailing!,
                       ],
@@ -508,7 +532,12 @@ Future<void> menuSheet(BuildContext context, List<Widget> rows) =>
       builder: (context) => SafeArea(
         child: SingleChildScrollView(
           padding: const EdgeInsets.symmetric(vertical: 8),
-          child: Column(mainAxisSize: MainAxisSize.min, children: rows),
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            // Without this a menu is only as wide as its longest row.
+            crossAxisAlignment: CrossAxisAlignment.stretch,
+            children: rows,
+          ),
         ),
       ),
     );
@@ -528,8 +557,9 @@ class ScreenHeader extends StatelessWidget {
   final List<Widget> actions;
 
   @override
-  Widget build(BuildContext context) => SizedBox(
-    height: 60,
+  Widget build(BuildContext context) => ConstrainedBox(
+    // A floor, not a height: large text makes both lines taller.
+    constraints: const BoxConstraints(minHeight: 60),
     child: Row(
       children: [
         const SizedBox(width: 4),

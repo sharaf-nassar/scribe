@@ -247,7 +247,7 @@ class Connection extends ChangeNotifier with WidgetsBindingObserver {
       _dial = dial;
       _set(() {
         status =
-            'Authenticating. Approve this phone on ${target.label} if it asks.';
+            'Authenticating. Approve $thisDevice on ${target.label} if it asks.';
       });
       final remote = await dial.connect(
         options: ConnectionOptions(

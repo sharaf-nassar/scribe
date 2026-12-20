@@ -3857,13 +3857,42 @@ bit values `apps/mobile/lib/keys.dart` combines them with stay private to
 Dart. A failure carries a `FailureCode`, and
 [[apps/mobile/rust/src/api/simple.rs#link_lost]] is the one definition of
 which codes mean the link is gone, used by the input path in Rust and the
-reconnect logic in Dart. What may be pasted is likewise decided once, by
+reconnect logic in Dart. A failed socket is worded there too
+([[apps/mobile/rust/src/api/simple.rs#io_words]]): the system's own text
+for it ends in an error number, so a refused, lost or unreachable
+connection each gets a sentence. What may be pasted is likewise decided once, by
 [[apps/mobile/rust/src/api/simple.rs#paste_problem]]. The numbers a frame
 does carry (style bits, underline kinds, the default background, the image
 placeholder glyph) are named in `apps/mobile/lib/cells.dart`, and a test
 holds each to the Rust source it comes from. An agent's state arrives as an
 `AgentState`, read from the name the session list carries; a name this app
 does not know is no state.
+
+The phone paints a session in its own colours, not the computer's theme: no
+theme crosses the wire, so a cell's default text and ground and its sixteen
+ANSI colours are fixed in `apps/mobile/rust/src/api/simple.rs` to the
+desktop's default theme, which is also what the app's chrome follows. xterm's
+own sixteen are not used: its blue is 1.5:1 on that ground, which left
+directory names in `ls` unreadable. Colours 16 to 255 are xterm's.
+
+Interface text follows the phone's text size to the largest an iPhone offers.
+Boxes that hold text have a least height and not a fixed one: the screen
+header, the search field, a workspace entry. From the first accessibility
+size up (`largeText` in `apps/mobile/lib/widgets.dart`) a row stops setting
+its pieces side by side, where the state would squeeze the name to nothing,
+and stacks them: a row's trailing words go under its detail, and a section
+label's go beside it only while they fit. A bare glyph stays where it is. In
+the session header the state mark gives way before it can push the row off
+the screen, and the button under the computers wraps. A sheet menu's rows
+span the sheet, so a menu of one short row is not a small box in the middle
+of it.
+
+The same app runs on an iPad, which is supported as a larger phone and not
+laid out anew. Two things keep that from reading as a mistake: sentences name
+the device through `thisDevice` in `apps/mobile/lib/device.dart` ("this
+iPad", from the screen's short side, which no phone on its side reaches), and
+the list of computers keeps a phone's width in the middle of the screen. The
+windows and session screens use the whole width, which is what they are for.
 
 `apps/mobile/lib/terminal_input.dart` is the on-screen keyboard's side of
 typing: a hidden text client whose buffer is padding, so that Backspace

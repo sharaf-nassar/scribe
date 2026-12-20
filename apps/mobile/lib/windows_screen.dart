@@ -43,7 +43,10 @@ class SessionTile extends StatelessWidget {
       trailing: state == null
           ? const GlyphIcon(Glyph.chevron, size: 16, color: Shade.quiet)
           : ConstrainedBox(
-              constraints: const BoxConstraints(maxWidth: 150),
+              // Stacked under the title at large text, it has the row's width.
+              constraints: BoxConstraints(
+                maxWidth: largeText(context) ? double.infinity : 150,
+              ),
               child: StateMark(
                 state.label,
                 state.tone,
@@ -202,7 +205,8 @@ class _WindowsScreenState extends State<WindowsScreen> {
   }
 
   Widget _search() => Container(
-    height: 44,
+    // Floors, here and on the entries below: large text makes them taller.
+    constraints: const BoxConstraints(minHeight: 44),
     margin: const EdgeInsets.fromLTRB(16, 12, 16, 0),
     padding: const EdgeInsets.only(left: 12),
     decoration: BoxDecoration(
@@ -479,8 +483,11 @@ class WorkspaceEntry extends StatelessWidget {
         onTap: onTap,
         borderRadius: BorderRadius.circular(4),
         child: Container(
-          height: 44,
-          constraints: const BoxConstraints(minWidth: 64, maxWidth: 220),
+          constraints: const BoxConstraints(
+            minHeight: 44,
+            minWidth: 64,
+            maxWidth: 220,
+          ),
           padding: const EdgeInsets.symmetric(horizontal: 12),
           decoration: BoxDecoration(
             color: selected ? Shade.windowGround : null,
