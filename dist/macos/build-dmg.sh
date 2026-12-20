@@ -57,47 +57,7 @@ for bin in scribe-client scribe-server scribe-cli; do
     fi
 done
 
-# --- Step 2: Create .icns from PNGs ---
-echo "==> Creating app icon..."
-ICONSET_DIR="${STAGING_DIR}/Scribe.iconset"
-mkdir -p "${ICONSET_DIR}"
-
-# Available source icons and their actual pixel dimensions:
-#   scribe-icon-48.png   =   48x48
-#   scribe-icon-64.png   =   64x64
-#   scribe-icon-128.png  =  128x128
-#   scribe-icon-256.png  =  256x256
-#   scribe-icon-512.png  = 1024x1024
-#
-# macOS iconset required filenames and pixel dimensions:
-#   icon_16x16.png       =   16x16
-#   icon_16x16@2x.png    =   32x32
-#   icon_32x32.png       =   32x32
-#   icon_32x32@2x.png    =   64x64
-#   icon_128x128.png     =  128x128
-#   icon_128x128@2x.png  =  256x256
-#   icon_256x256.png     =  256x256
-#   icon_256x256@2x.png  =  512x512
-#   icon_512x512.png     =  512x512
-#   icon_512x512@2x.png  = 1024x1024
-
-# Generate missing sizes via sips
-sips -z 16 16 "${DIST_DIR}/scribe-icon-48.png" --out "${ICONSET_DIR}/icon_16x16.png" > /dev/null
-sips -z 32 32 "${DIST_DIR}/scribe-icon-48.png" --out "${ICONSET_DIR}/icon_16x16@2x.png" > /dev/null
-sips -z 32 32 "${DIST_DIR}/scribe-icon-48.png" --out "${ICONSET_DIR}/icon_32x32.png" > /dev/null
-sips -z 512 512 "${DIST_DIR}/scribe-icon-512.png" --out "${ICONSET_DIR}/icon_256x256@2x.png" > /dev/null
-sips -z 512 512 "${DIST_DIR}/scribe-icon-512.png" --out "${ICONSET_DIR}/icon_512x512.png" > /dev/null
-
-# Copy exact-match sizes
-cp "${DIST_DIR}/scribe-icon-64.png"  "${ICONSET_DIR}/icon_32x32@2x.png"
-cp "${DIST_DIR}/scribe-icon-128.png" "${ICONSET_DIR}/icon_128x128.png"
-cp "${DIST_DIR}/scribe-icon-256.png" "${ICONSET_DIR}/icon_128x128@2x.png"
-cp "${DIST_DIR}/scribe-icon-256.png" "${ICONSET_DIR}/icon_256x256.png"
-cp "${DIST_DIR}/scribe-icon-512.png" "${ICONSET_DIR}/icon_512x512@2x.png"
-
-iconutil -c icns "${ICONSET_DIR}" -o "${STAGING_DIR}/Scribe.icns"
-
-# --- Step 3: Assemble .app bundle ---
+# --- Step 2: Assemble .app bundle ---
 echo "==> Assembling ${BUNDLE_NAME}..."
 APP_DIR="${STAGING_DIR}/${BUNDLE_NAME}"
 CONTENTS="${APP_DIR}/Contents"
@@ -123,8 +83,9 @@ cp "${BUILD_DIR}/scribe-server"   "${MACOS_DIR}/"
 cp "${BUILD_DIR}/scribe-cli"      "${MACOS_DIR}/scribe"
 cp "${BUILD_DIR}/scribe-hook-helper" "${MACOS_DIR}/"
 
-# Copy icon and the license for the primary font embedded in the client.
-cp "${STAGING_DIR}/Scribe.icns" "${RESOURCES_DIR}/"
+# Copy the app icon, built by compile-icon.sh, and the license for the primary
+# font embedded in the client.
+cp "${SCRIPT_DIR}/Assets.car" "${SCRIPT_DIR}/Scribe.icns" "${RESOURCES_DIR}/"
 cp "${REPO_ROOT}/crates/scribe-client/assets/fonts/jetbrains-mono/OFL.txt" \
     "${RESOURCES_DIR}/JetBrainsMono-OFL.txt"
 
@@ -154,7 +115,7 @@ if [[ "$SKIP_DMG" == "true" ]]; then
     exit 0
 fi
 
-# --- Step 4: Create DMG ---
+# --- Step 3: Create DMG ---
 echo "==> Creating DMG..."
 
 DMG_STAGING="${STAGING_DIR}/dmg-contents"

@@ -216,6 +216,25 @@ publish path.
 
 Release CI disables `Swatinem/rust-cache` caching for `~/.cargo/bin` and uses a cache prefix that excludes older bin-cached archives. This prevents restored caches from replacing the runner's `cargo` shim with unrelated binaries before the release build starts.
 
+### macOS App Icon
+
+The Mac app's icon is an Icon Composer document compiled ahead of time: the `>_` art on its dark ground, which macOS masks to its own rounded square. Every macOS from 13 shows that one icon.
+
+macOS 26 shrinks an icon that is not its own shape onto a gray tile, and the art alone, which the Linux package and the README use, is not. So
+`dist/macos/icon.json` sets the art from `dist/scribe-icon-512.png` on a solid
+fill with glass off, and `dist/macos/compile-icon.sh` has `actool` turn it
+into `Assets.car`, which `Info.plist` names in `CFBundleIconName`. Systems
+before 26 draw the bitmaps `actool` puts in the same catalog; no switch keeps
+them out, so an icns of the bare art beside it would never be shown.
+`Scribe.icns` is therefore `actool`'s own rendering, kept for whatever reads
+`CFBundleIconFile`, and it stops at 256 pixels.
+
+Both compiled files are checked in and `dist/macos/build-dmg.sh` only copies
+them. `actool` reads this format from Xcode 26 on, the release builds on macOS
+15 hosts where that version is reported to crash now and then, and the icon
+changes rarely. Nothing checks that the catalog matches its sources, so the
+script has to be rerun on a Mac whenever either changes.
+
 ### Mobile Release
 
 Every release carries the Android app as `scribe-mobile.apk` beside a manifest, `scribe-mobile.json`, both under fixed names so `releases/latest/download/` reaches them.
