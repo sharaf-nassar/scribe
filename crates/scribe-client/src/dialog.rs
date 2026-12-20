@@ -209,30 +209,61 @@ pub enum CloseAction {
     QuitAll,
     /// Kill this window only (its sessions terminate).
     CloseWindow,
+    /// Drop only this client's connection to the peer.
+    Disconnect,
     /// Dismiss the dialog and do nothing (default focus).
     Cancel,
 }
 
-/// Close-dialog state: the active-session count shown in the warning plus the
-/// focused button, defaulting to the safe `Cancel`.
 pub struct CloseDialog {
-    session_count: usize,
+    target: CloseTarget,
     focused: usize,
 }
 
+enum CloseTarget {
+    Local(usize),
+    Remote(String),
+}
+
 impl CloseDialog {
-    /// Order of the three actions, matching the render order.
-    const ACTIONS: [CloseAction; 3] =
-        [CloseAction::QuitAll, CloseAction::CloseWindow, CloseAction::Cancel];
+    fn actions(&self) -> &'static [CloseAction] {
+        match self.target {
+            CloseTarget::Local(_) => {
+                &[CloseAction::QuitAll, CloseAction::CloseWindow, CloseAction::Cancel]
+            }
+            CloseTarget::Remote(_) => &[CloseAction::Disconnect, CloseAction::Cancel],
+        }
+    }
 
     /// Build a close dialog warning about `session_count` active sessions.
     #[must_use]
     pub fn new(session_count: usize) -> Self {
         // Cancel (index 2) is the safe default focus.
-        Self { session_count, focused: 2 }
+        Self { target: CloseTarget::Local(session_count), focused: 2 }
+    }
+
+    #[must_use]
+    pub fn remote(host: String) -> Self {
+        Self { target: CloseTarget::Remote(host), focused: 1 }
     }
 
     fn spec(&self) -> DialogSpec {
+        if let CloseTarget::Remote(host) = &self.target {
+            return DialogSpec {
+                title: String::from("Disconnect remote window?"),
+                body: vec![
+                    format!(
+                        "This closes only your window on this device. Sessions keep running on {host}."
+                    ),
+                    String::from("You can reconnect later from the command palette."),
+                ],
+                buttons: vec![
+                    DialogButton::new("Disconnect", ButtonTone::Accent),
+                    DialogButton::new("Cancel", ButtonTone::Normal),
+                ],
+                focused: self.focused,
+            };
+        }
         let mut body = vec![
             String::from("Quit Scribe"),
             String::from("  Close all windows. Sessions are"),
@@ -242,9 +273,9 @@ impl CloseDialog {
             String::from("  Close this window only. Its"),
             String::from("  sessions will be terminated."),
         ];
-        if self.session_count > 0 {
+        if let CloseTarget::Local(count @ 1..) = self.target {
             body.push(String::new());
-            body.push(format!("  {} active session(s) will be lost.", self.session_count));
+            body.push(format!("  {count} active session(s) will be lost."));
         }
         DialogSpec {
             title: String::from("Close Scribe"),
@@ -847,7 +878,7 @@ impl AnyDialog {
 
     fn button_count(&self) -> usize {
         match self {
-            Self::Close(_) => CloseDialog::ACTIONS.len(),
+            Self::Close(d) => d.actions().len(),
             Self::Update(_) => UpdateDialog::ACTIONS.len(),
             Self::Paste(_) => PasteConfirmationDialog::ACTIONS.len(),
             Self::Clipboard(_) => ClipboardDialog::ACTIONS.len(),
@@ -885,7 +916,7 @@ impl AnyDialog {
     #[must_use]
     pub fn action_at(&self, idx: usize) -> Option<DialogOutcome> {
         match self {
-            Self::Close(_) => CloseDialog::ACTIONS.get(idx).copied().map(DialogOutcome::Close),
+            Self::Close(d) => d.actions().get(idx).copied().map(DialogOutcome::Close),
             Self::Update(_) => UpdateDialog::ACTIONS.get(idx).copied().map(DialogOutcome::Update),
             Self::Paste(_) => {
                 PasteConfirmationDialog::ACTIONS.get(idx).copied().map(DialogOutcome::Paste)
@@ -1162,6 +1193,7 @@ impl Render for DialogView {
         // Backdrop: a click outside the box goes to `backdrop_click`.
         div()
             .track_focus(&self.focus_handle)
+            .occlude()
             .absolute()
             .inset_0()
             .flex()

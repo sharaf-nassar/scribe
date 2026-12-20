@@ -463,7 +463,7 @@ Generated agent guidance stays covered by CLI units, while `tests/install/postin
 
 Overlay, dialog, and paste tests fail on observable output rather than leaving screenshots for manual inspection.
 
-`tests/e2e/visual/overlays.sh` and `dialogs.sh` require bounded pixel changes for open, filter, focus, and dismissal transitions. `paste-confirmation.sh` uses the shared pane to prove risky bytes stay off the PTY before and after Escape while plain text passes through.
+`tests/e2e/visual/overlays.sh` and `dialogs.sh` require bounded pixel changes for open, filter, focus, and dismissal transitions. The palette test wraps to the last command, enters a query with no results, then selects and replaces it to continue navigating. `paste-confirmation.sh` uses the shared pane to prove risky bytes stay off the PTY before and after Escape while plain text passes through.
 
 `settings-entry.sh` and `settings-theme-picker.sh` check live behavior instead of collecting static page and hover screenshots. `settings-anchor.sh` measures the settings window's center on X11, both at first open and after moving its parent and raising settings again.
 
@@ -3865,6 +3865,8 @@ Two rigs stand in for what one machine cannot supply. The  wire tap (`SCRIBE_SHA
 
 Six phases run after the same daemon-stop-and-relaunch preamble  documents. The startup probe's `GetRemoteEnv` and `ListRemotePeers` are asserted on the wire together with the real server's `RemoteEnv` and `RemotePeerList` answers — no injection is involved, and a container with no tailnet legitimately produces the fail-closed `tailscale_detected = false` and an empty peer list, which is precisely why the phase asserts the client's own log lines rather than the payloads. The next phase opens the command-palette picker in the real window, injects one discovered peer, screenshots its visible row, proves Enter sends `LanHello`, `ListWindows`, and receives `WindowList` over the stand-in's mutual TLS, then dismisses both picker stages before later palette input. An injected `WindowTakenOver` must then change the window's body pixels, a plain letter must add no `KeyInput` to the wire while the window is frozen, and Enter must redial, putting a `Hello` with `takeover = true` for the same window on the wire, and repaint. An injected `RemoteDisconnect` must surface its typed reason. A roster seating the client as a guest then makes a palette "New Tab" row leave as `DispatchAction` and come back as `ActionDispatched`, and an injected `RunAction` must open a real tab. Finally a client launched with `SCRIBE_REMOTE_DIAL` must log that it dialed by the Tailscale route, land a real `LanHello` on the stand-in peer over mutual TLS, accept its approval, and send `Hello` over the link.
 
+The picker test compares the visible window rows before and after Down. The attached client must name its destination in the native window title. Escape cancels the remote close dialog; confirming Disconnect must exit without a `CloseWindow`, `CloseSession` or `QuitAll` frame reaching the peer.
+
 Phase 1's baselines are sampled before the relaunch, for the same reason the LAN script's are: the remote probe runs as part of connecting. The suppressed-keystroke assertion is a *count* on the recorded wire rather than a screenshot, because "nothing happened" is exactly what a screenshot cannot distinguish from an idle pane.
 
 ### Older windows against a newer server
@@ -6426,7 +6428,9 @@ Locally-controlled windows carry no controller and contribute nothing, so an all
 
 ### GPUI remote connect picker
 
-Verifies the ported  picker state machine — the transport-free core of the winit  — so the multi-machine connect flow behaves identically over the frozen IPC protocol.
+The picker must paint the same selection it opens. The test moves through named workspaces, a second existing window and New window, checking both the visible index and the resulting attach or create intent.
+
+The same suite checks that pointer activation selects the clicked window, an incompatible LAN peer cannot be opened, and Tab preserves a typed address when no peers are listed. A manual target suppresses the row highlight while it has priority over the device list.
 
 The suite drives  and  to assert the tailnet/LAN merge: a dual-reachable machine collapses to one LAN-preferred row with an "also Tailscale" hint, an incompatible-version LAN peer remains as one dimmed row, and online peers sort before offline. It then walks the step transitions through  — a manual `host:port` entry winning over the highlighted peer, a probe dialing over the row's transport, and the window step producing `Attach`/`NewWindow`  intents with feature-015 share occupancy. Finally it checks the typed failure copy for refusals and for a peer nothing answered on, which is described by the route dialed, the awaiting-approval overlay swap, and the  key/click actions, all read back through the flattened .
 
@@ -6478,7 +6482,7 @@ A client waiting on — or refused by — a peer reports that warning, and each 
 
 Both routes run one dial, so its copy has to say which was taken: a failed Tailscale dial reads "Tailscale connection failed", never the local network's line.
 
-Only a window that reached its peer over Tailscale carries the route on its status bar, and only once the dial is accepted. The label lived with the Tailscale dial's own state until that dial was removed.
+A remote window shows Tailscale or Local network once the chosen route is accepted. A failed or unnamed dial has no transport label.
 
 ### GPUI remote chrome
 

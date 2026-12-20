@@ -175,13 +175,12 @@ impl LanChrome {
         self.route = Some(route);
     }
 
-    /// The status bar's controlling-side transport label (feature 014 T025):
-    /// present only on a client that itself reached its window over Tailscale.
+    /// Only an accepted dial identifies a transport for this window.
     #[must_use]
     pub fn transport_label(&self) -> Option<&'static str> {
-        (self.route == Some(PeerTransport::Tailnet)
-            && self.dial == LanDialStatus::Settled(LanConnectOutcome::Accepted))
-        .then(|| PeerTransport::Tailnet.label())
+        self.route
+            .filter(|_| self.dial == LanDialStatus::Settled(LanConnectOutcome::Accepted))
+            .map(PeerTransport::label)
     }
 
     /// Move the dial to "held pending approval on the peer".

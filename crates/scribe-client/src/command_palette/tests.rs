@@ -151,6 +151,8 @@ fn filter_is_case_insensitive_substring_and_empty_keeps_all() {
     let split = filter_entries(&entries, "SPLIT");
     assert_eq!(split.len(), 2);
     assert!(split.iter().all(|e| e.label.to_lowercase().contains("split")));
+    assert_eq!(filter_entries(&entries, "vertical split")[0].label, "Split Pane Vertical");
+    assert_eq!(filter_entries(&entries, "new tab")[0].label, "New Tab");
 }
 
 fn palette(
@@ -188,12 +190,26 @@ fn typing_filters_and_paste_strips_control_chars(cx: &mut TestAppContext) {
     // Pasting a multi-line payload collapses to non-control chars.
     view.update(cx, |view, cx| view.push_str("t\nti\tng", cx));
     view.read_with(cx, |view, _| assert_eq!(view.query(), "setting"));
+    view.update(cx, |view, cx| {
+        view.edit(crate::search::FindInputAction::SelectAll, cx);
+        view.push_str("new tab", cx);
+        assert_eq!(view.query(), "new tab");
+        assert_eq!(view.filtered()[0].label, "New Tab");
+    });
 }
 
 // @lat: [[client#GPUI Overlays#Palette selection wraps and confirms an action]]
 #[gpui::test]
 fn selection_wraps_and_confirm_emits_the_action(cx: &mut TestAppContext) {
     let (view, log) = palette(cx);
+    view.update(cx, |view, cx| {
+        view.prev_item(cx);
+        assert!(view.selected_index() > 8);
+        view.confirm(cx);
+    });
+    assert!(
+        matches!(log.lock().unwrap().pop(), Some(CommandPaletteEvent::Execute(PaletteAction::Automation(AutomationAction::SwitchProfile { name }))) if name == "work")
+    );
     // Narrow to the two split rows, then wrap the selection.
     view.update(cx, |view, cx| {
         view.push_str("split", cx);

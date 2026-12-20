@@ -127,6 +127,38 @@ pub struct Bindings {
     pub line_end: BindingSet,
 }
 
+/// Shared display names for settings and command palette keycaps.
+pub(crate) fn key_cap_label(token: &str) -> String {
+    let named = match token.to_lowercase().as_str() {
+        "ctrl" => "Ctrl",
+        "shift" => "Shift",
+        "alt" => "Alt",
+        "cmd" | "super" => {
+            if cfg!(target_os = "macos") {
+                "Cmd"
+            } else {
+                "Super"
+            }
+        }
+        "escape" | "esc" => "Esc",
+        "enter" | "return" => "Enter",
+        "space" => "Space",
+        "backspace" => "Backspace",
+        "delete" => "Delete",
+        "tab" => "Tab",
+        "pageup" => "Page Up",
+        "pagedown" => "Page Down",
+        "home" => "Home",
+        "end" => "End",
+        "left" => "Left",
+        "right" => "Right",
+        "up" => "Up",
+        "down" => "Down",
+        _ => return token.to_uppercase(),
+    };
+    named.to_owned()
+}
+
 impl Keybinding {
     /// Parse a keybinding string like `"ctrl+shift+w"` into a `Keybinding`.
     ///

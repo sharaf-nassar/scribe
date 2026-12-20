@@ -462,7 +462,9 @@ That leaves the Ink-rendered PTY unsized until the replay has restored its histo
 
 ### Cold Restart Restore
 
-The GPUI client ports cold-restart recovery: after a server crash the bootstrap window rebuilds its windows, workspaces, tabs, and panes from persisted snapshots and re-creates each saved session at the correct geometry.
+After a local server crash the bootstrap window rebuilds its windows, workspaces, tabs and panes from persisted snapshots. Recovery belongs to the machine running the sessions.
+
+A [[client#Remote Control|remote desktop client]] opens only the selected host window. It skips local snapshot claims and restore polling, ignores the local join id and does not open siblings from `Welcome.other_windows`. Choosing New window sends a fresh id rather than letting the host assign an existing detached window.
 
  persists one TOML snapshot per window under `$XDG_STATE_HOME/scribe/restore/windows/<window_id>.toml` plus a shared `index.toml`, all hardened to `0700`/`0600` because launch bindings can carry prompt text and provider conversation IDs. A bootstrap lock serialises multi-process index mutations and stale locks (>30 s) are reclaimed. Every snapshot write goes through a private temp file that is `sync_all`ed before the rename: rename is only atomic for data already on disk, and a power cut after an unsynced rename publishes an empty inode that cold restart replays as nothing.  atomically claims the first replayable  entry, skips non-replayable and unreadable entries, and reports how many windows remain. Those are fanned out as `--restore-child` processes via  only once the server's first `SessionList` proves it lost its sessions, because a server that kept them restores its own windows through `Welcome`'s `other_windows` and fanning out both would open every window twice; each child claims exactly one more entry and, gated by , never fans out again. A claim is non-destructive: the snapshot file stays on disk as the window's last good layout, its id parked in the index's `claimed` list beside a claim timestamp so it cannot be claimed again while the claim is fresh, and it is retired only when the claiming window durably writes a fresh snapshot of its own, or the user explicitly closes the window. A claim older than [[crates/scribe-client/src/restore_state.rs#CLAIM_TTL_MS|CLAIM_TTL_MS]] (15 min) whose window never flushed that superseding snapshot names a claimant that crashed or wedged mid-replay, so the next claim scan ([[crates/scribe-client/src/restore_state.rs#reclaim_stale_claims|reclaim_stale_claims]]) moves it back to the front of the claimable list — without the expiry, one mid-replay crash parked the layout in `claimed` forever and it was never restorable again. A claim whose timestamp is missing (an older client rewrote the index) is re-stamped at the scan instant, restarting its TTL rather than reading as immediately stale. A claim the window never consumed — the server kept its sessions, so nothing was replayed — is released rather than retired, because a claim the server refused names another live window's layout and deleting it is how a layout gets lost.
 
@@ -942,7 +944,7 @@ The band's clusters render as "zones": the left context group and each right-sid
 
 The sparklines are fed by , which ports the winit CPU/memory/network/GPU sampler's readings and rolling history buffers but samples them off the UI thread — see . The `scribe-client` binary wires the bar into its live view from , driving the connection dot from a shared connected flag, the sparklines from the sampler, and the centred CTA from .
 
- fills the metadata segments from the attached pane's entry in : workspace name, CWD, git branch, the env-degraded `⚠` glyph, the `tmux:` label, and the host label, which a remote-flagged session context overrides and a local pane leaves at the placeholder until the hostname surface lands. The workspace id and the session count both come from the tab strip — the only place the attached pane's workspace and the window's live sessions are known — and are resolved before the metadata lock is taken so the two are never held at once. The count is the number of open tabs in this window, matching the legacy client's pane count, not a boolean of whether a pane is attached. The centred update CTA comes from  instead; command status stays `None` until its own bead lands.
+[[crates/scribe-client/src/main.rs#TerminalView#build_status_model]] fills the metadata segments from the attached pane: workspace name, CWD, git branch, the env-degraded `⚠` glyph, the `tmux:` label and the host. A shell-reported remote host takes precedence over the desktop dial address, then `local`. The status bar omits client-machine statistics on remote windows. The workspace id and the session count both come from the tab strip — the only place the attached pane's workspace and the window's live sessions are known — and are resolved before the metadata lock is taken so the two are never held at once. The count is the number of open tabs in this window, matching the legacy client's pane count, not a boolean of whether a pane is attached. The centred update CTA comes from  instead; command status stays `None` until its own bead lands.
 
 ### OSC 8 hover previews use the status bar
 
@@ -1020,11 +1022,11 @@ The CTA is a real control, not a label:  takes an optional  and attaches it only
 
 ## GPUI Window Lifecycle
 
-The window's own lifecycle is live: the WM's close button raises the in-app close dialog, whose answer asks the server to kill this window or quit them all, and only the server's ack exits. The client also reports focus and polls the window list.
+Local windows wait for the server to acknowledge a kill or quit. A remote desktop window instead offers [[client#Dialogs#Close Dialog|Disconnect]], which closes only this attachment. The client also reports focus and polls the window list.
 
  is the one piece of state the two threads share for this, behind a mutex like the AI, chrome, share and update stores. It holds the window id from `Welcome` (adopted by  alongside the reader's own registry copy), the in-flight , the acknowledged , the controller list projected out of the last `WindowList`, and the focus last reported. Every decision in it is pure, so the request/acknowledge rules are unit-tested without a window; see .
 
-Closing starts at , which  registers on the platform window's close hook and which always vetoes the platform close: the server owns this window's sessions and has to be told what to do with them. The shell-owned close chord (::`CloseDialog`) raises the same dialog through the same call, so the in-app command and the WM button can never drift apart.  then answers it — "Quit Scribe" sends , "Kill Window" sends  naming the adopted id, and Cancel (which Escape and a backdrop click also resolve to) does nothing. Neither request exits anything: [[crates/scribe-client/src/main.rs#on_window_lifecycle_message]] folds the server's `QuitRequested` or matching `WindowClosed` onto the shared state, and [[crates/scribe-client/src/main.rs#TerminalView#poll_window_lifecycle]] drains it on the GPUI thread. A `WindowClosed` naming a window this client never asked about is ignored, matching the winit client — an unrelated ack must not close a live window.
+[[crates/scribe-client/src/main.rs#TerminalView#request_window_close]] intercepts the platform close. For a local window the server owns the sessions and has to be told what to do with them. The shell-owned close chord (::`CloseDialog`) raises the same dialog through the same call, so the in-app command and the WM button can never drift apart.  then answers it — "Quit Scribe" sends , "Kill Window" sends  naming the adopted id, and Cancel (which Escape and a backdrop click also resolve to) does nothing. Neither request exits anything: [[crates/scribe-client/src/main.rs#on_window_lifecycle_message]] folds the server's `QuitRequested` or matching `WindowClosed` onto the shared state, and [[crates/scribe-client/src/main.rs#TerminalView#poll_window_lifecycle]] drains it on the GPUI thread. A `WindowClosed` naming a window this client never asked about is ignored, matching the winit client — an unrelated ack must not close a live window.
 
 The two answers are not the same teardown, because one process hosts every window the user opened (see [[crates/scribe-client/src/main.rs#TerminalView#open_new_window]] and [[crates/scribe-client/src/main.rs#TerminalView#open_restored_window]], each of which starts a backend of its own and opens a window on the same app). `QuitRequested` ends the process — the server told every window to go. An acknowledged `CloseWindow` removes only the window that asked, and GPUI ends the process itself once the last one is gone. Quitting on both was the bug: killing one window closed all of them, and merely *closed* the siblings, since nobody had asked the server to destroy their sessions.
 
@@ -1032,7 +1034,7 @@ The killed window's IPC backend goes with it. The server answers `WindowClosed` 
 
 Focus reporting has two producers and one chokepoint.  is the focus observer registered on the live window, and the lifecycle tick reconciles pane changes the IPC reader caused (a reattach moves the focused pane with no UI event behind it); both call , where  collapses "is the window active" and "which pane is attached" into one gained/lost pair and drops the report when nothing moved. That pair leaves through , which is how the server knows to relay CSI focus events to PTY applications that enabled DECSET 1004.
 
-The window-list poll rounds it out:  sends  on the same tick, throttled to  and gated on `remote.enabled` exactly as the winit client gates it, because the reply's only rendered consumer is the status bar's owning-machine remote-control summary. The reply lands in the same shared state and  reads it into , whose `enabled` and `controllers` were hardcoded off before.
+[[crates/scribe-client/src/main.rs#TerminalView#poll_window_list]] requests `ListWindows` only in local windows with `remote.enabled`. The result feeds the owning machine's remote-control summary. A remote desktop client skips this poll and displays its own route and host instead.
 
 The whole surface is verified against the running app, not headlessly: see .
 
@@ -1118,11 +1120,9 @@ The probe once also learned the Tailscale account this machine was signed in to,
 
 ### Displacement: the frozen reclaim banner
 
-`WindowTakenOver` means another controller now drives this window. The client stops expecting output, suppresses every keystroke, and offers one action.
+`WindowTakenOver` freezes terminal input. Enter or a click on the frozen backdrop requests control back. A remote window can also open the disconnect dialog without taking control.
 
- stores the ported ; the render pass hangs  as the LAST child of the root, so the dimmed backdrop and its centred banner cover every other overlay — while the window is frozen there is nothing else to interact with. The key path checks  before the share prompt, before the shell chords, and before any binding: everything is swallowed except Enter, which  lowers onto the ported Enter-only gate. A click anywhere on the backdrop is the mouse half of the same affordance.
-
- clears the banner optimistically — matching the winit client, which drops the displaced connection and clears the state before its reclaiming `Hello` is answered — and puts the frozen v3 `::Claim` on the wire. Claiming rather than re-dialing is what makes the reclaim in-place: the GPUI client's connection is never torn down, so there is no visible close-and-reopen. A server that refuses the claim simply displaces this client again, which re-raises the banner.
+[[crates/scribe-client/src/main.rs#TerminalView#handle_displaced_key]] handles this before ordinary shortcuts. Only the disconnect dialog covers the banner; it consumes its own backdrop clicks. Reclaim uses a new handshake as described in [[client#Remote Control#Displaced and Lost Control]].
 
 `RemoteDisconnect` is the peer's best-effort final frame before it closes a link for a policy reason. Recording its typed reason is the only chance the window has to say *why* the connection went away instead of just dying, so it outranks everything else on the window status bar.
 
@@ -1130,13 +1130,15 @@ The probe once also learned the Tailscale account this machine was signed in to,
 
 With `SCRIBE_REMOTE_DIAL` set, the client reaches a peer at its Tailscale address instead of the local Unix socket, by the same mutual TLS and device approval as a peer on the local network ([[client#Remote Control#LAN Dial]]).
 
-[[crates/scribe-client/src/remote_dial.rs#target_from_env]] reads both dial hooks and names the route each stands for. The route sets the default port (46061 for Tailscale, 46062 for the local network), what a failed dial is called on the status bar, and whether an accepted one lights the controlling-side "Tailscale" indicator ([[crates/scribe-client/src/lan.rs#LanChrome#transport_label]]). The local network wins a double-set, as the preferred route to the same machine. Everything else is one path, `run_remote_connection` in the shell.
+[[crates/scribe-client/src/remote_dial.rs#target_from_env]] reads both dial hooks and names the route each stands for. The route sets the default port (46061 for Tailscale, 46062 for the local network), what a failed dial is called on the status bar, and the accepted route's status label ([[crates/scribe-client/src/lan.rs#LanChrome#transport_label]]). The local network wins a double-set, as the preferred route to the same machine. Everything else is one path, `run_remote_connection` in the shell.
 
 Tailscale had a dial of its own until 2026-12-19: plain TCP and a `RemoteHandshake` preamble, with no identity for this process to present because the owning side asked Tailscale's WhoIs who was calling. That rule admitted nobody on a tagged machine ([[server#Remote Control]]), so the dial went with it.
 
 ### GPUI remote connect picker
 
-The command palette's `Connect to remote machine…` row opens the GPUI picker over the live window, requests fresh tailnet and LAN peer snapshots, and gives the picker all keyboard input until it closes.
+The local command palette's `Connect to remote machine…` row opens a modal picker for tailnet and LAN devices. In a remote window that row becomes `Disconnect remote window` and names the host.
+
+The picker captures keys before terminal and titlebar controls. Text committed by an input method goes to manual device entry, never to the terminal. Arrow keys and Tab or Shift+Tab move one highlight and scroll it into view. Enter opens that row. Clicking a device or window uses the same checks as Enter. The window list shows workspace names, a short window id, session count and occupancy. The **New window** row sends a fresh id so the server cannot choose a detached window instead. Back or Escape drops the probe task, including its approval notifications. A stalled list request times out after ten seconds; the overall limit allows the host's two-minute approval hold.
 
  resets the transport-free  state, requests both local discovery lists, and  folds the reader-owned snapshots into its peer step.  renders the picker above ordinary overlays. A LAN advertisement with another protocol version remains visible as a disabled row that names both protocol versions and tells the user which machine needs a Scribe update; it never emits a probe, and it does not hide a usable same-name Tailscale route. Selecting a compatible peer by either route builds this machine's identity, completes mutual TLS plus `LanHello` approval, then sends `ListWindows`. Selecting a listed window launches a new client with the chosen dial environment, leaving the local window untouched. The visual E2E proves the overlay paints a discovered peer and sends the probe over real mutual TLS ([[test#Visual E2E Tests#Tailnet remote control]]).
 
@@ -2416,6 +2418,8 @@ The terminal retains OS-owned outer window decorations and renders its integrate
 tab bar below them. The pure layout/decay math lives in a testable module; the
 interactive tab chrome is a `gpui::Entity`.
 
+[[crates/scribe-client/src/main.rs#native_titlebar]] includes the remote destination in the OS title. [[crates/scribe-client/src/titlebar.rs#TitlebarView#remote_badge]] reserves space outside the clipped tabs for `REMOTE · host`, with an accent rule across the band. Both use the display name or dial address and persist through approval, displacement and connection failure. Local windows keep the plain Scribe title.
+
 Linux backend selection preserves
 native decoration ownership on GNOME rather than drawing a replacement frame;
 see [[rendering#Chrome Rendering]].
@@ -3061,9 +3065,11 @@ Highlighting runs through the cell-accurate paint path.  projects the server's a
 
 ## GPUI Overlays
 
-The GPUI rebuild ports the command palette and right-click context menu as `gpui::Entity` views with rounded corners, drop shadows, and hover/pressed states, replacing the winit quad painters.
+The command palette and context menu are GPUI views. The palette sizes to its results, with a fixed search field and navigation hints above and below a scrollable list.
 
- folds the winit palette state and the `main.rs` entry machinery into one entity. The pure assembly stays testable:  holds the fixed action rows (including the feature-013 client-local "Connect to remote machine…" row),  builds the "Switch Profile" rows tagging the active one,  appends the conditional update row, and  applies the case-insensitive substring filter. Typing and  paste (control characters stripped) drive the filter; the wrapping selection and  emit a  via  for the shell to route (the winit `execute_automation_action` seam).
+[[crates/scribe-client/src/command_palette.rs#CommandPaletteView]] uses one filtered list for rendering, navigation and activation. Keyboard movement scrolls the selection into view, including when it wraps past the first eight rows. Hover does not obscure the highlighted command. [[crates/scribe-client/src/command_palette.rs#CommandPaletteEntry#set_shortcut]] chooses the first parseable configured shortcut when the palette opens. Windows narrower than 460 pixels hide the keycaps to make room for command names.
+
+The focused dialog exposes a search field and a list of options. The selected option is the active descendant for assistive technology. The footer shows the selection number and total count. A query with no results shows Clear search instead of navigation hints. [[crates/scribe-client/src/main.rs#TerminalView#handle_palette_key]] uses the same [[crates/scribe-client/src/search.rs#SingleLineEditor|single-line editor]] and clipboard bindings as Find, but Enter runs the selected command.
 
 [[crates/scribe-client/src/context_menu.rs#ContextMenuView]] renders the right-click menu. [[crates/scribe-client/src/context_menu.rs#build_menu_items]] assembles Copy / Paste / Select All, then any detected URL, file, OSC 8 copy-address, and configured smart-selection actions. Copy requires a selection; OSC 8 takes precedence over heuristic URLs.
 
@@ -3083,11 +3089,11 @@ Surfaces with no `KeybindingsConfig` field of their own are opened from a fixed 
 
 Both overlays emit their choice for the shell to run; the shell routes those events into the same dispatchers the keyboard uses, so a palette row and its bound chord always do the same thing.
 
- is the confirm seam. The client-local remote-connect row is still unported; every other row carries a shared  into . Most of those lower onto a  through  and are handed to  — literally the call the key path makes — so wiring a surface for one wires it for both. The three actions with no bindable chord are handled directly:  activates a stored profile and applies the config it returned through the normal reload path (rather than racing the file watcher against that write),  moves the tab selection onto a session, and the update dialog waits on the update surfaces. The lowering match is exhaustive, so a new automation action fails to compile instead of quietly becoming unroutable.
+[[crates/scribe-client/src/main.rs#TerminalView#execute_palette_action]] handles local connect, disconnect and move actions, and passes automation commands to the shared dispatcher. Most of those lower onto a  through  and are handed to  — literally the call the key path makes — so wiring a surface for one wires it for both. The three actions with no bindable chord are handled directly:  activates a stored profile and applies the config it returned through the normal reload path (rather than racing the file watcher against that write),  moves the tab selection onto a session, and the update dialog waits on the update surfaces. The lowering match is exhaustive, so a new automation action fails to compile instead of quietly becoming unroutable.
 
  ports the winit menu routing for the open/run group: heuristic URLs keep the silent scheme-allowlist drop of , an OSC 8 URI goes through  so an allowlisted scheme opens immediately and any other scheme first raises the disallowed-scheme confirmation (spec 009 FR-015), file rows open with the OS handler, and the smart-selection rows type into the attached pane, spawn a detached command, or open a login shell in a new tab. The pending URI is parked on the view while that modal is up so  can activate it verbatim on "Open Anyway".
 
-The settings row's destination is another top-level window: it lowers onto `KeyAction::OpenSettings` and reaches  (). Rows whose destination surface is not ported yet — the remote picker, the update dialog, and the clipboard/selection trio — are still *routed*: they reach a dispatcher and are named and counted by  instead of being discarded at the subscription. That warning is the difference between "not built yet" and "silently dead".
+Open Settings opens a separate top-level window. Remote commands use the [[client#GPUI Remote Tailnet Surface#GPUI remote connect picker|desktop connection flow]].
 
 ### Palette base entries and update row
 
@@ -3103,15 +3109,15 @@ Verifies  emits one "Switch Profile: {name}" row per profile and suffixes " (act
 
 ### Palette query filters case-insensitively
 
-Verifies  keeps every entry for a blank/whitespace query and otherwise retains only rows whose label contains the trimmed, lowercased needle.
+A blank query keeps all commands. Case-insensitive phrase matches come first, followed by labels containing every query word in any order. Both groups retain command order.
 
 ### Palette typing and paste drive the filter
 
-Verifies typing characters and  paste both extend the query (paste dropping control characters so a multi-line payload collapses) and narrow the filtered list.
+Typing and paste replace selected text or insert at the caret. Control characters are stripped. The test replaces a selected query and verifies that the first result matches the new text.
 
 ### Palette selection wraps and confirms an action
 
-Verifies the palette selection wraps with `next_item`/`prev_item`,  emits the highlighted row's , and confirming an empty filter is a no-op.
+Selection wraps across all matches. Enter runs the highlighted action, including the last row beyond the initial viewport. Enter does nothing when the query matches no commands.
 
 ### Context menu head reflects selection state
 
@@ -3157,7 +3163,7 @@ Verifies  renders Quit Scribe / Kill Window / Cancel with accent / danger / norm
 
 ### Close dialog focus cycling maps to actions
 
-Verifies  /  wrap across the three close buttons, that  maps each index to its `CloseAction`, and that dismissal always resolves to Cancel.
+Focus wraps over three local choices or just Disconnect and Cancel on a remote window. Remote actions never resolve to Quit All or Kill Window. Cancel starts focused and dismissal always cancels.
 
 ### Update dialog install and restart flows
 
@@ -3462,9 +3468,7 @@ A plain new tab and a pane split instead always capture the focused pane's last 
 
 The command palette is a GPU-rendered action picker for common window actions, profile switching, and explicit Claude Code and Codex tab actions, opened from a dedicated keybinding and reusing the normal layout-action handlers.
 
- owns the query string, active state, and selected row.  populates entries for settings, find, tab and pane actions, new windows, every saved profile from , and (when available) an "Update Scribe to v{version}" entry. Selecting an entry routes through , so command-palette actions and server-forwarded automation stay on the same code path.
-
-The query field accepts clipboard paste (`Ctrl+V` / `Cmd+V`), reading the host clipboard through  and inserting via  (control characters stripped). The  manual `host:port` field shares that read path via `RemoteConnectAction::PasteManual` → .
+The [[client#GPUI Overlays|palette]] captures keyboard input before terminal shortcuts. Up/Down and Shift+Tab/Tab navigate, Enter runs the selection, and Escape or clicking outside dismisses it. Its search field shares the find editor’s caret, selection, word movement, clipboard shortcuts and grapheme deletion. Pasted text and input-method commits edit the query locally. An empty result offers Clear search.
 
 ### Mouse Handling
 
@@ -4174,9 +4178,9 @@ permissions from the manifest.
 
 ## Remote Control
 
-Feature 013's connecting side: a remote-dialed client process attaches to another tailnet machine's window over TCP, auto-reconnects after drops, and renders the displaced state when another controller takes the window.
+The desktop client attaches to a remote window over Tailscale or LAN, shows its host and connection state, and lets the user disconnect independently of the owning machine.
 
-The owning side is  and the wire contract is . A remote-control window runs as its own process launched with `SCRIBE_REMOTE_DIAL` (and optional `SCRIBE_REMOTE_WINDOW` / `SCRIBE_REMOTE_TAKEOVER`) in its env, spawned by  from the connect picker or a reclaim. The owning machine's own status indicators are separate — see .
+The owning side is  and the wire contract is . The picker starts a separate desktop client. Its dial target determines the connection, even before approval or after a link failure. `SCRIBE_REMOTE_NAME` carries only the display name, falling back to the dial address. The native title and the accent strip in the tab bar identify the remote host. Remote launches ignore `SCRIBE_JOIN_WINDOW` and skip local restore claims, local snapshot persistence and automatic reopening of sibling windows. The owning machine's own status indicators are separate — see .
 
 Feature 014 adds a direct-LAN connecting path (`SCRIBE_LAN_DIAL`, mutual TLS + device approval) beside the tailnet dial — see  — plus the owning-side approval prompt this machine raises for an unknown LAN device — see . The picker merges both peer sources () and the status bar shows which transport a controlled window uses ().
 
@@ -4190,7 +4194,9 @@ Unlike the local path this is strictly connect-only — it never starts or upgra
 
 ### Reconnect State Machine
 
-A dropped remote link auto-reconnects with capped exponential backoff (research D6):  retries up to  times, delay from  (500 ms base, 15 s cap), re-running the preamble and re-claiming the SAME window with `Hello { takeover: false }` on each attempt.
+The live GPUI supervisor only automatically retries local connections. Remote connections end on failure, except for an explicit reclaim. The following describes the earlier reconnect design, not the current desktop behavior.
+
+The earlier design reconnects with capped exponential backoff (research D6):  retries up to  times, delay from  (500 ms base, 15 s cap), re-running the preamble and re-claiming the SAME window with `Hello { takeover: false }` on each attempt.
 
 Each attempt emits `UiEvent::RemoteReconnecting { attempt }`, driving a cancelable  ("Reconnecting to `<peer>`… (attempt n)"); success emits `RemoteReconnected` and exhaustion emits `RemoteReconnectFailed` (one-action reconnect). Because reconnect always uses `takeover = false`, a window reclaimed by someone else mid-outage lands the client in lost control rather than silently re-seizing it (FR-011). Cancel — via the overlay () or the `RemoteReconnectCancel` switch — settles into a disconnected state, and a delivered `RemoteDisconnect` sever notice ends the loop and reports the disable as fact.
 
@@ -4204,9 +4210,7 @@ The command palette's "Connect to remote machine…" action () opens the GPU-ove
 
 It lists the tailnet's machines — fetched by a local `ListRemotePeers` request — with a manual-entry field, then the chosen peer's window list (, workspace names and session counts) plus a "New window" option.
 
-Key handling () returns a  that  turns into a  call: attaching an existing window uses `takeover = true`, creating a new one uses `takeover = false`. Each failure class maps to distinct copy per UX-002 (unreachable / disabled / declined / version / busy / taken-over), and an unreachable peer is described by the route dialed;  surfaces a delivered sever notice. The spawn also clears the inheritable takeover markers on the paths that must not use them —  `env_remove`s `SCRIBE_REMOTE_WINDOW` / `SCRIBE_REMOTE_TAKEOVER` on the new-window and non-takeover branches — so a child launched from an already-takeover process never inherits a stale marker and silently re-seizes a window (FR-011).
-
-Feature 015 changes the default attach from a takeover to an additive share join and shows live occupancy, superseding the 013 default above:  now dials an existing window with `takeover = false` (the owning machine decides additive-join vs lost-control by its mode), reserving `takeover = true` for an explicit reclaim of a window this user lost. Each existing-window  carries a `participant_count` and `mode` from the enriched , rendering "shared · N attached" occupancy when two or more machines are attached instead of 013's binary in-use marker.
+[[crates/scribe-client/src/main.rs#spawn_remote_picker_client]] sets `SCRIBE_REMOTE_WINDOW` to the selected id or a fresh id for New window and clears `SCRIBE_REMOTE_TAKEOVER`. The host decides whether an existing window allows a shared join or shows lost control. Only explicit reclaim requests takeover. The picker shows attached counts and route-specific failures. See [[client#GPUI Remote Tailnet Surface#GPUI remote connect picker]].
 
 Feature 014 merges a "Local network" source into the same picker.  requests both peer lists (`ListRemotePeers` + `ListLanPeers`) and feeds them via  / ; the two are merged into s by machine name, each tagged with the  it dials over ("Local network" vs. "Tailscale" from ). A confidently name-matched dual-reachable machine appears once with the direct LAN path preferred (FR-008), while unmatched peers may appear once per transport, each labeled. An incompatible LAN advertisement stays visible as a disabled row with both protocol versions and machine-specific update guidance; it cannot produce a dial intent and does not consume a compatible same-name Tailscale row (FR-014).  returns a  whose `ProbeWindows` / `Attach` / `NewWindow` variants now carry the chosen transport;  routes a LAN choice through  and  →  (setting `SCRIBE_LAN_DIAL`), which runs the full TLS + device-approval gate. Manual `host:port` entry is retained for both transports.
 
@@ -4450,7 +4454,7 @@ A persistent subtle `⇅` (U+21C5, dimmed) shows while this machine allows remot
 
 The controller list is fed by polling the local server's window list every  (2s) while `remote.enabled`:  issues `::ListWindows`, and  caches the windows with `controller = Some` from the `::LocalWindowList` reply. Because the list comes from the server, it covers remotely-created windows that never had a local client (SC-006). Controlling-side (remote-dialed) windows suppress both surfaces, and disabling remote clears the cache via .
 
-Feature 014 (T025) adds a transport indicator on the CONTROLLING side: a controlling-side window carries the  it dials over on `::remote_transport`, and `::remote_transport` renders a persistent right-side `⇅ Local network` / `⇅ Tailscale` segment via , so the user always sees which path a controlled window uses (FR-009). An owning or ordinary local window leaves it `None` and renders nothing.
+Feature 014 (T025) adds a transport indicator on the CONTROLLING side: a controlling-side window carries the  it dials over on `::remote_transport`, and `::remote_transport` renders a persistent right-side `⇅ Local network` / `⇅ Tailscale` segment via , so the user always sees which path a controlled window uses (FR-009). An owning or ordinary local window leaves it `None` and renders nothing. A remote window names the dial address instead of `local` unless the shell reports a further SSH hop. It omits this device's CPU, memory and network readings so they cannot be mistaken for host metrics.
 
 Feature 015 adds a shared-window presence badge on the connecting side, fed by the roster: while a  has two or more participants, a  on  renders a badge naming the attached count and current holder (), whose hover tooltip lists the roster one machine per line, so every participant sees who is attached and who is driving (FR-008). It clears when the share drops to a single machine.
 
@@ -4468,11 +4472,15 @@ In-app GPU-rendered overlay dialogs for confirmations, updates, and context menu
 
 ### Close Dialog
 
-An in-app GPU-rendered confirmation dialog with three buttons: Quit Scribe, Kill Window, and Cancel. Both destructive actions wait for a server acknowledgment before anything is torn down.
+The close dialog depends on where the sessions run. Local windows offer Quit Scribe, Kill Window and Cancel. Remote windows offer Disconnect and Cancel, with Cancel focused by default.
 
-The two are scoped differently once the ack lands: Quit Scribe ends the whole client, Kill Window destroys the one window it was raised on and leaves its siblings running. See [[client#Client#GPUI Window Lifecycle]].
+[[crates/scribe-client/src/main.rs#TerminalView#open_disconnect_dialog]] identifies the host and explains that sessions stay there. Disconnect cancels only this window's connection, including a pending dial, and exits without sending `CloseWindow`, `CloseSession` or `QuitAll`. No server acknowledgement is needed. A displaced window can disconnect without reclaiming control.
 
-When a PTY exit removes the last remaining pane in a window, the client reuses that same permanent-close flow instead of leaving an empty workspace shell on screen.
+The disconnect dialog takes priority over a pending prompt without answering it. Backdrop clicks stop at the dialog. The GPUI test `remote_disconnect_can_cover_a_prompt_without_answering_it` checks that Escape restores the prompt and that confirming Disconnect requests local exit with no outbound command.
+
+The local actions are scoped differently once the ack lands: Quit Scribe ends the whole client, Kill Window destroys the one window it was raised on and leaves its siblings running. See [[client#Client#GPUI Window Lifecycle]].
+
+When the last pane exits, a local window uses permanent close. A remote window leaves locally instead of asking the host to destroy a window.
 
 ### Update Dialog
 

@@ -55,6 +55,15 @@ fn close_dialog_focus_cycles_and_maps_to_actions() {
     assert_eq!(dialog.action_at(0), Some(DialogOutcome::Close(CloseAction::QuitAll)));
     assert_eq!(dialog.action_at(3), None);
     assert_eq!(dialog.cancel(), DialogOutcome::Close(CloseAction::Cancel));
+
+    let mut remote = AnyDialog::Close(CloseDialog::remote("workstation".into()));
+    assert_eq!(labels(&remote), ["Disconnect", "Cancel"]);
+    assert!(remote.spec().accessible_body().contains("keep running on workstation"));
+    assert_eq!(remote.confirm(), DialogOutcome::Close(CloseAction::Cancel));
+    remote.focus_next();
+    assert_eq!(remote.confirm(), DialogOutcome::Close(CloseAction::Disconnect));
+    assert_eq!(remote.action_at(2), None);
+    assert_eq!(remote.cancel(), DialogOutcome::Close(CloseAction::Cancel));
 }
 
 // @lat: [[client#GPUI Dialogs#Update dialog install and restart flows]]

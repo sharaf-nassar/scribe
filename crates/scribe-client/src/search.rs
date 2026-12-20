@@ -484,8 +484,8 @@ pub fn find_input_action(event: &KeyDownEvent, bindings: FindBindingMatches) -> 
 }
 
 #[derive(Debug, Clone)]
-struct SingleLineEditor {
-    text: String,
+pub(crate) struct SingleLineEditor {
+    pub(crate) text: String,
     caret: usize,
     selection: Range<usize>,
 }
@@ -497,7 +497,7 @@ impl Default for SingleLineEditor {
 }
 
 impl SingleLineEditor {
-    fn replace_selection(&mut self, text: &str) -> bool {
+    pub(crate) fn replace_selection(&mut self, text: &str) -> bool {
         let filtered: String = text.chars().filter(|character| !character.is_control()).collect();
         if filtered.is_empty() && self.selection.is_empty() {
             return false;
@@ -511,7 +511,7 @@ impl SingleLineEditor {
         true
     }
 
-    fn backspace(&mut self, word: bool) -> bool {
+    pub(crate) fn backspace(&mut self, word: bool) -> bool {
         if !self.selection.is_empty() {
             return self.delete_selection();
         }
@@ -523,7 +523,7 @@ impl SingleLineEditor {
         self.delete_range(start..self.caret)
     }
 
-    fn delete(&mut self, word: bool) -> bool {
+    pub(crate) fn delete(&mut self, word: bool) -> bool {
         if !self.selection.is_empty() {
             return self.delete_selection();
         }
@@ -535,14 +535,14 @@ impl SingleLineEditor {
         self.delete_range(self.caret..end)
     }
 
-    fn delete_to_start(&mut self) -> bool {
+    pub(crate) fn delete_to_start(&mut self) -> bool {
         if !self.selection.is_empty() {
             return self.delete_selection();
         }
         self.delete_range(0..self.caret)
     }
 
-    fn delete_to_end(&mut self) -> bool {
+    pub(crate) fn delete_to_end(&mut self) -> bool {
         if !self.selection.is_empty() {
             return self.delete_selection();
         }
@@ -559,7 +559,7 @@ impl SingleLineEditor {
         true
     }
 
-    fn move_left(&mut self, movement: FindMove) -> bool {
+    pub(crate) fn move_left(&mut self, movement: FindMove) -> bool {
         let target = if !movement.extend && !self.selection.is_empty() {
             self.selection.start
         } else if movement.word {
@@ -570,7 +570,7 @@ impl SingleLineEditor {
         self.move_to(target, movement.extend)
     }
 
-    fn move_right(&mut self, movement: FindMove) -> bool {
+    pub(crate) fn move_right(&mut self, movement: FindMove) -> bool {
         let target = if !movement.extend && !self.selection.is_empty() {
             self.selection.end
         } else if movement.word {
@@ -581,7 +581,7 @@ impl SingleLineEditor {
         self.move_to(target, movement.extend)
     }
 
-    fn move_to(&mut self, target: usize, extend: bool) -> bool {
+    pub(crate) fn move_to(&mut self, target: usize, extend: bool) -> bool {
         let target = target.min(self.text.len());
         let before = (self.caret, self.selection.clone());
         if extend {
@@ -601,18 +601,18 @@ impl SingleLineEditor {
         before != (self.caret, self.selection.clone())
     }
 
-    fn select_all(&mut self) -> bool {
+    pub(crate) fn select_all(&mut self) -> bool {
         let before = (self.caret, self.selection.clone());
         self.caret = self.text.len();
         self.selection = 0..self.text.len();
         before != (self.caret, self.selection.clone())
     }
 
-    fn selected_text(&self) -> Option<&str> {
+    pub(crate) fn selected_text(&self) -> Option<&str> {
         (!self.selection.is_empty()).then(|| &self.text[self.selection.clone()])
     }
 
-    fn cut(&mut self) -> Option<String> {
+    pub(crate) fn cut(&mut self) -> Option<String> {
         let selected = self.selected_text()?.to_owned();
         self.delete_selection();
         Some(selected)
@@ -647,12 +647,12 @@ fn next_word_boundary(text: &str, offset: usize) -> usize {
 }
 
 #[derive(Default)]
-struct FindEditorVisual {
-    caret: Option<usize>,
-    highlights: Vec<(Range<usize>, HighlightStyle)>,
+pub(crate) struct FindEditorVisual {
+    pub(crate) caret: Option<usize>,
+    pub(crate) highlights: Vec<(Range<usize>, HighlightStyle)>,
 }
 
-fn find_editor_visual(editor: &SingleLineEditor, color: Rgba) -> FindEditorVisual {
+pub(crate) fn find_editor_visual(editor: &SingleLineEditor, color: Rgba) -> FindEditorVisual {
     if editor.selection.is_empty() {
         return FindEditorVisual { caret: Some(editor.caret), highlights: Vec::new() };
     }
@@ -1129,7 +1129,7 @@ fn find_query_input(
         .into_any_element()
 }
 
-fn find_caret_layer(layout: TextLayout, caret: usize, color: Rgba) -> gpui::AnyElement {
+pub(crate) fn find_caret_layer(layout: TextLayout, caret: usize, color: Rgba) -> gpui::AnyElement {
     div()
         .debug_selector(|| "find-query-caret-layer".to_owned())
         .absolute()

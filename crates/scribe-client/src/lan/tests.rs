@@ -123,13 +123,13 @@ fn dial_status_outranks_the_environment_line() {
 
     lan.settle_dial(LanConnectOutcome::Accepted);
     assert!(lan.status_line().is_none());
-    // A dial with no route named is the local network's, which shows no label.
+    // No route was named, so the label must not guess.
     assert!(lan.transport_label().is_none());
 }
 
 /// Both routes run one dial, so what a window says of it has to name the
 /// route: a failed Tailscale dial once read "Local network connection
-/// failed", and only a Tailscale window carries the route on its status bar.
+/// failed". The status bar now identifies either accepted route.
 // @lat: [[test#GPUI Client Headless Suites#GPUI LAN chrome#A dial is named for its route]]
 #[test]
 fn a_dial_is_named_for_the_route_it_took() {
@@ -153,5 +153,5 @@ fn a_dial_is_named_for_the_route_it_took() {
     local.settle_dial(LanConnectOutcome::ConnectionFailure);
     assert_eq!(local.status_line().as_deref(), Some("Local network connection failed"));
     local.settle_dial(LanConnectOutcome::Accepted);
-    assert!(local.transport_label().is_none());
+    assert_eq!(local.transport_label(), Some("Local network"));
 }

@@ -11,16 +11,23 @@
 //! hover/selected item rows — instead of hand-placed quads. Confirming a row
 //! emits its [`PaletteAction`] for the shell to route.
 
-use gpui::{Context, EventEmitter, FocusHandle, Rgba, div, prelude::*, px};
+use gpui::{
+    Context, EventEmitter, FocusHandle, Rgba, Role, ScrollHandle, StyledText, div, prelude::*, px,
+    relative,
+};
+use scribe_common::config::KeybindingsConfig;
 use scribe_common::ids::{WindowId, WorkspaceId};
 use scribe_common::protocol::{AutomationAction, WorkspaceMoveOperation, WorkspaceTreeEdge};
 use scribe_common::theme::ChromeColors;
 
-use crate::{layout::FocusDirection, tab_bar::srgba, workspace_drag::swap_hint_text};
-
-/// Maximum number of filtered rows the palette shows at once, mirroring the winit
-/// overlay's item cap.
-pub const MAX_VISIBLE_ITEMS: usize = 8;
+use crate::{
+    keybindings::{Keybinding, key_cap_label},
+    layout::FocusDirection,
+    search::{FindInputAction, SingleLineEditor, find_caret_layer, find_editor_visual},
+    tab_bar::srgba,
+    titlebar::magnifier_icon,
+    workspace_drag::swap_hint_text,
+};
 
 /// What a command-palette row does when confirmed. Most rows dispatch a shared
 /// [`AutomationAction`]; feature 013 adds a client-local action that opens the
@@ -32,6 +39,8 @@ pub enum PaletteAction {
     Automation(AutomationAction),
     /// Open the feature-013 remote-connect picker (client-local, off-wire).
     OpenRemoteConnect,
+    /// Confirm leaving only this remote window.
+    DisconnectRemote,
     /// Move the focused workspace into a fresh window.
     MoveWorkspaceToNewWindow,
     /// Move the focused workspace to its nearest neighbour in one direction.
@@ -61,6 +70,7 @@ impl PartialEq for PaletteAction {
     fn eq(&self, other: &Self) -> bool {
         match (self, other) {
             (Self::OpenRemoteConnect, Self::OpenRemoteConnect)
+            | (Self::DisconnectRemote, Self::DisconnectRemote)
             | (Self::MoveWorkspaceToNewWindow, Self::MoveWorkspaceToNewWindow)
             | (Self::MoveTabToNewWindow, Self::MoveTabToNewWindow) => true,
             (
@@ -97,6 +107,8 @@ pub struct CommandPaletteEntry {
     /// label alone cannot state. Carries the pointer preview's own wording so
     /// the keyboard path explains a swap exactly as the drag does.
     pub detail: Option<String>,
+    /// The first usable configured chord, in display order.
+    shortcut: Vec<String>,
     /// The action confirmed when the row is selected.
     pub action: PaletteAction,
 }
@@ -105,7 +117,33 @@ impl CommandPaletteEntry {
     /// Build a plain entry with no explanatory line.
     #[must_use]
     pub fn new(label: impl Into<String>, action: PaletteAction) -> Self {
-        Self { label: label.into(), detail: None, action }
+        Self { label: label.into(), detail: None, shortcut: Vec::new(), action }
+    }
+
+    /// Resolve on open so a changed shortcut never requires a restart.
+    pub fn set_shortcut(&mut self, keys: &KeybindingsConfig) {
+        let PaletteAction::Automation(action) = &self.action else { return };
+        let configured = match action {
+            AutomationAction::OpenSettings => &keys.settings,
+            AutomationAction::OpenFind => &keys.find,
+            AutomationAction::NewTab => &keys.new_tab,
+            AutomationAction::NewClaudeTab => &keys.new_claude_tab,
+            AutomationAction::NewClaudeResumeTab => &keys.new_claude_resume_tab,
+            AutomationAction::NewCodexTab => &keys.new_codex_tab,
+            AutomationAction::NewCodexResumeTab => &keys.new_codex_resume_tab,
+            AutomationAction::SplitVertical => &keys.split_vertical,
+            AutomationAction::SplitHorizontal => &keys.split_horizontal,
+            AutomationAction::ClosePane => &keys.close_pane,
+            AutomationAction::CloseTab => &keys.close_tab,
+            AutomationAction::NewWindow => &keys.new_window,
+            _ => return,
+        };
+        self.shortcut = configured
+            .as_slice()
+            .iter()
+            .find(|combo| Keybinding::parse(combo).is_some())
+            .map(|combo| combo.split('+').map(|key| key_cap_label(key.trim())).collect())
+            .unwrap_or_default();
     }
 
     /// Build an entry that dispatches a shared [`AutomationAction`].
@@ -168,6 +206,7 @@ pub fn workspace_move_entries(targets: &[WorkspaceMoveTarget]) -> Vec<CommandPal
                     // The same sentence the centre drop zone paints, so the two
                     // paths cannot describe one operation differently.
                     detail: Some(swap_hint_text(target.workspace_name.as_deref())),
+                    shortcut: Vec::new(),
                     action: PaletteAction::MoveWorkspaceToWindow {
                         target_window: window,
                         target_workspace: workspace,
@@ -289,16 +328,26 @@ pub fn build_entries(
     entries
 }
 
-/// Filter `entries` by a case-insensitive substring match on the trimmed query.
-/// An empty query keeps every entry. Ported from the winit
-/// `refresh_command_palette_items` filter.
+/// Preserve literal matches first, then offer commands matching all query words.
 #[must_use]
 pub fn filter_entries(entries: &[CommandPaletteEntry], query: &str) -> Vec<CommandPaletteEntry> {
     let needle = query.trim().to_lowercase();
     if needle.is_empty() {
         return entries.to_vec();
     }
-    entries.iter().filter(|e| e.label.to_lowercase().contains(&needle)).cloned().collect()
+    let words: Vec<_> = needle.split_whitespace().collect();
+    let mut direct = Vec::new();
+    let mut partial = Vec::new();
+    for entry in entries {
+        let label = entry.label.to_lowercase();
+        if label.contains(&needle) {
+            direct.push(entry.clone());
+        } else if words.len() > 1 && words.iter().all(|word| label.contains(word)) {
+            partial.push(entry.clone());
+        }
+    }
+    direct.extend(partial);
+    direct
 }
 
 /// Events the command palette emits for the shell to act on.
@@ -337,26 +386,19 @@ pub struct CommandPaletteColors {
 
 impl From<&ChromeColors> for CommandPaletteColors {
     fn from(chrome: &ChromeColors) -> Self {
-        let mut bg = srgba(chrome.tab_bar_active_bg);
-        bg.a = 0.96;
-        let mut input_bg = srgba(chrome.status_bar_bg);
-        input_bg.a = 0.98;
-        let query_fg = srgba(chrome.status_bar_text);
+        let ink = srgba(chrome.tab_text_active);
+        let accent = srgba(chrome.accent);
         Self {
-            bg,
-            input_bg,
-            border: srgba(chrome.accent),
-            header_fg: srgba(chrome.tab_text_active),
-            query_fg,
-            placeholder_fg: with_alpha(query_fg, query_fg.a * 0.7),
-            item_fg: srgba(chrome.tab_text_active),
-            selection_bg: {
-                let mut c = srgba(chrome.status_bar_bg);
-                c.a = 1.0;
-                c
-            },
-            selection_fg: srgba(chrome.tab_text_active),
-            hover_bg: with_alpha(srgba(chrome.tab_text), 0.10),
+            bg: with_alpha(srgba(chrome.tab_bar_active_bg), 1.0),
+            input_bg: with_alpha(ink, 0.035),
+            border: accent,
+            header_fg: with_alpha(ink, 0.76),
+            query_fg: ink,
+            placeholder_fg: with_alpha(ink, 0.70),
+            item_fg: with_alpha(ink, 0.92),
+            selection_bg: with_alpha(accent, 0.19),
+            selection_fg: ink,
+            hover_bg: with_alpha(ink, 0.075),
         }
     }
 }
@@ -368,14 +410,22 @@ pub struct CommandPaletteView {
     colors: CommandPaletteColors,
     /// The full, unfiltered entry list (rebuilt when the palette opens).
     entries: Vec<CommandPaletteEntry>,
-    /// The current filter query.
-    query: String,
+    editor: SingleLineEditor,
+    /// Both rendering and confirmation index this same list.
+    matches: Vec<CommandPaletteEntry>,
+    scroll: ScrollHandle,
     /// Index of the highlighted row within the filtered list.
     selected: usize,
     focus_handle: FocusHandle,
 }
 
 impl EventEmitter<CommandPaletteEvent> for CommandPaletteView {}
+
+impl gpui::Focusable for CommandPaletteView {
+    fn focus_handle(&self, _: &gpui::App) -> FocusHandle {
+        self.focus_handle.clone()
+    }
+}
 
 impl CommandPaletteView {
     /// Build a palette over `entries` with an empty query.
@@ -384,27 +434,33 @@ impl CommandPaletteView {
         entries: Vec<CommandPaletteEntry>,
         cx: &mut Context<Self>,
     ) -> Self {
-        Self { colors, entries, query: String::new(), selected: 0, focus_handle: cx.focus_handle() }
+        Self {
+            colors,
+            matches: entries.clone(),
+            entries,
+            editor: SingleLineEditor::default(),
+            selected: 0,
+            scroll: ScrollHandle::new(),
+            focus_handle: cx.focus_handle(),
+        }
     }
 
     /// Replace the entry list and reset the query/selection (called on open).
     pub fn set_entries(&mut self, entries: Vec<CommandPaletteEntry>, cx: &mut Context<Self>) {
         self.entries = entries;
-        self.query.clear();
-        self.selected = 0;
-        cx.notify();
+        self.clear_query(cx);
     }
 
     /// The current query string.
     #[must_use]
     pub fn query(&self) -> &str {
-        &self.query
+        &self.editor.text
     }
 
     /// The rows matching the current query (the visible list).
     #[must_use]
     pub fn filtered(&self) -> Vec<CommandPaletteEntry> {
-        filter_entries(&self.entries, &self.query)
+        self.matches.clone()
     }
 
     /// The highlighted index within the filtered list.
@@ -415,47 +471,94 @@ impl CommandPaletteView {
 
     /// Append a typed character to the query and reset the selection.
     pub fn push_char(&mut self, c: char, cx: &mut Context<Self>) {
-        self.query.push(c);
-        self.selected = 0;
-        cx.notify();
+        self.push_str(c.encode_utf8(&mut [0; 4]), cx);
     }
 
     /// Append pasted text, dropping control characters so a multi-line clipboard
     /// payload collapses into the filter string. Ported from the winit
     /// `push_str`.
     pub fn push_str(&mut self, s: &str, cx: &mut Context<Self>) {
-        self.query.extend(s.chars().filter(|c| !c.is_control()));
-        self.selected = 0;
-        cx.notify();
+        if self.editor.replace_selection(s) {
+            self.refilter(cx);
+        }
     }
 
     /// Remove the last query character and reset the selection.
     pub fn pop_char(&mut self, cx: &mut Context<Self>) {
-        self.query.pop();
-        self.selected = 0;
+        self.edit(FindInputAction::Backspace { word: false }, cx);
+    }
+
+    pub fn clear_query(&mut self, cx: &mut Context<Self>) {
+        self.editor = SingleLineEditor::default();
+        self.refilter(cx);
+    }
+
+    fn refilter(&mut self, cx: &mut Context<Self>) {
+        self.matches = filter_entries(&self.entries, self.query());
+        self.select(0, cx);
+    }
+
+    fn select(&mut self, index: usize, cx: &mut Context<Self>) {
+        self.selected = index;
+        self.scroll.scroll_to_item(index);
         cx.notify();
+    }
+
+    /// Use the find field's editing rules, without starting a scrollback search.
+    pub fn edit(&mut self, action: FindInputAction, cx: &mut Context<Self>) {
+        let changed = match action {
+            FindInputAction::Backspace { word } => self.editor.backspace(word),
+            FindInputAction::Delete { word } => self.editor.delete(word),
+            FindInputAction::DeleteToStart => self.editor.delete_to_start(),
+            FindInputAction::DeleteToEnd => self.editor.delete_to_end(),
+            FindInputAction::Insert(text) => self.editor.replace_selection(&text),
+            _ => {
+                let moved = match action {
+                    FindInputAction::MoveLeft(m) => self.editor.move_left(m),
+                    FindInputAction::MoveRight(m) => self.editor.move_right(m),
+                    FindInputAction::MoveStart { extend } => self.editor.move_to(0, extend),
+                    FindInputAction::MoveEnd { extend } => {
+                        self.editor.move_to(self.editor.text.len(), extend)
+                    }
+                    FindInputAction::SelectAll => self.editor.select_all(),
+                    _ => false,
+                };
+                if moved {
+                    cx.notify();
+                }
+                return;
+            }
+        };
+        if changed {
+            self.refilter(cx);
+        }
+    }
+
+    pub fn copy_selection(&mut self, cut: bool, cx: &mut Context<Self>) -> Option<String> {
+        if !cut {
+            return self.editor.selected_text().map(str::to_owned);
+        }
+        let text = self.editor.cut()?;
+        self.refilter(cx);
+        Some(text)
     }
 
     /// Move the selection to the next row (wrapping), within the filtered list.
     pub fn next_item(&mut self, cx: &mut Context<Self>) {
-        let count = self.filtered().len();
-        self.selected = if count == 0 { 0 } else { (self.selected + 1) % count };
-        cx.notify();
+        self.select((self.selected + 1) % self.matches.len().max(1), cx);
     }
 
     /// Move the selection to the previous row (wrapping), within the filtered
     /// list.
     pub fn prev_item(&mut self, cx: &mut Context<Self>) {
-        let count = self.filtered().len();
-        self.selected = if count == 0 { 0 } else { (self.selected + count - 1) % count };
-        cx.notify();
+        let count = self.matches.len().max(1);
+        self.select((self.selected + count - 1) % count, cx);
     }
 
     /// Confirm the highlighted row, emitting [`CommandPaletteEvent::Execute`].
     /// A no-op when the filtered list is empty.
     pub fn confirm(&mut self, cx: &mut Context<Self>) {
-        let filtered = self.filtered();
-        if let Some(entry) = filtered.get(self.selected) {
+        if let Some(entry) = self.matches.get(self.selected) {
             cx.emit(CommandPaletteEvent::Execute(entry.action.clone()));
         }
     }
@@ -463,126 +566,254 @@ impl CommandPaletteView {
     /// Dismiss the palette without a choice, clearing the query and selection so
     /// a later reopen starts fresh.
     pub fn dismiss(&mut self, cx: &mut Context<Self>) {
-        self.query.clear();
-        self.selected = 0;
+        self.clear_query(cx);
         cx.emit(CommandPaletteEvent::Dismissed);
     }
 
     fn render_item(
-        colors: CommandPaletteColors,
+        &self,
         index: usize,
         entry: &CommandPaletteEntry,
-        selected: bool,
-        cx: &mut Context<Self>,
+        show_keys: bool,
+        cx: &Context<Self>,
     ) -> gpui::AnyElement {
-        let fg = if selected { colors.selection_fg } else { colors.item_fg };
-        let mut row = div()
-            .id(("palette-item", index))
-            .w_full()
-            .px_3()
-            .py_1()
-            .rounded_md()
+        let colors = self.colors;
+        let selected = index == self.selected;
+        let label = div()
+            .flex_1()
+            .min_w_0()
             .flex()
             .flex_col()
+            .child(div().child(entry.label.clone()))
+            .children(
+                entry
+                    .detail
+                    .clone()
+                    .map(|detail| div().text_xs().text_color(colors.placeholder_fg).child(detail)),
+            );
+        div()
+            .id(("palette-item", index))
+            .role(Role::ListBoxOption)
+            .aria_label(entry.label.clone())
+            .aria_selected(selected)
+            .when_some(entry.detail.clone(), gpui::StatefulInteractiveElement::aria_description)
+            .when(!entry.shortcut.is_empty(), |row| row.aria_keyshortcuts(entry.shortcut.join("+")))
+            .flex_none()
+            .w_full()
+            .flex()
+            .items_center()
+            .gap_2()
+            .min_h(px(38.0))
+            .py_1()
+            .px_3()
+            .rounded(px(3.0))
+            .border_l_2()
+            .border_color(Rgba::default())
+            .cursor_pointer()
             .text_sm()
-            .text_color(fg)
-            .child(entry.label.clone())
-            // The explanatory line is part of the row rather than a hover
-            // tooltip: a keyboard-driven palette never produces a hover.
-            .children(entry.detail.clone().map(|detail| {
-                div().text_xs().text_color(colors.placeholder_fg).child(detail)
-            }));
-        if selected {
-            row = row.bg(colors.selection_bg);
-        }
-        row.hover(move |s| s.bg(colors.hover_bg))
+            .text_color(colors.item_fg)
+            .when(selected, |row| {
+                row.aria_active_descendant()
+                    .bg(colors.selection_bg)
+                    .border_color(colors.border)
+                    .text_color(colors.selection_fg)
+            })
+            .when(!selected, |row| row.hover(move |s| s.bg(colors.hover_bg)))
             .active(move |s| s.bg(colors.selection_bg))
+            .child(label)
+            .when(show_keys && !entry.shortcut.is_empty(), |row| {
+                row.child(
+                    div()
+                        .flex_none()
+                        .flex()
+                        .gap_1()
+                        .children(entry.shortcut.iter().map(|key| keycap(key.clone(), colors))),
+                )
+            })
             .on_click(cx.listener(move |this, _, _win, ctx| {
                 this.selected = index;
                 this.confirm(ctx);
             }))
             .into_any_element()
     }
+
+    fn search_bar(&self, cx: &Context<Self>) -> gpui::AnyElement {
+        let colors = self.colors;
+        let empty = self.query().is_empty();
+        let placeholder = "Search commands and profiles";
+        let visual = find_editor_visual(&self.editor, colors.border);
+        let text = StyledText::new(if empty { placeholder } else { self.query() }.to_owned())
+            .with_highlights(visual.highlights);
+        let layout = text.layout().clone();
+        let input = div()
+            .id("palette-query")
+            .role(Role::SearchInput)
+            .aria_label("Command search")
+            .aria_value(self.query().to_owned())
+            .aria_placeholder(placeholder)
+            .relative()
+            .flex_1()
+            .min_w_0()
+            .truncate()
+            .cursor_text()
+            .text_color(if empty { colors.placeholder_fg } else { colors.query_fg })
+            .child(text)
+            .when_some(visual.caret, |input, caret| {
+                input.child(find_caret_layer(layout, caret, colors.border))
+            });
+        div()
+            .flex_none()
+            .flex()
+            .items_center()
+            .gap_3()
+            .px_4()
+            .h(px(54.0))
+            .bg(colors.input_bg)
+            .border_b_1()
+            .border_color(with_alpha(colors.item_fg, 0.14))
+            .child(magnifier_icon(colors.border))
+            .child(input)
+            .child(
+                div()
+                    .id("palette-dismiss")
+                    .role(Role::Button)
+                    .aria_label("Dismiss command palette")
+                    .aria_keyshortcuts("Escape")
+                    .cursor_pointer()
+                    .rounded(px(3.0))
+                    .hover(move |s| s.bg(colors.hover_bg))
+                    .child(keycap("Esc".into(), colors))
+                    .on_click(cx.listener(|this, _, _, ctx| this.dismiss(ctx))),
+            )
+            .into_any_element()
+    }
+
+    fn results(&self, show_keys: bool, cx: &Context<Self>) -> gpui::AnyElement {
+        if self.matches.is_empty() {
+            return div()
+                .id("palette-empty")
+                .role(Role::Status)
+                .p_4()
+                .flex()
+                .items_center()
+                .justify_between()
+                .text_sm()
+                .text_color(self.colors.item_fg)
+                .child("No matching commands")
+                .child(
+                    div()
+                        .id("clear-query")
+                        .role(Role::Button)
+                        .cursor_pointer()
+                        .text_color(self.colors.border)
+                        .hover(gpui::Styled::underline)
+                        .child("Clear search")
+                        .on_click(cx.listener(|this, _, _, ctx| this.clear_query(ctx))),
+                )
+                .into_any_element();
+        }
+        div()
+            .id("palette-results")
+            .role(Role::ListBox)
+            .aria_label("Commands")
+            .flex()
+            .flex_col()
+            .min_h_0()
+            .max_h(px(304.0))
+            .my_1p5()
+            .mx_1p5()
+            .overflow_y_scroll()
+            .track_scroll(&self.scroll)
+            .children(
+                self.matches
+                    .iter()
+                    .enumerate()
+                    .map(|(i, entry)| self.render_item(i, entry, show_keys, cx)),
+            )
+            .into_any_element()
+    }
+
+    fn footer(&self) -> gpui::AnyElement {
+        let colors = self.colors;
+        div()
+            .flex_none()
+            .flex()
+            .items_center()
+            .gap_2()
+            .px_4()
+            .h(px(40.0))
+            .text_xs()
+            .text_color(colors.header_fg)
+            .bg(colors.input_bg)
+            .border_t_1()
+            .border_color(with_alpha(colors.item_fg, 0.14))
+            .child(keycap("↑ ↓".into(), colors))
+            .child("Select")
+            .child(div().ml_2().child(keycap("Enter".into(), colors)))
+            .child("Run")
+            .child(div().flex_1())
+            .child(format!("{} of {}", self.selected + 1, self.matches.len()))
+            .into_any_element()
+    }
+}
+
+fn keycap(label: String, colors: CommandPaletteColors) -> gpui::Div {
+    div()
+        .flex_none()
+        .flex()
+        .items_center()
+        .justify_center()
+        .h(px(21.0))
+        .min_w(px(21.0))
+        .px_1p5()
+        .rounded(px(3.0))
+        .border_1()
+        .border_color(with_alpha(colors.item_fg, 0.16))
+        .bg(with_alpha(colors.item_fg, 0.045))
+        .text_xs()
+        .text_color(colors.header_fg)
+        .child(label)
 }
 
 impl Render for CommandPaletteView {
-    fn render(&mut self, _window: &mut gpui::Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let colors = self.colors;
-        let filtered = self.filtered();
-        let query_empty = self.query.trim().is_empty();
-
-        let mut rows = Vec::new();
-        if filtered.is_empty() {
-            rows.push(
-                div()
-                    .px_3()
-                    .py_1()
-                    .text_sm()
-                    .text_color(colors.placeholder_fg)
-                    .child("No matching commands")
-                    .into_any_element(),
-            );
-        } else {
-            let selected = self.selected;
-            for (index, entry) in filtered.iter().take(MAX_VISIBLE_ITEMS).enumerate() {
-                rows.push(Self::render_item(colors, index, entry, index == selected, cx));
-            }
-        }
-
-        let query_text = if query_empty {
-            "Type a command or profile name".to_owned()
-        } else {
-            self.query.clone()
-        };
-        let query_color = if query_empty { colors.placeholder_fg } else { colors.query_fg };
-
-        // Backdrop: a click outside the box dismisses.
+    fn render(&mut self, window: &mut gpui::Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let size = window.viewport_size();
         div()
-            .track_focus(&self.focus_handle)
             .absolute()
             .inset_0()
+            .occlude()
             .flex()
+            .items_start()
             .justify_center()
+            .bg(Rgba { a: 0.45, ..Rgba::default() })
             .on_mouse_down(
                 gpui::MouseButton::Left,
-                cx.listener(|this, _, _win, ctx| this.dismiss(ctx)),
+                cx.listener(|this, _, _, ctx| {
+                    ctx.stop_propagation();
+                    this.dismiss(ctx);
+                }),
             )
             .child(
                 div()
-                    .mt(px(96.0))
-                    .w(px(520.0))
+                    .id("command-palette")
+                    .track_focus(&self.focus_handle)
+                    .role(Role::Dialog)
+                    .aria_label("Command palette")
+                    .mt(size.height * 0.12)
+                    .w(px(600.0))
+                    .max_w(relative(0.94))
+                    .max_h(relative(0.82))
                     .flex()
                     .flex_col()
-                    .bg(colors.bg)
+                    .overflow_hidden()
+                    .bg(self.colors.bg)
                     .border_1()
-                    .border_color(colors.border)
-                    .rounded_lg()
-                    .shadow_lg()
-                    .on_mouse_down(gpui::MouseButton::Left, |_, _win, ctx| ctx.stop_propagation())
-                    .child(
-                        div()
-                            .px_3()
-                            .pt_2()
-                            .text_xs()
-                            .text_color(colors.header_fg)
-                            .child("Command Palette"),
-                    )
-                    .child(
-                        div()
-                            .mx_2()
-                            .mt_1()
-                            .mb_2()
-                            .px_2()
-                            .py_1()
-                            .flex()
-                            .items_center()
-                            .gap_2()
-                            .bg(colors.input_bg)
-                            .rounded_md()
-                            .child(div().text_sm().text_color(colors.border).child(">"))
-                            .child(div().text_sm().text_color(query_color).child(query_text)),
-                    )
-                    .child(div().pb_2().flex().flex_col().gap_0p5().children(rows)),
+                    .border_color(with_alpha(self.colors.item_fg, 0.23))
+                    .rounded(px(5.0))
+                    .on_mouse_down(gpui::MouseButton::Left, |_, _, ctx| ctx.stop_propagation())
+                    .child(self.search_bar(cx))
+                    .child(self.results(size.width >= px(460.0), cx))
+                    .when(!self.matches.is_empty(), |panel| panel.child(self.footer())),
             )
     }
 }

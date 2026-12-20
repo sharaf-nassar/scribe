@@ -443,6 +443,7 @@ pub struct StandaloneBadge {
 
 /// The custom titlebar view.
 pub struct TitlebarView {
+    remote_host: Option<gpui::SharedString>,
     colors: TabBarColors,
     height: f32,
     tabs: Vec<TabData>,
@@ -484,6 +485,7 @@ impl TitlebarView {
         Self {
             colors,
             height,
+            remote_host: None,
             tabs: Vec::new(),
             standalone_badges: Vec::new(),
             show_equalize: false,
@@ -503,6 +505,11 @@ impl TitlebarView {
             drop_motion: TabDropMotion::default(),
             drop_landings_seen: 0,
         }
+    }
+
+    /// Reserve space outside the clipped tab strip, even when every tab is full.
+    pub fn set_remote_host(&mut self, host: &str) {
+        self.remote_host = Some(format!("REMOTE  ·  {host}").into());
     }
 
     /// Adopt the shell's drop preview; returns whether anything changed.
@@ -1774,6 +1781,27 @@ impl TitlebarView {
             )
         })
     }
+
+    fn remote_badge(&self, label: gpui::SharedString) -> gpui::Stateful<gpui::Div> {
+        let accent = self.colors.accent;
+        div()
+            .id("remote-host")
+            .role(Role::Status)
+            .aria_label(label.clone())
+            .h_full()
+            .flex_none()
+            .max_w(gpui::relative(0.45))
+            .px_3()
+            .flex()
+            .items_center()
+            .border_l_2()
+            .border_color(accent)
+            .bg(gpui::Rgba { a: 0.18, ..accent })
+            .text_color(self.colors.active_text)
+            .text_sm()
+            .font_weight(gpui::FontWeight::SEMIBOLD)
+            .child(div().truncate().child(label))
+    }
 }
 
 impl Render for TitlebarView {
@@ -1875,6 +1903,12 @@ impl Render for TitlebarView {
                     .children(standalone_badges),
             )
             .children(equalize)
+            .when_some(self.remote_host.clone(), |bar, label| {
+                let accent = self.colors.accent;
+                bar.relative()
+                    .child(self.remote_badge(label))
+                    .child(div().absolute().left_0().right_0().bottom_0().h(px(2.0)).bg(accent))
+            })
     }
 }
 

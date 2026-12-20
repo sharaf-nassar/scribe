@@ -35,8 +35,9 @@ pub const REMOTE_DIAL_ENV: &str = "SCRIBE_REMOTE_DIAL";
 /// The local-network-route dial hook env var: `host` or `host:port` (resolved
 /// subnet address).
 pub const LAN_DIAL_ENV: &str = "SCRIBE_LAN_DIAL";
-/// The claim-target env var set by the picker when spawning a remote-control
-/// process: names an existing window to claim (absent ⇒ a fresh window).
+/// Display only. The connection and trust checks always use the dial target.
+pub const REMOTE_NAME_ENV: &str = "SCRIBE_REMOTE_NAME";
+/// An existing window to join or a newly minted id for a fresh window.
 pub const REMOTE_WINDOW_ENV: &str = "SCRIBE_REMOTE_WINDOW";
 /// The explicit-attach marker env var: marks the explicit-attach path that may
 /// displace a connected controller.
@@ -80,8 +81,7 @@ pub fn target_from_env() -> Option<(PeerTransport, String, u16)> {
 }
 
 /// Parse the optional `SCRIBE_REMOTE_WINDOW` claim target set by the connect
-/// picker. `None` (unset, empty, or unparsable) creates a fresh window on the
-/// peer; `Some` claims that existing window.
+/// picker. `None` lets the host choose an available window.
 #[must_use]
 pub fn remote_dial_window_from_env() -> Option<WindowId> {
     let raw = std::env::var(REMOTE_WINDOW_ENV).ok()?;

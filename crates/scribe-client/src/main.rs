@@ -56,8 +56,8 @@ use scribe_client::clipboard::{
 use scribe_client::clipboard_cleanup::{self, CopyTextOptions};
 use scribe_client::color::TerminalColors as CellColors;
 use scribe_client::command_palette::{
-    CommandPaletteColors, CommandPaletteEvent, CommandPaletteView, PaletteAction,
-    WorkspaceMoveTarget, build_entries, tab_move_entries,
+    CommandPaletteColors, CommandPaletteEntry, CommandPaletteEvent, CommandPaletteView,
+    PaletteAction, WorkspaceMoveTarget, build_entries, tab_move_entries,
 };
 use scribe_client::config::{ConfigChangeSignal, ConfigReloadPlan, ConfigRuntime};
 use scribe_client::context_menu::{
@@ -774,9 +774,27 @@ impl RedrawSignal {
     }
 }
 
+/// The destination is known even before approval and after a lost connection.
+struct RemoteTarget {
+    route: PeerTransport,
+    host: String,
+    port: u16,
+    label: String,
+    disconnect: Notify,
+}
+
+fn native_titlebar(remote: Option<&RemoteTarget>) -> TitlebarOptions {
+    let title = remote.map_or_else(
+        || "Scribe".into(),
+        |target| format!("Scribe · Remote: {}", target.label).into(),
+    );
+    TitlebarOptions { title: Some(title), ..Default::default() }
+}
+
 /// Shared handles for the IPC thread and foreground GPUI view.
 #[derive(Clone)]
 struct Shared {
+    remote_target: Option<Arc<RemoteTarget>>,
     /// One display grid per session the window shows in a pane. The IPC drain
     /// writes each batch into the grid of the session it names; the render pass
     /// reads back the grid belonging to each pane's session.
@@ -2269,6 +2287,8 @@ struct TerminalView {
     /// Client-local remote-connect overlay, backed by the ported picker state
     /// machine and fed from the reader-owned remote/LAN chrome snapshots.
     remote_connect: RemoteConnect,
+    remote_scroll: gpui::ScrollHandle,
+    remote_probe: Option<Task<()>>,
     /// Theme-derived find-match highlight colours, rebuilt on a theme reload.
     highlight_colors: MatchHighlightColors,
     /// The right-click context menu overlay, present only while open.
@@ -2278,6 +2298,8 @@ struct TerminalView {
     /// can screenshot the ported modal chrome and its focus/button behaviour;
     /// the update confirmation on top of them is a live surface.
     dialog: Option<Entity<DialogView>>,
+    /// Can cover a pending prompt without resolving it or reclaiming a displaced window.
+    disconnect_dialog: Option<Entity<DialogView>>,
     /// Which update flow the open modal is confirming, so the resolved
     /// [`UpdateAction`] routes to install-vs-restart. `None` whenever the open
     /// modal is not an update confirmation.
@@ -3218,6 +3240,9 @@ impl TerminalView {
         let status_bar_height = appearance.status_bar_height;
         let gate = Self::start_paste_gate(terminal.paste_confirmation, cx);
         let titlebar = Self::build_titlebar(&chrome, opacity, tab_bar_height, cx);
+        if let Some(target) = &shared.remote_target {
+            titlebar.update(cx, |bar, _| bar.set_remote_host(&target.label));
+        }
         let painted_tabs = titlebar.read(cx).painted_tabs();
         Self {
             shared,
@@ -3287,8 +3312,11 @@ impl TerminalView {
             command_palette: None,
             find_overlay: None,
             remote_connect: RemoteConnect::new(),
+            remote_scroll: gpui::ScrollHandle::new(),
+            remote_probe: None,
             context_menu: None,
             dialog: None,
+            disconnect_dialog: None,
             update_dialog_kind: None,
             pending_osc8_open: None,
             link_feedback: LinkFeedback::default(),
@@ -3391,6 +3419,18 @@ impl TerminalView {
     /// client's `Ime::Commit` arm did.
     fn commit_ime_text(&mut self, text: String, cx: &mut Context<Self>) {
         if text.is_empty() {
+            return;
+        }
+        if let Some(palette) = &self.command_palette {
+            palette.update(cx, |view, ctx| view.push_str(&text, ctx));
+            return;
+        }
+        if self.remote_connect.is_active() {
+            self.remote_connect.append_manual(&text);
+            cx.notify();
+            return;
+        }
+        if self.disconnect_dialog.is_some() {
             return;
         }
         // Only the size is logged: composed text is user input from the OS
@@ -4558,6 +4598,9 @@ impl TerminalView {
                 self.execute_automation_action(automation, ActionOrigin::Local, None, cx);
             }
             PaletteAction::OpenRemoteConnect => self.open_remote_connect(cx),
+            PaletteAction::DisconnectRemote => {
+                self.request_window_close(cx);
+            }
             PaletteAction::MoveWorkspaceToNewWindow => self.move_workspace_to_new_window(cx),
             PaletteAction::MoveWorkspace(direction) => {
                 self.move_focused_workspace_in_direction(direction, cx);
@@ -4697,6 +4740,7 @@ impl TerminalView {
     fn open_remote_connect(&mut self, cx: &mut Context<Self>) {
         self.command_palette = None;
         self.remote_connect.open();
+        self.remote_scroll.scroll_to_item(0);
         self.refresh_remote_peers();
         tracing::info!("opened remote-connect picker");
         cx.notify();
@@ -4744,6 +4788,7 @@ impl TerminalView {
             "enter" => PickerKey::Enter,
             "up" => PickerKey::Up,
             "down" => PickerKey::Down,
+            "tab" if event.keystroke.modifiers.shift => PickerKey::Up,
             "tab" => PickerKey::Tab,
             "backspace" => PickerKey::Backspace,
             "v" if event.keystroke.modifiers.control || event.keystroke.modifiers.platform => {
@@ -4765,27 +4810,40 @@ impl TerminalView {
     fn apply_remote_connect_action(&mut self, action: RemoteConnectAction, cx: &mut Context<Self>) {
         match action {
             RemoteConnectAction::None => {}
-            RemoteConnectAction::Redraw => cx.notify(),
+            RemoteConnectAction::Redraw => {
+                self.remote_scroll.scroll_to_item(self.remote_connect.selected());
+                cx.notify();
+            }
             RemoteConnectAction::Close => {
+                self.remote_probe = None;
                 self.remote_connect.close();
                 cx.notify();
             }
             RemoteConnectAction::RequestPeers => {
+                self.remote_probe = None;
+                self.remote_scroll.scroll_to_item(0);
                 self.refresh_remote_peers();
                 cx.notify();
             }
             RemoteConnectAction::ProbeWindows { host, port, .. } => {
-                Self::probe_picker_windows(host, port, cx);
+                self.remote_scroll.scroll_to_item(0);
+                self.remote_probe = Some(Self::probe_picker_windows(host, port, cx));
                 cx.notify();
             }
-            RemoteConnectAction::Attach { host, port, window_id, transport } => {
-                spawn_remote_picker_client(transport, &host, port, Some(window_id));
-                self.remote_connect.close();
-                cx.notify();
-            }
-            RemoteConnectAction::NewWindow { host, port, transport } => {
-                spawn_remote_picker_client(transport, &host, port, None);
-                self.remote_connect.close();
+            RemoteConnectAction::Attach { ref host, port, transport, .. }
+            | RemoteConnectAction::NewWindow { ref host, port, transport } => {
+                // An unnamed Hello can adopt a detached window. New must always be fresh.
+                let id = match action {
+                    RemoteConnectAction::Attach { window_id, .. } => window_id,
+                    _ => WindowId::new(),
+                };
+                let label = self.remote_connect.peer_label();
+                if spawn_remote_picker_client(transport, host, port, id, &label) {
+                    self.remote_connect.close();
+                } else {
+                    self.remote_connect.launch_failed();
+                }
+                self.remote_probe = None;
                 cx.notify();
             }
             RemoteConnectAction::PasteManual => {
@@ -4802,18 +4860,22 @@ impl TerminalView {
     /// bridging the dial onto Tokio while its approval notice remains on GPUI's
     /// foreground executor. The route chose the address and port; the dial is
     /// the same on both.
-    fn probe_picker_windows(host: String, port: u16, cx: &mut Context<Self>) {
+    fn probe_picker_windows(host: String, port: u16, cx: &mut Context<Self>) -> Task<()> {
         let (pending_tx, mut pending_rx) = unbounded_channel();
         let probe = gpui_tokio::Tokio::spawn(cx, async move {
-            probe_picker_windows(host, port, pending_tx).await
+            // Allow the host's two-minute device approval hold, but bound silent peers.
+            tokio::time::timeout(
+                Duration::from_secs(150),
+                probe_picker_windows(host, port, pending_tx),
+            )
+            .await
+            .unwrap_or(RemotePickerProbe::Failure(LanConnectOutcome::ConnectionFailure))
         });
+        // Dropping this one task on Back cancels both the Tokio dial and its notices.
         cx.spawn(async move |view, app| {
             while pending_rx.recv().await.is_some() {
                 mark_remote_picker_awaiting_approval(&view, app);
             }
-        })
-        .detach();
-        cx.spawn(async move |view, app| {
             let probe = match probe.await {
                 Ok(probe) => probe,
                 Err(error) => {
@@ -4823,7 +4885,6 @@ impl TerminalView {
             };
             apply_remote_picker_probe(&view, app, probe);
         })
-        .detach();
     }
 
     /// Run one shared [`AutomationAction`].
@@ -6083,17 +6144,38 @@ impl TerminalView {
 
     /// Raise the close confirmation for a window-close request.
     ///
-    /// Returns whether the platform may destroy the window: always `false`,
-    /// because the server owns this window's sessions and has to be told what
-    /// to do with them. The WM's close button, the quit chord, and a palette
-    /// row all land here, so there is exactly one place a close is decided.
+    /// Veto native destruction until the user chooses what to do. Only a local
+    /// window may ask its server to end sessions or quit all clients.
     fn request_window_close(&mut self, cx: &mut Context<Self>) -> bool {
-        if self.dialog.is_some() {
-            return false;
+        if let Some(target) = &self.shared.remote_target {
+            if self.disconnect_dialog.is_none() {
+                self.open_disconnect_dialog(target.label.clone(), cx);
+            }
+        } else if self.dialog.is_none() {
+            let count = self.shared.tabs.lock().map_or(0, |tabs| tabs.len());
+            self.open_dialog(AnyDialog::Close(CloseDialog::new(count)), cx);
         }
-        let session_count = self.shared.tabs.lock().map_or(0, |tabs| tabs.len());
-        self.open_dialog(AnyDialog::Close(CloseDialog::new(session_count)), cx);
         false
+    }
+
+    fn open_disconnect_dialog(&mut self, host: String, cx: &mut Context<Self>) {
+        self.command_palette = None;
+        self.context_menu = None;
+        let mut colors = DialogColors::from(&self.chrome);
+        colors.body_fg = colors.title_fg;
+        colors.button_fg = colors.title_fg;
+        let dialog = AnyDialog::Close(CloseDialog::remote(host));
+        let view = cx.new(|cx| DialogView::new(dialog, colors, cx));
+        cx.subscribe(&view, |this, _, event: &DialogEvent, ctx| {
+            this.disconnect_dialog = None;
+            if let DialogEvent::Chosen(DialogOutcome::Close(action)) = event {
+                this.route_close_action(*action);
+            }
+            ctx.notify();
+        })
+        .detach();
+        self.disconnect_dialog = Some(view);
+        cx.notify();
     }
 
     /// Act on the close dialog's answer.
@@ -6104,10 +6186,21 @@ impl TerminalView {
     /// half-closed one. Cancel — which Escape and a backdrop click also resolve
     /// to — does nothing at all.
     fn route_close_action(&mut self, action: CloseAction) {
+        if let Some(target) = &self.shared.remote_target {
+            if action != CloseAction::Disconnect {
+                return;
+            }
+            target.disconnect.notify_one();
+            if let Ok(mut lifecycle) = self.shared.lifecycle.lock() {
+                lifecycle.on_quit_requested();
+            }
+            self.shared.generation.bump();
+            return;
+        }
         match action {
             CloseAction::QuitAll => self.request_quit_all(),
             CloseAction::CloseWindow => self.request_close_window(),
-            CloseAction::Cancel => {}
+            CloseAction::Cancel | CloseAction::Disconnect => {}
         }
     }
 
@@ -6441,7 +6534,9 @@ impl TerminalView {
         self.poll_agent_prompt(cx);
         self.poll_clipboard(cx);
         self.poll_remote_actions(window, cx);
-        self.poll_restore(cx);
+        if self.shared.remote_target.is_none() {
+            self.poll_restore(cx);
+        }
     }
 
     fn poll_beads_writes(&mut self, cx: &mut Context<Self>) {
@@ -7187,7 +7282,7 @@ impl TerminalView {
     /// feeds the status bar's owning-machine remote-control summary, which is
     /// not rendered at all while remote control is off.
     fn poll_window_list(&mut self) {
-        if !self.config.config().config.remote.enabled {
+        if self.shared.remote_target.is_some() || !self.config.config().config.remote.enabled {
             return;
         }
         if self.last_window_list_poll.elapsed() < WINDOW_LIST_POLL_INTERVAL {
@@ -12145,6 +12240,16 @@ impl TerminalView {
         if self.shared.tab_transfer.load(Ordering::Acquire) {
             entries.extend(tab_move_entries(&move_targets));
         }
+        if let Some(target) = &self.shared.remote_target {
+            entries.retain(|entry| entry.action != PaletteAction::OpenRemoteConnect);
+            entries.push(CommandPaletteEntry::new(
+                format!("Disconnect remote window: {}…", target.label),
+                PaletteAction::DisconnectRemote,
+            ));
+        }
+        for entry in &mut entries {
+            entry.set_shortcut(&self.config.config().config.keybindings);
+        }
         let colors = CommandPaletteColors::from(&self.chrome);
         let palette = cx.new(|cx| CommandPaletteView::new(colors, entries, cx));
         cx.subscribe(&palette, |this, _palette, event: &CommandPaletteEvent, ctx| {
@@ -12301,6 +12406,55 @@ impl TerminalView {
         overlay.read(cx).highlights(rows, cols, content.display_offset)
     }
 
+    fn query_input_action(&self, event: &KeyDownEvent) -> FindInputAction {
+        let input = KeyInput::from_key_down(event);
+        let bindings = self.config.bindings();
+        find_input_action(
+            event,
+            FindBindingMatches {
+                copy: input.as_ref().is_some_and(|key| any_matches(&bindings.copy, key)),
+                paste: input.as_ref().is_some_and(|key| any_matches(&bindings.paste, key)),
+            },
+        )
+    }
+
+    fn handle_palette_key(
+        &mut self,
+        palette: &Entity<CommandPaletteView>,
+        event: &KeyDownEvent,
+        cx: &mut Context<Self>,
+    ) {
+        let action = match event.keystroke.key.as_str() {
+            "enter" => {
+                palette.update(cx, CommandPaletteView::confirm);
+                return;
+            }
+            "tab" if event.keystroke.modifiers.shift => FindInputAction::PreviousMatch,
+            "tab" => FindInputAction::NextMatch,
+            _ => self.query_input_action(event),
+        };
+        match action {
+            FindInputAction::Dismiss => palette.update(cx, CommandPaletteView::dismiss),
+            FindInputAction::NextMatch => palette.update(cx, CommandPaletteView::next_item),
+            FindInputAction::PreviousMatch => palette.update(cx, CommandPaletteView::prev_item),
+            FindInputAction::Paste => {
+                match self.clipboard.handle.read(ClipboardSelection::Clipboard) {
+                    Ok(text) => palette.update(cx, |view, ctx| view.push_str(&text, ctx)),
+                    Err(error) => tracing::debug!(?error, "command palette paste unavailable"),
+                }
+            }
+            action @ (FindInputAction::Copy | FindInputAction::Cut) => {
+                let cut = action == FindInputAction::Cut;
+                let Some(text) = palette.update(cx, |view, ctx| view.copy_selection(cut, ctx))
+                else {
+                    return;
+                };
+                self.write_clipboard(text);
+            }
+            action => palette.update(cx, |view, ctx| view.edit(action, ctx)),
+        }
+    }
+
     /// Route a keystroke into the open find editor.
     ///
     /// Escape and match cycling keep their original meanings. Everything else
@@ -12314,15 +12468,7 @@ impl TerminalView {
         event: &KeyDownEvent,
         cx: &mut Context<Self>,
     ) {
-        let input = KeyInput::from_key_down(event);
-        let configured_copy =
-            input.as_ref().is_some_and(|input| any_matches(&self.config.bindings().copy, input));
-        let configured_paste =
-            input.as_ref().is_some_and(|input| any_matches(&self.config.bindings().paste, input));
-        match find_input_action(
-            event,
-            FindBindingMatches { copy: configured_copy, paste: configured_paste },
-        ) {
+        match self.query_input_action(event) {
             FindInputAction::Dismiss => overlay.update(cx, FindOverlayView::dismiss),
             FindInputAction::NextMatch => overlay.update(cx, FindOverlayView::next_match),
             FindInputAction::PreviousMatch => overlay.update(cx, FindOverlayView::prev_match),
@@ -12876,6 +13022,8 @@ impl TerminalView {
     fn open_dialog(&mut self, dialog: AnyDialog, cx: &mut Context<Self>) {
         self.command_palette = None;
         self.context_menu = None;
+        self.remote_probe = None;
+        self.remote_connect.close();
         let colors = DialogColors::from(&self.chrome);
         let view = cx.new(|cx| DialogView::new(dialog, colors, cx));
         cx.subscribe(&view, |this, _view, event: &DialogEvent, ctx| {
@@ -13099,7 +13247,11 @@ impl TerminalView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> bool {
-        if self.window_displaced() || self.share_prompt_pending() {
+        if self.disconnect_dialog.is_some()
+            || self.window_displaced()
+            || self.share_prompt_pending()
+            || self.remote_connect.is_active()
+        {
             cx.stop_propagation();
             self.handle_overlay_key(event, window, cx);
             return true;
@@ -13113,6 +13265,19 @@ impl TerminalView {
         self.shared.beads_boards.lock().is_ok_and(|mut boards| boards.close_any_lane_drawer())
     }
 
+    /// A displaced remote window can leave without taking control first.
+    fn handle_displaced_key(&mut self, event: &KeyDownEvent, cx: &mut Context<Self>) {
+        let chord = KeyInput::from_key_down(event)
+            .and_then(|key| translate_overlay_chord(&key, self.config.bindings()));
+        if self.shared.remote_target.is_some() && matches!(chord, Some(OverlayChord::CloseDialog)) {
+            self.request_window_close(cx);
+        } else if LostControlState::reclaim_requested(ReclaimKey::from_keystroke(
+            event.keystroke.key.as_str(),
+        )) {
+            self.reclaim_window(cx);
+        }
+    }
+
     /// Route a keystroke while an overlay owns the keyboard. Returns `true` when
     /// the key was consumed by an overlay (and must not reach the PTY).
     fn handle_overlay_key(
@@ -13121,23 +13286,24 @@ impl TerminalView {
         window: &Window,
         cx: &mut Context<Self>,
     ) -> bool {
-        let mods = &event.keystroke.modifiers;
-        // Feature 013 (T017): a displaced window is frozen. Checked before
-        // everything else — including the share prompt and the shell chords —
-        // because ALL input is suppressed while another controller holds the
-        // window; Enter is its one affordance and every other key is swallowed
-        // rather than reaching a binding, an overlay, or the PTY.
+        if let Some(dialog) = &self.disconnect_dialog {
+            Self::handle_dialog_key(dialog, event, cx);
+            return true;
+        }
         if self.window_displaced() {
-            if LostControlState::reclaim_requested(ReclaimKey::from_keystroke(
-                event.keystroke.key.as_str(),
-            )) {
-                self.reclaim_window(cx);
-            }
+            self.handle_displaced_key(event, cx);
             return true;
         }
         // A phone's pending request for control is a full-window modal: it is
         // answered before anything else reaches a binding, an overlay, or the PTY.
         if self.share_prompt_pending() && self.run_share_key(event, cx) {
+            return true;
+        }
+        if self.handle_remote_connect_key(event, cx) {
+            return true;
+        }
+        if let Some(palette) = self.command_palette.clone() {
+            self.handle_palette_key(&palette, event, cx);
             return true;
         }
         // A transient collapsed-lane drawer is the most local thing Escape
@@ -13194,14 +13360,7 @@ impl TerminalView {
         // A modal dialog owns the keyboard while it is up: Tab/Shift+Tab cycle
         // focus, Enter activates the focused button, Esc dismisses (safe action).
         if let Some(dialog) = self.dialog.clone() {
-            match event.keystroke.key.as_str() {
-                "escape" => dialog.update(cx, DialogView::dismiss),
-                "enter" => dialog.update(cx, DialogView::confirm),
-                "tab" if mods.shift => dialog.update(cx, DialogView::focus_prev),
-                "tab" | "right" => dialog.update(cx, DialogView::focus_next),
-                "left" => dialog.update(cx, DialogView::focus_prev),
-                _ => {}
-            }
+            Self::handle_dialog_key(&dialog, event, cx);
             return true;
         }
 
@@ -13213,28 +13372,22 @@ impl TerminalView {
             return true;
         }
 
-        if self.handle_remote_connect_key(event, cx) {
-            return true;
-        }
+        false
+    }
 
-        let Some(palette) = self.command_palette.clone() else {
-            return false;
-        };
-        let key = event.keystroke.key.as_str();
-        match key {
-            "escape" => palette.update(cx, CommandPaletteView::dismiss),
-            "enter" => palette.update(cx, CommandPaletteView::confirm),
-            "backspace" => palette.update(cx, CommandPaletteView::pop_char),
-            "up" => palette.update(cx, CommandPaletteView::prev_item),
-            "down" => palette.update(cx, CommandPaletteView::next_item),
-            _ => {
-                if let Some(text) = event.keystroke.key_char.as_ref().filter(|t| !t.is_empty()) {
-                    let text = text.clone();
-                    palette.update(cx, |p, ctx| p.push_str(&text, ctx));
-                }
-            }
+    fn handle_dialog_key(
+        dialog: &Entity<DialogView>,
+        event: &KeyDownEvent,
+        cx: &mut Context<Self>,
+    ) {
+        match event.keystroke.key.as_str() {
+            "escape" => dialog.update(cx, DialogView::dismiss),
+            "enter" => dialog.update(cx, DialogView::confirm),
+            "tab" if event.keystroke.modifiers.shift => dialog.update(cx, DialogView::focus_prev),
+            "tab" | "right" => dialog.update(cx, DialogView::focus_next),
+            "left" => dialog.update(cx, DialogView::focus_prev),
+            _ => {}
         }
-        true
     }
 
     /// Run a keystroke through the configured bindings before the PTY encoder.
@@ -13417,6 +13570,12 @@ impl TerminalView {
     /// produce bytes only when the focused application negotiated Kitty event
     /// types; legacy mode and every other Kitty flag continue to swallow them.
     fn on_key_up(&mut self, event: &KeyUpEvent) {
+        if self.remote_connect.is_active()
+            || self.disconnect_dialog.is_some()
+            || self.command_palette.is_some()
+        {
+            return;
+        }
         if event.keystroke.key.eq_ignore_ascii_case("z") && self.swallowed_suspend_z {
             self.swallowed_suspend_z = false;
             return;
@@ -13602,6 +13761,9 @@ impl TerminalView {
 
 impl Drop for TerminalView {
     fn drop(&mut self) {
+        if let Some(target) = &self.shared.remote_target {
+            target.disconnect.notify_one();
+        }
         if !self.process_shutdown_finished {
             self.process_shutdown_finished = true;
             self.shared.process_shutdown.finish_view();
@@ -14030,7 +14192,9 @@ impl TerminalView {
         let remote_transport = self.shared.lan.lock().ok().and_then(|lan| lan.transport_label());
         // Refresh the sparkline sampler (internally rate-limited to 2 s) and
         // build the full segment model from the live data available so far.
-        let sys_stats = self.stats.maybe_refresh();
+        // The sampler measures this device, never the remote machine.
+        let target = self.shared.remote_target.as_deref();
+        let sys_stats = target.is_none().then(|| self.stats.maybe_refresh());
         let metadata = self.shared.chrome_metadata.lock().ok();
         let metadata = metadata.as_deref();
         let session =
@@ -14043,7 +14207,7 @@ impl TerminalView {
         // Same borrow discipline as the update guard: the remote-control
         // summary is rendered from the controller list the last `WindowList`
         // reply left behind, so the lock is held across `build_model`.
-        let remote_enabled = self.config.config().config.remote.enabled;
+        let remote_enabled = target.is_none() && self.config.config().config.remote.enabled;
         let lifecycle = self.shared.lifecycle.lock().ok();
         let controllers = lifecycle.as_ref().map_or(&[][..], |state| state.controllers());
         status_bar::build_model(
@@ -14060,9 +14224,11 @@ impl TerminalView {
                 remote: RemoteStatusData { enabled: remote_enabled, controllers },
                 share_presence: self.shared.share.lock().ok().and_then(|share| share.presence()),
                 devices,
-                // A remote shell's own host wins; a local pane keeps the
-                // placeholder until the hostname surface lands.
-                host_label: session.and_then(SessionChrome::host_label).unwrap_or("local"),
+                // An SSH hop inside a remote pane still names the innermost host.
+                host_label: session
+                    .and_then(SessionChrome::host_label)
+                    .or_else(|| target.map(|peer| peer.host.as_str()))
+                    .unwrap_or("local"),
                 // Feature 014 (T025): the controlling-side transport indicator,
                 // present only on a client that itself reached its window over a
                 // remote transport.
@@ -14071,7 +14237,7 @@ impl TerminalView {
                 time: "",
                 update_available,
                 update_progress,
-                sys_stats: Some(sys_stats),
+                sys_stats,
                 stats_config: Some(&self.stats_config),
                 hover_uri,
                 left_budget_cols,
@@ -15276,11 +15442,26 @@ impl TerminalView {
     }
 
     /// Build the active remote-connect picker above normal terminal chrome.
-    fn build_remote_picker_overlay(&self) -> Option<gpui::AnyElement> {
-        self.remote_connect.is_active().then(|| {
-            let colors = RemotePickerColors::from(&self.chrome);
-            remote_picker_overlay(&self.remote_connect.view(), &colors)
-        })
+    fn build_remote_picker_overlay(&self, cx: &Context<Self>) -> Option<gpui::AnyElement> {
+        if !self.remote_connect.is_active() {
+            return None;
+        }
+        let view = cx.weak_entity();
+        Some(remote_picker_overlay(
+            &self.remote_connect.view(),
+            &RemotePickerColors::from(&self.chrome),
+            &self.remote_scroll,
+            move |index, app| {
+                let Some(view) = view.upgrade() else { return };
+                view.update(app, |this, ctx| {
+                    let action = match index {
+                        Some(index) => this.remote_connect.activate_row(index),
+                        None => this.remote_connect.handle_key(PickerKey::Escape),
+                    };
+                    this.apply_remote_connect_action(action, ctx);
+                });
+            },
+        ))
     }
 
     fn flow_node_has_keyboard_focus(&self, window: &Window) -> bool {
@@ -15292,14 +15473,21 @@ impl TerminalView {
     /// Keep keyboard focus inside a modal, or restore it to terminal chrome
     /// when no live rendered control holds it.
     fn ensure_focus(&self, window: &mut Window, cx: &mut Context<Self>) {
-        if let Some(dialog) = self.dialog.as_ref() {
-            let focus = dialog.focus_handle(cx);
+        let modal = self
+            .disconnect_dialog
+            .as_ref()
+            .or(self.dialog.as_ref())
+            .map(|dialog| dialog.focus_handle(cx))
+            .or_else(|| self.command_palette.as_ref().map(|palette| palette.focus_handle(cx)));
+        if let Some(focus) = modal {
             if !focus.is_focused(window) {
                 window.focus(&focus, cx);
             }
             return;
         }
-        if !self.focus.root.contains_focused(window, cx) {
+        if (self.remote_connect.is_active() && !self.focus.root.is_focused(window))
+            || !self.focus.root.contains_focused(window, cx)
+        {
             window.focus(&self.focus.root, cx);
         }
     }
@@ -15375,12 +15563,16 @@ impl TerminalView {
     }
 
     fn attach_root_interactions(root: gpui::Div, cx: &mut Context<Self>) -> gpui::Div {
-        root.capture_key_down(cx.listener(|view, event: &KeyDownEvent, _window, ctx| {
+        root.capture_key_down(cx.listener(|view, event: &KeyDownEvent, window, ctx| {
             if view.compositor_overlay_active(event) {
                 ctx.stop_propagation();
                 return;
             }
             view.dismiss_link_annotations(ctx);
+            if view.remote_connect.is_active() || view.command_palette.is_some() {
+                ctx.stop_propagation();
+                view.handle_overlay_key(event, window, ctx);
+            }
         }))
         .capture_any_mouse_down(cx.listener(|view, _: &MouseDownEvent, _window, ctx| {
             view.dismiss_link_annotations(ctx);
@@ -15539,7 +15731,7 @@ impl Render for TerminalView {
         let status_bar =
             self.render_status_bar(hover.as_ref().map(|preview| preview.uri.as_str()), window, cx);
         let share = self.build_share_overlay();
-        let remote_picker = self.build_remote_picker_overlay();
+        let remote_picker = self.build_remote_picker_overlay(cx);
         let displaced = self.build_lost_control_overlay(cx);
         let workspace_drag_layers = self.render_workspace_drag_layers(window, cx);
         let tab_drag_overlay = self.render_tab_drag_overlay(window);
@@ -15563,14 +15755,13 @@ impl Render for TerminalView {
             .children(self.command_palette.clone())
             .children(self.context_menu.clone())
             .children(self.dialog.clone())
-            .children(share)
             .children(remote_picker)
+            .children(share)
             .children(workspace_drag_layers)
             .children(tab_drag_overlay)
-            // Last child, so the frozen banner covers every other overlay: while
-            // a remote controller holds this window there is nothing else to
-            // interact with.
             .children(displaced)
+            // Leaving must stay possible even when another device has control.
+            .children(self.disconnect_dialog.clone())
     }
 }
 
@@ -15639,11 +15830,15 @@ async fn probe_picker_windows(
     if outcome != LanConnectOutcome::Accepted {
         return RemotePickerProbe::Failure(outcome);
     }
-    let reply = async {
+    let Ok(reply) = tokio::time::timeout(Duration::from_secs(10), async {
         write_message(&mut stream, &ClientMessage::ListWindows).await?;
         read_message::<ServerMessage, _>(&mut stream).await
-    }
-    .await;
+    })
+    .await
+    else {
+        tracing::warn!(%host, port, "remote window list timed out");
+        return RemotePickerProbe::Failure(LanConnectOutcome::ConnectionFailure);
+    };
     match reply {
         Ok(ServerMessage::WindowList { windows }) => {
             RemotePickerProbe::Windows { host, port, windows }
@@ -15666,8 +15861,9 @@ fn spawn_remote_picker_client(
     transport: PeerTransport,
     host: &str,
     port: u16,
-    window_id: Option<WindowId>,
-) {
+    window_id: WindowId,
+    label: &str,
+) -> bool {
     let exe = std::env::current_exe().unwrap_or_else(|_| std::path::PathBuf::from("scribe-client"));
     let mut command = std::process::Command::new(&exe);
     match transport {
@@ -15680,18 +15876,17 @@ fn spawn_remote_picker_client(
             command.env_remove(remote_dial::REMOTE_DIAL_ENV);
         }
     }
-    if let Some(window_id) = window_id {
-        command.env(remote_dial::REMOTE_WINDOW_ENV, window_id.to_full_string());
-    } else {
-        command.env_remove(remote_dial::REMOTE_WINDOW_ENV);
-    }
+    command.env(remote_dial::REMOTE_WINDOW_ENV, window_id.to_full_string());
+    command.env(remote_dial::REMOTE_NAME_ENV, label);
     command.env_remove(remote_dial::REMOTE_TAKEOVER_ENV);
     match command.spawn() {
         Ok(child) => {
             tracing::info!(pid = child.id(), %host, port, ?transport, ?window_id, "spawned remote picker client");
+            true
         }
         Err(error) => {
             tracing::warn!(exe = %exe.display(), %error, "failed to spawn remote picker client");
+            false
         }
     }
 }
@@ -15967,13 +16162,21 @@ fn prepare_window_backend(
 ) -> PreparedWindowBackend {
     let WindowBackend { claim, join_intent, initial_session, initial_action_completion, fan_out } =
         window;
+    let remote_target = remote_dial::target_from_env().map(|(route, host, port)| {
+        let label = std::env::var(remote_dial::REMOTE_NAME_ENV)
+            .ok()
+            .filter(|name| !name.trim().is_empty())
+            .unwrap_or_else(|| host.clone());
+        Arc::new(RemoteTarget { route, host, port, label, disconnect: Notify::new() })
+    });
     let ci_owner_controls =
-        matches!(join_intent, LocalJoinIntent::Plain) && remote_dial::target_from_env().is_none();
+        matches!(join_intent, LocalJoinIntent::Plain) && remote_target.is_none();
     let Some(process_shutdown) = PROCESS_SHUTDOWN.get().map(Arc::clone) else {
         tracing::error!("terminal backend opened before shutdown handler installation");
         std::process::abort();
     };
     let shared = Shared {
+        remote_target,
         panes: Arc::new(Mutex::new(PaneGrids::new(usize::from(COLUMNS), usize::from(ROWS)))),
         attached: Arc::new(Mutex::new(HashSet::new())),
         status: Arc::new(Mutex::new(String::new())),
@@ -16783,12 +16986,13 @@ fn main() -> std::process::ExitCode {
             return std::process::ExitCode::FAILURE;
         }
     };
-    let join_window = scribe_client::share_join::join_window_from_env();
+    let remote = remote_dial::target_from_env().is_some();
+    let join_window = if remote { None } else { scribe_client::share_join::join_window_from_env() };
 
     // Claimed before the backend connects: the claimed snapshot's geometry is
     // what the window is opened at, and it is only findable under that
     // snapshot's own (pre-crash) window id.
-    let cold_start = ColdStart::resolve();
+    let cold_start = if remote { ColdStart::for_window(None) } else { ColdStart::resolve() };
     let terminal_size = default_terminal_size();
     // `SCRIBE_JOIN_WINDOW` (unset for a user-launched client) names a window
     // another local process already holds: the server resolves that non-takeover
@@ -16817,7 +17021,7 @@ fn main() -> std::process::ExitCode {
             // The bootstrap reopens the server's other windows; a
             // `--restore-child` is already the other half of the client-side
             // cold-restart fan-out.
-            fan_out: !restore_child,
+            fan_out: !restore_child && !remote,
         },
     );
 
@@ -17005,7 +17209,7 @@ fn open_window(
             // Set WM_NAME/_NET_WM_NAME to "Scribe" so the X11 visual-E2E harness
             // (`docker/entrypoint-visual.sh`) can locate the window with
             // `xdotool search --name "Scribe"` for focus and screenshot capture.
-            titlebar: Some(TitlebarOptions { title: Some("Scribe".into()), ..Default::default() }),
+            titlebar: Some(native_titlebar(shared.remote_target.as_deref())),
             app_id: Some("scribe".to_owned()),
             // Always ask for an alpha-capable surface, even at opacity 1.0.
             // Surface capability is fixed when the window is created, so
@@ -17152,7 +17356,7 @@ async fn supervise_connection(mut ctx: IpcThread) {
     const INITIAL_RECONNECT_DELAY: Duration = Duration::from_millis(100);
     const MAX_RECONNECT_DELAY: Duration = Duration::from_secs(2);
 
-    let retry_local = remote_dial::target_from_env().is_none();
+    let retry_local = ctx.shared.remote_target.is_none();
     let mut reconnect_delay = INITIAL_RECONNECT_DELAY;
     // Whether the dial now running was made to take a displaced window back.
     let mut reclaiming = false;
@@ -17273,8 +17477,12 @@ fn redial_for_reclaim(reclaim: &AtomicBool, reclaiming: &mut bool) -> bool {
 /// approval before a single byte of window state flows. Past that gate the
 /// streams are interchangeable, so both paths converge on [`serve_connection`].
 async fn run_connection(ctx: &mut IpcThread) -> Result<(), String> {
-    if let Some((route, host, port)) = remote_dial::target_from_env() {
-        return run_remote_connection(ctx, route, host, port).await;
+    if let Some(target) = ctx.shared.remote_target.clone() {
+        return tokio::select! {
+            biased;
+            () = target.disconnect.notified() => Ok(()),
+            result = run_remote_connection(ctx, target.route, target.host.clone(), target.port) => result,
+        };
     }
     run_local_connection(ctx).await
 }
@@ -17399,7 +17607,7 @@ async fn run_remote_connection(
         reader,
         writer,
         Transport::Remote {
-            window_id: remote_dial::remote_dial_window_from_env(),
+            window_id: ctx.claim.or_else(remote_dial::remote_dial_window_from_env),
             takeover: remote_dial::remote_dial_takeover_from_env(),
         },
     )
@@ -17588,6 +17796,7 @@ where
 /// an upgrade can resume draining the same ordered queue after the redial.
 fn reader_ctx(ctx: &IpcThread, fan_out_other_windows: bool) -> ReaderCtx {
     ReaderCtx {
+        is_remote: ctx.shared.remote_target.is_some(),
         fan_out_other_windows,
         panes: Arc::clone(&ctx.shared.panes),
         attached: Arc::clone(&ctx.shared.attached),
@@ -18066,6 +18275,7 @@ fn live_panes(panes: &Arc<Mutex<PaneGrids>>) -> Vec<Arc<PaneGrid>> {
 
 /// Handles owned by the inbound read loop.
 struct ReaderCtx {
+    is_remote: bool,
     /// Whether this connection may act on `Welcome`'s `other_windows` — true
     /// only for the process bootstrap's first, window-less claim.
     fan_out_other_windows: bool,
@@ -19197,7 +19407,11 @@ fn on_session_exited(
         (refocused, tabs.is_empty())
     });
     if existed && tabs_empty {
-        request_permanent_window_close(&ctx.lifecycle, &ctx.sink);
+        if ctx.is_remote {
+            update_lifecycle(ctx, WindowLifecycle::on_quit_requested);
+        } else {
+            request_permanent_window_close(&ctx.lifecycle, &ctx.sink);
+        }
     }
     match session_exit_focus(attached, session_id, refocused) {
         SessionExitFocus::Preserve => {}
@@ -21279,6 +21493,63 @@ mod tests {
             assert!(backend.ipc.out_rx.try_recv().is_none(), "overlay must retain keyboard ownership");
             assert!(!view.swallowed_suspend_z);
         })).unwrap();
+    }
+
+    // @lat: [[client#Dialogs#Close Dialog]]
+    #[gpui::test]
+    fn remote_disconnect_can_cover_a_prompt_without_answering_it(cx: &mut gpui::TestAppContext) {
+        let mut backend = suspend_test_backend();
+        backend.shared.remote_target = Some(Arc::new(RemoteTarget {
+            route: PeerTransport::Lan,
+            host: "192.0.2.1".into(),
+            port: 46062,
+            label: "workstation".into(),
+            disconnect: Notify::new(),
+        }));
+        let handle = suspend_test_window(cx, &backend);
+        let prompt = handle
+            .update(cx, |probe, window, cx| {
+                probe.0.update(cx, |view, cx| {
+                    view.open_dialog(
+                        AnyDialog::DisallowedScheme(DisallowedSchemeDialog::new(
+                            "demo:test".into(),
+                            "demo".into(),
+                        )),
+                        cx,
+                    );
+                    let prompt = view.dialog.clone().unwrap();
+                    assert!(!view.request_window_close(cx));
+                    assert!(view.disconnect_dialog.is_some());
+                    view.handle_root_key_down(
+                        &key_down("escape", gpui::Modifiers::default()),
+                        window,
+                        cx,
+                    );
+                    prompt
+                })
+            })
+            .unwrap();
+        handle
+            .update(cx, |probe, window, cx| {
+                probe.0.update(cx, |view, cx| {
+                    assert!(view.disconnect_dialog.is_none());
+                    assert_eq!(view.dialog.as_ref(), Some(&prompt));
+                    assert!(!view.request_window_close(cx));
+                    for key in ["tab", "enter"] {
+                        view.handle_root_key_down(
+                            &key_down(key, gpui::Modifiers::default()),
+                            window,
+                            cx,
+                        );
+                    }
+                });
+            })
+            .unwrap();
+        assert_eq!(
+            backend.shared.lifecycle.lock().unwrap().take_exit(),
+            Some(ExitReason::QuitRequested)
+        );
+        assert!(backend.ipc.out_rx.try_recv().is_none(), "detach sent a server command");
     }
 
     #[tokio::test]

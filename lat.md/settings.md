@@ -622,7 +622,7 @@ Both sides of the comparison are folded by [[crates/scribe-client/src/settings/w
 
 #### Reading the page
 
-Combos render as key caps through [[crates/scribe-client/src/settings/window.rs#key_cap]] — one bordered monospace chip per token, `Page Down` rather than `pagedown` — because a shortcut is a thing to press, not a string to decode.
+[[crates/scribe-client/src/settings/window.rs#key_cap]] renders one bordered monospace keycap per token. Settings and the [[client#Input#Command Palette|command palette]] share [[crates/scribe-client/src/keybindings.rs#key_cap_label]] for platform names and spelling, such as `Cmd` on macOS, `Super` elsewhere and `Page Down` instead of `pagedown`.
 
 Rows are labelled by [[crates/scribe-client/src/settings/model.rs#keybinding_label]] in the same sentence case the rest of the pages use (`New Claude resume tab`), where the page previously showed the raw action name with its underscores swapped for spaces. Search also matches a row's combos, so the page answers "what is on Ctrl+Shift?" as well as "what runs the palette?".
 

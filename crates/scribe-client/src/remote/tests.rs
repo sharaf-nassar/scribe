@@ -65,16 +65,17 @@ fn dual_reachable_machine_collapses_to_one_lan_row() {
 
 // @lat: [[test#GPUI Client Headless Suites#GPUI remote connect picker]]
 #[test]
-fn incompatible_lan_peer_is_dropped_before_offering() {
+fn incompatible_lan_peer_is_visible_but_not_actionable() {
     let mut picker = RemoteConnect::new();
     picker.open();
     let mut bad = lan_peer("gamma", "gamma", true);
     bad.protovers = REMOTE_PROTOCOL_VERSION + 1;
     picker.set_lan_peers(vec![bad]);
-    // Only the placeholder "No devices found" row remains.
     let view = picker.view();
     assert_eq!(view.rows.len(), 1);
     assert!(view.rows[0].dim);
+    assert!(view.rows[0].text.contains("version mismatch"));
+    assert_eq!(picker.activate_row(0), RemoteConnectAction::None);
 }
 
 // @lat: [[test#GPUI Client Headless Suites#GPUI remote connect picker]]
@@ -112,6 +113,11 @@ fn manual_entry_wins_over_highlighted_peer_and_dials_tailnet() {
     for ch in "host.example:1234".chars() {
         picker.handle_key(PickerKey::Char(ch));
     }
+    assert_eq!(picker.view().selected, None);
+    picker.set_lan_peers(Vec::new());
+    picker.handle_key(PickerKey::Tab);
+    assert_eq!(picker.view().subtitle.as_deref(), Some("> host.example:1234"));
+    picker.set_lan_peers(vec![lan_peer("alpha", "alpha", true)]);
     match picker.handle_key(PickerKey::Enter) {
         RemoteConnectAction::ProbeWindows { host, port, transport } => {
             assert_eq!(host, "host.example");
@@ -132,8 +138,11 @@ fn window_step_enter_attaches_or_creates() {
     // Enter while loading is a no-op.
     assert_eq!(picker.handle_key(PickerKey::Enter), RemoteConnectAction::None);
 
-    let existing = window(2, false, 0);
-    picker.set_windows("192.168.1.5", 46062, vec![existing]);
+    let mut existing = window(2, false, 0);
+    existing.workspace_names = vec!["Project".into(), "Docs".into()];
+    let second = window(1, true, 2);
+    let second_id = second.window_id;
+    picker.set_windows("192.168.1.5", 46062, vec![existing, second]);
     // First row is the existing window: Attach.
     match picker.handle_key(PickerKey::Enter) {
         RemoteConnectAction::Attach { transport, .. } => {
@@ -141,9 +150,21 @@ fn window_step_enter_attaches_or_creates() {
         }
         other => panic!("expected Attach, got {other:?}"),
     }
-    // Move to the trailing "New window" row: NewWindow.
     picker.handle_key(PickerKey::Down);
+    assert_eq!(picker.view().selected, Some(1));
+    assert!(
+        matches!(picker.handle_key(PickerKey::Enter), RemoteConnectAction::Attach { window_id, .. } if window_id == second_id)
+    );
+    picker.handle_key(PickerKey::Tab);
+    assert_eq!(picker.view().selected, Some(2));
     assert!(matches!(picker.handle_key(PickerKey::Enter), RemoteConnectAction::NewWindow { .. }));
+    picker.handle_key(PickerKey::Up);
+    assert_eq!(picker.view().selected, Some(1));
+    assert!(picker.view().rows[0].text.contains("Project"));
+    assert!(matches!(picker.activate_row(2), RemoteConnectAction::NewWindow { .. }));
+    assert!(
+        matches!(picker.activate_row(1), RemoteConnectAction::Attach { window_id, .. } if window_id == second_id)
+    );
 }
 
 // @lat: [[test#GPUI Client Headless Suites#GPUI remote connect picker]]

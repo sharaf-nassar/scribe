@@ -80,6 +80,16 @@ DIFF=$(pixel_diff /output/00-overlays-baseline.png /output/01-palette-open.png)
 [ "$DIFF" -ge 500 ] || fail "command palette changed only $DIFF pixels"
 echo "PHASE 1 PASS: command palette painted ($DIFF px)"
 
+# Wrap to the last command, beyond the first eight rows. The list must follow.
+send_keys Up
+shot /output/01b-palette-last.png
+DIFF=$(pixel_diff /output/01-palette-open.png /output/01b-palette-last.png)
+[ "$DIFF" -ge 1000 ] || fail "palette did not reveal the last command"
+send_keys Down
+type_text "nomatchxyz"
+shot /output/01c-palette-empty.png
+send_keys Return
+send_keys ctrl+a
 type_text "split"
 shot /output/02-palette-filtered.png
 DIFF=$(pixel_diff /output/01-palette-open.png /output/02-palette-filtered.png)

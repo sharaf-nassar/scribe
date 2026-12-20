@@ -40,7 +40,7 @@
 #   4. a shared window guest's palette row leaves as DispatchAction and comes back as
 #      ActionDispatched, and an injected RunAction is executed by the window;
 #   5. a client launched with SCRIBE_REMOTE_DIAL completes mutual TLS with the
-#      stand-in peer, puts a real LanHello on its wire and acts on its reply.
+#      stand-in peer, then disconnects without ending any sessions.
 #
 # Requires: visual container with SCRIBE_SHARE_TAP=1, SCRIBE_KEYRING=1 (the
 # dial presents this machine's device identity, which is sealed in a keyring)
@@ -347,6 +347,14 @@ wait_for "$PEER_RECORD" client 0 20 ListWindows \
 wait_for "$PEER_RECORD" server 0 20 WindowList \
     || fail "PHASE 1b: picker probe received no WindowList"
 shot /output/01d-picker-windows.png
+send_keys Down
+shot /output/01e-picker-next.png
+# Compare only the opaque picker rows, excluding the live terminal and status bar.
+for step in 01d-picker-windows 01e-picker-next; do
+    convert "/output/$step.png" -crop "400x100+$((WIN_X + WIN_W / 2 - 200))+$((WIN_Y + WIN_H / 2 - 50))" +repage "/output/$step-rows.png"
+done
+assert_pixels_changed /output/01d-picker-windows-rows.png /output/01e-picker-next-rows.png \
+    "PHASE 1b: Down must move the window highlight"
 # Escape returns from the window list to peers; the second Escape closes the
 # picker so later command-palette input cannot select a probed remote window.
 send_keys Escape
@@ -470,6 +478,17 @@ HELLO_ON_TAILNET=$(count_peer_client Hello)
     || fail "PHASE 5: the accepted client never sent Hello over the tailnet link"
 sleep 1.5
 shot /output/08-tailnet-attached.png
+xdotool search --name 'Scribe .*Remote: 127.0.0.1' >/dev/null \
+    || fail "PHASE 5: the desktop window title does not identify the remote host"
+send_keys ctrl+shift+d
+shot /output/09-disconnect.png
+send_keys Escape
+send_keys ctrl+shift+d
+send_keys Tab Return
+wait_for_client_exit 15 || fail "PHASE 5: Disconnect left the remote client open"
+for frame in CloseWindow CloseSession QuitAll; do
+    [ "$(count_peer_client "$frame")" -eq 0 ] || fail "PHASE 5: Disconnect sent $frame"
+done
 kill "$REMOTE_PEER_PID" 2>/dev/null || true
 echo "PHASE 5 PASS: LanHello crossed real mutual TLS on the Tailscale route and was approved"
 
@@ -487,4 +506,6 @@ echo "    07-run-action-tab.png           — the tab an injected RunAction open
 echo "    08-tailnet-attached.png         — the session reached over the tailnet dial"
 echo "    01c-picker-peers.png           — the remote picker with a discovered peer"
 echo "    01d-picker-windows.png         — the selected peer's real WindowList"
+echo "    01e-picker-next.png             : selection after Down"
+echo "    09-disconnect.png               : remote-only close options"
 echo "  Wire records: test-output/share-wire.jsonl, test-output/remote-wire.jsonl"

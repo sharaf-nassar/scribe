@@ -122,7 +122,7 @@ pub enum PickerKey {
 struct WindowRow {
     /// `Some` for an existing window to claim; `None` for the "New window" row.
     window_id: Option<WindowId>,
-    /// Row label (short window id today; workspace names arrive with T011).
+    /// Named workspaces followed by the short id, so duplicates stay distinct.
     label: String,
     session_count: usize,
     /// Whether the window currently has a connected controller (in-use marker).
@@ -320,7 +320,11 @@ impl RemoteConnect {
             .into_iter()
             .map(|info| WindowRow {
                 window_id: Some(info.window_id),
-                label: info.window_id.to_string(),
+                label: if info.workspace_names.is_empty() {
+                    info.window_id.to_string()
+                } else {
+                    format!("{}  ·  {}", info.workspace_names.join(", "), info.window_id)
+                },
                 session_count: info.session_count,
                 in_use: info.connected,
                 participant_count: info.participant_count,
@@ -394,16 +398,35 @@ impl RemoteConnect {
         }
     }
 
+    /// Pointer activation uses the same eligibility checks and target as Enter.
+    pub fn activate_row(&mut self, index: usize) -> RemoteConnectAction {
+        match &self.stage {
+            Stage::Peers if index < self.rows.len() => self.manual.clear(),
+            Stage::Windows { rows, .. } if index < rows.len() => {}
+            _ => return RemoteConnectAction::None,
+        }
+        self.selected = index;
+        self.handle_key(PickerKey::Enter)
+    }
+
+    #[must_use]
+    pub fn selected(&self) -> usize {
+        self.selected
+    }
+
     fn handle_peers_key(&mut self, key: PickerKey) -> RemoteConnectAction {
         match key {
             PickerKey::Escape => RemoteConnectAction::Close,
             PickerKey::Enter => self.confirm_peer(),
-            PickerKey::Down | PickerKey::Tab => {
-                self.move_selection(true, self.rows.len());
-                RemoteConnectAction::Redraw
-            }
-            PickerKey::Up => {
-                self.move_selection(false, self.rows.len());
+            PickerKey::Up | PickerKey::Down | PickerKey::Tab => {
+                if self.rows.is_empty() {
+                    return RemoteConnectAction::None;
+                }
+                if self.manual.is_empty() {
+                    self.move_selection(key != PickerKey::Up, self.rows.len());
+                } else {
+                    self.manual.clear();
+                }
                 RemoteConnectAction::Redraw
             }
             PickerKey::Backspace => {
@@ -452,6 +475,9 @@ impl RemoteConnect {
     /// Append pasted text to the manual `host:port` entry, dropping control and
     /// whitespace characters (a host target never contains them).
     pub fn append_manual(&mut self, text: &str) {
+        if !matches!(self.stage, Stage::Peers) {
+            return;
+        }
         self.manual.extend(text.chars().filter(|ch| !ch.is_control() && !ch.is_whitespace()));
     }
 
@@ -535,7 +561,8 @@ impl RemoteConnect {
 
     /// Best label for the peer in failure copy: the windows-stage label if we got
     /// that far, otherwise the highlighted/typed peer.
-    fn peer_label(&self) -> String {
+    #[must_use]
+    pub fn peer_label(&self) -> String {
         if let Stage::Windows { label, .. } = &self.stage {
             return label.clone();
         }
@@ -555,6 +582,10 @@ impl RemoteConnect {
             Stage::Windows { transport, .. } => *transport,
             _ => PeerTransport::Tailnet,
         }
+    }
+
+    pub fn launch_failed(&mut self) {
+        self.fail(vec![String::from("Could not start a new Scribe window on this device. Check the client log and try again.")]);
     }
 
     fn fail(&mut self, lines: Vec<String>) {
@@ -598,7 +629,7 @@ impl RemoteConnect {
                     (true, false) => WindowsPhase::Loading,
                     (false, _) => WindowsPhase::Loaded,
                 };
-                windows_view(label, phase, rows)
+                windows_view(label, phase, rows, self.selected)
             }
             Stage::Failed { lines } => failed_view(lines),
         }
@@ -606,7 +637,7 @@ impl RemoteConnect {
 
     fn peers_view(&self) -> PickerView {
         let subtitle = if self.manual.is_empty() {
-            String::from("Type host:port, or pick a device below")
+            String::from("Choose a device or type a host or host:port")
         } else {
             format!("> {}", self.manual)
         };
@@ -622,8 +653,9 @@ impl RemoteConnect {
             subtitle: Some(subtitle),
             rows,
             selectable: !self.rows.is_empty(),
-            selected: self.selected,
-            footer: Some(String::from("Enter connect  Up/Down pick  Esc cancel")),
+            selected: (self.manual.is_empty() && !self.rows.is_empty()).then_some(self.selected),
+            escape_label: "Cancel",
+            footer: Some(String::from("↑ ↓  Select     Enter  Connect     Esc  Cancel")),
         }
     }
 }
@@ -641,7 +673,12 @@ enum WindowsPhase {
     Loaded,
 }
 
-fn windows_view(label: &str, phase: WindowsPhase, rows: &[WindowRow]) -> PickerView {
+fn windows_view(
+    label: &str,
+    phase: WindowsPhase,
+    rows: &[WindowRow],
+    selected: usize,
+) -> PickerView {
     if phase == WindowsPhase::AwaitingApproval {
         return PickerView {
             title: format!("Waiting for approval on {label}…"),
@@ -651,8 +688,9 @@ fn windows_view(label: &str, phase: WindowsPhase, rows: &[WindowRow]) -> PickerV
                 dim: true,
             }],
             selectable: false,
-            selected: 0,
-            footer: Some(String::from("Esc cancel")),
+            selected: None,
+            escape_label: "Back",
+            footer: Some(String::from("Esc  Back to devices")),
         };
     }
     if phase == WindowsPhase::Loading {
@@ -661,17 +699,20 @@ fn windows_view(label: &str, phase: WindowsPhase, rows: &[WindowRow]) -> PickerV
             subtitle: None,
             rows: vec![PickerRow { text: String::from("Loading windows…"), dim: true }],
             selectable: false,
-            selected: 0,
-            footer: Some(String::from("Esc cancel")),
+            selected: None,
+            escape_label: "Back",
+            footer: Some(String::from("Esc  Back to devices")),
         };
     }
     PickerView {
         title: format!("Windows on {label}"),
-        subtitle: None,
+        subtitle: (rows.len() == 1)
+            .then(|| String::from("No existing windows. Start a new one on this machine.")),
         rows: rows.iter().map(window_row).collect(),
         selectable: true,
-        selected: 0,
-        footer: Some(String::from("Enter open  Up/Down pick  Esc back")),
+        selected: Some(selected),
+        escape_label: "Back",
+        footer: Some(String::from("↑ ↓  Select     Enter  Open     Esc  Back")),
     }
 }
 
@@ -683,8 +724,9 @@ fn failed_view(lines: &[String]) -> PickerView {
         subtitle: None,
         rows,
         selectable: false,
-        selected: 0,
-        footer: Some(String::from("Enter retry  Esc close")),
+        selected: None,
+        escape_label: "Close",
+        footer: Some(String::from("Enter  Choose another device     Esc  Close")),
     }
 }
 
@@ -798,7 +840,8 @@ impl ReconnectOverlay {
                 subtitle: None,
                 rows: vec![PickerRow { text: format!("Attempt {attempt}"), dim: true }],
                 selectable: false,
-                selected: 0,
+                selected: None,
+                escape_label: "Cancel",
                 footer: Some(String::from("Esc cancel")),
             },
             ReconnectStage::Settled { lines } => PickerView {
@@ -809,7 +852,8 @@ impl ReconnectOverlay {
                     .map(|line| PickerRow { text: line.clone(), dim: false })
                     .collect(),
                 selectable: false,
-                selected: 0,
+                selected: None,
+                escape_label: "Close",
                 footer: Some(String::from("Enter reconnect  Esc close")),
             },
         }
@@ -831,7 +875,8 @@ pub struct PickerView {
     pub rows: Vec<PickerRow>,
     /// Whether the row list responds to selection (false for status-only rows).
     pub selectable: bool,
-    pub selected: usize,
+    pub selected: Option<usize>,
+    pub escape_label: &'static str,
     pub footer: Option<String>,
 }
 
@@ -854,7 +899,7 @@ fn peer_row(row: &PeerRow) -> PickerRow {
             dim: true,
         };
     }
-    let marker = if row.online { "* " } else { "  " };
+    let marker = if row.online { "" } else { "Offline  ·  " };
     let label = row.transport.label();
     let text = row.also_other.map_or_else(
         || format!("{marker}{}  {label}", row.name),
@@ -899,7 +944,8 @@ fn window_row(row: &WindowRow) -> PickerRow {
         } else {
             String::new()
         };
-        format!("{}  {} session(s){occupancy}", row.label, row.session_count)
+        let unit = if row.session_count == 1 { "session" } else { "sessions" };
+        format!("{}  ·  {} {unit}{occupancy}", row.label, row.session_count)
     };
     PickerRow { text, dim: false }
 }

@@ -72,7 +72,7 @@ use scribe_common::theme::{Theme, all_preset_names, resolve_preset};
 use serde_json::{Value, json};
 
 use crate::app_shortcuts::CloseWindow;
-use crate::keybindings::Keybinding;
+use crate::keybindings::{Keybinding, key_cap_label};
 use crate::layout::Rect;
 use crate::scrollbar::{
     CommandMarkColors, SCROLLBAR_WIDTH, ScrollMetrics, ScrollbarDrag, ScrollbarLayout,
@@ -961,39 +961,6 @@ fn conflicting_action(config: &ScribeConfig, combo: &str, recording: &str) -> Op
                 .iter()
                 .any(|existing| canonical_combo(existing).as_deref() == Some(canonical.as_str()))
     })
-}
-
-/// The reader-facing name of one combo token: `ctrl` → `Ctrl`, `pageup` →
-/// `Page Up`, `t` → `T`.
-fn key_cap_label(token: &str) -> String {
-    let named = match token.to_lowercase().as_str() {
-        "ctrl" => "Ctrl",
-        "shift" => "Shift",
-        "alt" => "Alt",
-        "cmd" | "super" => {
-            if cfg!(target_os = "macos") {
-                "Cmd"
-            } else {
-                "Super"
-            }
-        }
-        "escape" | "esc" => "Esc",
-        "enter" | "return" => "Enter",
-        "space" => "Space",
-        "backspace" => "Backspace",
-        "delete" => "Delete",
-        "tab" => "Tab",
-        "pageup" => "Page Up",
-        "pagedown" => "Page Down",
-        "home" => "Home",
-        "end" => "End",
-        "left" => "Left",
-        "right" => "Right",
-        "up" => "Up",
-        "down" => "Down",
-        _ => return token.to_uppercase(),
-    };
-    named.to_owned()
 }
 
 /// A whole combo in reader-facing words, for status lines and screen readers.
