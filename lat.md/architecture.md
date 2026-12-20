@@ -134,6 +134,15 @@ is built for, the machines that run its widget tests included: the build
 hook refuses a host it does not list, which is why an Apple Silicon Mac is
 there beside Linux.
 
+Two things in the iPhone project are there for the App Store and the first
+second of a launch. `Info.plist` declares `ITSAppUsesNonExemptEncryption`
+false, the developer's statement that the app's only encryption is standard
+TLS, so an upload is not held for that question. Both storyboards are the
+app's ground colour, so a launch does not flash white before Flutter draws.
+The app icon is the `>_` art of `dist/scribe-icon-512.png` on `#101216`,
+the ground of Android's launcher icon, opaque and square in every size of
+`AppIcon.appiconset` as the App Store requires.
+
 The phone app and `scribe-remote-core` carry an additional permission under
 GPLv3 section 7, `LICENSE-APP-STORE-EXCEPTION`, because an app store's terms
 forbid what the GPL requires a distributor to allow. It covers only
