@@ -69,7 +69,7 @@ class RustLib extends BaseEntrypoint<RustLibApi, RustLibApiImpl, RustLibWire> {
   String get codegenVersion => '2.13.0';
 
   @override
-  int get rustContentHash => 5448878;
+  int get rustContentHash => -207200085;
 
   static const kDefaultExternalLibraryLoaderConfig =
       ExternalLibraryLoaderConfig(
@@ -149,6 +149,13 @@ abstract class RustLibApi extends BaseApi {
     required RemoteSession that,
     required String text,
     required bool submit,
+  });
+
+  Future<void> crateApiSimpleRemoteSessionSendWheel({
+    required RemoteSession that,
+    required int column,
+    required int row,
+    required bool up,
   });
 
   Future<List<SessionRow>> crateApiSimpleRemoteSessionSessions({
@@ -771,6 +778,48 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
       );
 
   @override
+  Future<void> crateApiSimpleRemoteSessionSendWheel({
+    required RemoteSession that,
+    required int column,
+    required int row,
+    required bool up,
+  }) {
+    return handler.executeNormal(
+      NormalTask(
+        callFfi: (port_) {
+          final serializer = SseSerializer(generalizedFrbRustBinding);
+          sse_encode_Auto_Ref_RustOpaque_flutter_rust_bridgefor_generatedRustAutoOpaqueInnerRemoteSession(
+            that,
+            serializer,
+          );
+          sse_encode_u_16(column, serializer);
+          sse_encode_u_16(row, serializer);
+          sse_encode_bool(up, serializer);
+          pdeCallFfi(
+            generalizedFrbRustBinding,
+            serializer,
+            funcId: 17,
+            port: port_,
+          );
+        },
+        codec: SseCodec(
+          decodeSuccessData: sse_decode_unit,
+          decodeErrorData: sse_decode_failure,
+        ),
+        constMeta: kCrateApiSimpleRemoteSessionSendWheelConstMeta,
+        argValues: [that, column, row, up],
+        apiImpl: this,
+      ),
+    );
+  }
+
+  TaskConstMeta get kCrateApiSimpleRemoteSessionSendWheelConstMeta =>
+      const TaskConstMeta(
+        debugName: "RemoteSession_send_wheel",
+        argNames: ["that", "column", "row", "up"],
+      );
+
+  @override
   Future<List<SessionRow>> crateApiSimpleRemoteSessionSessions({
     required RemoteSession that,
   }) {
@@ -785,7 +834,7 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
           pdeCallFfi(
             generalizedFrbRustBinding,
             serializer,
-            funcId: 17,
+            funcId: 18,
             port: port_,
           );
         },
@@ -821,7 +870,7 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
           pdeCallFfi(
             generalizedFrbRustBinding,
             serializer,
-            funcId: 18,
+            funcId: 19,
             port: port_,
           );
         },
@@ -859,7 +908,7 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
           pdeCallFfi(
             generalizedFrbRustBinding,
             serializer,
-            funcId: 19,
+            funcId: 20,
             port: port_,
           );
         },
@@ -887,7 +936,7 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
         callFfi: () {
           final serializer = SseSerializer(generalizedFrbRustBinding);
           sse_encode_String(fingerprint, serializer);
-          return pdeCallFfi(generalizedFrbRustBinding, serializer, funcId: 20)!;
+          return pdeCallFfi(generalizedFrbRustBinding, serializer, funcId: 21)!;
         },
         codec: SseCodec(
           decodeSuccessData: sse_decode_opt_String,
@@ -915,7 +964,7 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
           pdeCallFfi(
             generalizedFrbRustBinding,
             serializer,
-            funcId: 21,
+            funcId: 22,
             port: port_,
           );
         },
@@ -940,7 +989,7 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
         callFfi: () {
           final serializer = SseSerializer(generalizedFrbRustBinding);
           sse_encode_failure_code(code, serializer);
-          return pdeCallFfi(generalizedFrbRustBinding, serializer, funcId: 22)!;
+          return pdeCallFfi(generalizedFrbRustBinding, serializer, funcId: 23)!;
         },
         codec: SseCodec(
           decodeSuccessData: sse_decode_bool,
@@ -965,7 +1014,7 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
           pdeCallFfi(
             generalizedFrbRustBinding,
             serializer,
-            funcId: 23,
+            funcId: 24,
             port: port_,
           );
         },
@@ -990,7 +1039,7 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
         callFfi: () {
           final serializer = SseSerializer(generalizedFrbRustBinding);
           sse_encode_String(text, serializer);
-          return pdeCallFfi(generalizedFrbRustBinding, serializer, funcId: 24)!;
+          return pdeCallFfi(generalizedFrbRustBinding, serializer, funcId: 25)!;
         },
         codec: SseCodec(
           decodeSuccessData: sse_decode_opt_String,
@@ -1189,8 +1238,8 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
   DisplayFrame dco_decode_display_frame(dynamic raw) {
     // Codec=Dco (DartCObject based), see doc to use other codecs
     final arr = raw as List<dynamic>;
-    if (arr.length != 14)
-      throw Exception('unexpected arr length: expect 14 but see ${arr.length}');
+    if (arr.length != 15)
+      throw Exception('unexpected arr length: expect 15 but see ${arr.length}');
     return DisplayFrame(
       control: dco_decode_control_state(arr[0]),
       scene: dco_decode_opt_box_autoadd_display_scene(arr[1]),
@@ -1206,6 +1255,7 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
       cursorVisible: dco_decode_bool(arr[11]),
       historyOffset: dco_decode_u_32(arr[12]),
       availableHistory: dco_decode_u_32(arr[13]),
+      wheel: dco_decode_bool(arr[14]),
     );
   }
 
@@ -1761,6 +1811,7 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
     var var_cursorVisible = sse_decode_bool(deserializer);
     var var_historyOffset = sse_decode_u_32(deserializer);
     var var_availableHistory = sse_decode_u_32(deserializer);
+    var var_wheel = sse_decode_bool(deserializer);
     return DisplayFrame(
       control: var_control,
       scene: var_scene,
@@ -1776,6 +1827,7 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
       cursorVisible: var_cursorVisible,
       historyOffset: var_historyOffset,
       availableHistory: var_availableHistory,
+      wheel: var_wheel,
     );
   }
 
@@ -2458,6 +2510,7 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
     sse_encode_bool(self.cursorVisible, serializer);
     sse_encode_u_32(self.historyOffset, serializer);
     sse_encode_u_32(self.availableHistory, serializer);
+    sse_encode_bool(self.wheel, serializer);
   }
 
   @protected
@@ -2987,6 +3040,17 @@ class RemoteSessionImpl extends RustOpaque implements RemoteSession {
         text: text,
         submit: submit,
       );
+
+  Future<void> sendWheel({
+    required int column,
+    required int row,
+    required bool up,
+  }) => RustLib.instance.api.crateApiSimpleRemoteSessionSendWheel(
+    that: this,
+    column: column,
+    row: row,
+    up: up,
+  );
 
   Future<List<SessionRow>> sessions() =>
       RustLib.instance.api.crateApiSimpleRemoteSessionSessions(that: this);

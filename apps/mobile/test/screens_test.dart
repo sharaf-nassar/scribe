@@ -12,6 +12,7 @@ import 'package:scribe_mobile/main.dart';
 import 'package:scribe_mobile/src/rust/api/simple.dart';
 import 'package:scribe_mobile/src/rust/frb_generated.dart';
 import 'package:scribe_mobile/storage.dart';
+import 'package:scribe_mobile/terminal_view.dart';
 import 'package:scribe_mobile/widgets.dart';
 import 'package:scribe_mobile/window_map.dart';
 import 'package:scribe_mobile/windows_screen.dart';
@@ -456,6 +457,35 @@ void main() {
     expect(find.text('Select and copy text'), findsOneWidget);
     expect(find.byKey(const ValueKey('fit-to-phone')), findsNothing);
     expect(find.byKey(const ValueKey('release-control')), findsNothing);
+  });
+
+  testWidgets('a shared fullscreen app scrolls only after opting in', (
+    tester,
+  ) async {
+    final link = _staged();
+    addTearDown(link.dispose);
+    _connect(link);
+    _open(link, control: false, as: sharingState);
+    link.frameView.value = frameOf(
+      const ['Pi'],
+      columns: 58,
+      rows: 30,
+      control: sharingState,
+      wheel: true,
+    );
+    await _pump(tester, link);
+    SessionViewport viewport() => tester.widget(find.byType(SessionViewport));
+    expect(viewport().onWheel, isNull);
+    await tester.tap(find.byKey(const ValueKey('session-menu')));
+    await _settle(tester);
+    await tester.tap(find.byKey(const ValueKey('scroll-app')));
+    await _settle(tester);
+    expect(viewport().onWheel, isNotNull);
+    link
+      ..control = viewing
+      ..report(null);
+    await _settle(tester);
+    expect(viewport().onWheel, isNull);
   });
 
   testWidgets('a controlled session swaps the bar for the key row', (

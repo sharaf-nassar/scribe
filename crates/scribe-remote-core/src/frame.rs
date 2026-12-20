@@ -160,6 +160,9 @@ pub struct InputModes {
     pub kitty: u8,
     /// 0=off, 1=click, 2=button motion, 3=all motion.
     pub mouse: u8,
+    /// This host accepts wheel input for the application in this frame.
+    #[serde(default)]
+    pub wheel: bool,
 }
 
 /// Frozen DEC input flags, independent of Alacritty's internal layout.

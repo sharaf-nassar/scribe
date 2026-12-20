@@ -66,6 +66,15 @@ impl Phone {
         request(&mut self.socket, &message).await
     }
 
+    async fn listed_state(&mut self) -> Option<String> {
+        let list = Request::List { request_id: self.id() };
+        let Response::Sessions { sessions, .. } = request(&mut self.socket, &list).await else {
+            panic!("missing session list");
+        };
+        let id = self.fixture.left_session.to_full_string();
+        sessions.into_iter().find(|row| row.session_id == id).unwrap().ai_state
+    }
+
     async fn claim(&mut self) -> Response {
         let message =
             Request::Claim { request_id: self.id(), attachment_id: self.attachment.clone() };
@@ -168,16 +177,15 @@ fn grid(response: Response) -> (u16, u16) {
     }
 }
 
-/// Send a claim, wait until it has taken the PTY writer (and is therefore
-/// blocked on whatever the test holds), run `release`, and return the result.
-async fn claim_blocked_on_writer(
+/// Release the held policy lock only after the request takes the PTY writer.
+async fn request_blocked_on_policy(
     socket: &mut tokio::io::DuplexStream,
     message: &Request,
     writer: &Mutex<tokio::io::WriteHalf<scribe_pty::async_fd::AsyncPtyFd>>,
     release: impl FnOnce(),
 ) -> Response {
-    let claim = request(socket, message);
-    tokio::pin!(claim);
+    let pending = request(socket, message);
+    tokio::pin!(pending);
     let writer_taken = async {
         while writer.try_lock().is_ok() {
             tokio::task::yield_now().await;
@@ -185,11 +193,11 @@ async fn claim_blocked_on_writer(
     };
     tokio::select! {
         biased;
-        _ = &mut claim => panic!("claim bypassed the held policy registry"),
+        _ = &mut pending => panic!("request bypassed the held policy registry"),
         taken = tokio::time::timeout(std::time::Duration::from_secs(1), writer_taken) => taken.unwrap(),
     }
     release();
-    claim.await
+    pending.await
 }
 
 async fn opt_in(fixture: &mut TransferFixture) {
@@ -241,14 +249,117 @@ async fn mobile_claim_requires_replay_and_desktop_opt_in_then_writes_once() {
 
 // @lat: [[test#Test Harness#Mobile Input Transactions]]
 #[tokio::test]
+async fn mobile_typing_acknowledges_the_waiting_prompt_in_the_session_list() {
+    let mut phone = phone(64 * 1024).await;
+    let session_id = phone.fixture.left_session;
+    let sessions = Arc::clone(&phone.fixture.server.live_sessions);
+    let report = |state| ServerMessage::AiStateChanged {
+        session_id,
+        ai_state: AiProcessState::new_with_provider(AiProvider::Pi, state),
+    };
+    persist_session_metadata(&report(AiState::WaitingForInput), session_id, &sessions).await;
+    set_mode(&phone, scribe_config::SharingMode::FreeForAll);
+    opt_in(&mut phone.fixture).await;
+    // The first delivered frame makes the attachment ready for input.
+    assert!(matches!(phone.read().await, Response::Frame { .. }));
+    assert_eq!(phone.listed_state().await.as_deref(), Some("WaitingForInput"));
+    let typed = phone.text(0, 1, "y", false).await;
+    assert!(matches!(typed, Response::Input { outcome: InputOutcome::Written, .. }));
+    assert_eq!(phone.pty_bytes(1), b"y");
+    assert_eq!(phone.listed_state().await, None);
+    assert_eq!(sessions.read().await[&session_id].ai_provider_hint, Some(AiProvider::Pi));
+
+    persist_session_metadata(&report(AiState::PermissionPrompt), session_id, &sessions).await;
+    assert!(matches!(phone.text(0, 1, "stale", false).await, Response::Refused { .. }));
+    assert_eq!(phone.listed_state().await.as_deref(), Some("PermissionPrompt"));
+    assert!(matches!(
+        phone.text(0, 2, "", false).await,
+        Response::Input { outcome: InputOutcome::NoBytes, .. }
+    ));
+    assert_eq!(phone.listed_state().await.as_deref(), Some("PermissionPrompt"));
+
+    // A second approval request can arrive while the first response waits for permission.
+    let writer = Arc::clone(&sessions.read().await[&session_id].pty_write);
+    let message = Request::Input {
+        request_id: phone.id(),
+        attachment_id: phone.attachment.clone(),
+        epoch: 0,
+        sequence: 3,
+        action: InputAction::Text { text: "n".into(), submit: false },
+    };
+    let policy = phone.fixture.server.window_shares.write().await;
+    let written = request_blocked_on_policy(&mut phone.socket, &message, &writer, || {
+        let mut sessions = sessions.try_write().unwrap();
+        retain_ai_state(
+            sessions.get_mut(&session_id).unwrap(),
+            &AiProcessState::new_with_provider(AiProvider::Pi, AiState::PermissionPrompt),
+            std::time::SystemTime::now(),
+        );
+        drop(policy);
+    })
+    .await;
+    assert!(matches!(written, Response::Input { outcome: InputOutcome::Written, .. }));
+    assert_eq!(phone.listed_state().await.as_deref(), Some("PermissionPrompt"));
+    finish(phone).await;
+}
+
+// @lat: [[test#Test Harness#Mobile Input Transactions]]
+#[tokio::test]
+async fn mobile_wheel_requires_control_and_live_fullscreen_mouse_tracking() {
+    let mut phone = phone(64 * 1024).await;
+    opt_in(&mut phone.fixture).await;
+    let term = {
+        let sessions = phone.fixture.server.live_sessions.read().await;
+        Arc::clone(&sessions.get(&phone.fixture.left_session).unwrap().term)
+    };
+    let mut parser: vte::ansi::Processor = vte::ansi::Processor::new();
+    parser.advance(&mut *term.lock().await, b"\x1b[?1049h\x1b[?1003h\x1b[?1006h");
+    assert!(
+        matches!(phone.read().await, Response::Frame { frame, .. } if frame.modes.wheel && frame.available_history == 0)
+    );
+    let session_id = phone.fixture.left_session;
+    phone.fixture.server.live_sessions.write().await.get_mut(&session_id).unwrap().ai_state =
+        Some(AiProcessState::new(AiState::WaitingForInput));
+    let wheel = |up| InputAction::Wheel { column: 5, row: 7, up };
+    assert!(matches!(phone.input(0, 1, wheel(true)).await, Response::Refused { .. }));
+    phone.assert_pty_idle();
+    let epoch = control(phone.claim().await).epoch.unwrap();
+    for (sequence, up, bytes) in [(1, true, b"\x1b[<64;6;8M"), (2, false, b"\x1b[<65;6;8M")] {
+        assert!(matches!(
+            phone.input(epoch, sequence, wheel(up)).await,
+            Response::Input { outcome: InputOutcome::Written, .. }
+        ));
+        assert_eq!(phone.pty_bytes(bytes.len()), bytes);
+    }
+    assert_eq!(phone.listed_state().await.as_deref(), Some("WaitingForInput"));
+    let outside = InputAction::Wheel { column: u16::MAX, row: 0, up: true };
+    assert!(matches!(
+        phone.input(epoch, 3, outside).await,
+        Response::Input { outcome: InputOutcome::NoBytes, .. }
+    ));
+    parser.advance(&mut *term.lock().await, b"\x1b[?1049l");
+    assert!(matches!(
+        phone.input(epoch, 4, wheel(true)).await,
+        Response::Input { outcome: InputOutcome::NoBytes, .. }
+    ));
+    phone.assert_pty_idle();
+    finish(phone).await;
+}
+
+// @lat: [[test#Test Harness#Mobile Input Transactions]]
+#[tokio::test]
 async fn mobile_paste_is_bracketed_on_request_and_never_carries_an_escape() {
     let mut phone = phone(64 * 1024).await;
     opt_in(&mut phone.fixture).await;
     let epoch = phone.ready_claim().await.epoch.unwrap();
+    let session_id = phone.fixture.left_session;
+    phone.fixture.server.live_sessions.write().await.get_mut(&session_id).unwrap().ai_state =
+        Some(AiProcessState::new(AiState::PermissionPrompt));
     let paste = |text: &str| InputAction::Paste { text: text.into() };
     let plain = phone.input(epoch, 1, paste("one\ntwo")).await;
     assert!(matches!(plain, Response::Input { outcome: InputOutcome::Written, .. }));
     assert_eq!(phone.pty_bytes(7), b"one\ntwo");
+    assert_eq!(phone.listed_state().await, None);
     let forged = phone.input(epoch, 2, paste("x\x1b[201~rm")).await;
     assert!(matches!(forged, Response::Refused { reason: Refusal::InvalidRequest, .. }));
     phone.assert_pty_idle();
@@ -457,7 +568,7 @@ async fn lifecycle_revocation_cannot_be_undone_by_a_claim_awaiting_policy() {
         drop(policy);
     };
     let result =
-        claim_blocked_on_writer(&mut phone.socket, &message, &writer, revoke_then_release).await;
+        request_blocked_on_policy(&mut phone.socket, &message, &writer, revoke_then_release).await;
     assert!(matches!(result, Response::Refused { reason: Refusal::ControlLost, .. }));
     assert!(crate::session_control::permits_legacy(&authority));
     finish(phone).await;
@@ -704,7 +815,7 @@ async fn a_claim_that_waited_across_the_switch_to_sharing_gets_no_lease() {
         drop(policy);
     };
     let result =
-        claim_blocked_on_writer(&mut phone.socket, &message, &writer, share_then_release).await;
+        request_blocked_on_policy(&mut phone.socket, &message, &writer, share_then_release).await;
     assert!(matches!(result, Response::Refused { reason: Refusal::NotReady, .. }));
     // The computer was never locked out, and the phone shares instead.
     assert!(crate::session_control::permits_legacy(&authority));

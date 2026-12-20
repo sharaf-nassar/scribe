@@ -446,6 +446,7 @@ pub(crate) fn typed(action: InputAction) -> Vec<Typed> {
             }
             typed
         }
+        InputAction::Wheel { .. } => Vec::new(),
         InputAction::Key { key } if !key.is_down() => Vec::new(),
         InputAction::Key { key } => vec![match key.token {
             KeyToken::Char(letter) if key.modifiers.control() => {

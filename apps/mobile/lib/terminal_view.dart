@@ -120,7 +120,7 @@ String transcriptOf(DisplayFrame frame) => List.generate(
 
 /// The terminal surface and its touch handling. Dragging pans a wide screen
 /// and walks back through history, pinching changes the local text size.
-/// None of it resizes the host PTY or sends input.
+/// Only explicit application scrolling sends wheel input to the host.
 class SessionViewport extends StatefulWidget {
   const SessionViewport({
     super.key,
@@ -130,6 +130,7 @@ class SessionViewport extends StatefulWidget {
     this.controlling = false,
     this.offset = 0,
     this.onHistory,
+    this.onWheel,
     this.onFontSize,
     this.onTap,
     this.onLongPress,
@@ -144,6 +145,7 @@ class SessionViewport extends StatefulWidget {
   /// History rows the owner last asked the host for.
   final int offset;
   final ValueChanged<int>? onHistory;
+  final void Function(int column, int row, bool up)? onWheel;
   final ValueChanged<double>? onFontSize;
   final VoidCallback? onTap;
   final VoidCallback? onLongPress;
@@ -251,13 +253,31 @@ class _SessionViewportState extends State<SessionViewport>
     if (_history != before) widget.onHistory?.call(_history);
   }
 
-  void _dragBy(Offset delta) {
+  bool get _scrollApp =>
+      widget.controlling && widget.frame.wheel && widget.onWheel != null;
+
+  void _dragBy(Offset delta, {Offset? finger}) {
     if (_axis != Axis.vertical && delta.dx != 0) {
       final next = (_panX - delta.dx).clamp(0.0, _maxPanX);
       if (next != _panX) setState(() => _panX = next);
     }
     if (_axis != Axis.horizontal && _cell.height > 0) {
       _dragY += delta.dy;
+      if (_scrollApp) {
+        // One physical wheel notch typically moves several lines. Only a
+        // finger on a painted cell may send it, never a fling or blank margin.
+        if (finger == null || _dragY.abs() < 3 * _cell.height) return;
+        final column = ((finger.dx + _panX) / _cell.width).floor();
+        final row = ((finger.dy + _top) / _cell.height).floor();
+        final up = _dragY > 0;
+        _dragY = 0;
+        if (_view.contains(finger) &&
+            column < widget.frame.columns &&
+            row < widget.frame.rows) {
+          widget.onWheel!(column, row, up);
+        }
+        return;
+      }
       final rows = (_dragY / _cell.height).truncate();
       if (rows != 0) {
         _dragY -= rows * _cell.height;
@@ -313,11 +333,15 @@ class _SessionViewportState extends State<SessionViewport>
         : _travel.dx.abs() > _travel.dy.abs()
         ? Axis.horizontal
         : Axis.vertical;
-    if (_axis != null) _dragBy(details.focalPointDelta);
+    if (_axis != null) {
+      _dragBy(details.focalPointDelta, finger: details.localFocalPoint);
+    }
   }
 
   void _onScaleEnd(ScaleEndDetails details) {
-    if (_zooming || _axis == null) return;
+    if (_zooming || _axis == null || (_scrollApp && _axis == Axis.vertical)) {
+      return;
+    }
     final velocity = details.velocity.pixelsPerSecond;
     final speed = _axis == Axis.vertical ? velocity.dy : velocity.dx;
     if (speed.abs() < 300 || MediaQuery.disableAnimationsOf(context)) return;

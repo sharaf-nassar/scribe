@@ -88,6 +88,12 @@ abstract class RemoteSession implements RustOpaqueInterface {
 
   Future<void> sendText({required String text, required bool submit});
 
+  Future<void> sendWheel({
+    required int column,
+    required int row,
+    required bool up,
+  });
+
   Future<List<SessionRow>> sessions();
 
   Future<ControlState> takeControl();
@@ -223,6 +229,7 @@ class DisplayFrame {
   final bool cursorVisible;
   final int historyOffset;
   final int availableHistory;
+  final bool wheel;
 
   const DisplayFrame({
     required this.control,
@@ -239,6 +246,7 @@ class DisplayFrame {
     required this.cursorVisible,
     required this.historyOffset,
     required this.availableHistory,
+    required this.wheel,
   });
 
   @override
@@ -256,7 +264,8 @@ class DisplayFrame {
       cursorRow.hashCode ^
       cursorVisible.hashCode ^
       historyOffset.hashCode ^
-      availableHistory.hashCode;
+      availableHistory.hashCode ^
+      wheel.hashCode;
 
   @override
   bool operator ==(Object other) =>
@@ -276,7 +285,8 @@ class DisplayFrame {
           cursorRow == other.cursorRow &&
           cursorVisible == other.cursorVisible &&
           historyOffset == other.historyOffset &&
-          availableHistory == other.availableHistory;
+          availableHistory == other.availableHistory &&
+          wheel == other.wheel;
 }
 
 /// One decoded canonical image kept on the phone.

@@ -530,6 +530,7 @@ class Connection extends ChangeNotifier with WidgetsBindingObserver {
             status != label ||
             frame!.columns != next.columns ||
             frame!.rows != next.rows ||
+            frame!.wheel != next.wheel ||
             (scene == null && images != null);
         void apply() {
           if (scene == null) {
@@ -748,37 +749,51 @@ class Connection extends ChangeNotifier with WidgetsBindingObserver {
     if (!_draining) _drained = _drain();
   }
 
-  Future<void> _drain() async {
+  /// Admit at most one notch per round trip. Never queue a long swipe behind
+  /// typing or let it keep scrolling after the finger lifts.
+  void wheel(int column, int row, bool up) {
+    if (_draining || busy || !_foreground || !canType || frame?.wheel != true) {
+      return;
+    }
+    _drained = _drain(wheel: (column: column, row: row, up: up));
+  }
+
+  Future<void> _drain({({int column, int row, bool up})? wheel}) async {
+    final remote = _remote;
     _draining = true;
     try {
-      while (_strokes.isNotEmpty) {
-        final remote = _remote;
-        if (remote == null || !_types(control)) break;
+      if (remote == null) return;
+      if (wheel != null) {
+        await remote.sendWheel(
+          column: wheel.column,
+          row: wheel.row,
+          up: wheel.up,
+        );
+        if (identical(remote, _remote)) _pollNow();
+      }
+      while (_strokes.isNotEmpty &&
+          identical(remote, _remote) &&
+          _types(control)) {
         final first = _strokes.removeAt(0);
         var text = first.text;
         // Consecutive typed characters travel as one write.
         while (first.literal && _strokes.isNotEmpty && _strokes.first.literal) {
           text += _strokes.removeAt(0).text;
         }
-        try {
-          final key = first.key;
-          if (first.literal) {
-            await remote.sendText(text: text, submit: false);
-          } else if (key != null) {
-            await remote.sendKey(key: key, held: first.held);
-          } else {
-            await remote.sendChord(character: text, held: first.held);
-          }
-          // Read the echo now instead of waiting out the poll timer.
-          if (identical(remote, _remote)) _pollNow();
-        } on Failure catch (failure) {
-          // Later strokes are never sent after one whose delivery failed.
-          if (!_disposed && identical(remote, _remote)) {
-            _operationFailed(failure);
-          }
-          break;
+        final key = first.key;
+        if (first.literal) {
+          await remote.sendText(text: text, submit: false);
+        } else if (key != null) {
+          await remote.sendKey(key: key, held: first.held);
+        } else {
+          await remote.sendChord(character: text, held: first.held);
         }
+        // Read the echo now instead of waiting out the poll timer.
+        if (identical(remote, _remote)) _pollNow();
       }
+    } on Failure catch (failure) {
+      // Later strokes are never sent after one whose delivery failed.
+      if (!_disposed && identical(remote, _remote)) _operationFailed(failure);
     } finally {
       _strokes.clear();
       _draining = false;

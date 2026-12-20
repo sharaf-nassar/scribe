@@ -167,5 +167,6 @@ pub fn capture_modes(mode: TermMode) -> InputModes {
     .into_iter()
     .filter(|(flag, _)| mode.contains(*flag))
     .fold(0, |bits, (_, flag)| bits | flag);
-    InputModes { dec: DecModes(dec), kitty, mouse }
+    let wheel = mouse != 0 && mode.contains(TermMode::ALT_SCREEN | TermMode::SGR_MOUSE);
+    InputModes { dec: DecModes(dec), kitty, mouse, wheel }
 }

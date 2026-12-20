@@ -3948,9 +3948,11 @@ reconnect uses bounded backoff and returns only to viewing, never window takeove
 One frame request is outstanding at a time, and unchanged Rust frames and control
 state do not cross the UI boundary or trigger a repaint. Control operations ignore
 older viewport callbacks and force the next frame across the cache boundary.
-While connected the session list is read again every two seconds, which is
-what keeps agent states current; sessions waiting on a person are listed
-first. On a host that announces it, the same refresh reads the window layout
+The phone reads the session list every two seconds while connected and again
+on return from a terminal. `Needs you` shows waits, approvals and errors.
+The host acknowledges a waiting prompt on typing, even before Enter
+([[server#Mobile Session Observation]]). Errors remain until the agent updates them.
+On a host that announces it, the same refresh reads the window layout
 and the screens some picker is showing, and both cross the bridge only when
 they changed. The windows screen lists each window's workspaces as entries
 that wrap onto as many lines as they need, each with its colour, name, tab
@@ -3968,11 +3970,14 @@ sent to the host; a pane opens its session. Previews are asked for only the
 panes showing, one tab of one workspace per window. Typing in the search
 field replaces the windows with a flat list of matching sessions, which is
 also what a host too old to describe its windows gets. Previews stop while a
-session is open. Touch on the terminal is local: a drag pans a wide screen or walks back
-a row at a time, first through a screen taller than the view and then into
-host history, a pinch changes text size past a small dead zone, and fit-width
-shrinks text until every column shows. None of it sends PTY resize or input
-frames. Copy is user-initiated; terminal content is not
+session is open. By default a drag pans a wide screen or walks back one row
+at a time through the screen and then host history. Pinch and fit-width change
+only the local text size. A phone allowed to type can explicitly choose
+`Scroll inside the app` when the host advertises wheel input (see
+[[protocol#Mobile Display Frames]]). Vertical drags then send wheel notches at
+the touched cell, accounting for pan and text size. Flings send nothing and
+only one notch may be in flight. Losing input permission or leaving the
+application's mouse mode turns forwarding off. Copy is user-initiated; terminal content is not
 stored on disk. Android screen capture is disabled. iOS execution is deferred.
 
 Take/release controls apply to the selected session. Under request-and-grant

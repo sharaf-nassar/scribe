@@ -107,6 +107,7 @@ DisplayFrame _frame() {
     cursorVisible: false,
     historyOffset: 0,
     availableHistory: 0,
+    wheel: false,
   );
 }
 

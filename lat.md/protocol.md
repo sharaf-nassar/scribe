@@ -570,6 +570,8 @@ wide-cell spacers, underline color/styles and effective Kitty/DEC modes travel
 explicitly through [[crates/scribe-remote-core/src/frame.rs#Frame]]. Adjacent
 identical cells use bounded row runs; validation precedes client allocation.
 
+`InputModes.wheel` defaults to false for older hosts. Only an alternate screen with SGR mouse tracking advertises this input. `InputAction::Wheel` carries a zero-based column, row and direction. [[crates/scribe-server/src/ipc_server/mobile_control.rs#encode]] checks the live modes and bounds before encoding one SGR button 64 or 65 press. Stale gestures produce no bytes. Sequence and input authority checks are the same as for keys.
+
 Parser continuation state and both terminal grids stay on the host. A subsequent
 frame reflects the host's result after a partial escape completes or an inactive
 screen becomes visible, so reconnect requires no private Alacritty checkpoint.
@@ -762,7 +764,7 @@ The owning-side handling is [[server#Remote Control#Sharing]] and the connecting
 
 `WindowTakenOver { device_name }` is the take-control frame: sent for an exclusive takeover and for the switch from share to take control, it freezes the displaced window under its banner ([[client#Remote Control#Displaced and Lost Control]]). It is never sent for a shared join, which keeps every machine live and uses `ShareRoster`.
 
-`Resize { session_id, size }` keeps its exact v2 wire shape but changes meaning in a share (v3): each participant's `size` is stored as its `viewport` rather than setting the session grid directly, and the server drives the authoritative grid to `min(rows)` × `min(cols)` across attached participants, debounced 250 ms (data-model `AuthoritativeGrid`, [[server#Remote Control#Sharing]]). In a shared window it is accepted from any attached participant, so a smaller window can drive smallest-wins; only `SingleController` keeps the legacy controller-gated direct grid-set. It is wire-identical to v2, but a v2 peer never shares, so the reinterpretation only applies among v3 peers.
+`Resize { session_id, size }` keeps its exact v2 wire shape but changes meaning in a share (v3): each participant's `size` is stored under `session_id` rather than setting the grid directly, and the server drives that session's grid to `min(rows)` × `min(cols)` across participants reporting that same session, debounced 250 ms (data-model `AuthoritativeGrid`, [[server#Remote Control#Sharing]]). In a shared window it is accepted from any attached participant, so a smaller window can drive smallest-wins; only `SingleController` keeps the legacy controller-gated direct grid-set. It is wire-identical to v2, but a v2 peer never shares, so the reinterpretation only applies among v3 peers.
 
 `Welcome` gains an additive `participant_id: Option<u64>` (`#[serde(default)]`) carrying the connection's own server-assigned id in the window's share, so a client matches itself in a later `ShareRoster` exactly (its own `is_holder`) rather than by device name; `None` from an older server or a claim that registered no participant (a lost-control landing). `Hello` is unchanged — a joiner needs no new field because sharing is the owner's mode, not the joiner's request, and `takeover: true` keeps its exact 013 meaning (an exclusive claim that ends any share). The participant-limit refusal reuses the existing `Busy` refusal — no new variant (FR-018) — and the local Unix-socket path is completely unchanged (SC-006).
 

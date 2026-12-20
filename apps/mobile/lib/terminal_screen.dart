@@ -35,6 +35,7 @@ class _TerminalScreenState extends State<TerminalScreen> {
   double? _beforeFit;
   Timer? _hudTimer;
   bool _hud = false;
+  bool _scrollApp = false;
   static const _gutter = 6.0;
 
   @override
@@ -64,6 +65,7 @@ class _TerminalScreenState extends State<TerminalScreen> {
   void _controlChanged() {
     // The keyboard never outlives whatever lets it type.
     if (!_link.canType && _keyboard.attached) _keyboard.hide();
+    if (!_link.canType || _link.frame?.wheel != true) _scrollApp = false;
   }
 
   Future<void> _toggleControl() async {
@@ -175,6 +177,15 @@ class _TerminalScreenState extends State<TerminalScreen> {
     final (columns, rows) = _phoneCells;
     return [
       MenuRow('Select and copy text', onTap: _then(_copy)),
+      if (_link.canType && _link.frame?.wheel == true)
+        MenuRow(
+          _scrollApp ? 'Scroll on this phone only' : 'Scroll inside the app',
+          key: const ValueKey('scroll-app'),
+          detail: _scrollApp
+              ? 'Stop sending swipes to the computer.'
+              : 'Vertical swipes also scroll the app on the computer.',
+          onTap: _then(() => setState(() => _scrollApp = !_scrollApp)),
+        ),
       if (_link.controlling) ...[
         MenuRow(
           'Resize session to $thisDevice',
@@ -439,6 +450,7 @@ class _TerminalScreenState extends State<TerminalScreen> {
                             controlling: controlling,
                             offset: _link.offset,
                             onHistory: _link.scrollTo,
+                            onWheel: _scrollApp ? _link.wheel : null,
                             onFontSize: (size) =>
                                 _setFontSize(size, fromPinch: true),
                             onTap: controlling ? _keyboard.show : null,

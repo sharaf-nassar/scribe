@@ -35,6 +35,9 @@ scribe-test daemon start
 echo "PHASE 1 PASS: server restarted with free-for-all sharing"
 
 # ── Phase 2: a pane that counts its own SIGWINCHes ────────────────
+SIBLING=$(scribe-test session create --cols 91 --rows 47)
+scribe-test send "$SIBLING" "winch=0; trap 'winch=\$((winch+1))' WINCH\n"
+scribe-test wait-idle "$SIBLING" --ms 500
 PANE=$(scribe-test session create --cols 110 --rows "$ROWS")
 scribe-test send "$PANE" "winch=0; trap 'winch=\$((winch+1))' WINCH\n"
 scribe-test wait-idle "$PANE" --ms 500
@@ -61,5 +64,9 @@ scribe-test send "$PANE" 'echo "drag winch=$winch rc=$(stty size)"\n'
 scribe-test wait-output "$PANE" "drag winch=1 rc=$ROWS $FINAL_COLS"
 echo "PHASE 4 PASS: the drag settled to a single apply at ${FINAL_COLS}x${ROWS}"
 
+# A focus change also reports one pane's size. No sibling should receive it.
+scribe-test send "$SIBLING" 'echo "sibling winch=$winch rc=$(stty size)"\n'
+scribe-test wait-output "$SIBLING" "sibling winch=0 rc=47 91"
+scribe-test session close "$SIBLING"
 scribe-test session close "$PANE"
 echo "PASS: viewport-report debounce test completed"

@@ -314,6 +314,7 @@ pub struct DisplayFrame {
     pub cursor_visible: bool,
     pub history_offset: u32,
     pub available_history: u32,
+    pub wheel: bool,
 }
 
 /// One pane of a tab, placed in fractions of its workspace's content area.
@@ -626,6 +627,10 @@ impl RemoteSession {
             state: KeyState::Pressed,
         };
         self.input(InputAction::Key { key }).await
+    }
+
+    pub async fn send_wheel(&self, column: u16, row: u16, up: bool) -> Result<(), Failure> {
+        self.input(InputAction::Wheel { column, row, up }).await
     }
 
     #[flutter_rust_bridge::frb(ignore)]
@@ -993,6 +998,7 @@ fn display_frame(frame: Frame, control: &ControlStatus) -> DisplayFrame {
         cursor_visible: frame.cursor.visible,
         history_offset: frame.history_offset,
         available_history: frame.available_history,
+        wheel: frame.modes.wheel,
     };
     for run in frame.lines.into_iter().flatten() {
         let mut fg = resolve_color(run.cell.foreground);

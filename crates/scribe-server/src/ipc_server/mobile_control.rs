@@ -31,6 +31,7 @@ struct Target {
     exit: Arc<crate::session_exit::SessionExitGate>,
     desktop_focus: Arc<std::sync::atomic::AtomicBool>,
     sinks: super::ClientWriter,
+    ai_state_revision: Option<u64>,
 }
 
 async fn target(server: &IpcServerState, session: SessionId) -> Result<Target, Refusal> {
@@ -44,6 +45,7 @@ async fn target(server: &IpcServerState, session: SessionId) -> Result<Target, R
         exit: Arc::clone(&live.exit_gate),
         desktop_focus: Arc::clone(&live.has_focus),
         sinks: Arc::clone(&live.client_writer),
+        ai_state_revision: live.ai_state.as_ref().map(|_| live.ai_state_revision),
     })
 }
 
@@ -596,6 +598,21 @@ async fn input(
         Err(_) if admitted => Ok(InputOutcome::Uncertain),
         Err(_) => Err(Refusal::InputBusy),
     };
+    // The writer and handoff locks must be released before taking the registry lock.
+    if matches!(result, Ok(InputOutcome::Written))
+        && matches!(
+            action,
+            InputAction::Text { .. } | InputAction::Key { .. } | InputAction::Paste { .. }
+        )
+        && let Some(revision) = target.ai_state_revision
+    {
+        super::update_live_session(session, &access.server.live_sessions, |live| {
+            if live.ai_state_revision == revision {
+                super::dismiss_persisted_attention_state(live);
+            }
+        })
+        .await;
+    }
     if matches!(
         result,
         Ok(InputOutcome::Uncertain)
@@ -649,6 +666,20 @@ async fn encode(action: &InputAction, target: &Target) -> Result<Vec<u8>, Refusa
             } else {
                 text.as_bytes().to_vec()
             }
+        }
+        InputAction::Wheel { column, row, up } => {
+            use alacritty_terminal::grid::Dimensions as _;
+            let terminal = target.term.lock().await;
+            // A swipe can arrive after the application exited or the pane shrank.
+            if !crate::session_frame::capture_modes(*terminal.mode()).wheel
+                || usize::from(*column) >= terminal.columns()
+                || usize::from(*row) >= terminal.screen_lines()
+            {
+                return Ok(Vec::new());
+            }
+            let button = if *up { 64 } else { 65 };
+            format!("\x1b[<{button};{};{}M", u32::from(*column) + 1, u32::from(*row) + 1)
+                .into_bytes()
         }
         InputAction::Key { key } => {
             if key.state != scribe_remote_core::keyboard::KeyState::Pressed {

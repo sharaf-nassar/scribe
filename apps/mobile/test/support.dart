@@ -129,6 +129,7 @@ DisplayFrame frameOf(
   required int rows,
   ControlState control = viewing,
   int history = 0,
+  bool wheel = false,
   int historyOffset = 0,
   (int, int)? cursor,
 }) {
@@ -174,6 +175,7 @@ DisplayFrame frameOf(
     cursorVisible: cursor != null,
     historyOffset: historyOffset,
     availableHistory: history,
+    wheel: wheel,
   );
 }
 

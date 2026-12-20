@@ -38,6 +38,10 @@ and `dev.scribe.scribe_mobile.test` for the debug and profile builds tests run.
 - Attach as an observer and view bounded canonical frames. Drag to scroll back
   and to pan a wide session, pinch to change local text size, fit the whole
   width with one tap, and long-press to select and copy the screen's text.
+- For fullscreen Pi, open **Session options > Scroll inside the app** and
+  drag down to see earlier messages. This scrolls Pi on the computer too.
+  The option requires typing permission and a host that reports fullscreen
+  SGR mouse tracking. Choose **Scroll on this phone only** to pan locally.
 - Cancel connections on backgrounding. Reconnect with bounded backoff after link
   failures without changing host ownership or replaying input.
 - Explicitly take/release control of one session and type straight into it.

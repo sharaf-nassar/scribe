@@ -797,10 +797,8 @@ pub struct Participant {
     /// How the participant reached the share; drives the participant-limit count
     /// (remote joins only) and, later, audit / eject-on-revoke.
     pub transport: ParticipantTransport,
-    /// The participant's last-reported terminal viewport (D3); feeds the
-    /// smallest-wins grid (T014). Ungated `Resize` reports update it in shared
-    /// modes.
-    pub viewport: TerminalSize,
+    /// A participant can display several differently sized panes in one window.
+    viewports: HashMap<SessionId, TerminalSize>,
     /// Per-participant OSC 52 clipboard-gating capability (spec 010 C7), moved off
     /// the retired per-window `window_clipboard_gating` map (D7).
     pub clipboard_gating: bool,
@@ -838,7 +836,7 @@ impl Participant {
             writer: Arc::clone(writer),
             identity,
             transport,
-            viewport: TerminalSize::default(),
+            viewports: HashMap::new(),
             clipboard_gating,
             ci_run_bar: false,
             session_controls: SessionControlSupport::Unsupported,
@@ -895,12 +893,9 @@ pub enum ControlState {
     FreeForAll,
 }
 
-/// Feature 015 (T006, D3): the one terminal grid the session's PTY runs at, sized
-/// smallest-wins across attached viewports (FR-012). The debounce coalesces
-/// near-simultaneous reports so a settled change drives one `TIOCSWINSZ` (T014).
+/// One debounce timer per window, one independent grid per reported session.
 pub struct AuthoritativeGrid {
-    pub rows: u16,
-    pub cols: u16,
+    pending: HashSet<SessionId>,
     pub debounce: std::time::Duration,
     /// Monotonic id of the newest accepted viewport report. The armed timer
     /// compares it across its sleep to tell "the reports stopped" from "another
@@ -914,8 +909,7 @@ pub struct AuthoritativeGrid {
 impl Default for AuthoritativeGrid {
     fn default() -> Self {
         Self {
-            rows: 0,
-            cols: 0,
+            pending: HashSet::new(),
             debounce: std::time::Duration::from_millis(250),
             report_generation: 0,
             apply_armed: false,
@@ -1028,7 +1022,8 @@ impl WindowShare {
             .iter()
             .find(|(_, p)| Arc::ptr_eq(&p.writer, writer))
             .map(|(id, _)| *id)?;
-        self.participants.remove(&id);
+        let departed = self.participants.remove(&id)?;
+        self.grid.pending.extend(departed.viewports.into_keys());
         Some(id)
     }
 
@@ -1078,11 +1073,10 @@ impl WindowShare {
     /// The smallest-wins grid across attached participants that have reported a
     /// viewport (D3, FR-012): `min(rows) × min(cols)`. `None` until at least one
     /// participant has reported.
-    fn smallest_viewport(&self) -> Option<(u16, u16)> {
+    fn smallest_viewport(&self, session_id: SessionId) -> Option<(u16, u16)> {
         self.participants
             .values()
-            .map(|p| p.viewport)
-            .filter(|v| v.has_grid())
+            .filter_map(|p| p.viewports.get(&session_id))
             .map(|v| (v.rows, v.cols))
             .reduce(|(ar, ac), (br, bc)| (ar.min(br), ac.min(bc)))
     }
@@ -1624,6 +1618,8 @@ pub struct LiveSession {
     context: Option<scribe_common::protocol::SessionContext>,
     /// Last-known AI process state (OSC 1337), persisted for reconnect.
     ai_state: Option<scribe_common::ai_state::AiProcessState>,
+    /// A pending mobile write must not acknowledge a newer prompt, even an identical one.
+    ai_state_revision: u64,
     /// Launch-time AI provider hint used when the session CLI does not emit
     /// explicit provider metadata.
     ai_provider_hint: Option<AiProvider>,
@@ -9025,7 +9021,8 @@ async fn start_session(
         image_sharing: Arc::clone(&shared.image_sharing), attachment: Arc::clone(&shared.attachment),
         workspace_id, shell_name, title, icon_title, task_label, cwd,
         last_cwd_report: None, git_branch_cache: GitBranchCache::default(),
-        context, ai_state, ai_provider_hint, ai_launch_origin, shell_tool, prompt_state, focused_issue: None,
+        context, ai_state, ai_state_revision: 0, ai_provider_hint, ai_launch_origin, shell_tool,
+        prompt_state, focused_issue: None,
         cell_width, cell_height, resize_pacer: std::sync::Mutex::default(),
         pty, handoff_snapshot,
         preserve_ai_scrollback: Arc::clone(&shared.preserve_ai_scrollback),
@@ -9907,10 +9904,7 @@ async fn handle_close_window(window_id: WindowId, context: &ClientDispatchContex
 /// Route a client `Resize` by the window's sharing mode (feature 015 T008, D3). In
 /// `SingleController` mode it retains the legacy meaning — the controller-gated
 /// direct grid-set via [`handle_resize`]. In a shared mode it is an informational
-/// per-participant viewport report: it is stored on the participant for the
-/// smallest-wins authoritative grid (consumed by T014) and does NOT drive the PTY
-/// winsize directly. With every foundational share built in `SingleController`
-/// mode, only the legacy path runs today.
+/// viewport report for this participant and session, applied after debounce.
 async fn handle_resize_message(
     session_id: SessionId,
     size: TerminalSize,
@@ -9922,8 +9916,16 @@ async fn handle_resize_message(
     };
     match mode {
         Some(scribe_config::SharingMode::FreeForAll) => {
-            store_participant_viewport(context.server, context.window_id, context.writer, size)
+            if attached_contains(context.attached_ids, session_id).await {
+                store_participant_viewport(
+                    context.server,
+                    context.window_id,
+                    context.writer,
+                    session_id,
+                    size,
+                )
                 .await;
+            }
         }
         _ => {
             handle_resize(session_id, size, &context.server.live_sessions, context.attached_ids)
@@ -9940,13 +9942,14 @@ async fn store_participant_viewport(
     server: &IpcServerState,
     window_id: WindowId,
     writer: &SharedWriter,
+    session_id: SessionId,
     size: TerminalSize,
 ) {
     if !size.has_grid() {
         return;
     }
     let Some((debounce, generation)) =
-        record_viewport_report(&server.window_shares, window_id, writer, size).await
+        record_viewport_report(&server.window_shares, window_id, writer, session_id, size).await
     else {
         return;
     };
@@ -9971,12 +9974,14 @@ async fn record_viewport_report(
     window_shares: &WindowShares,
     window_id: WindowId,
     writer: &SharedWriter,
+    session_id: SessionId,
     size: TerminalSize,
 ) -> Option<(std::time::Duration, u64)> {
     let mut shares = window_shares.write().await;
     let share = shares.get_mut(&window_id)?;
     let participant = share.participant_for_writer_mut(writer)?;
-    participant.viewport = size;
+    participant.viewports.insert(session_id, size);
+    share.grid.pending.insert(session_id);
     share.grid.arm_trailing_apply()
 }
 
@@ -10004,13 +10009,9 @@ async fn await_settled_viewport_reports(
     }
 }
 
-/// Recompute a shared window's smallest-wins authoritative grid (feature 015 T014,
-/// FR-012) and, when it changed, drive the PTY winsize for every session in the
-/// window once. `SingleController` windows are skipped — they keep the legacy
-/// direct grid-set. A no-op when the min is unchanged; regrow is inherent (a
-/// departed participant's viewport simply drops out of the min).
+/// Only participants displaying the same session compete for its PTY size.
 async fn apply_authoritative_grid(server: &IpcServerState, window_id: WindowId) {
-    let target = {
+    let targets = {
         let mut shares = server.window_shares.write().await;
         let Some(share) = shares.get_mut(&window_id) else {
             return;
@@ -10018,50 +10019,30 @@ async fn apply_authoritative_grid(server: &IpcServerState, window_id: WindowId) 
         if matches!(share.mode, scribe_config::SharingMode::SingleController) {
             return;
         }
-        let Some((rows, cols)) = share.smallest_viewport() else {
-            return;
-        };
-        if share.grid.rows == rows && share.grid.cols == cols {
-            return;
+        let workspaces = server.workspace_manager.read().await;
+        for participant in share.participants.values_mut() {
+            participant
+                .viewports
+                .retain(|id, _| workspaces.window_for_session(*id) == Some(window_id));
         }
-        share.grid.rows = rows;
-        share.grid.cols = cols;
-        (rows, cols)
+        std::mem::take(&mut share.grid.pending)
+            .into_iter()
+            .filter_map(|id| share.smallest_viewport(id).map(|size| (id, size)))
+            .collect::<Vec<_>>()
     };
-    debug!(%window_id, rows = target.0, cols = target.1, "authoritative grid applied");
-    apply_grid_to_window_sessions(server, window_id, target.0, target.1).await;
-}
-
-/// Drive `resize_term` + `set_pty_winsize` (`TIOCSWINSZ`) for every live session in
-/// `window_id` to `rows × cols`, reusing each session's last-known cell pixel size
-/// (feature 015 T014).
-async fn apply_grid_to_window_sessions(
-    server: &IpcServerState,
-    window_id: WindowId,
-    rows: u16,
-    cols: u16,
-) {
-    let session_ids = server.workspace_manager.read().await.sessions_for_window(window_id);
-    for session_id in session_ids {
-        let handles = {
+    for (session_id, (rows, cols)) in targets {
+        let size = {
             let sessions = server.live_sessions.read().await;
-            sessions.get(&session_id).map(|s| {
-                (s.grid_target(session_id), Arc::clone(&s.resize_fd), s.cell_width, s.cell_height)
-            })
+            let Some(session) = sessions.get(&session_id) else { continue };
+            TerminalSize {
+                rows,
+                cols,
+                cell_width: session.cell_width,
+                cell_height: session.cell_height,
+            }
         };
-        let Some((target, resize_fd, cell_width, cell_height)) = handles else { continue };
-        let size = TerminalSize { cols, rows, cell_width, cell_height };
-        if desktop_resize_deferred(session_id, size, &server.live_sessions).await {
-            continue;
-        }
-        let reflowed = resize_term(&target, size).await;
-        if let Err(e) = set_pty_winsize(resize_fd.as_ref(), size) {
-            warn!(%session_id, "authoritative-grid TIOCSWINSZ failed: {e}");
-        }
+        let reflowed = apply_session_resize(session_id, size, &server.live_sessions).await;
         note_unpaced_resize_apply(session_id, &server.live_sessions).await;
-        // The recompute is debounced, so this apply lands well after the
-        // participants' own `RequestSnapshot`s were answered at the pre-reflow
-        // grid; without a push they would render that stale grid forever.
         if reflowed {
             broadcast_post_resize_snapshot(session_id, &server.live_sessions).await;
         }
@@ -11006,6 +10987,10 @@ fn apply_mode_change_to_share(
     }
     let mut action = ModeChangeAction { window_id, detached: Vec::new(), broadcast: false };
     share.mode = snapshot.mode;
+    share.grid.pending.clear();
+    for participant in share.participants.values_mut() {
+        participant.viewports.clear();
+    }
     match snapshot.mode {
         scribe_config::SharingMode::FreeForAll => {
             share.control = ControlState::FreeForAll;
@@ -14514,6 +14499,7 @@ fn retain_ai_state(
     if let Some(prompts) = session.prompt_state.as_mut() {
         prompts.note_prompt_progress(&ai_state.state, at);
     }
+    session.ai_state_revision = session.ai_state_revision.wrapping_add(1);
     session.ai_state = Some(ai_state.clone());
 }
 
@@ -18712,6 +18698,31 @@ mod tests {
         TerminalSize { cols, rows, cell_width: 8, cell_height: 16 }
     }
 
+    #[tokio::test]
+    async fn shared_viewports_compete_only_within_the_same_session() {
+        let owner = test_writer();
+        let viewer = test_writer();
+        let (shares, window) = shared_window_with_participant(&owner).await;
+        let (a, b) = (SessionId::new(), SessionId::new());
+        shares
+            .write()
+            .await
+            .get_mut(&window)
+            .unwrap()
+            .add_participant(Participant::local(&viewer, false));
+        record_viewport_report(&shares, window, &owner, a, viewport(80, 47)).await;
+        record_viewport_report(&shares, window, &viewer, a, viewport(90, 37)).await;
+        record_viewport_report(&shares, window, &owner, b, viewport(71, 42)).await;
+        let mut shares = shares.write().await;
+        let share = shares.get_mut(&window).unwrap();
+        assert_eq!(share.smallest_viewport(a), Some((37, 80)));
+        assert_eq!(share.smallest_viewport(b), Some((42, 71)));
+        share.grid.pending.clear();
+        share.remove_participant_by_writer(&viewer);
+        assert_eq!(share.grid.pending, HashSet::from([a]));
+        assert_eq!(share.smallest_viewport(a), Some((47, 80)));
+    }
+
     /// Finding #24: a drag's worth of viewport reports used to arm one uncancelled
     /// 250 ms timer each, so every report drove its own apply. The burst must now
     /// arm exactly one timer, and reports landing while it sleeps must restart the
@@ -18721,10 +18732,13 @@ mod tests {
         let writer = test_writer();
         let (window_shares, window_id) = shared_window_with_participant(&writer).await;
 
+        let session = SessionId::new();
         let mut armed = Vec::new();
         for step in 0..12u16 {
             let report = viewport(120 - step, 40);
-            armed.extend(record_viewport_report(&window_shares, window_id, &writer, report).await);
+            armed.extend(
+                record_viewport_report(&window_shares, window_id, &writer, session, report).await,
+            );
         }
 
         assert_eq!(armed.len(), 1, "a report burst arms exactly one trailing timer");
@@ -18746,8 +18760,9 @@ mod tests {
         let writer = test_writer();
         let (window_shares, window_id) = shared_window_with_participant(&writer).await;
 
+        let session = SessionId::new();
         let (debounce, generation) =
-            record_viewport_report(&window_shares, window_id, &writer, viewport(100, 30))
+            record_viewport_report(&window_shares, window_id, &writer, session, viewport(100, 30))
                 .await
                 .expect("the first report arms a timer");
         assert!(
@@ -18755,7 +18770,7 @@ mod tests {
         );
 
         assert!(
-            record_viewport_report(&window_shares, window_id, &writer, viewport(90, 30))
+            record_viewport_report(&window_shares, window_id, &writer, session, viewport(90, 30))
                 .await
                 .is_some(),
             "a later report arms its own trailing apply"
@@ -18769,10 +18784,15 @@ mod tests {
         let writer = test_writer();
         let (window_shares, window_id) = shared_window_with_participant(&writer).await;
 
-        let (debounce, generation) =
-            record_viewport_report(&window_shares, window_id, &writer, viewport(100, 30))
-                .await
-                .expect("the first report arms a timer");
+        let (debounce, generation) = record_viewport_report(
+            &window_shares,
+            window_id,
+            &writer,
+            SessionId::new(),
+            viewport(100, 30),
+        )
+        .await
+        .expect("the first report arms a timer");
         window_shares.write().await.remove(&window_id);
 
         assert!(

@@ -32,7 +32,12 @@ all-or-nothing oversize refusal and an 8 MiB queued-paste budget, plus at most o
 Mobile claims require a delivered viewport, compatible desktop participants and permitted acquisition policy. Sequenced writes cannot repeat, cross a session move or survive disconnect; expiry must not corrupt a partial request.
 
 `crates/scribe-server/src/ipc_server/tests/session_input.rs` drives production
-session RPCs over bounded streams and captures actual PTY writes. It checks
+session RPCs over bounded streams and captures actual PTY writes. A `List`
+after the first typed character must drop the Pi wait without losing the
+provider. Rejected input and wheel reports must leave attention intact.
+The wheel case checks both SGR directions, stale mode and cell bounds, and
+refusal without input permission. `apps/mobile/test/viewport_test.dart` checks
+the touched cell after panning and keeps viewing gestures local. The harness also checks
 initial-read and desktop opt-in refusals, text plus Enter, duplicate sequence
 rejection, a paste written unchanged or bracketed by terminal mode and refused
 when it carries an escape, scope changes and request-and-grant petitions. A petition appears in
@@ -3166,7 +3171,7 @@ The oracle for the signal count is a size reporter running inside the pane — a
 
 ### Shared-Grid Debounce E2E
 
-`tests/e2e/func/viewport-debounce.sh` asserts the trailing half of the shared-window grid debounce: a drag that outlives one debounce window costs the pane exactly one `SIGWINCH`, and it lands on the last reported size.
+`tests/e2e/func/viewport-debounce.sh` checks that a shared pane receives one `SIGWINCH` at the final drag size while its sibling keeps its original dimensions and receives no signal.
 
 It reuses the in-pane `trap 'winch=$((winch+1))' WINCH` oracle for the same reason the geometry script does — a mid-drag apply and its correction leave no trace in any screen snapshot. Phase 1 is what makes the test reach the code at all: `Resize` is only a viewport report in a shared mode, and the mode is snapshotted onto the share at claim time, so the script rewrites the config to `free_for_all` and restarts the disposable server *before* the harness daemon says Hello. Phase 3 then reports 16 viewports 50 ms apart — closer together than the 250 ms debounce, but a full second end to end — and fails loudly if the drag happened to fit inside one window, since nothing would have been coalesced. A per-report timer fails phase 4 with a double-digit signal count; the pre-fix binary times out there.
 

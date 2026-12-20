@@ -1734,6 +1734,12 @@ Authoritative terminal modes determine key encoding and optional Enter after
 committed text. Writes recheck authority after obtaining the PTY writer; uncertain
 writes are never resent automatically.
 
+A successful mobile text, key or paste write acknowledges the current prompt
+through [[crates/scribe-server/src/ipc_server.rs#dismiss_persisted_attention_state]],
+just like desktop typing. The next session list no longer reports that wait or
+approval. A newer agent state, errors, processing and background work survive.
+Reading, scrolling and unsuccessful writes never acknowledge a prompt.
+
 Viewport reads and accepted input renew a 15-second lease. Idle expiry preserves
 partially received request frames and clears desktop notices. Detach, sever and
 disconnect release only that connection's lease; desktop attachment and session
@@ -1870,11 +1876,11 @@ Design lives in `specs/015-multi-machine-sharing/`, which described three modes;
 
 A shared window has no control to pass: every participant types, so the roster carries no holder and there are no claim, request or grant frames. [[crates/scribe-server/src/ipc_server.rs#broadcast_share_roster]] pushes the full-state `ShareRoster` to every participant on each membership or mode change.
 
-The session runs one authoritative grid sized smallest-attached-wins (FR-012): each participant's `Resize` is stored as its viewport (ungated in shared modes), and [[crates/scribe-server/src/ipc_server.rs#apply_authoritative_grid|apply_authoritative_grid]] recomputes `min(rows)` × `min(cols)` over the attached viewports once the reports settle, driving the existing `resize_term` + `TIOCSWINSZ` path; because it is a pure function of the participant set it never flaps, and a participant detaching regrows the grid to the next-smallest.
+Each participant reports a separate viewport per attached session (FR-012). [[crates/scribe-server/src/ipc_server.rs#apply_authoritative_grid]] computes `min(rows)` × `min(cols)` for each pending session across only its reporters. A hover reattaching one pane cannot resize its siblings. A departing viewer marks just its reported sessions for regrowth. A change of sharing mode clears old reports, and a settled batch drops sessions that left the window.
 
-Because that recompute is debounced, its apply is a deferred one in exactly the sense [[server#Sessions#Terminal Resize]] describes: [[crates/scribe-server/src/ipc_server.rs#apply_grid_to_window_sessions|apply_grid_to_window_sessions]] pushes the post-reflow `ScreenSnapshot` to each session's attached sinks, so every participant repaints at the authoritative grid instead of holding the viewport it happened to report.
+[[crates/scribe-server/src/ipc_server.rs#apply_session_resize]] applies the resulting sizes through the same mobile override and PTY path as [[server#Sessions#Terminal Resize]]. Only reflowed sessions push a post-resize `SessionReplay` to their sinks.
 
-That 250 ms debounce is trailing and single-armed. The first report arms one timer ([[crates/scribe-server/src/ipc_server.rs#AuthoritativeGrid#arm_trailing_apply|arm_trailing_apply]]); every report that lands while it counts down bumps the grid's report generation and restarts the window rather than arming a timer of its own ([[crates/scribe-server/src/ipc_server.rs#await_settled_viewport_reports|await_settled_viewport_reports]]). A continuous drag therefore costs one apply once it stops. With a timer per report each apply matured 250 ms behind its own report, so a drag that outlived one window drove a stream of mid-drag `TIOCSWINSZ` calls — and one `SIGWINCH` each — into every session in the window.
+That 250 ms debounce is trailing and single-armed. The first report arms one timer ([[crates/scribe-server/src/ipc_server.rs#AuthoritativeGrid#arm_trailing_apply|arm_trailing_apply]]); every report that lands while it counts down bumps the grid's report generation and restarts the window rather than arming a timer of its own ([[crates/scribe-server/src/ipc_server.rs#await_settled_viewport_reports|await_settled_viewport_reports]]). A continuous drag costs one apply per affected session once it stops.
 
 Changing any sharing key applies live over `ConfigReloaded` with no restart: [[crates/scribe-server/src/ipc_server.rs#reconcile_shares_for_mode_change]] rewrites active shares immediately. Switching to take control detaches every remote participant with the legacy `WindowTakenOver` displaced notice; switching to share makes everyone a typist; and [[crates/scribe-server/src/ipc_server/mobile_control.rs#sharing_changed]] ends every phone lease and request granted under the old setting.
 

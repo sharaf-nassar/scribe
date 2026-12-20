@@ -94,6 +94,63 @@ void main() {
     expect(sizes.last, greaterThan(14));
   });
 
+  testWidgets(
+    'fullscreen wheel follows the painted cell only with permission',
+    (tester) async {
+      final events = <(int, int, bool)>[];
+      final history = <int>[];
+      Future<void> show({required bool typing, required bool wheel}) =>
+          tester.pumpWidget(
+            MaterialApp(
+              home: Center(
+                child: SizedBox(
+                  width: 320,
+                  height: 300,
+                  child: SessionViewport(
+                    frame: frameOf(
+                      const ['Pi'],
+                      columns: 80,
+                      rows: 36,
+                      wheel: wheel,
+                    ),
+                    fontSize: 14,
+                    controlling: typing,
+                    onHistory: history.add,
+                    onWheel: (x, y, up) => events.add((x, y, up)),
+                  ),
+                ),
+              ),
+            ),
+          );
+      await show(typing: true, wheel: true);
+      final view = find.byType(SessionViewport);
+      await tester.drag(view, const Offset(-90, 0));
+      await tester.pumpAndSettle();
+      expect(events, isEmpty);
+      final cell = SessionViewport.cellFor(14);
+      final grid = tester.getRect(
+        find.byKey(const ValueKey('terminal-pixels')),
+      );
+      final center = tester.getCenter(view);
+      for (final dy in [90.0, -90.0]) {
+        await tester.dragFrom(center, Offset(0, dy));
+        await tester.pumpAndSettle();
+        expect(events.last, (
+          ((center.dx - grid.left) / cell.width).floor(),
+          ((center.dy + dy - grid.top) / cell.height).floor(),
+          dy > 0,
+        ));
+      }
+      expect(history, isEmpty);
+      events.clear();
+      await show(typing: false, wheel: true);
+      await tester.drag(view, const Offset(0, 90));
+      await show(typing: true, wheel: false);
+      await tester.drag(view, const Offset(0, 90));
+      expect(events, isEmpty);
+    },
+  );
+
   test('fit-width picks the largest size that shows every column', () {
     final size = SessionViewport.fitFontSize(132, 400);
     expect(SessionViewport.cellFor(size).width * 132, lessThanOrEqualTo(400));
