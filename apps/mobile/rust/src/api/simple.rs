@@ -418,6 +418,13 @@ impl Dial {
             result = connect(options) => result,
         }
     }
+
+    /// Connect to the demo computer, which lives inside the app: sample
+    /// sessions to try every screen on, with no network and no pairing.
+    pub async fn connect_demo(&self) -> Result<RemoteSession, Failure> {
+        let observer = crate::demo::connect().await.map_err(Failure::from)?;
+        Ok(RemoteSession::over(observer))
+    }
 }
 
 async fn connect(options: ConnectionOptions) -> Result<RemoteSession, Failure> {
@@ -453,19 +460,24 @@ async fn connect(options: ConnectionOptions) -> Result<RemoteSession, Failure> {
     )
     .await
     .map_err(Failure::from)?;
-    let (cancelled, _) = watch::channel(false);
-    Ok(RemoteSession {
-        layout_available: observer.layout_available(),
-        observer: Mutex::new(observer),
-        previous_frame: Mutex::new(None),
-        pixels: Mutex::new(PixelCache::default()),
-        previous_windows: Mutex::new(None),
-        previews: Mutex::new(std::collections::HashMap::new()),
-        cancelled,
-    })
+    Ok(RemoteSession::over(observer))
 }
 
 impl RemoteSession {
+    #[flutter_rust_bridge::frb(ignore)]
+    fn over(observer: Observer) -> Self {
+        let (cancelled, _) = watch::channel(false);
+        Self {
+            layout_available: observer.layout_available(),
+            observer: Mutex::new(observer),
+            previous_frame: Mutex::new(None),
+            pixels: Mutex::new(PixelCache::default()),
+            previous_windows: Mutex::new(None),
+            previews: Mutex::new(std::collections::HashMap::new()),
+            cancelled,
+        }
+    }
+
     #[flutter_rust_bridge::frb(sync)]
     pub fn close(&self) {
         self.cancelled.send_replace(true);

@@ -4036,6 +4036,53 @@ page. `apps/mobile/generate-notices.py` rebuilds that asset from the license
 files of every crate the bridge links, grouped by identical text; rerun it
 after `rust/Cargo.lock` changes.
 
+### Demo computer
+
+The first screen always offers a demo computer: sample sessions that run inside the app, so every screen can be tried with no computer to hand. It needs no network, pairing, approval or storage.
+
+It exists for two readers. Someone who installs the app before setting up
+their computer would otherwise see an empty list, and whoever reviews the
+app for a store has a phone and nothing else. A list of screenshots would
+serve neither, so the demo is a real host and not a mock of the screens.
+
+`apps/mobile/rust/src/demo.rs` is that host. It answers the session protocol
+([[protocol#Mobile Display Frames]]) to the app's own client over an
+in-memory pipe, which [[crates/scribe-remote-core/src/client.rs#Observer#over]]
+accepts in place of a verified TLS stream, so the Rust client, the bridge,
+`Connection` and all three screens run unchanged: the window map with its
+workspaces, tabs and previews, attaching, taking and releasing control,
+typing, the key row, paste, scrollback, and resizing a session to the phone.
+[[apps/mobile/rust/src/demo.rs#Host#answer]] is the whole server: one
+request, one reply. Images are the one thing a session can show that the
+demo does not.
+
+Its four sessions are scripts in `apps/mobile/rust/src/demo/programs.rs`,
+and nothing is executed on the phone: there is no shell behind them, which
+an iPhone would not allow anyway. One is a shell with a dozen commands over
+a made-up home directory, with history, completion and the usual control
+keys. One is an agent that waits for permission, works when given it and
+then idles, so the list has a session waiting on a person and the state
+marks move. One is a server printing a log line every second and a half,
+which gives scrollback something to scroll. The last has already printed how
+to connect a real computer. Their words say what they are: the shell opens
+by saying it runs inside the app and that nothing leaves the phone. Nothing
+they print is wider than 46 columns, which is what a phone shows of an
+80-column session at its usual text size, so the demo reads without panning.
+
+A session keeps its lines unwrapped and lays them out for whatever grid is
+asked ([[apps/mobile/rust/src/demo/screen.rs#Screen#frame]]), which is what
+lets it reflow when the phone fits it to itself and back to 80 by 24 on
+release. Text is laid out by display width, so whatever a keyboard can send
+(wide characters, combining marks) still makes a frame the client accepts.
+
+The computer is one per process and outlives a connection, as a real one
+does: the app drops its link in the background, and returning finds the
+sessions as they were. A connection that ends gives back any control it
+held. On the Dart side the demo is one constant, `demoHost` in
+`apps/mobile/lib/connection.dart`, known by identity: connecting to it skips
+the VPN check, the device credential and the dial, and it is never saved,
+so it cannot appear among the user's computers or be mistaken for one.
+
 ### Phone interface
 
 What the app asks of the phone it runs on is declared once, in `apps/mobile/pigeons/device.dart`, and generated into the Dart caller and the Kotlin and Swift interfaces the two phones implement.

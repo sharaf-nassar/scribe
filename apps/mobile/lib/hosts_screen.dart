@@ -287,6 +287,23 @@ class _HostsScreenState extends State<HostsScreen> {
                                 style: Face.caption,
                               ),
                             ),
+                          const SectionLabel('No computer to hand'),
+                          RowTile(
+                            key: const ValueKey('demo-host'),
+                            first: true,
+                            title: demoHost.label,
+                            detail: Text(
+                              'Sample sessions inside this app. Nothing leaves $thisDevice.',
+                              style: Face.caption,
+                            ),
+                            leading: const StatusDot(Shade.live, hollow: true),
+                            trailing: const GlyphIcon(
+                              Glyph.chevron,
+                              size: 16,
+                              color: Shade.quiet,
+                            ),
+                            onTap: () => _link.connect(demoHost),
+                          ),
                           Padding(
                             padding: const EdgeInsets.fromLTRB(20, 32, 20, 0),
                             child: Text(

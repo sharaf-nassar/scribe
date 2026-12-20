@@ -10,6 +10,16 @@ import 'src/rust/api/simple.dart';
 import 'storage.dart';
 import 'terminal_view.dart';
 
+/// The demo computer: sample sessions that run inside the app, for trying
+/// every screen with no computer to hand. It is known by being this object.
+/// It is never saved and has no address, key or approval: nothing is dialled.
+const demoHost = SavedHost(
+  address: 'demo',
+  port: 1,
+  tailnet: false,
+  name: 'Demo computer',
+);
+
 /// A host an explicit local-network search found, before it is trusted.
 typedef FoundHost = ({String name, SavedHost host});
 
@@ -189,7 +199,9 @@ class Connection extends ChangeNotifier with WidgetsBindingObserver {
     } else if (state == AppLifecycleState.resumed) {
       final wasBackground = !_foreground;
       _foreground = true;
-      if (wasBackground && host != null && storageReady) {
+      if (wasBackground &&
+          host != null &&
+          (storageReady || identical(host, demoHost))) {
         unawaited(connect(host!, resume: true));
       }
     }
@@ -210,7 +222,9 @@ class Connection extends ChangeNotifier with WidgetsBindingObserver {
   }
 
   Future<void> connect(SavedHost target, {bool resume = false}) async {
-    if (!storageReady || !_foreground || _disposed) return;
+    // The demo keeps nothing on the phone, so it needs no storage either.
+    final demo = identical(target, demoHost);
+    if ((!storageReady && !demo) || !_foreground || _disposed) return;
     final reopen = resume ? selected : null;
     _cancelConnection();
     final generation = _generation;
@@ -241,23 +255,26 @@ class Connection extends ChangeNotifier with WidgetsBindingObserver {
               : 'Turn on Tailscale to reach this computer.',
         );
       }
-      final credential = await _credential();
+      final credential = demo ? null : await _credential();
       if (_disposed || generation != _generation || !_foreground) return;
       final dial = Dial();
       _dial = dial;
       _set(() {
-        status =
-            'Authenticating. Approve $thisDevice on ${target.label} if it asks.';
+        status = demo
+            ? 'Opening the demo computer'
+            : 'Authenticating. Approve $thisDevice on ${target.label} if it asks.';
       });
-      final remote = await dial.connect(
-        options: ConnectionOptions(
-          host: target.address,
-          port: target.port,
-          tailnet: target.tailnet,
-          credential: credential,
-          fingerprint: target.pin,
-        ),
-      );
+      final remote = demo
+          ? await dial.connectDemo()
+          : await dial.connect(
+              options: ConnectionOptions(
+                host: target.address,
+                port: target.port,
+                tailnet: target.tailnet,
+                credential: credential,
+                fingerprint: target.pin,
+              ),
+            );
       if (_disposed || generation != _generation || !_foreground) {
         remote.close();
         remote.dispose();
@@ -269,7 +286,7 @@ class Connection extends ChangeNotifier with WidgetsBindingObserver {
           ? await remote.windows(force: true)
           : null;
       if (_disposed || generation != _generation) return;
-      await saved.remember(target);
+      if (!demo) await saved.remember(target);
       if (_disposed || generation != _generation) return;
       _set(() {
         sessions = rows;

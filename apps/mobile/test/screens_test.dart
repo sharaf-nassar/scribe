@@ -141,6 +141,9 @@ void main() {
     expect(find.text('rip'), findsOneWidget, reason: 'a saved host is not new');
     expect(find.text('workbench'), findsOneWidget);
     expect(find.text('New'), findsOneWidget);
+    // The demo stays on offer below real computers, and is not one of them.
+    expect(find.byKey(const ValueKey('demo-host')), findsOneWidget);
+    expect(link.saved.hosts, isNot(contains(demoHost)));
     await _shot(tester, '1-computers');
     await tester.tap(find.byKey(const ValueKey('add-host')));
     await _settle(tester);
@@ -241,6 +244,9 @@ void main() {
     addTearDown(link.dispose);
     await _pump(tester, link);
     expect(find.textContaining('turn on local network access'), findsOneWidget);
+    // With no computer yet, the demo is the one thing there is to open.
+    expect(find.text('Demo computer'), findsOneWidget);
+    expect(find.textContaining('Nothing leaves this phone'), findsOneWidget);
     await _shot(tester, '0-first-run');
   });
 

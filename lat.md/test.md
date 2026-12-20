@@ -166,6 +166,37 @@ it, and requires the script's asset names and the desktop's download link to
 be the ones the app asks for. A screen test requires the confirmation sheet
 to show those six words with the full fingerprint.
 
+## Mobile Demo Computer
+
+The demo computer is tested through the app's real client, at three levels, because its whole point is that nothing in the app knows it is a demo. See [[client#Client#Mobile Session Client#Demo computer]].
+
+The Rust tests beside it connect
+[[crates/scribe-remote-core/src/client.rs#Observer]] to a fresh computer.
+That client refuses an invalid layout or frame, so receiving them is the
+check that the demo's are valid: four sessions with one waiting on a person,
+a window of two workspaces whose first has a split tab and a single one, and
+a preview of each. They then take control, type a command and read its
+output, fit the session to 30 by 12 and scroll back, and require the size
+to return on release. A phone that leaves must give back what it held and
+find its typing still there on return, and input under an epoch it was not
+granted must be refused. Each program is driven directly with a clock the
+test supplies: the shell's directory walk, history, completion and control
+keys; the agent's ask, work and idle; the server's log, its catch-up limit
+after an hour unread, and stopping and starting. Everything the programs
+print of their own accord must fit 46 columns. Wide characters and
+combining marks at grids from one column up must lay out as valid frames.
+
+`apps/mobile/test/demo_test.dart` runs the real `Connection` against the real
+Rust side on a phone whose storage refuses and whose VPN is off, and requires
+the demo to connect anyway, save nothing, search for nothing, and carry a
+session through control, typing, resize and release. The screen tests require
+the row on the first screen, with and without saved computers.
+`apps/mobile/integration_test/demo_test.dart` is the same on a phone or
+simulator through the interface itself, with no fixture and no computer: it
+opens the demo, answers the agent and waits for it to finish, runs a command
+in the shell, fits and releases it, and checks the demo was not saved. Like
+the other device tests it is run by hand.
+
 ## Mobile Presence
 
 The desktop always shows which phones are connected and what each may do. The list covers the machine, follows every arrival, attach, control change and departure, and is described per window.

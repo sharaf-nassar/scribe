@@ -20,6 +20,9 @@ and `dev.scribe.scribe_mobile.test` for the debug and profile builds tests run.
 - A computer saved as reached over Tailscale is dialed at its Tailscale address
   and needs the OS VPN up: the user must enable Tailscale and include Scribe in
   its app routing. Tailscale is only the route; its accounts decide nothing.
+- A demo computer is always on offer on the first screen: four sample
+  sessions that run inside the app, for trying every screen with no computer
+  to hand. It uses no network and saves nothing. See "Demo computer" below.
 - Three screens: computers, one computer's windows, one session. Each window
   lists its workspaces as entries and draws the chosen one beneath them as
   the desktop draws it: a bar of tabs over the pane cards of the showing tab,
@@ -118,6 +121,50 @@ job ran. The iPhone side lives in
 check) and `ios/Runner/PrivacyCover.swift`. Nothing is signed or distributed
 yet: there is no App Store Connect record, and the app has not run on a real
 iPhone. It does not update itself; the App Store would.
+
+## Demo computer
+
+"Demo computer" on the first screen opens a host that lives inside the app
+(`rust/src/demo.rs`). It answers the same session protocol as a real
+computer, over an in-memory pipe, so nothing in the app treats it specially:
+the windows screen, the pane previews, taking control, typing, the key row,
+paste, scrollback and fitting a session to the phone all run on it. Its four
+sessions are scripts, and nothing is executed on the phone. One is a shell
+with a few commands (`help` lists them), one an agent that asks permission
+and then works, one a server printing a log, and one a note on connecting a
+real computer. It uses no network, needs no pairing or approval, and is
+never saved.
+
+```sh
+cargo test --manifest-path rust/Cargo.toml demo     # the host and its programs
+flutter test test/demo_test.dart                    # the app's connection on it
+ios/simulator-test.sh <simulator> integration_test/demo_test.dart
+flutter test integration_test/demo_test.dart -d <android device>
+```
+
+### Notes for App Review
+
+An App Store reviewer has an iPhone and no computer running Scribe, and
+guideline 2.1 asks for a way to exercise the app. The demo computer is that
+way. Paste this into "Notes" under App Review Information, and attach a
+short screen recording of the app connected to a real computer:
+
+> Scribe shows and controls the terminal sessions of the user's own Mac or
+> Linux computer, which must be running the free Scribe desktop app. There
+> are no accounts and no sign-in, and the app talks only to computers the
+> user adds.
+>
+> To review without a computer, tap "Demo computer" on the first screen. It
+> is a sample computer built into the app that works exactly like a real
+> one: tap a pane to open a session, tap "Take control" to type (try `help`
+> or `ls` in the first session, or answer `1` in the "agent" session), use
+> the row of keys above the keyboard, drag to scroll back, and use the menu
+> at the top right to copy text or resize the session.
+>
+> Connecting to a real computer additionally asks to use the local network
+> (to find the computer), shows six words to compare with the computer's
+> screen, and waits for the user to approve the phone on the computer. The
+> attached recording shows that flow.
 
 FRB 2.13's native-assets backend builds and bundles the library, but its host-test
 loader still uses `rust/target/release/`. The explicit host build above supplies

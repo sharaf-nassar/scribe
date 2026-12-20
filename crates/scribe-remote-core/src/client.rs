@@ -157,6 +157,16 @@ impl Observer {
         Self::welcome(Box::new(stream)).await
     }
 
+    /// Observe a host at the other end of `stream`, which has already let
+    /// this device in. The phone app's demo computer is one: it lives in the
+    /// app's own process and answers over a pipe, with nothing to verify.
+    pub async fn over<S>(stream: S) -> Result<Self, ClientError>
+    where
+        S: AsyncRead + AsyncWrite + Send + Unpin + 'static,
+    {
+        Self::welcome(Box::new(stream)).await
+    }
+
     async fn welcome(mut stream: Link) -> Result<Self, ClientError> {
         let reply = tokio::time::timeout(IO_TIMEOUT, framing::read(&mut stream, PREAMBLE_LIMIT))
             .await

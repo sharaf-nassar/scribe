@@ -7,7 +7,7 @@ import '../frb_generated.dart';
 
 import 'package:flutter_rust_bridge/flutter_rust_bridge_for_generated.dart';
 
-// These functions are ignored because they are not marked as `pub`: `cancellation`, `connect`, `display_control`, `display_frame`, `display_placement`, `failure`, `fetch_image`, `image_key`, `indexed_color`, `input`, `key`, `parse_accent`, `parse_pin`, `request`, `resolve_color`, `scene`, `window_view`
+// These functions are ignored because they are not marked as `pub`: `cancellation`, `connect`, `display_control`, `display_frame`, `display_placement`, `failure`, `fetch_image`, `image_key`, `indexed_color`, `input`, `io_words`, `key`, `over`, `parse_accent`, `parse_pin`, `request`, `resolve_color`, `scene`, `window_view`
 // These types are ignored because they are neither used by any `pub` functions nor (for structs and enums) marked `#[frb(unignore)]`: `PixelCache`
 // These function are ignored because they are on traits that is not defined in current crate (put an empty `#[frb]` on it to unignore): `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `clone`, `clone`, `clone`, `clone`, `eq`, `eq`, `eq`, `eq`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`
 // These functions are ignored (category: IgnoreBecauseExplicitAttribute): `from`, `from`, `from`, `from`
@@ -37,6 +37,10 @@ abstract class Dial implements RustOpaqueInterface {
   void cancel();
 
   Future<RemoteSession> connect({required ConnectionOptions options});
+
+  /// Connect to the demo computer, which lives inside the app: sample
+  /// sessions to try every screen on, with no network and no pairing.
+  Future<RemoteSession> connectDemo();
 
   factory Dial() => RustLib.instance.api.crateApiSimpleDialNew();
 }

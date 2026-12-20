@@ -6071,6 +6071,23 @@ IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
 DEALINGS IN THE SOFTWARE.
 --------------------------------------------------------------------------------
 scribe-remote-core 0.0.0-dev
+
+The files in this directory are part of Scribe.
+
+Copyright (C) 2026 Sharaf Nassar and the contributors to these files.
+
+They are free software: you can redistribute them and modify them under the
+terms of the GNU General Public License as published by the Free Software
+Foundation, either version 3 of the License, or (at your option) any later
+version. The full text is in the LICENSE file at the root of the repository.
+
+Additional permission under GNU GPL version 3 section 7: these files may
+also be conveyed through app stores whose terms the GPL would otherwise
+forbid, on the conditions set out in the LICENSE-APP-STORE-EXCEPTION file at
+the root of the repository.
+
+Third-party components keep their own licenses.
+--------------------------------------------------------------------------------
 scribe_mobile 0.1.0
 
 GNU GENERAL PUBLIC LICENSE
