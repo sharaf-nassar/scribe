@@ -532,9 +532,9 @@ fn observer_seated(
     participants: &[scribe_common::protocol::ParticipantInfo],
     self_id: u64,
 ) -> bool {
-    let observer = |p: &&scribe_common::protocol::ParticipantInfo| p.participant_id == self_id;
+    // Both connections use the local socket. Welcome assigns the observer its own ID.
     participants.len() == 2
-        && participants.iter().find(observer).is_some_and(|p| !p.is_local)
+        && participants.iter().any(|p| p.participant_id == self_id)
         && participants.iter().any(|p| p.is_local && p.participant_id != self_id)
 }
 
@@ -2607,7 +2607,7 @@ mod tests {
             &mut server,
             &ServerMessage::ShareRoster {
                 window_id,
-                participants: vec![participant(1, true), participant(2, false)],
+                participants: vec![participant(1, true), participant(2, true)],
                 mode: SharingMode::FreeForAll,
             },
         )

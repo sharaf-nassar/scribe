@@ -2469,9 +2469,11 @@ PY
 }
 
 not_detected_seen() {
-    python3 - "$RECORD" "$1" <<'PY'
+    python3 - "$RECORD" "$1" "$2" <<'PY'
 import json, sys
-for line in open(sys.argv[1]):
+wire = open(sys.argv[1], 'rb')
+wire.seek(int(sys.argv[3]))
+for line in wire:
     try: row = json.loads(line)
     except ValueError: continue
     message = row.get("message", {})
@@ -2486,9 +2488,11 @@ PY
 wait_region_cwd() {
     local session="$1" path="$2"
     for _ in $(seq 1 80); do
-        python3 - "$RECORD" "$session" "$path" <<'PY' && return 0
+        python3 - "$RECORD" "$session" "$path" "$3" <<'PY' && return 0
 import json, sys
-for line in open(sys.argv[1]):
+wire = open(sys.argv[1], 'rb')
+wire.seek(int(sys.argv[4]))
+for line in wire:
     try: row = json.loads(line)
     except ValueError: continue
     message = row.get("message", {})
@@ -2514,7 +2518,9 @@ printf '\033]7;file://%s%s\033\\' "${HOSTNAME}" "$PWD"
 SH
 
 set_region_cwd() {
-    local session="$1" left="$2" path="$3"
+    local session="$1" left="$2" path="$3" offset
+    # Restore revisits the same project. Only a new CwdChanged proves the move.
+    offset=$(wc -c <"$RECORD")
     for _ in 1 2 3; do
         # The terminal's exposed lower-left corner, clear of its own board.
         xdotool mousemove --sync --window "$WID" "$(( left + 12 ))" "$(( HEIGHT - 80 ))"
@@ -2522,7 +2528,7 @@ set_region_cwd() {
         sleep 1.5
         xdotool type --clearmodifiers --delay 1 -- ". $REGION_CWD_PROBE $path"
         xdotool key --clearmodifiers Return
-        wait_region_cwd "$session" "$path" && return 0
+        wait_region_cwd "$session" "$path" "$offset" && return 0
     done
     fail "region session $session never changed CWD to $path"
 }
@@ -2596,17 +2602,16 @@ region_flow_mark "$RIGHT_TOP" >/dev/null \
 # A2-BD4: a real CWD loss removes only its own region's board, drawer, lane
 # pin, and Flow. The active A3 region is deliberately the one that loses it.
 PRIMARY_BEFORE_NOT_DETECTED=$(geometry_tuple "$PRIMARY_WORKSPACE")
+# Losing the project root bypasses the board cache. Wait for a new reply.
+NOT_DETECTED_OFFSET=$(wc -c <"$RECORD")
 set_region_cwd "$SECOND_SESSION" "$HALF" /tmp
-# The server's board cache is 30s. Re-enter the region badge after that window
-# so a real CWD change, not a fixture injection, produces NotDetected.
-sleep 31
 for _ in $(seq 1 40); do
     xdotool mousemove --sync --window "$WID" "$(( HALF / 2 ))" "$(( HEIGHT - 80 ))"
     xdotool mousemove --sync --window "$WID" "$(( HALF + 13 ))" 17
-    not_detected_seen "$SECOND_WORKSPACE" && break
+    not_detected_seen "$SECOND_WORKSPACE" "$NOT_DETECTED_OFFSET" && break
     sleep 0.5
 done
-not_detected_seen "$SECOND_WORKSPACE" \
+not_detected_seen "$SECOND_WORKSPACE" "$NOT_DETECTED_OFFSET" \
     || fail "the real /tmp workspace never returned BeadsBoard NotDetected"
 wait_geometry pinned "$SECOND_WORKSPACE" false
 [ "$(geometry_tuple "$PRIMARY_WORKSPACE")" = "$PRIMARY_BEFORE_NOT_DETECTED" ] \

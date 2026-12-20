@@ -133,6 +133,9 @@ def find_strip(
     seam_offset = int(geometry["lanes_padding_top"]) + int(geometry["head_h"])
     for y in range(search_top, search_top + search_height):
         ground = image.pixel(0, y)
+        # A valid row's first run must start at pad_left. Reject blank rows cheaply.
+        if not differs(image.pixel(pad_left, y), ground):
+            continue
         found = runs(
             (differs(image.pixel(x, y), ground) for x in range(width)),
             3,

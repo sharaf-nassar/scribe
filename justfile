@@ -762,6 +762,7 @@ e2e: (_ensure-e2e-image "func")
             func/beads-issue-write.sh) just e2e-func-beads-issue-write ;;
             func/beads-write-contract.sh) just e2e-func-beads-write-contract ;;
             func/pi-ai-lifecycle.sh) just e2e-func-pi-ai-lifecycle ;;
+            func/ci-run-details.sh) SCRIBE_GITHUB_API_URL=http://127.0.0.1:8098 just e2e-func "$script" ;;
             func/env-persistence.sh) SCRIBE_KEYRING=1 just e2e-func "$script" ;;
             *) just e2e-func "$script" ;;
         esac

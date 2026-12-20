@@ -6,6 +6,10 @@ on:
     branches:
       - main
 
+concurrency:
+  group: quality-${{ github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 permissions:
   contents: read
 
@@ -67,6 +71,9 @@ jobs:
             runner: macos-15
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 45
+    env:
+      # Keep debug assertions but omit symbols from CI test binaries.
+      CARGO_PROFILE_TEST_DEBUG: '0'
 
     steps:
       - uses: actions/checkout@v6
@@ -97,7 +104,7 @@ jobs:
             mesa-vulkan-drivers
 
       - name: Install just
-        run: cargo install just --locked --version 1.57.0
+        run: bash dist/ci/install-tool.sh just
 
       - name: Clippy
         run: just clippy

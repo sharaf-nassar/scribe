@@ -25,6 +25,9 @@ env:
 jobs:
   smoke:
     name: PR smoke
+    concurrency:
+      group: e2e-smoke-${{ github.event.pull_request.number || github.run_id }}
+      cancel-in-progress: ${{ github.event_name == 'pull_request' }}
     if: >-
       github.event_name == 'pull_request' ||
       (github.event_name == 'workflow_dispatch' && inputs.suite == 'smoke')
@@ -38,7 +41,10 @@ jobs:
         uses: Swatinem/rust-cache@v2
         with:
           prefix-key: v1-rust
+          shared-key: e2e-release
           cache-bin: 'false'
+          # Keep the compiled dependencies even when a later nightly test fails.
+          cache-on-failure: ${{ github.event_name == 'schedule' }}
 
       - &dependencies
         name: Install build dependencies and just
@@ -54,7 +60,7 @@ jobs:
             libx11-xcb-dev \
             libxkbcommon-x11-dev \
             libzstd-dev
-          cargo install just --locked --version 1.57.0
+          bash dist/ci/install-tool.sh just
 
       # Leave plain docker builds on the default builder so the Beads image
       # can use the loaded visual image as its base.
@@ -122,6 +128,15 @@ jobs:
 
       - name: Run A2/A3 visual contract
         run: just e2e-visual-beads-board
+
+      - name: Upload smoke failure evidence
+        if: failure()
+        uses: actions/upload-artifact@v7
+        with:
+          name: smoke-e2e-${{ github.run_id }}
+          path: test-output/
+          if-no-files-found: ignore
+          retention-days: 7
 
   nightly:
     name: Nightly full suite (informational)

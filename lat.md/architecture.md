@@ -202,6 +202,8 @@ Scribe behavior.
 
 Scribe pins Rust 1.95 for local builds, release CI, and the functional and visual test images so GPUI builds use one supported compiler and native dependency set.
 
+`dist/ci/install-tool.sh` verifies pinned SHA-256 digests before extracting `just`, `cargo-deb` or Minisign into a runner-local directory. `just` and Minisign come from upstream releases. `cargo-quickinstall` supplies `cargo-deb` for both Linux architectures.
+
 The Docker test images install GPUI's font, TLS, Vulkan, Wayland, X11/XKB,
 zstd, and Clang prerequisites. The visual image also selects lavapipe's
 software Vulkan ICD, keeping rendering tests usable on CI runners without a
@@ -225,8 +227,9 @@ The release matrix builds the GPUI client on Apple Silicon and Intel macOS
 runners. Each macOS job stages the GPUI executable with its server and
 helpers, signs the app bundle, creates its DMG once, submits it for
 notarization, staples the accepted ticket, then minisigns the release
-artifact. Linux `.deb` releases continue through the same artifact and
-publish path.
+artifact. Both macOS jobs verify the pinned SHA-256 of the upstream universal
+Minisign archive before extraction, avoiding Homebrew source builds on Intel.
+Linux `.deb` releases continue through the same artifact and publish path.
 
 Release CI disables `Swatinem/rust-cache` caching for `~/.cargo/bin` and uses a cache prefix that excludes older bin-cached archives. This prevents restored caches from replacing the runner's `cargo` shim with unrelated binaries before the release build starts.
 
@@ -293,7 +296,9 @@ by default and older ones do not, and Flutter hands the Rust build whichever
 NDK `ANDROID_NDK_HOME` names ahead of the one Gradle uses. GitHub's runners
 set that variable to an older NDK, so `.github/actions/mobile-toolchain`
 installs the NDK this Flutter builds with and points the variable at it; the
-check catches the same drift anywhere else.
+check catches the same drift anywhere else. Mobile CI and release jobs use
+`setup-java` to cache the Gradle wrapper and dependencies. The Gradle build
+files, wrapper properties and Flutter lockfile key the dependency cache.
 
 The key reaches Gradle only by environment: `SCRIBE_ANDROID_KEYSTORE` (a
 PKCS12 store, alias `scribe-mobile`) and `SCRIBE_ANDROID_KEYSTORE_PASSWORD`.

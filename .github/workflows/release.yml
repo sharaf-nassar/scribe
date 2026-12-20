@@ -64,7 +64,7 @@ jobs:
 
       - name: Install cargo-deb
         if: matrix.os == 'linux'
-        run: cargo install cargo-deb --locked
+        run: bash dist/ci/install-tool.sh cargo-deb
 
       - name: Build release binaries
         run: cargo build --release --target ${{ matrix.target }}
@@ -99,17 +99,7 @@ jobs:
         run: bash dist/ci/sign-notarize-macos.sh
 
       - name: Install minisign
-        env:
-          MATRIX_OS: ${{ matrix.os }}
-        run: |
-          if [[ "$MATRIX_OS" == "linux" ]]; then
-            MSIGN_VER="0.12"
-            ARCH="$(uname -m)"
-            curl -fsSL "https://github.com/jedisct1/minisign/releases/download/${MSIGN_VER}/minisign-${MSIGN_VER}-linux.tar.gz" \
-              | sudo tar xz -C /usr/local/bin --strip-components=2 "minisign-linux/${ARCH}/minisign"
-          else
-            brew install minisign
-          fi
+        run: bash dist/ci/install-tool.sh minisign
 
       - name: Locate and sign artifact
         id: artifact
@@ -193,10 +183,7 @@ jobs:
 
       - name: Install minisign
         if: steps.reuse.outputs.build == 'true'
-        run: |
-          MSIGN_VER="0.12"
-          curl -fsSL "https://github.com/jedisct1/minisign/releases/download/${MSIGN_VER}/minisign-${MSIGN_VER}-linux.tar.gz" \
-            | sudo tar xz -C /usr/local/bin --strip-components=2 "minisign-linux/$(uname -m)/minisign"
+        run: bash dist/ci/install-tool.sh minisign
 
       - name: Sign artifact
         if: steps.reuse.outputs.build == 'true'

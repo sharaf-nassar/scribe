@@ -1370,7 +1370,9 @@ After a failed run 104, a loose tag delete and recreate at the same tracked OID 
 
 Unrelated local refs, access events, and `pack-refs` storage rewrites make no request. The same run retains the disabled and enabled-idle zero-request checks and the shared scheduler cadence.
 
-The same run proves zero requests after a disabled push and across one enabled idle scheduler interval. Before the enabled push, a second capable local connection sets explicit join intent and proves it is the non-holder in the daemon window's two-person roster.
+The same run proves zero requests after a disabled push and across one enabled idle scheduler interval. Before the enabled push, a second capable local connection sets explicit join intent. Both sockets are local, so the observer checks its assigned participant ID and a distinct local peer in the daemon window's two-person roster.
+
+The functional aggregate passes the loopback fixture URL to `ci-run-details.sh` before starting the container, so the server and test agree on the API endpoint.
 
 That participant stays connected through the final production `CiRunState` fanout. Its client model receives exactly the owner's head and state, exposes no host action, and leaves the daemon owner with its trusted run URL.
 
@@ -2517,15 +2519,17 @@ The blocking smoke job has a 70-minute timeout and a warm-runtime target of at m
 
 The informational nightly job has a four-hour timeout and runs the complete `just e2e` and `just e2e-all-visual` aggregates described above. Each aggregate runs even if the other fails, and the job reports a failing outcome without failing the workflow. It never retries; repeated flakes follow the quarantine-bead contract above.
 
-Rust dependencies use `Swatinem/rust-cache` with the compatible `v1-rust` prefix. Docker Buildx imports and exports GitHub Actions layers under separate `e2e-func` and `e2e-visual` scopes, loading the results as the exact `scribe-test-func` and `scribe-test-visual` tags consumed by the just recipes.
+Smoke and nightly use the same `e2e-release` Rust dependency cache key under the `v1-rust` prefix. Scheduled runs save dependencies even if a later test fails, so the next run can reuse them. Docker Buildx imports and exports GitHub Actions layers under separate `e2e-func` and `e2e-visual` scopes, loading the results as the exact `scribe-test-func` and `scribe-test-visual` tags consumed by the just recipes.
 
 Both jobs share the same build steps. `tools/e2e-stage.sh` runs `just build-release` once and stages the five binaries together. Each Dockerfile copies only the binaries it needs and installs the CLI as `scribe`. The functional step builds the `func-runtime` target, because the last stage of `docker/Dockerfile.func` starts from `scribe-test-visual`, which the job builds afterwards. Both steps stamp the `scribe.e2e.inputs` label with the hash from `just --evaluate e2e_image_inputs_hash`, which `e2e-image-current` checks before any script runs. The Buildx builder is created but not selected and each image step names it, so the plain `docker build` calls inside the recipes stay on the default builder. A container-driver builder cannot start a stage from an image in the local store and leaves its own results out of it.
+
+A new PR revision cancels the previous smoke, Quality and Mobile runs for that PR only. Smoke failures retain `test-output/` for seven days when present.
 
 Failed nightly runs upload `test-output/` for 14 days, including `test-output/e2e-visual-summary.jsonl` when the visual aggregate starts. Manual nightly runs upload the same directory even on success and always write suite outcomes to the GitHub Actions step summary for acceptance evidence.
 
 Hosted validation covers the smoke job. Pull-request run 47942970747 on 2026-12-07 passed every step: both image builds, the four functional scripts, the five visual smoke scripts, `e2e-func-beads-board`, whose `docker-beads-read-e2e` dependency also proved the default-builder arrangement, and `e2e-visual-beads-board`. The job took 39 minutes against the 25-minute warm target: about 5 installing packages, 11 compiling release binaries, 15 in `e2e-func-beads-board`, and 3 each in the visual smoke scripts and `e2e-visual-beads-board`. The next run, 47949509715, restored the Rust cache that run saved and took 31 minutes: 6 compiling, 15 in `e2e-func-beads-board`, so the warm target is not met while that contract is in the job. A manual-nightly artifact/summary result still has no hosted run to cite.
 
-`quality.yml` runs `just clippy` and `just test` on `ubuntu-22.04` and `macos-15` through one matrix. A failure on either platform leaves the other running. Both use the same recipes as `just ready`.
+`quality.yml` runs `just clippy` and `just test` on `ubuntu-22.04` and `macos-15` through one matrix. A failure on either platform leaves the other running. Both use the same recipes as `just ready`. Quality sets `CARGO_PROFILE_TEST_DEBUG=0` to reduce compilation time and cache size. Test assertions and overflow checks stay enabled; local builds keep their debug symbols.
 
 The macOS job exists because a Linux runner cannot compile `#[cfg(target_os = "macos")]` code at all. Until it was added, the only thing that ever type-checked that code was `release.yml`'s macOS build leg, which fires on a version tag — too late to stop drift, and it runs no tests. That gap is why a `hdiutil` mount-point parse that could never succeed shipped, alongside denied lints in `macos_proc`, `x11_focus`, and `config`. The job needs no system dependencies: the apt list is Linux-only in both workflows.
 
@@ -2771,8 +2775,9 @@ The shared [`beads_board_image_oracle.py`](../tests/e2e/beads_board_image_oracle
 lane, and collapsed tab alike -- paints its 2px state seam at
 `lanes_padding_top + head_h`, which yields both the strip's own top (the OS
 titlebar is the only offset no contract owns) and each track's left edge and
-width. Card and target coordinates come from that measurement plus the
-contract's row pitch, so a lane that collapsed to its legible header width, a
+width. A valid row's first track starts at `lanes_padding_left`, so rows
+without ink there skip the full scan. Card and target coordinates come from
+that measurement plus the contract's row pitch, so a lane that collapsed to its legible header width, a
 pinned 0.85 share, and a 36px tab are all addressable by the same two helpers.
 Every gesture re-measures, because a card that changed lanes reflows the rail
 behind it. A pinned board is its region's top card, inset `PANE_CARD_MARGIN`
@@ -2926,9 +2931,9 @@ terminal emits OSC 7 to put it on the fixture project before its board is read.
 A pointer Flow entry in the second region must leave the first one's persisted
 furniture, painted track geometry, and strip pixels untouched, and a real pin
 gesture in the first region must not exit the second one's Flow. A real `cd
-/tmp` then produces `NotDetected` for that workspace alone after the server's
-board cache expires: its board pin, board, and Flow all go, while the sibling's
-tuple and rail are unchanged. A2 has no lane-scroll lifetime because it has no
+/tmp` clears the project root, bypassing the board cache. The probe waits for
+fresh CWD and `NotDetected` messages for that session and workspace. Its board
+pin, board, and Flow all go, while the sibling's tuple and rail are unchanged. A2 has no lane-scroll lifetime because it has no
 A2 scroll axis.
 
 #### Restart and restore lifetime

@@ -41,7 +41,7 @@ jobs:
           cache-bin: 'false'
 
       - name: Install just
-        run: cargo install just --locked --version 1.57.0
+        run: bash dist/ci/install-tool.sh just
 
       - name: Build release binaries
         run: just build-release

@@ -11,6 +11,12 @@ runs:
       with:
         distribution: temurin
         java-version: "17"
+        cache: gradle
+        cache-dependency-path: |
+          apps/mobile/android/**/*.gradle.kts
+          apps/mobile/android/gradle.properties
+          apps/mobile/android/gradle/wrapper/gradle-wrapper.properties
+          apps/mobile/pubspec.lock
 
     - uses: subosito/flutter-action@65e5822761c45b7f5db6a348c78e39e77e3ff2dc # v2.24.0
       with:
