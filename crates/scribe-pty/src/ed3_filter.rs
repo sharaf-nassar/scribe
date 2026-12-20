@@ -138,14 +138,6 @@ impl Default for Ed3Filter {
 }
 
 #[cfg(test)]
-impl Ed3Filter {
-    /// Test helper: check suppression state without clearing it.
-    fn was_suppressed(&self) -> bool {
-        self.suppressed
-    }
-}
-
-#[cfg(test)]
 mod tests {
     use super::Ed3Filter;
 
@@ -153,9 +145,12 @@ mod tests {
     fn strips_complete_ed3_sequence() {
         let mut filter = Ed3Filter::new();
 
+        assert!(!filter.take_suppressed());
         let output = filter.filter(b"before\x1b[3Jafter");
 
         assert_eq!(output.as_bytes(), b"beforeafter");
+        assert!(filter.take_suppressed());
+        assert!(!filter.take_suppressed());
         assert_eq!(filter.flush(), None);
     }
 
@@ -165,10 +160,12 @@ mod tests {
 
         let first = filter.filter(b"before\x1b[");
         assert_eq!(first.as_bytes(), b"before");
+        assert!(!filter.take_suppressed());
 
         let second = filter.filter(b"3Jafter");
 
         assert_eq!(second.as_bytes(), b"after");
+        assert!(filter.take_suppressed());
         assert_eq!(filter.flush(), None);
     }
 
@@ -179,6 +176,7 @@ mod tests {
         let output = filter.filter(b"before\x1b[2Jafter");
 
         assert_eq!(output.as_bytes(), b"before\x1b[2Jafter");
+        assert!(!filter.take_suppressed());
         assert_eq!(filter.flush(), None);
     }
 
@@ -191,38 +189,5 @@ mod tests {
         assert_eq!(output.as_bytes(), b"before");
         assert_eq!(filter.flush(), Some(b"\x1b[3".to_vec()));
         assert_eq!(filter.flush(), None);
-    }
-
-    #[test]
-    fn sets_suppressed_flag_on_complete_match() {
-        let mut filter = Ed3Filter::new();
-        assert!(!filter.was_suppressed());
-
-        filter.filter(b"\x1b[3J");
-
-        assert!(filter.was_suppressed());
-        assert!(filter.take_suppressed());
-        // take_suppressed clears the flag.
-        assert!(!filter.take_suppressed());
-    }
-
-    #[test]
-    fn sets_suppressed_flag_across_chunks() {
-        let mut filter = Ed3Filter::new();
-
-        filter.filter(b"\x1b[");
-        assert!(!filter.was_suppressed());
-
-        filter.filter(b"3J");
-        assert!(filter.was_suppressed());
-    }
-
-    #[test]
-    fn no_suppressed_flag_for_non_ed3() {
-        let mut filter = Ed3Filter::new();
-
-        filter.filter(b"\x1b[2J");
-
-        assert!(!filter.was_suppressed());
     }
 }

@@ -1,4 +1,5 @@
 #!/usr/bin/env bash
+[ "${SCRIBE_E2E_SANDBOX:-0}" = "1" ] || { echo 'Run with just e2e-visual settings-anchor.sh' >&2; exit 99; }
 # The settings window opens centred on the Scribe window that asked for it.
 #
 # This is a placement test, not a pixel test: X11 treats creation bounds as a

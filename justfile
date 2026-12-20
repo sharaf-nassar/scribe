@@ -160,7 +160,6 @@ native-macos-terminal-images:
 docker-func profile="release":
     #!/usr/bin/env bash
     set -euo pipefail
-    # A binary is stale when it is absent or older than the newest commit touching crates/.
     requested="{{ profile }}"
     profile="${requested#profile=}"
     case "$profile" in
@@ -183,7 +182,6 @@ docker-unit-client-rebuild:
 docker-visual profile="release":
     #!/usr/bin/env bash
     set -euo pipefail
-    # A binary is stale when it is absent or older than the newest commit touching crates/.
     requested="{{ profile }}"
     profile="${requested#profile=}"
     case "$profile" in
@@ -216,8 +214,12 @@ e2e-func-image-current:
 e2e-visual-image-current:
     just e2e-image-current scribe-test-visual
 
+# Aggregates can reuse images loaded by CI or a previous local run.
+_ensure-e2e-image kind:
+    just e2e-image-current scribe-test-{{ kind }} 2>/dev/null || just docker-{{ kind }}
+
 # Add the official bd release binary to the visual image for the real read-slice proof.
-docker-beads-read-e2e: docker-visual
+docker-beads-read-e2e: (_ensure-e2e-image "visual")
     docker build --target beads-read-e2e -f docker/Dockerfile.func -t scribe-test-beads-read-e2e .
 
 # Run a functional E2E test (e.g. just e2e-func func/smoke.sh)
@@ -365,7 +367,7 @@ e2e-visual-agent-consent: e2e-visual-image-current
     docker run --rm --network none {{ gpu_flags }} -e SCRIBE_SHARED_PANE=1 -e SCRIBE_EXTRA_CONFIG="$(cat tests/e2e/visual/agent-consent-config.toml)" -v ./tests/e2e:/tests:ro {{ e2e_output }} scribe-test-visual /tests/visual/agent-consent-dialog.sh
 
 # Correlated actions need the real GPUI foreground client, not the headless daemon.
-e2e-visual-agent-action: docker-visual
+e2e-visual-agent-action: (_ensure-e2e-image "visual")
     docker run --rm --network none {{ gpu_flags }} -e SCRIBE_EXTRA_CONFIG="$(cat tests/e2e/visual/agent-action-config.toml)" -v ./tests/e2e:/tests:ro {{ e2e_output }} scribe-test-visual /tests/func/agent-action.sh
 
 # Run the feature-015 sharing/control E2E through the wire tap
@@ -429,7 +431,7 @@ e2e-visual-tab-switching: e2e-visual-image-current
 
 # Run the tab-mirror E2E through the shared-pane rig, so the mirror's typed
 # keystrokes and the tab's output are observable on one session.
-e2e-visual-tab-mirror image="scribe-test-visual": e2e-visual-image-current
+e2e-visual-tab-mirror image="scribe-test-visual": (e2e-image-current image)
     docker run --rm --network none {{ gpu_flags }} -e TEST_TIMEOUT=120 -e SCRIBE_SHARED_PANE=1 -v ./tests/e2e:/tests:ro {{ e2e_output }} "{{ image }}" /tests/visual/tab-mirror.sh
 
 # Run the maximized-restore E2E. It stops the client with SIGTERM the way the
@@ -745,11 +747,11 @@ e2e-visual-paste-confirmation: e2e-visual-image-current
 
 # Drive reconnect, a real server upgrade with an unobserved transfer result,
 # mixed-version negotiation, and agent-world ownership through production IPC.
-e2e-func-workspace-transfer: e2e-func-image-current
+e2e-func-workspace-transfer:
     TEST_TIMEOUT=180 just e2e-func func/workspace-transfer.sh
 
 # Full functional E2E suite: build, containerise, run all tests
-e2e: build-release docker-func
+e2e: (_ensure-e2e-image "func")
     #!/usr/bin/env bash
     set -euo pipefail
     mapfile -t scripts < <(find tests/e2e/func -maxdepth 1 -type f -name '*.sh' -perm -u+x -printf 'func/%f\n' | sort)
@@ -767,7 +769,7 @@ e2e: build-release docker-func
 
 # Full visual E2E suite: build once, delegate each executable test to its recipe,
 # collect every result, and leave a crash-tolerant machine-readable summary.
-e2e-all-visual: build-release docker-visual
+e2e-all-visual: (_ensure-e2e-image "visual")
     #!/usr/bin/env bash
     set -uo pipefail
     mappings=(
@@ -811,6 +813,7 @@ e2e-all-visual: build-release docker-visual
         'visual/server-lifecycle.sh|e2e-visual-server-lifecycle'
         'visual/server-upgrade-reattach.sh|e2e-visual-server-upgrade-reattach'
         'visual/session-tooling.sh|e2e-visual-session-tooling'
+        'visual/settings-anchor.sh|e2e-visual'
         'visual/settings-entry.sh|e2e-visual-settings-entry'
         'visual/settings-keybindings.sh|e2e-visual-settings-keybindings'
         'visual/settings-scrollbar.sh|e2e-visual-settings-scrollbar'
@@ -821,7 +824,9 @@ e2e-all-visual: build-release docker-visual
         'visual/tab-drag-cross-window.sh|e2e-visual-tab-drag-cross-window'
         'visual/tab-drag-reorder.sh|e2e-visual-tab-drag-reorder'
         'visual/tab-drag-wayland.sh|e2e-visual-tab-drag-wayland'
+        'visual/tab-mirror.sh|e2e-visual-tab-mirror'
         'visual/tab-switching.sh|e2e-visual-tab-switching'
+        'visual/tab-width.sh|e2e-visual'
         'visual/tab-window-chords.sh|e2e-visual'
         'visual/terminal-image-apps.sh|e2e-visual'
         'visual/terminal-image-renderer.sh|e2e-visual'

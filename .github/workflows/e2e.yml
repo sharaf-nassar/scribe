@@ -33,15 +33,15 @@ jobs:
 
     steps:
       - uses: actions/checkout@v6
-
       - uses: dtolnay/rust-toolchain@1.95.0
-
-      - uses: Swatinem/rust-cache@v2
+      - &rust-cache
+        uses: Swatinem/rust-cache@v2
         with:
           prefix-key: v1-rust
           cache-bin: 'false'
 
-      - name: Install build dependencies and just
+      - &dependencies
+        name: Install build dependencies and just
         run: |
           sudo apt-get update -qq
           sudo apt-get install -y --no-install-recommends \
@@ -53,36 +53,29 @@ jobs:
             libwayland-dev \
             libx11-xcb-dev \
             libxkbcommon-x11-dev \
-            libzstd-dev \
-            mesa-vulkan-drivers
+            libzstd-dev
           cargo install just --locked --version 1.57.0
 
-      # Created but not selected. The just recipes run plain `docker build`,
-      # which must stay on the default builder to see the images loaded below
-      # and to leave its own results in the local image store.
-      - uses: docker/setup-buildx-action@v4
+      # Leave plain docker builds on the default builder so the Beads image
+      # can use the loaded visual image as its base.
+      - &buildx
+        uses: docker/setup-buildx-action@v4
         id: buildx
         with:
           use: false
 
-      - name: Build release binaries
-        run: just build-release
-
-      # `just e2e-func` and `just e2e-visual` reject an image whose
-      # `scribe.e2e.inputs` label is not this tree's input hash.
-      - name: Hash E2E image inputs
+      # Staging runs just build-release. Both Dockerfiles copy from this set.
+      - &stage
+        name: Build and stage E2E binaries
         id: e2e-inputs
         run: |
+          tools/e2e-stage.sh release scribe-server scribe-client scribe-test scribe-hook-helper scribe-cli
           hash="$(just --evaluate e2e_image_inputs_hash)"
           test -n "$hash"
           echo "hash=$hash" >> "$GITHUB_OUTPUT"
 
-      - name: Stage functional binaries
-        run: >-
-          tools/e2e-stage.sh release scribe-server scribe-test
-          scribe-hook-helper scribe-cli
-
-      - name: Build functional image
+      - &functional-image
+        name: Build functional image
         uses: docker/build-push-action@v7
         with:
           builder: ${{ steps.buildx.outputs.name }}
@@ -90,25 +83,19 @@ jobs:
           file: docker/Dockerfile.func
           # The file's last stage starts from scribe-test-visual, built below.
           target: func-runtime
-          build-args: BIN_DIR=target/e2e-stage/release
           labels: scribe.e2e.inputs=${{ steps.e2e-inputs.outputs.hash }}
           load: true
           tags: scribe-test-func
           cache-from: type=gha,scope=e2e-func
           cache-to: type=gha,mode=max,scope=e2e-func
 
-      - name: Stage visual binaries
-        run: >-
-          tools/e2e-stage.sh release scribe-server scribe-client
-          scribe-test scribe-hook-helper scribe-cli
-
-      - name: Build visual image
+      - &visual-image
+        name: Build visual image
         uses: docker/build-push-action@v7
         with:
           builder: ${{ steps.buildx.outputs.name }}
           context: .
           file: docker/Dockerfile.visual
-          build-args: BIN_DIR=target/e2e-stage/release
           labels: scribe.e2e.inputs=${{ steps.e2e-inputs.outputs.hash }}
           load: true
           tags: scribe-test-visual
@@ -147,100 +134,24 @@ jobs:
 
     steps:
       - uses: actions/checkout@v6
-
       - uses: dtolnay/rust-toolchain@1.95.0
-
-      - uses: Swatinem/rust-cache@v2
-        with:
-          prefix-key: v1-rust
-          cache-bin: 'false'
-
-      - name: Install build dependencies and just
-        run: |
-          sudo apt-get update -qq
-          sudo apt-get install -y --no-install-recommends \
-            clang \
-            libdbus-1-dev \
-            libfontconfig-dev \
-            libssl-dev \
-            libvulkan1 \
-            libwayland-dev \
-            libx11-xcb-dev \
-            libxkbcommon-x11-dev \
-            libzstd-dev \
-            mesa-vulkan-drivers
-          cargo install just --locked --version 1.57.0
-
-      # Created but not selected. The just recipes run plain `docker build`,
-      # which must stay on the default builder to see the images loaded below
-      # and to leave its own results in the local image store.
-      - uses: docker/setup-buildx-action@v4
-        id: buildx
-        with:
-          use: false
-
-      - name: Build release binaries
-        run: just build-release
-
-      # `just e2e-func` and `just e2e-visual` reject an image whose
-      # `scribe.e2e.inputs` label is not this tree's input hash.
-      - name: Hash E2E image inputs
-        id: e2e-inputs
-        run: |
-          hash="$(just --evaluate e2e_image_inputs_hash)"
-          test -n "$hash"
-          echo "hash=$hash" >> "$GITHUB_OUTPUT"
-
-      - name: Stage functional binaries
-        run: >-
-          tools/e2e-stage.sh release scribe-server scribe-test
-          scribe-hook-helper scribe-cli
-
-      - name: Build functional image
-        uses: docker/build-push-action@v7
-        with:
-          builder: ${{ steps.buildx.outputs.name }}
-          context: .
-          file: docker/Dockerfile.func
-          # The file's last stage starts from scribe-test-visual, built below.
-          target: func-runtime
-          build-args: BIN_DIR=target/e2e-stage/release
-          labels: scribe.e2e.inputs=${{ steps.e2e-inputs.outputs.hash }}
-          load: true
-          tags: scribe-test-func
-          cache-from: type=gha,scope=e2e-func
-          cache-to: type=gha,mode=max,scope=e2e-func
-
-      - name: Stage visual binaries
-        run: >-
-          tools/e2e-stage.sh release scribe-server scribe-client
-          scribe-test scribe-hook-helper scribe-cli
-
-      - name: Build visual image
-        uses: docker/build-push-action@v7
-        with:
-          builder: ${{ steps.buildx.outputs.name }}
-          context: .
-          file: docker/Dockerfile.visual
-          build-args: BIN_DIR=target/e2e-stage/release
-          labels: scribe.e2e.inputs=${{ steps.e2e-inputs.outputs.hash }}
-          load: true
-          tags: scribe-test-visual
-          cache-from: type=gha,scope=e2e-visual
-          cache-to: type=gha,mode=max,scope=e2e-visual
+      - *rust-cache
+      - *dependencies
+      - *buildx
+      - *stage
+      - *functional-image
+      - *visual-image
 
       - name: Prepare artifact directory
         run: mkdir -p test-output
 
       - name: Run functional suite
         id: functional
-        continue-on-error: true
         run: just e2e
 
       - name: Run visual suite
         id: visual
-        if: always()
-        continue-on-error: true
+        if: always() && steps.functional.outcome != 'skipped'
         run: just e2e-all-visual
 
       - name: Write run summary
@@ -272,15 +183,3 @@ jobs:
           path: test-output/
           if-no-files-found: warn
           retention-days: 14
-
-      - name: Report nightly outcome
-        if: always()
-        env:
-          FUNCTIONAL_OUTCOME: ${{ steps.functional.outcome }}
-          VISUAL_OUTCOME: ${{ steps.visual.outcome }}
-        run: |
-          if [[ "$FUNCTIONAL_OUTCOME" != success || \
-                "$VISUAL_OUTCOME" != success ]]; then
-            echo 'One or more nightly E2E suites failed.' >&2
-            exit 1
-          fi

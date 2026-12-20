@@ -23715,12 +23715,6 @@ mod tests {
         );
     }
 
-    #[test]
-    fn restore_placement_starts_settled_without_a_saved_position() {
-        // A window that was never restoring must persist the size it came up at.
-        assert!(RestorePlacement::Settled.settled(false));
-    }
-
     // @lat: [[test#Test Harness#GPUI Client Headless Suites#Refused restore claim decision]]
     #[test]
     fn refused_restore_claim_is_dropped_before_session_list() {

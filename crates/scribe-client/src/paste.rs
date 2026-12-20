@@ -246,7 +246,6 @@ mod tests {
     fn large_paste_splits_into_frames_the_server_accepts() {
         let text = "x".repeat(super::MAX_KEY_INPUT_CHUNK * 2 + 17);
         let chunks = super::paste_chunks(&text, false);
-        assert!(chunks.len() > 2);
         assert!(chunks.iter().all(|chunk| chunk.len() <= super::MAX_KEY_INPUT_CHUNK));
         assert_eq!(chunks.concat(), text.as_bytes());
     }
@@ -256,14 +255,8 @@ mod tests {
     fn bracketed_markers_ride_only_the_first_and_last_frame() {
         let text = "y".repeat(super::MAX_KEY_INPUT_CHUNK * 2);
         let chunks = super::paste_chunks(&text, true);
-        assert!(chunks.len() >= 3);
         assert!(chunks.iter().all(|chunk| chunk.len() <= super::MAX_KEY_INPUT_CHUNK));
-        let joined = chunks.concat();
-        assert!(joined.starts_with(b"\x1b[200~"));
-        assert!(joined.ends_with(b"\x1b[201~"));
-        // Exactly one marker pair across the whole paste, so the shell sees one
-        // contiguous region rather than one per frame.
-        assert_eq!(joined.len(), text.len() + 12);
+        assert_eq!(chunks.concat(), format!("\x1b[200~{text}\x1b[201~").as_bytes());
     }
 
     // @lat: [[client#GPUI Client Spike#Bracketed Paste Gate]]

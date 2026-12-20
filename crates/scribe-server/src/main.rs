@@ -12,83 +12,16 @@ use scribe_common::error::ScribeError;
 use scribe_common::macos_launchd::{self, LaunchdSlot};
 use scribe_common::socket::server_socket_path;
 
-mod attach_flow;
-mod child_identity;
-mod clipboard_state;
-mod config;
-mod env_store;
-mod handoff;
-mod hook_ingress;
-mod ipc_server;
-mod macos_proc;
-mod mirror_stream;
-mod pty_guard;
-mod releases;
-mod search_cache;
-mod session_frame;
-use scribe_server::session_control;
-mod session_manager;
-mod shell_integration;
-mod state_dump;
-mod stop_classifier;
-// Feature 013: the remote accept path (compiled into this binary via `mod
-// ipc_server`) reaches the Tailscale LocalAPI client through `crate::tailnet`.
-// Re-export the LIBRARY crate's module instead of declaring a second, private
-// in-binary `mod tailnet`: that private copy compiles the module a second time,
-// where its `pub` peer-picker fields (unused by the binary's own call sites) trip
-// dead-code analysis. The library holds one fully-public copy, so this re-export
-// eliminates the double compile AND the dead-code warning — no lint suppression.
-use scribe_server::agent_api;
-use scribe_server::tailnet;
-// Feature 014: likewise, the per-transport LAN state in `mod ipc_server` reaches
-// the device-trust `DeviceId` type through `crate::lan`. Re-export the LIBRARY
-// crate's `lan` module for the identical reason — a second in-binary `mod lan`
-// would recompile its many `pub` discovery/identity/TLS/trust items (unused by
-// the binary) into dead-code warnings.
-use scribe_server::lan;
-// Spec 017 US1-3: the PTY reader and the close paths in `mod ipc_server` reach
-// the per-session exit funnel through `crate::session_exit`. Re-exported from
-// the LIBRARY crate for the same reason as `tailnet`/`lan` — a second in-binary
-// copy would recompile its `pub` items into dead-code warnings.
-use scribe_server::session_exit;
-// CI ref watching is implemented once in the library; binary startup and CWD
-// wiring reach that copy through `crate::git_ref_watcher`.
-pub use scribe_server::git_ref_watcher;
-// The PTY reader owns the library's single terminal-image seam implementation;
-// re-export it here so the binary's `ipc_server` module uses that production
-// type instead of compiling a second copy.
-use scribe_server::terminal_image_state;
-// The reader's reply write-back and capable-sink fan-out live beside that seam;
-// re-export the library's copy for the same single-compile reason.
-use scribe_server::terminal_image_sharing;
-// Combined replay planning lives beside them and is reached from the reader's
-// recovery path; re-export the library's copy for the same reason.
-use scribe_server::terminal_image_replay;
-// The binary's `mod handoff` names the library's image handoff wire type on
-// `HandoffSession`; re-export it so both crates agree on one type.
-use scribe_server::terminal_image_handoff;
-// Spec 017 US1-2: `mod session_manager` opens each child's pidfd and
-// `mod ipc_server` arms the watcher over it, both through
-// `crate::child_watch`. Re-exported for the same reason — the non-Linux build
-// never reaches the watcher itself, so an in-binary copy would report its
-// `pub` items dead there.
-use scribe_server::beads_board;
-use scribe_server::child_watch;
-// The transfer gate + ledger is one small all-`pub` leaf shared by `mod
-// handoff`, `mod state_dump`, and `mod ipc_server`; re-export the library's
-// copy for the same single-compile reason as `tailnet`/`lan`.
-use scribe_server::workspace_transfer;
-mod github_ci;
-mod updater;
-mod workspace_manager;
-
-#[cfg(test)]
-mod handoff_tests;
+use scribe_server::{
+    agent_api, beads_board, config, env_store, git_ref_watcher, github_ci, handoff, ipc_server,
+    releases, session_manager, state_dump, terminal_image_sharing, updater, workspace_manager,
+    workspace_transfer,
+};
 
 /// How long process exit waits on outstanding blocking work before it
 /// abandons those threads and lets the process go.
 ///
-/// Above [`pty_guard::TEARDOWN_KILL_GRACE`] so a session torn down moments
+/// Above [`scribe_server::pty_guard::TEARDOWN_KILL_GRACE`] so a session torn down moments
 /// before the signal still finishes its escalated reap inside the bound; this
 /// is the backstop for every other blocking call — keystore, `netdev`, the
 /// env-store writes — that could otherwise park exit indefinitely.

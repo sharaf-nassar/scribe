@@ -33,15 +33,6 @@ jobs:
           } > "$evidence/runner.txt"
           system_profiler SPDisplaysDataType > "$evidence/display.txt"
 
-      - name: Require native corpus driver
-        run: |
-          driver="$GITHUB_WORKSPACE/tests/native-macos/terminal-images-metal.sh"
-          if [[ ! -f "$driver" || ! -x "$driver" ]]; then
-            printf 'ERROR: native corpus driver is unavailable: %s\n' \
-              "$driver" >&2
-            exit 2
-          fi
-
       - uses: dtolnay/rust-toolchain@1.95.0
 
       - uses: Swatinem/rust-cache@v2

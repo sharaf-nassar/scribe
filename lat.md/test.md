@@ -434,6 +434,8 @@ iOS execution is deferred by the user; it remains unverified.
 
 The suite keeps one strongest oracle per behavior and sends pixel assertions through the real GPUI client instead of a harness renderer.
 
+The server binary imports the library instead of compiling server modules a second time. Library tests cover those modules and the handoff suite. The binary keeps its startup argument and log rotation checks.
+
 ### Screen and replay inspection
 
 The harness exposes JSON snapshots for cell inspection and bounded replay comparisons for attach correctness.
@@ -458,6 +460,8 @@ Overlay, dialog, and paste tests fail on observable output rather than leaving s
 
 `tests/e2e/visual/overlays.sh` and `dialogs.sh` require bounded pixel changes for open, filter, focus, and dismissal transitions. `paste-confirmation.sh` uses the shared pane to prove risky bytes stay off the PTY before and after Escape while plain text passes through.
 
+`settings-entry.sh` and `settings-theme-picker.sh` check live behavior instead of collecting static page and hover screenshots. `settings-anchor.sh` measures the settings window's center on X11, both at first open and after moving its parent and raising settings again.
+
 The screenshot-only reconnect script was removed in favor of attach, server-lifecycle, and cold-restart assertions. Font zoom remains solely in `terminal-zoom.sh`, which checks both pixels and published cell geometry.
 
 ### Compact unit matrices
@@ -465,6 +469,8 @@ The screenshot-only reconnect script was removed in favor of attach, server-life
 Table-driven cases retain branch coverage without one test function per input example.
 
 Clipboard cleanup, LF-to-CRLF filtering, stop classification, child identity, animation policy, and macOS installer failure cleanup now group equivalent input/output cases. Shell-specific quoting still reaches the dispatcher through each quoter's direct test.
+
+ED3 cases check filtered bytes and the read-and-clear flag together. Paste cases bound every frame and compare the joined bytes, including bracket markers. macOS hook repair cases supply a valid SessionEnd command when checking missing, stale, custom, and current status lines.
 
 ## Workspace Transfer Server Transaction
 
@@ -2455,7 +2461,7 @@ Docker E2E recipes default to portable software rendering and keep test sources 
 
 `just e2e-func <script> image=<tag>` and `just e2e-visual <script> image=<tag>` select a prebuilt release or debug image. Both recipes pass through `TEST_TIMEOUT`, `RUST_LOG`, and `SCRIBE_KEYRING` from the host environment.
 
-Each E2E image carries a label hashing its Rust, Cargo, Docker, and packaged-script inputs. Generic and specialized recipes validate that label before running, so a changed binary input fails with a rebuild instruction rather than testing a stale image. `tests/e2e` is bind-mounted and deliberately excluded from the hash: shell-only edits keep the no-rebuild fast path. The `e2e-func-*` wrappers route through the guarded functional entrypoint, except `e2e-func-beads-board`, which rebuilds its derived image; visual wrappers either validate the default visual image or rebuild it (`e2e-visual-agent-action`).
+Each E2E image carries a label hashing its Rust, Cargo, Docker, and packaged-script inputs. Generic and specialized recipes validate that label before running, so a changed binary input fails with a rebuild instruction rather than testing a stale image. `tests/e2e` is bind-mounted and deliberately excluded from the hash: shell-only edits keep the no-rebuild fast path. The aggregates, `e2e-visual-agent-action`, and the Beads image builder reuse matching release images and build missing or stale ones. The Beads recipe still builds its derived image with official `bd`. Explicit `docker-func` and `docker-visual` recipes always request a build.
 
 `just deb-dev` ends with `tests/install/dev-package-smoke.sh --package-only`,
 which extracts the built `scribe-dev` package and byte-compares every renamed
@@ -2491,9 +2497,9 @@ Every recipe runs `--network none` and mounts `./tests/e2e` at `/tests:ro`, leav
 
 Every recipe mounts `/output` through the shared `e2e_output` justfile variable, which also passes the invoking `HOST_UID` and `HOST_GID`. Both entrypoints `chown -R` `/output` back to that identity from their exit trap. The default runtime profile runs the container as root, so without the handback the bind-mounted `test-output/` returns root-owned: `git worktree remove` then fails on an agent worktree and the directory survives the branch, needing a privileged `rm`. Hardened containers already run as that identity, so the chown is a no-op there.
 
-`just e2e` builds the release functional image and runs all executable `tests/e2e/func/*.sh` scripts. Its explicit inventory includes AI launch, bash/zsh/fish launch, and CLI coverage plus every older geometry, lifecycle, input, and persistence script. A sorted inventory comparison aborts before the first container if a script is omitted. Only `env-persistence.sh` receives `SCRIBE_KEYRING=1`; the more expensive encrypted rows in the three AI shell scripts remain the focused opt-in commands documented below.
+`just e2e` runs every executable `tests/e2e/func/*.sh` script in sorted order. It discovers scripts directly, with special dispatch for tests needing a different image, environment, or timeout. Only `env-persistence.sh` receives `SCRIBE_KEYRING=1`; the more expensive encrypted rows in the three AI shell scripts remain the focused opt-in commands documented below.
 
-`just e2e-all-visual` builds the release visual image and runs every executable `tests/e2e/visual/*.sh` test serially. `update-common.sh` is a non-executable sourced helper, not a test. Each test delegates to its specialized recipe when one exists, preserving that recipe's timeout, fixture, and config contract; remaining tests use `e2e-visual`. A sorted inventory-to-mapping comparison makes omissions fatal.
+`just e2e-all-visual` runs every executable `tests/e2e/visual/*.sh` test serially except the manual `drag-latency-probe.sh`. `update-common.sh` is a non-executable sourced helper, not a test. Each test delegates to its specialized recipe when one exists, preserving that recipe's timeout, fixture, and config contract; remaining tests use `e2e-visual`. A sorted inventory-to-mapping comparison makes omissions fatal.
 
 The visual aggregate truncates `test-output/e2e-visual-summary.jsonl` at startup, then immediately appends one JSON object after each script. Rows contain `script`, `recipe`, `status` (`pass` or `fail`), integer `exit_code`, and integer `duration_s`. Failures do not stop later scripts, but any failure makes the aggregate exit nonzero after collection.
 
@@ -2513,13 +2519,13 @@ The informational nightly job has a four-hour timeout and runs the complete `jus
 
 Rust dependencies use `Swatinem/rust-cache` with the compatible `v1-rust` prefix. Docker Buildx imports and exports GitHub Actions layers under separate `e2e-func` and `e2e-visual` scopes, loading the results as the exact `scribe-test-func` and `scribe-test-visual` tags consumed by the just recipes.
 
-The image steps match what `just docker-func` and `just docker-visual` produce. The functional step builds the `func-runtime` target, because the last stage of `docker/Dockerfile.func` starts from `scribe-test-visual`, which the job builds afterwards. Both steps stamp the `scribe.e2e.inputs` label with the hash from `just --evaluate e2e_image_inputs_hash`, which `e2e-image-current` checks before any script runs. The Buildx builder is created but not selected and each image step names it, so the plain `docker build` calls inside the recipes stay on the default builder. A container-driver builder cannot start a stage from an image in the local store and leaves its own results out of it.
+Both jobs share the same build steps. `tools/e2e-stage.sh` runs `just build-release` once and stages the five binaries together. Each Dockerfile copies only the binaries it needs and installs the CLI as `scribe`. The functional step builds the `func-runtime` target, because the last stage of `docker/Dockerfile.func` starts from `scribe-test-visual`, which the job builds afterwards. Both steps stamp the `scribe.e2e.inputs` label with the hash from `just --evaluate e2e_image_inputs_hash`, which `e2e-image-current` checks before any script runs. The Buildx builder is created but not selected and each image step names it, so the plain `docker build` calls inside the recipes stay on the default builder. A container-driver builder cannot start a stage from an image in the local store and leaves its own results out of it.
 
 Failed nightly runs upload `test-output/` for 14 days, including `test-output/e2e-visual-summary.jsonl` when the visual aggregate starts. Manual nightly runs upload the same directory even on success and always write suite outcomes to the GitHub Actions step summary for acceptance evidence.
 
 Hosted validation covers the smoke job. Pull-request run 47942970747 on 2026-12-07 passed every step: both image builds, the four functional scripts, the five visual smoke scripts, `e2e-func-beads-board`, whose `docker-beads-read-e2e` dependency also proved the default-builder arrangement, and `e2e-visual-beads-board`. The job took 39 minutes against the 25-minute warm target: about 5 installing packages, 11 compiling release binaries, 15 in `e2e-func-beads-board`, and 3 each in the visual smoke scripts and `e2e-visual-beads-board`. The next run, 47949509715, restored the Rust cache that run saved and took 31 minutes: 6 compiling, 15 in `e2e-func-beads-board`, so the warm target is not met while that contract is in the job. A manual-nightly artifact/summary result still has no hosted run to cite.
 
-`quality.yml` runs `just clippy` and `just test` on both platforms — `rust-linux` on `ubuntu-22.04` and `rust-macos` on `macos-15` — always through the justfile so CI and the local `just ready` gate cannot drift apart. Before those jobs existed neither command ran anywhere in CI, and over a thousand unit tests executed nowhere.
+`quality.yml` runs `just clippy` and `just test` on `ubuntu-22.04` and `macos-15` through one matrix. A failure on either platform leaves the other running. Both use the same recipes as `just ready`.
 
 The macOS job exists because a Linux runner cannot compile `#[cfg(target_os = "macos")]` code at all. Until it was added, the only thing that ever type-checked that code was `release.yml`'s macOS build leg, which fires on a version tag — too late to stop drift, and it runs no tests. That gap is why a `hdiutil` mount-point parse that could never succeed shipped, alongside denied lints in `macos_proc`, `x11_focus`, and `config`. The job needs no system dependencies: the apt list is Linux-only in both workflows.
 

@@ -1,4 +1,5 @@
 #!/usr/bin/env bash
+[ "${SCRIBE_E2E_SANDBOX:-0}" = "1" ] || { echo 'Run with just e2e-visual tab-width.sh' >&2; exit 99; }
 # Tabs divide the strip they are in up to a cap, and titles use the width they
 # were given.
 #

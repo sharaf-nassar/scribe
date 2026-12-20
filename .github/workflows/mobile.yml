@@ -8,7 +8,7 @@ name: Mobile
 # a Mac (apps/mobile/README.md).
 on:
   pull_request:
-    paths:
+    paths: &mobile-paths
       - apps/mobile/**
       - crates/scribe-remote-core/**
       - Cargo.toml
@@ -18,13 +18,7 @@ on:
   push:
     branches:
       - main
-    paths:
-      - apps/mobile/**
-      - crates/scribe-remote-core/**
-      - Cargo.toml
-      - dist/ci/build-android-apk.sh
-      - .github/actions/mobile-toolchain/**
-      - .github/workflows/mobile.yml
+    paths: *mobile-paths
 
 permissions:
   contents: read

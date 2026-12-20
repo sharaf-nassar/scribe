@@ -270,103 +270,45 @@ mod tests {
     use super::{needs_claude_setup, needs_codex_setup};
 
     #[test]
-    fn claude_missing_scribe_hook_needs_repair() {
-        let settings = r#"{"hooks":{"Stop":[{"hooks":[{"command":"node /tmp/quill.js"}]}]}}"#;
-        assert!(needs_claude_setup(
-            settings,
-            "/Applications/Scribe.app/Contents/Resources/ai-hook-claude.sh",
-            "/Applications/Scribe.app/Contents/Resources/ai-hook-statusline.sh",
-        ));
+    fn claude_repairs_missing_hooks_and_stale_managed_statuslines() {
+        let hook = "/Applications/Scribe.app/Contents/Resources/ai-hook-claude.sh";
+        let statusline = "/Applications/Scribe.app/Contents/Resources/ai-hook-statusline.sh";
+        let current = format!("{hook} session_end");
+        let stop = format!("{hook} stop");
+        let custom = Some("node /tmp/custom.js");
+        for (event, command, line, repair) in [
+            ("SessionEnd", "node /tmp/quill.js session_end", custom, true),
+            ("Stop", stop.as_str(), custom, true),
+            ("SessionEnd", &current, custom, false),
+            ("SessionEnd", &current, None, true),
+            ("SessionEnd", &current, Some("/old/ai-hook-statusline.sh"), true),
+            ("SessionEnd", &current, Some(statusline), false),
+        ] {
+            let mut settings = serde_json::json!({
+                "hooks": { (event): [{"hooks": [{"command": command}]}] }
+            });
+            if let Some(line) = line {
+                settings["statusLine"] = serde_json::json!({"type": "command", "command": line});
+            }
+            assert_eq!(
+                needs_claude_setup(&settings.to_string(), hook, statusline),
+                repair,
+                "{settings}"
+            );
+        }
     }
 
     #[test]
-    fn claude_stop_only_hook_needs_session_end_repair() {
-        let settings = r#"{
-            "hooks":{"Stop":[{"hooks":[{"command":"/Applications/Scribe.app/Contents/Resources/ai-hook-claude.sh stop"}]}]},
-            "statusLine":{"type":"command","command":"node /tmp/custom.js"}
-        }"#;
-        assert!(needs_claude_setup(
-            settings,
-            "/Applications/Scribe.app/Contents/Resources/ai-hook-claude.sh",
-            "/Applications/Scribe.app/Contents/Resources/ai-hook-statusline.sh",
-        ));
-    }
-
-    #[test]
-    fn claude_session_end_hook_with_custom_statusline_is_fresh() {
-        let settings = r#"{
-            "hooks":{"SessionEnd":[{"hooks":[{"command":"/Applications/Scribe.app/Contents/Resources/ai-hook-claude.sh session_end"}]}]},
-            "statusLine":{"type":"command","command":"node /tmp/custom.js"}
-        }"#;
-        assert!(!needs_claude_setup(
-            settings,
-            "/Applications/Scribe.app/Contents/Resources/ai-hook-claude.sh",
-            "/Applications/Scribe.app/Contents/Resources/ai-hook-statusline.sh",
-        ));
-    }
-
-    #[test]
-    fn claude_missing_statusline_without_custom_one_needs_repair() {
-        let settings = r#"{
-            "hooks":{"Stop":[{"hooks":[{"command":"/Applications/Scribe.app/Contents/Resources/ai-hook-claude.sh stop"}]}]}
-        }"#;
-        assert!(needs_claude_setup(
-            settings,
-            "/Applications/Scribe.app/Contents/Resources/ai-hook-claude.sh",
-            "/Applications/Scribe.app/Contents/Resources/ai-hook-statusline.sh",
-        ));
-    }
-
-    #[test]
-    fn claude_stale_scribe_statusline_needs_repair() {
-        let settings = r#"{
-            "hooks":{"Stop":[{"hooks":[{"command":"/Applications/Scribe.app/Contents/Resources/ai-hook-claude.sh stop"}]}]},
-            "statusLine":{"type":"command","command":"/Applications/Old Scribe.app/Contents/Resources/ai-hook-statusline.sh"}
-        }"#;
-        assert!(needs_claude_setup(
-            settings,
-            "/Applications/Scribe.app/Contents/Resources/ai-hook-claude.sh",
-            "/Applications/Scribe.app/Contents/Resources/ai-hook-statusline.sh",
-        ));
-    }
-
-    #[test]
-    fn codex_stop_only_hook_needs_session_end_repair() {
-        let config = r#"[[hooks.Stop]]
-[[hooks.Stop.hooks]]
-command = "\"/Applications/Scribe.app/Contents/Resources/ai-hook-codex.sh\" stop"
-"#;
-        assert!(needs_codex_setup(
-            Some(config),
-            None,
-            "/Applications/Scribe.app/Contents/Resources/ai-hook-codex.sh",
-        ));
-    }
-
-    #[test]
-    fn codex_session_end_hook_in_config_is_fresh() {
-        let config = r#"[[hooks.SessionEnd]]
-[[hooks.SessionEnd.hooks]]
-command = "\"/Applications/Scribe.app/Contents/Resources/ai-hook-codex.sh\" session_end"
-"#;
-        assert!(!needs_codex_setup(
-            Some(config),
-            None,
-            "/Applications/Scribe.app/Contents/Resources/ai-hook-codex.sh",
-        ));
-    }
-
-    #[test]
-    fn codex_without_scribe_hook_needs_repair() {
-        let config = r#"[[hooks.Stop]]
-[[hooks.Stop.hooks]]
-command = "node /tmp/quill.js"
-"#;
-        assert!(needs_codex_setup(
-            Some(config),
-            None,
-            "/Applications/Scribe.app/Contents/Resources/ai-hook-codex.sh",
-        ));
+    fn codex_requires_the_scribe_session_end_command() {
+        let hook = "/Applications/Scribe.app/Contents/Resources/ai-hook-codex.sh";
+        for (command, repair) in [
+            ("node /tmp/quill.js session_end".to_owned(), true),
+            (format!("{hook} stop"), true),
+            (format!("{hook} session_end"), false),
+        ] {
+            let config = format!(r#"command = "{command}""#);
+            assert_eq!(needs_codex_setup(Some(&config), None, hook), repair, "{config}");
+        }
     }
 }
 
