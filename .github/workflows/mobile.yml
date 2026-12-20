@@ -3,8 +3,9 @@ name: Mobile
 # The Android app is otherwise built only when a release is tagged, where a
 # break stops the desktop release too. This builds and tests it whenever
 # something it is made from changes; dist/ci/reuse-android-apk.sh keeps the
-# same list for deciding whether a release rebuilds it. The iPhone app can be
-# built nowhere but on a Mac, so this is also the only place it is compiled.
+# same list for deciding whether a release rebuilds it. The iPhone app is not
+# built here: no release ships it yet, and it is built and tested by hand on
+# a Mac (apps/mobile/README.md).
 on:
   pull_request:
     paths:
@@ -70,95 +71,3 @@ jobs:
         env:
           SCRIBE_ANDROID_DEV_BUILD: "1"
         run: bash dist/ci/build-android-apk.sh 0.0.1
-
-  ios:
-    name: iPhone app
-    # Xcode 26, the oldest Apple accepts uploads from.
-    runs-on: macos-26
-    timeout-minutes: 90
-
-    steps:
-      - uses: actions/checkout@v6
-        with:
-          persist-credentials: false
-
-      - uses: ./.github/actions/mobile-toolchain
-        with:
-          platform: ios
-
-      - name: Fetch packages
-        working-directory: apps/mobile
-        run: flutter pub get --enforce-lockfile
-
-      # Unsigned, which is enough to prove the Swift, the Rust library and
-      # the app link for a real iPhone.
-      - name: Build for an iPhone
-        working-directory: apps/mobile
-        run: flutter build ios --release --no-codesign
-
-      - name: Start a simulator
-        run: |
-          # The newest iPhone the runner has a simulator for.
-          device="$(xcrun simctl list devices available --json | python3 -c '
-          import json, sys
-          runtimes = json.load(sys.stdin)["devices"]
-          print(next(
-              device["udid"]
-              for runtime in sorted(runtimes, reverse=True) if "iOS" in runtime
-              for device in runtimes[runtime] if device["name"].startswith("iPhone")
-          ))')"
-          xcrun simctl boot "$device"
-          echo "SIMULATOR=$device" >> "$GITHUB_ENV"
-
-      # The same test Android runs, against the iPhone's own Keychain and
-      # network browser. The runner advertises a computer for it to find.
-      - name: Test the phone interface on the simulator
-        working-directory: apps/mobile
-        timeout-minutes: 25
-        run: |
-          dns-sd -R scribe-ci _scribe._tcp local 46062 &
-          ios/simulator-test.sh "$SIMULATOR" integration_test/device_test.dart \
-            --dart-define=ADVERTISED=scribe-ci
-
-      # The computer's side of the next test: a real server with a session
-      # in it, built before the test so the test's own clock is not spent
-      # compiling.
-      - name: Build the server fixture
-        run: cargo test -p scribe-server --lib --no-run --jobs 4
-
-      # Pair with that computer, check its fingerprint, watch its session,
-      # take control and type, as the Android emulator run does locally.
-      - name: Use a session from the simulator
-        timeout-minutes: 25
-        run: |
-          mkdir -p "$RUNNER_TEMP/screens"
-          # The app can be pictured here, which Android forbids: these are
-          # the only pictures of it running on an iPhone.
-          (last=; while true; do
-            shot="$RUNNER_TEMP/screens/$(date +%H%M%S).png"
-            xcrun simctl io "$SIMULATOR" screenshot "$shot" > /dev/null 2>&1 || continue
-            # Keep a picture only when the screen has changed.
-            if [ -n "$last" ] && cmp -s "$shot" "$last"; then rm "$shot"; else last="$shot"; fi
-          done) &
-          python3 apps/mobile/run-device-test.py --simulator "$SIMULATOR"
-
-      - name: Keep the pictures
-        if: always()
-        uses: actions/upload-artifact@v7
-        with:
-          name: iphone-screens
-          path: ${{ runner.temp }}/screens
-          if-no-files-found: ignore
-          retention-days: 7
-
-      - name: Show what the app logged
-        if: failure()
-        run: |
-          xcrun simctl spawn "$SIMULATOR" log show --last 30m --style compact \
-            --predicate 'process == "Runner" AND (senderImagePath ENDSWITH "/Flutter" OR processImageUUID == senderImageUUID)' \
-            | tail -150 || true
-          tail -60 test-output/mobile-device-peer.log || true
-          # A crash at launch leaves a report and nothing else.
-          for report in ~/Library/Logs/DiagnosticReports/Runner*; do
-            [ -e "$report" ] && head -80 "$report"
-          done

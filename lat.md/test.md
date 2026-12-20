@@ -110,14 +110,14 @@ with nothing on offer.
 
 ## Mobile Phone Interface
 
-`apps/mobile/integration_test/device_test.dart` holds Android's and iPhone's answers to the phone interface to one behaviour: the same file runs on an Android emulator and on an iPhone simulator in CI.
+`apps/mobile/integration_test/device_test.dart` holds Android's and iPhone's answers to the phone interface to one behaviour: the same file runs on an Android emulator and on an iPhone simulator.
 
 It requires state of exactly the limit to come back as written and a later
 save to replace it, one byte more to be refused with the invalid-state code
 leaving the earlier state intact, a version of the usual shape with a
 positive build number, an answer about the VPN, and a search that answers
 within its window with at most the limit of well-formed addresses. Where the
-machine running it advertises a service, as the CI Mac does, the search must
+machine running it advertises a service (`dns-sd -R` on a Mac), the search must
 find it and resolve it to an IPv4 address and its port.
 Each of its tests gives the phone two minutes, because tests on a device
 have no limit of their own and a phone that never answered would otherwise
@@ -125,7 +125,8 @@ hang the run without naming what it was asked.
 
 `apps/mobile/run-device-test.py`, which runs the viewer against the server
 fixture on an Android emulator, takes `--simulator UDID` to do the same on a
-booted iPhone simulator, and CI runs it there. A simulator shares its Mac's
+booted iPhone simulator. Both are run by hand on a Mac: no workflow builds the
+iPhone app ([[architecture#Architecture#Build Tooling#Mobile Release]]). A simulator shares its Mac's
 loopback, so it needs no tunnel; the driver removes the app first, which is
 what makes its next launch forget saved state. Because the simulator's app
 is built only once the fixture's address is known, the driver has the

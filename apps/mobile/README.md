@@ -109,8 +109,11 @@ flutter build ios --release --no-codesign      # compiles and links, unsigned
 flutter test integration_test/device_test.dart -d <simulator>
 ```
 
-The Mobile workflow's `ios` job does exactly that on every change, and is the
-only place the iPhone app is compiled. The iPhone side lives in
+No workflow builds the iPhone app: it is not released yet, and a Mac job on
+every change bought nothing a release needs. Build and test it by hand on a
+Mac, with `ios/simulator-test.sh <simulator> integration_test/device_test.dart`
+and `python3 run-device-test.py --simulator <simulator>`, which are what the
+job ran. The iPhone side lives in
 `ios/Runner/Device.swift` (Keychain storage, the Bonjour search, the tailnet
 check) and `ios/Runner/PrivacyCover.swift`. Nothing is signed or distributed
 yet: there is no App Store Connect record, and the app has not run on a real

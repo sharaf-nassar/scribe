@@ -124,7 +124,7 @@ the phone itself, asked through one generated interface that Android's
 Verified on an isolated emulator: observation, explicit free-claim and
 request-and-grant control, IME-gated input, classic and placeholder images,
 fit-to-phone geometry with desktop restore, and a 100-reconnect soak. The
-iPhone app is built and its phone interface tested on a simulator in CI; it
+iPhone app is built and tested by hand on a Mac's simulators, not in CI; it
 has not run on a real iPhone, is not signed, and has no App Store Connect
 record. Those, physical-device validation and release memory measurement
 remain open under Beads epic `scribe-8wnk`.
@@ -313,18 +313,12 @@ fails if the committed output differs, and runs the tests of the app's Rust
 side, which is its own Cargo workspace that the repository's tests never
 reach.
 
-Its `ios` job is the only place the iPhone app is compiled, since that needs
-a Mac. On a `macos-26` runner it builds the app unsigned for a real iPhone,
-which proves the Swift, the Rust library and the app link, then boots a
-simulator and runs the phone-interface test there
-([[test#Mobile Phone Interface]]). The runner advertises a `_scribe._tcp`
-service with `dns-sd` for that test to find. It then builds the server
-fixture and runs the viewer test against it from the simulator, taking a
-picture of the simulator whenever its screen changes and keeping them as an artifact:
-iOS lets the app be pictured where Android forbids it, so these are the only
-pictures of the app running on an iPhone. The toolchain action takes a
-`platform` input, so both jobs share the same pinned Flutter and Rust. No
-iPhone build is signed or released yet.
+No workflow builds the iPhone app. That needs a Mac, a job that compiled it
+and ran its simulator tests took half an hour of one on every change to the
+phone app, and no release ships an iPhone build for it to protect. It is
+built and tested by hand on a Mac, with the same scripts the job ran
+([[test#Mobile Phone Interface]]); a job belongs back here when a release
+does ship one.
 
 ### Lint Suppression Guard
 
