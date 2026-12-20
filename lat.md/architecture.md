@@ -129,6 +129,11 @@ has not run on a real iPhone, is not signed, and has no App Store Connect
 record. Those, physical-device validation and release memory measurement
 remain open under Beads epic `scribe-8wnk`.
 
+`apps/mobile/rust/rust-toolchain.toml` lists every target the app's library
+is built for, the machines that run its widget tests included: the build
+hook refuses a host it does not list, which is why an Apple Silicon Mac is
+there beside Linux.
+
 The phone app and `scribe-remote-core` carry an additional permission under
 GPLv3 section 7, `LICENSE-APP-STORE-EXCEPTION`, because an app store's terms
 forbid what the GPL requires a distributor to allow. It covers only

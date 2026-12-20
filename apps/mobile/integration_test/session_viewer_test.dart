@@ -220,7 +220,8 @@ void main() {
         find.byWidgetPredicate(
           (widget) =>
               widget is SessionViewport &&
-              widget.frame.columns < 80 &&
+              // Narrower on a phone, wider on an iPad.
+              widget.frame.columns != 80 &&
               widget.frame.columns >= 20,
         ),
       );

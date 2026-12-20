@@ -6,8 +6,9 @@ simulator shares its Mac's loopback, so it reaches the fixture directly.
 
 `--soak N` runs the reconnect soak instead: N real TLS reconnects, one marker
 command each, with the fixture counting PTY bytes and this driver sampling the
-app's PSS to reject monotonic growth. `--share` sets the fixture host to share
-its sessions, so the same flows type without taking control.
+app's PSS to reject monotonic growth. `--share`, with `--soak` or `--latency`,
+sets the fixture host to share its sessions, so those flows type without
+taking control; the viewer test is about taking control and has no such run.
 
 `--tailscale ADDRESS` binds the fixture to this machine's Tailscale address and
 has the app add it as a computer reached over Tailscale, so a phone on mobile
@@ -92,6 +93,8 @@ def main():
         if args.soak or args.profile or args.physical or args.lan or args.tailscale:
             parser.error("--simulator runs the viewer and latency tests only")
         args.device = args.simulator
+    if args.share and not (args.soak or args.latency):
+        parser.error("--share needs --soak or --latency: the viewer test is about taking control")
     if args.lan and args.tailscale:
         parser.error("--lan and --tailscale each name the one address the fixture binds")
     # Either names the address the phone dials instead of an adb tunnel.

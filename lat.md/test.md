@@ -76,9 +76,10 @@ offered, and reject a status that is both shared and leased.
 `apps/mobile/test/screens_test.dart` opens a shared session and requires the
 key row at once, no "Take control", the header's spoken "Typing is shared
 with the computer", and a session menu without resize or release.
-`python3 apps/mobile/run-device-test.py --share` runs the device flows
-against a sharing fixture, where the soak's markers are typed with no claim
-and still counted byte for byte at the PTY.
+`python3 apps/mobile/run-device-test.py --share`, with `--soak` or
+`--latency`, runs that flow against a sharing fixture, where the soak's
+markers are typed with no claim and still counted byte for byte at the PTY.
+The viewer test takes control, so the driver refuses `--share` alone.
 
 ## Mobile Self-update
 
@@ -267,7 +268,8 @@ requires identical text pixels, plus an edge-to-edge merged background run. The 
 original 80-column geometry. The fixture also commits a green classic Kitty
 image and a blue Unicode-placeholder image; the driver requires both decoded
 placements and samples painted pixels inside each. The explicit resize in the session menu
-narrows the host grid only while controlling; release returns it to 80 columns.
+changes the host grid only while controlling, narrower on a phone and wider on
+an iPad; release returns it to 80 columns.
 Ordinary tests never start this listener, and no user shell or live server is used.
 
 The driver passes `--no-uninstall` to `flutter test` and `--keep-app-running`

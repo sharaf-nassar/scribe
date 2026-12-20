@@ -147,8 +147,9 @@ The profile plateau is about 27 MiB over the 256 MiB release target, and the
 phone is a flagship, not the mid-range device the target is written for.
 Android's summary puts 134 MB of that under Graphics, already present on the
 idle host screen of a plain profile build (235 MB total without the harness).
-Add `--share` to run the same flows against a fixture host that shares its
-sessions, where the phone types without taking control.
+Add `--share` to the soak or to `--latency` to run it against a fixture host
+that shares its sessions, where the phone types without taking control. The
+viewer test is about taking control, so `--share` alone is refused.
 
 `--latency` times key echo, frames and reconnect recovery against an echoing
 fixture. Add `--lan ADDRESS` so the phone connects over Wi-Fi: the default
