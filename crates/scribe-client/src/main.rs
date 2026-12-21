@@ -12033,7 +12033,7 @@ impl TerminalView {
         }
         // Ctrl-hover is resolved from the live window during paint. Bare OSC 8
         // hover updates its cell cache here so non-link motion needs no repaint.
-        if event.modifiers.control
+        if event.modifiers.secondary()
             || !event.modifiers.modified() && self.refresh_osc8_hover(event.position)
         {
             cx.notify();
@@ -12934,7 +12934,8 @@ impl TerminalView {
     /// their opener is observed. OSC 8 keeps that origin through its scheme
     /// confirmation; non-Ctrl callers remain fire-and-forget.
     fn press_opens_link(&mut self, event: &MouseDownEvent, cx: &mut Context<Self>) -> bool {
-        if !event.modifiers.control {
+        // Cmd on macOS: GPUI rewrites Ctrl+left-click there into a right-click.
+        if !event.modifiers.secondary() {
             return false;
         }
         let Some(link) = self.link_at(event.position) else { return false };
@@ -15889,7 +15890,7 @@ impl Render for TerminalView {
             self.refresh_osc8_hover(pointer);
         }
         let hover = bare_hover.then(|| self.osc8_hover.preview.clone()).flatten();
-        let link = if modifiers.control {
+        let link = if modifiers.secondary() {
             self.focused_session().zip(self.link_at(pointer)).map(|(session_id, link)| {
                 LinkUnderlinePaint { session_id, rows: link.rows, style: None }
             })
