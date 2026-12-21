@@ -443,7 +443,7 @@ pub struct StandaloneBadge {
 
 /// The custom titlebar view.
 pub struct TitlebarView {
-    remote_host: Option<gpui::SharedString>,
+    remote_label: Option<gpui::SharedString>,
     colors: TabBarColors,
     height: f32,
     tabs: Vec<TabData>,
@@ -485,7 +485,7 @@ impl TitlebarView {
         Self {
             colors,
             height,
-            remote_host: None,
+            remote_label: None,
             tabs: Vec::new(),
             standalone_badges: Vec::new(),
             show_equalize: false,
@@ -507,9 +507,9 @@ impl TitlebarView {
         }
     }
 
-    /// Reserve space outside the clipped tab strip, even when every tab is full.
+    /// Name the destination for screen readers without taking space from tabs.
     pub fn set_remote_host(&mut self, host: &str) {
-        self.remote_host = Some(format!("REMOTE  ·  {host}").into());
+        self.remote_label = Some(format!("Scribe title bar, remote: {host}").into());
     }
 
     /// Adopt the shell's drop preview; returns whether anything changed.
@@ -1762,6 +1762,16 @@ impl TitlebarView {
         row.child(pill.child(label)).into_any_element()
     }
 
+    /// Stitch the existing gap above the cards, clear of titles and pane bridges.
+    fn remote_stitch(&self) -> gpui::Div {
+        let ink = self.colors.accent.blend(self.colors.active_text.alpha(0.35));
+        div().absolute().left_0().right_0().top_0().h(px(TAB_CARD_TOP_GAP)).bg(gpui::pattern_slash(
+            ink.opacity(0.8),
+            3.0,
+            10.0,
+        ))
+    }
+
     fn render_equalize_button(
         &self,
         window: &Window,
@@ -1781,27 +1791,6 @@ impl TitlebarView {
             )
         })
     }
-
-    fn remote_badge(&self, label: gpui::SharedString) -> gpui::Stateful<gpui::Div> {
-        let accent = self.colors.accent;
-        div()
-            .id("remote-host")
-            .role(Role::Status)
-            .aria_label(label.clone())
-            .h_full()
-            .flex_none()
-            .max_w(gpui::relative(0.45))
-            .px_3()
-            .flex()
-            .items_center()
-            .border_l_2()
-            .border_color(accent)
-            .bg(gpui::Rgba { a: 0.18, ..accent })
-            .text_color(self.colors.active_text)
-            .text_sm()
-            .font_weight(gpui::FontWeight::SEMIBOLD)
-            .child(div().truncate().child(label))
-    }
 }
 
 impl Render for TitlebarView {
@@ -1819,7 +1808,7 @@ impl Render for TitlebarView {
             .track_focus(&self.focus_handle)
             .id("titlebar")
             .role(Role::TitleBar)
-            .aria_label("Scribe title bar")
+            .aria_label(self.remote_label.clone().unwrap_or_else(|| "Scribe title bar".into()))
             .flex()
             .items_center()
             .w_full()
@@ -1828,6 +1817,7 @@ impl Render for TitlebarView {
             .flex_none()
             .h(px(self.height))
             .bg(self.colors.bg)
+            .when(self.remote_label.is_some(), |bar| bar.relative().child(self.remote_stitch()))
             // Declared for Windows, where the platform consults the hit-test
             // areas. X11/Wayland ignore it, so the handlers below drive the move.
             .window_control_area(WindowControlArea::Drag)
@@ -1903,12 +1893,6 @@ impl Render for TitlebarView {
                     .children(standalone_badges),
             )
             .children(equalize)
-            .when_some(self.remote_host.clone(), |bar, label| {
-                let accent = self.colors.accent;
-                bar.relative()
-                    .child(self.remote_badge(label))
-                    .child(div().absolute().left_0().right_0().bottom_0().h(px(2.0)).bg(accent))
-            })
     }
 }
 

@@ -3351,8 +3351,9 @@ impl TerminalView {
         let notifications = Self::start_notifications(&shared, &config, window, cx);
         let drivers =
             Self::start_drivers(Arc::clone(&shared.generation), config.signal(), window, cx);
-        let (status_colors, terminal_colors, scrollbar_style) = Self::theme_palettes(&config);
-        let (chrome, opacity) = (config.config().chrome, clamp_opacity(config.opacity()));
+        let (chrome, status_colors, terminal_colors, scrollbar_style) =
+            Self::theme_palettes(&config, shared.remote_target.is_some());
+        let opacity = clamp_opacity(config.opacity());
         let beads_colors = BeadsBoardColors::from_theme(
             &config.config().theme.chrome,
             &config.config().theme.ansi_colors,
@@ -3494,17 +3495,22 @@ impl TerminalView {
         }
     }
 
-    /// The theme-derived palettes the window paints from: the status bar's
-    /// segment colours, the terminal grid's background plus its resolved
-    /// per-cell palette, and the overlay scrollbar's thumb and tick colours.
-    ///
-    /// Split out of [`Self::new`] so the constructor stays a list of the
-    /// window's collaborators rather than also being where several of them are
-    /// derived.
-    fn theme_palettes(config: &ConfigRuntime) -> (StatusBarColors, GridPalette, ScrollbarStyle) {
+    /// Tint the continuous ground around remote panes, never the terminal palette.
+    fn theme_palettes(
+        config: &ConfigRuntime,
+        remote: bool,
+    ) -> (ChromeColors, StatusBarColors, GridPalette, ScrollbarStyle) {
         let theme = &config.config().theme;
+        let mut chrome = config.config().chrome;
+        if remote {
+            use scribe_client::tab_bar::srgba;
+            let ground = srgba(chrome.tab_bar_bg).blend(srgba(chrome.accent).alpha(0.18));
+            chrome.tab_bar_bg = [ground.r, ground.g, ground.b, ground.a];
+            chrome.status_bar_bg = chrome.tab_bar_bg;
+        }
         (
-            StatusBarColors::from_theme(&theme.chrome, &theme.ansi_colors),
+            chrome,
+            StatusBarColors::from_theme(&chrome, &theme.ansi_colors),
             GridPalette::from_theme(theme),
             ScrollbarStyle::from_theme(theme),
         )
@@ -3837,11 +3843,8 @@ impl TerminalView {
             self.config.config().config.appearance.retained_gpu_bases,
         );
         if plan.theme_changed() {
-            let theme = self.config.config().theme.clone();
-            self.status_colors = StatusBarColors::from_theme(&theme.chrome, &theme.ansi_colors);
-            self.terminal_colors = GridPalette::from_theme(&theme);
-            self.scrollbars.style = ScrollbarStyle::from_theme(&theme);
-            self.chrome = theme.chrome;
+            (self.chrome, self.status_colors, self.terminal_colors, self.scrollbars.style) =
+                Self::theme_palettes(&self.config, self.shared.remote_target.is_some());
             self.prompt_colors = PromptBarColors::from(&self.chrome);
             self.highlight_colors = MatchHighlightColors::from_chrome(&self.chrome);
             self.rebuild_beads_colors();
@@ -14680,10 +14683,8 @@ impl TerminalView {
             .id("terminal-grid")
             .flex_1()
             .relative()
-            // The window ground the pane cards float on: the theme background
-            // stepped darker, so inter-pane gaps read as a layer beneath the
-            // terminal surfaces rather than as seams in one flush surface.
-            .bg(surface(pane_ground(self.terminal_colors.background), self.opacity))
+            // Keep the exposed pane margins continuous with the tab strip.
+            .bg(surface(self.chrome.tab_bar_bg, self.opacity))
             .child(self.grid_area_probe(cx))
             .children(panes)
             .children(region_bars)
@@ -18797,27 +18798,6 @@ fn unhandled_server_message(message: &ServerMessage) {
 /// log line, which is why every drop is named and counted here.
 static UNROUTABLE_ACTIONS: AtomicU64 = AtomicU64::new(0);
 
-/// The ring a pane is drawn with: the owning region's accent when it has focus,
-/// the theme's divider otherwise.
-///
-/// Tinting the focused pane with its *region's* accent is what makes a
-/// two-region window readable at a glance: the ring says both which pane types
-/// go to and which region that pane belongs to.
-/// The window ground behind the pane cards: the theme background with its
-/// colour channels stepped to 80%, so the ground sits one visible layer
-/// below the pane surfaces.
-///
-/// A black or near-black background has nothing left to darken — 80% of
-/// zero is zero, the gaps disappear, and the card border stops meaning
-/// anything — so below a small brightness floor the ground lightens by a
-/// fixed step instead. The layer split survives in both directions; only
-/// which side is darker flips.
-fn pane_ground(bg: [f32; 4]) -> [f32; 4] {
-    // Shared with the theme's `tab_bar_bg` derivation, so the tab strip and
-    // the pane band are one surface by construction.
-    scribe_common::theme::ground_tone(bg)
-}
-
 /// Placeholder painted while a pane's session is still in flight — a restore
 /// replay or a fresh split awaiting `SessionCreated`. Quiet bars set the
 /// card's layout expectation instead of flashing an empty surface. Static by
@@ -22404,16 +22384,32 @@ mod tests {
     }
 
     #[test]
-    fn pane_ground_stays_distinct_on_black() {
+    fn pane_ground_stays_distinct_on_black_and_frames_remote_windows() {
+        use scribe_client::tab_bar::srgba;
+        use scribe_common::theme::ground_tone;
+
         // A black theme cannot darken further: the ground lightens instead,
         // so the card gaps and border never vanish into the background.
-        let black = pane_ground([0.0, 0.0, 0.0, 1.0]);
+        let black = ground_tone([0.0, 0.0, 0.0, 1.0]);
         assert!(black[0] > 0.03 && black[1] > 0.03 && black[2] > 0.03);
         assert!((black[3] - 1.0).abs() < 1e-6);
         // An ordinary background keeps the darker-ground layering.
-        let mid = pane_ground([0.5, 0.4, 0.3, 1.0]);
+        let mid = ground_tone([0.5, 0.4, 0.3, 1.0]);
         assert!((mid[0] - 0.4).abs() < 1e-6);
         assert!(mid[1] < 0.4 && mid[2] < 0.3);
+
+        let config = ConfigRuntime::detached(scribe_client::config::ClientConfig::from_config(
+            scribe_common::config::ScribeConfig::default(),
+        ));
+        let (local, _, panes, _) = TerminalView::theme_palettes(&config, false);
+        let (remote, status, remote_panes, _) = TerminalView::theme_palettes(&config, true);
+        let local = TabBarColors::from(&local);
+        let remote = TabBarColors::from(&remote);
+        assert_eq!(local.bg, srgba(ground_tone(panes.background)));
+        assert_ne!(remote.bg, local.bg);
+        assert_eq!(remote.bg, srgba(status.bg));
+        assert_eq!(remote.active_bg, local.active_bg);
+        assert_eq!(srgba(remote_panes.background), srgba(panes.background));
     }
 
     #[test]
