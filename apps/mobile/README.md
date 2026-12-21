@@ -272,15 +272,14 @@ Beside the APK each release carries `scribe-mobile.json`, one line naming the
 APK's version, version code, size and SHA-256, which installed apps read to
 learn whether a newer one exists.
 
-The `mobile` job of `.github/workflows/release.yml` supplies both. It rebuilds
-the app only when something it is made from changed since the previous
-release (`dist/ci/reuse-android-apk.sh` holds the list: this directory,
-`crates/scribe-remote-core`, the root `Cargo.toml`, the build scripts and the
-workflow). Otherwise it republishes the previous release's APK, signature and
-manifest untouched, so a desktop-only release does not hand phones a new
-version with nothing new in it. `.github/workflows/mobile.yml` builds and
-tests the app on any pull request or push to `main` that touches those same
-files, without the signing key.
+The `mobile` job of `.github/workflows/release.yml` supplies both. Like the
+desktop builds it builds the app from the tag on every release, so the app's
+version is always the release's and phones are offered every release, a
+desktop-only one included. `.github/workflows/mobile.yml` builds and tests
+the app on any pull request or push to `main` that touches what it is made
+from (this directory, `crates/scribe-remote-core`, the root `Cargo.toml`, the
+build script and the workflow), without the signing key, and publishes
+nothing.
 
 A build is `dist/ci/build-android-apk.sh <version>`: an arm64 release APK
 whose version name is the release's and whose version code is derived from it

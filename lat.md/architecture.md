@@ -265,14 +265,14 @@ installed apps look for updates at
 ([[client#Client#Mobile Session Client#Self-update]]). The names have no
 version in them because GitHub's latest redirect matches assets by exact name.
 
-The app is rebuilt only when something it is made from changed.
-`dist/ci/reuse-android-apk.sh` compares this tag with the previous release
-over the app, the shared crate, the root `Cargo.toml`, the build scripts and
-the workflow; when nothing differs it downloads that release's APK, signature
-and manifest and the job publishes them untouched. The manifest then still
-names the older version, which is the truth: phones that have it see no
-update. Any doubt, a missing asset or an APK that does not match its manifest
-among them, falls back to building.
+The app is built from the tag on every release, as the desktop artifacts are,
+so its version is always the release's and each higher version carries a
+higher version code: phones are offered every release, a desktop-only one
+included, as the desktop is offered a phone-only one. An
+earlier scheme carried the previous release's APK forward when a hand-kept
+list of its sources had not changed. It saved a six-minute job that runs
+beside far longer ones, and a source missing from the list would have shipped
+a stale app that no phone was ever told to replace.
 
 `dist/ci/build-android-apk.sh` builds an arm64 release APK and derives
 Android's version code from the version itself (1.2.3 is 1002003), since

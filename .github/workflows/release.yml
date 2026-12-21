@@ -134,11 +134,11 @@ jobs:
           if-no-files-found: error
 
   # The Android app ships in every release under one fixed name, so
-  # releases/latest/download/scribe-mobile.apk always resolves. It is rebuilt
-  # only when something it is made from changed since the previous release;
-  # otherwise that release's APK is carried forward untouched. This job holds
-  # the app's permanent signing key, so it gets a read-only token and the
-  # toolchain action pins its third-party actions to commits.
+  # releases/latest/download/scribe-mobile.apk always resolves. Like the
+  # desktop artifacts it is built from the tag every time, so its version is
+  # the release's. This job holds the app's permanent signing key, so it gets
+  # a read-only token and the toolchain action pins its third-party actions
+  # to commits.
   mobile:
     name: Build (android-arm64)
     runs-on: ubuntu-24.04
@@ -149,25 +149,10 @@ jobs:
       - uses: actions/checkout@v6
         with:
           persist-credentials: false
-          # The previous release's tag, to compare the app's sources with.
-          fetch-depth: 0
-
-      - name: Reuse the previous release's app if nothing changed
-        id: reuse
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          if bash dist/ci/reuse-android-apk.sh; then
-            echo "build=false" >> "$GITHUB_OUTPUT"
-          else
-            echo "build=true" >> "$GITHUB_OUTPUT"
-          fi
 
       - uses: ./.github/actions/mobile-toolchain
-        if: steps.reuse.outputs.build == 'true'
 
       - name: Build and sign APK
-        if: steps.reuse.outputs.build == 'true'
         env:
           ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
           SCRIBE_ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
@@ -182,11 +167,9 @@ jobs:
           cp target/scribe-mobile.apk target/scribe-mobile.json .
 
       - name: Install minisign
-        if: steps.reuse.outputs.build == 'true'
         run: bash dist/ci/install-tool.sh minisign
 
       - name: Sign artifact
-        if: steps.reuse.outputs.build == 'true'
         env:
           MINISIGN_SECRET_KEY: ${{ secrets.MINISIGN_SECRET_KEY }}
         run: |

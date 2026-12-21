@@ -2,10 +2,9 @@ name: Mobile
 
 # The Android app is otherwise built only when a release is tagged, where a
 # break stops the desktop release too. This builds and tests it whenever
-# something it is made from changes; dist/ci/reuse-android-apk.sh keeps the
-# same list for deciding whether a release rebuilds it. The iPhone app is not
-# built here: no release ships it yet, and it is built and tested by hand on
-# a Mac (apps/mobile/README.md).
+# something it is made from changes. Nothing built here is published: every
+# release builds its own. The iPhone app is not built here: no release ships
+# it yet, and it is built and tested by hand on a Mac (apps/mobile/README.md).
 on:
   pull_request:
     paths: &mobile-paths
