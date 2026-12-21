@@ -42,6 +42,11 @@ terminal tab/pane. A workspace region or a Beads/settings surface is not a
 terminal session and is outside this feature. The first app displays one active
 session at a time; it can choose sessions from any window on the selected host.
 
+Amended 2026-12-20: an open session now shows, read-only, what the desktop
+shows around the same terminal, the CI run bar of its project and its Beads
+board. They are reached through a session and are never sessions themselves.
+See [the design](design.md) and [the contract](contract.md).
+
 The first usable Android release supports:
 
 - Saved hosts with explicit LAN or Tailscale transport and existing host ports.

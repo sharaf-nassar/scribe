@@ -5,6 +5,7 @@ import 'package:flutter/material.dart';
 import 'package:flutter/scheduler.dart';
 import 'package:flutter/services.dart';
 
+import 'board_screen.dart';
 import 'connection.dart';
 import 'hosts_screen.dart';
 import 'notices.dart';
@@ -23,8 +24,8 @@ Future<void> main() async {
 }
 
 /// Screens one below the other: computers, one computer's windows, one
-/// session. The stack follows the connection, so a session that ends or a
-/// host that is left takes its screen with it.
+/// session, and that session's board. The stack follows the connection, so
+/// a session that ends or a host that is left takes its screens with it.
 class ScribeApp extends StatefulWidget {
   const ScribeApp({super.key, this.connection, this.updater});
 
@@ -68,6 +69,8 @@ class _ScribeAppState extends State<ScribeApp> {
   /// The screen the user left by going back, undone in the connection.
   void _left(String screen) {
     switch (screen) {
+      case 'board':
+        _link.closeBoard();
       case 'terminal':
         unawaited(_link.backToSessions());
       default:
@@ -87,6 +90,8 @@ class _ScribeAppState extends State<ScribeApp> {
     final want = [
       if (_link.host != null) 'windows',
       if (_link.host != null && _link.selected != null) 'terminal',
+      if (_link.host != null && _link.selected != null && _link.boardOpen)
+        'board',
     ];
     var shared = 0;
     while (shared < want.length &&
@@ -104,6 +109,7 @@ class _ScribeAppState extends State<ScribeApp> {
         settings: RouteSettings(name: screen),
         builder: (context) => switch (screen) {
           'windows' => WindowsScreen(_link),
+          'board' => BoardScreen(_link),
           _ => TerminalScreen(_link),
         },
       );

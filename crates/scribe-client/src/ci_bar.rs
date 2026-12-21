@@ -14,7 +14,7 @@ use gpui::{
 use scribe_common::{
     protocol::{
         CiJob, CiRunConclusion, CiRunDelta, CiRunDetails, CiRunState, CiRunStatus, CiWorkflowRun,
-        CiWorkflowStatus, MAX_CI_TRACKED_HEADS,
+        CiWorkflowStatus,
     },
     theme::Theme,
 };
@@ -64,18 +64,10 @@ impl CiRunBars {
         match delta {
             CiRunDelta::Set(state) => {
                 let heads = self.states.entry(repo_root.clone()).or_default();
-                if let Some(tracked) =
-                    heads.iter_mut().find(|tracked| tracked.head_sha == state.head_sha)
-                {
-                    *tracked = state;
-                    return;
+                // The rule the server applies to the view it keeps.
+                if scribe_common::protocol::show_ci_head(heads, state) {
+                    self.retain_open_details(&repo_root);
                 }
-                // A new head replaces finished work but never a run still
-                // going, so concurrent branches stay visible side by side.
-                heads.retain(|tracked| !terminal(tracked.rollup));
-                heads.insert(0, state);
-                heads.truncate(MAX_CI_TRACKED_HEADS);
-                self.retain_open_details(&repo_root);
             }
             CiRunDelta::Cleared { head_sha } => {
                 let empty = self.states.get_mut(&repo_root).is_some_and(|heads| {
@@ -88,6 +80,24 @@ impl CiRunBars {
                 self.details.remove(&(repo_root, head_sha));
             }
         }
+    }
+
+    /// Drop every head whose time on show is up. The server sends a `Cleared`
+    /// for each head as it retires it; this is for the one whose `Cleared`
+    /// cannot come, because the server that would have sent it was replaced
+    /// and its successor never knew the head.
+    pub fn retire(&mut self, now_epoch_secs: u64) {
+        let over = |state: &CiRunState| {
+            state.shown_until_epoch_secs().is_some_and(|until| until <= now_epoch_secs)
+        };
+        for heads in self.states.values_mut() {
+            heads.retain(|state| !over(state));
+        }
+        self.states.retain(|_, heads| !heads.is_empty());
+        let states = &self.states;
+        self.details.retain(|(root, head), _| {
+            states.get(root).is_some_and(|heads| heads.iter().any(|state| &state.head_sha == head))
+        });
     }
 
     /// Drop cached detail for heads this root no longer tracks.
@@ -125,7 +135,7 @@ impl CiRunBars {
 /// Whether a rollup has stopped moving.
 #[must_use]
 pub const fn terminal(rollup: CiRunStatus) -> bool {
-    matches!(rollup, CiRunStatus::Success | CiRunStatus::Failure | CiRunStatus::Cancelled)
+    rollup.finished()
 }
 
 /// Whether the collapsed band's host actions are available.
@@ -1315,6 +1325,36 @@ mod tests {
         refreshed.head_sha = "head-d".to_owned();
         bars.apply(root, CiRunDelta::Set(refreshed));
         assert_eq!(heads(&bars), ["head-e", "head-d", "head-c"], "an update must not reorder");
+    }
+
+    /// The fixture's runs last changed at 160 seconds.
+    // @lat: [[test#Test Harness#GitHub CI Tracking#Shown heads and their lifetime]]
+    #[test]
+    fn a_band_whose_time_is_up_goes_without_a_server_to_clear_it() {
+        use scribe_common::protocol::{CI_FAILED_SHOWN_SECS, CI_PASSED_SHOWN_SECS};
+        let root = PathBuf::from("/repo");
+        let mut bars = CiRunBars::default();
+        for (head, rollup) in [
+            ("passed", CiRunStatus::Success),
+            ("failed", CiRunStatus::Failure),
+            ("running", CiRunStatus::Running),
+        ] {
+            let shown = CiRunState { head_sha: head.to_owned(), ..state(rollup, false) };
+            // Put straight in: applying one after another would drop the
+            // finished heads to make way for the next.
+            bars.states.entry(root.clone()).or_default().push(shown);
+        }
+        bars.apply_details(root.clone(), CiRunDetails { head_sha: "passed".into(), jobs: vec![] });
+        let heads = |held: &CiRunBars| {
+            held.get(&root).iter().map(|shown| shown.head_sha.clone()).collect::<Vec<_>>()
+        };
+        bars.retire(160 + CI_PASSED_SHOWN_SECS - 1);
+        assert_eq!(heads(&bars), ["passed", "failed", "running"]);
+        bars.retire(160 + CI_PASSED_SHOWN_SECS);
+        assert_eq!(heads(&bars), ["failed", "running"]);
+        assert!(bars.details(&root, "passed").is_none(), "its detail goes with it");
+        bars.retire(160 + CI_FAILED_SHOWN_SECS);
+        assert_eq!(heads(&bars), ["running"], "a run still going is never retired");
     }
 
     // @lat: [[test#GPUI CI Run Bar#Owner actions stay local]]

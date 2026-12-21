@@ -42,6 +42,7 @@ async fn mutual_tls_verifies_host_before_session_data_and_never_replays_failed_r
                 connection_id: "test".into(),
                 control_available: false,
                 layout: false,
+                project: false,
             },
             PREAMBLE_LIMIT,
         )
@@ -82,7 +83,7 @@ async fn cancelling_input_discards_the_stream_and_cached_control() {
         next_request: 1,
         attachment: Some("attachment".into()),
         control_available: true,
-        layout_available: false,
+        announced: Announced::default(),
         next_input: 0,
         control: ControlStatus {
             holder: Some("phone".into()),
@@ -120,7 +121,7 @@ async fn a_shared_session_types_with_epoch_zero_and_offers_no_claim() {
         next_request: 1,
         attachment: Some("attachment".into()),
         control_available: true,
-        layout_available: false,
+        announced: Announced::default(),
         next_input: 0,
         control: ControlStatus { shared: true, ..ControlStatus::default() },
     };
@@ -142,6 +143,120 @@ async fn a_shared_session_types_with_epoch_zero_and_offers_no_claim() {
     let leased = ControlStatus { shared: true, epoch: Some(3), ..ControlStatus::default() };
     assert!(matches!(observer.receive_control(leased), Err(ClientError::Protocol)));
     drop(host.await.unwrap());
+}
+
+fn project_observer(stream: tokio::io::DuplexStream) -> Observer {
+    Observer {
+        stream: Some(Box::new(stream)),
+        next_request: 1,
+        attachment: None,
+        control_available: true,
+        announced: Announced { layout: false, project: true },
+        next_input: 0,
+        control: ControlStatus::default(),
+    }
+}
+
+/// Read one request and send back `reply`, which is given the request's id.
+async fn answer(
+    peer: &mut tokio::io::DuplexStream,
+    reply: impl FnOnce(u64) -> Response,
+) -> Request {
+    let received: Request = framing::read(peer, REQUEST_LIMIT).await.unwrap();
+    framing::write(peer, &reply(received.id()), RESPONSE_LIMIT).await.unwrap();
+    received
+}
+
+fn sample_project(problem: &str) -> crate::project::Project {
+    use crate::project::{BoardHead, Project, Totals};
+    let totals = Totals { backlog: 0, ready: 2, in_progress: 0, blocked: 0, done: 0 };
+    Project {
+        ci: Vec::new(),
+        board: Some(BoardHead { revision: 4, totals, problem: Some(problem.into()) }),
+    }
+}
+
+/// A host leaves the content out of a reply only when it is the content the
+/// request already named, or, for a board, when there is none.
+// @lat: [[test#Test Harness#Mobile Project View]]
+#[tokio::test]
+async fn a_reply_may_leave_out_only_what_the_request_already_named() {
+    use crate::project::Lanes;
+    let (stream, mut peer) = tokio::io::duplex(64 * 1024);
+    let mut observer = project_observer(stream);
+    let host = tokio::spawn(async move {
+        let project = |project| {
+            move |request_id| Response::Project {
+                request_id,
+                revision: 7,
+                now_epoch_secs: 900,
+                project,
+            }
+        };
+        let board = |revision, lanes: Option<Lanes>| {
+            move |request_id| Response::Board { request_id, revision, lanes: lanes.map(Box::new) }
+        };
+        let first = answer(&mut peer, project(Some(sample_project("bd timed out")))).await;
+        assert!(
+            matches!(first, Request::Project { ref workspace_id, known: None, .. } if workspace_id == "ws")
+        );
+        let second = answer(&mut peer, project(None)).await;
+        assert!(matches!(second, Request::Project { known: Some(7), .. }));
+        answer(&mut peer, board(4, Some(Lanes::default()))).await;
+        answer(&mut peer, board(4, None)).await;
+        // No board at all is revision zero, whatever the request named.
+        answer(&mut peer, board(0, None)).await;
+        // A board the request did not name, with its lanes left out.
+        answer(&mut peer, board(5, None)).await;
+        peer
+    });
+    let first = observer.project("ws".into(), None).await.unwrap();
+    assert_eq!((first.revision, first.now_epoch_secs), (7, 900));
+    assert!(first.project.is_some());
+    let same = observer.project("ws".into(), Some(7)).await.unwrap();
+    assert_eq!((same.revision, same.project), (7, None));
+    assert!(observer.board("ws".into(), None).await.unwrap().lanes.is_some());
+    assert_eq!(observer.board("ws".into(), Some(4)).await.unwrap().lanes, None);
+    assert_eq!(observer.board("ws".into(), Some(4)).await.unwrap().revision, 0);
+    // A host that breaks the rule is not asked anything further.
+    assert!(matches!(observer.board("ws".into(), Some(4)).await, Err(ClientError::Protocol)));
+    assert!(matches!(observer.project("ws".into(), None).await, Err(ClientError::Closed)));
+    drop(host.await.unwrap());
+}
+
+/// What the client makes of one project reply to a request naming `known`.
+async fn project_reply(
+    known: Option<u64>,
+    project: Option<crate::project::Project>,
+) -> Result<crate::project::ProjectAnswer, ClientError> {
+    let (stream, mut peer) = tokio::io::duplex(64 * 1024);
+    let mut observer = project_observer(stream);
+    let host = tokio::spawn(async move {
+        let reply = move |request_id| Response::Project {
+            request_id,
+            revision: 9,
+            now_epoch_secs: 900,
+            project,
+        };
+        answer(&mut peer, reply).await;
+        peer
+    });
+    let result = observer.project("ws".into(), known).await;
+    drop(host.await.unwrap());
+    result
+}
+
+/// A project is checked before the app is handed it.
+// @lat: [[test#Test Harness#Mobile Project View]]
+#[tokio::test]
+async fn a_project_past_its_bounds_or_left_out_unasked_is_refused() {
+    let fine = Some(sample_project("bd timed out"));
+    assert!(project_reply(Some(7), fine).await.is_ok());
+    let wordy = sample_project(&"x".repeat(crate::project::MAX_TEXT_BYTES + 1));
+    assert!(matches!(project_reply(None, Some(wordy)).await, Err(ClientError::Protocol)));
+    // Revision nine left out for a phone that holds seven.
+    assert!(matches!(project_reply(Some(7), None).await, Err(ClientError::Protocol)));
+    assert!(project_reply(Some(9), None).await.is_ok());
 }
 
 #[test]

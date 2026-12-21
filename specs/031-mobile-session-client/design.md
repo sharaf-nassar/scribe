@@ -55,8 +55,8 @@ agent's dot breathes unless the system asks for reduced motion.
 
 ## Screens
 
-The app is three screens, one below the other: computers, a computer's
-windows, one session. The stack follows the
+The app is four screens, one below the other: computers, a computer's
+windows, one session, and that session's board. The stack follows the
 connection: a session that ends or a computer that is left takes its screen
 with it, and the system back gesture is the same as the back button.
 Screens slide in from the right and out to the left in 260 ms and never
@@ -171,6 +171,58 @@ last frame instead of leaving it looking live. The header's fit control
 shrinks text until every column shows, and restores the previous size on a
 second tap.
 
+### Project bar
+
+Added 2026-12-20. A session inside a project has one more line, between its
+header and the terminal, for what the desktop shows around the same
+terminal: the CI run bar and the Beads board. It is one 44 dp row in two
+halves, each a button. A project with neither takes no room.
+
+The runs half is a state as a dot and a word ("CI running"), the branch, and
+"+1" when more pushes are showing. One push speaks for the bar: one still
+going, else one that failed, else the newest. Running breathes in the live
+colour, which already means work in flight; passed is ok, failed is error,
+cancelled is quiet, queued is a quiet ring, and a push the computer could
+not refresh reads "Stale" in the attention colour. The board half is the
+word "Beads" and what is open on the board: in progress, ready and blocked
+when it has the line to itself, only the first of those when it shares it.
+
+The halves share the line while each has room and go one above the other on
+a narrow phone or at large text. The bar stays when the keyboard is up. It
+gives way with the header on a screen too short for both.
+
+A finished push does not stay on the bar. The computer shows one that passed
+for ten minutes and one that failed for a day, on its windows and here
+alike, so a phone, which cannot dismiss a run, is not left showing last
+week's.
+
+The runs half opens a sheet: each push as a line of branch and commit with
+its state, then its workflows as rows with how long each has run or took.
+Tapping a workflow copies the link to its run. The phone opens nothing
+itself.
+
+### Board
+
+Added 2026-12-20. The board half opens a screen of its own, since a board of
+hundreds of issues is not a sheet. The desktop's five lanes side by side do
+not fit a phone, and a sideways-scrolling board hides most of itself, which
+is why a window stopped being drawn that way two days earlier. So the lanes
+are entries with their counts, wrapping as a window's workspaces do, the
+chosen one outlined, and its issues are rows beneath: a title on up to two
+lines, then id, priority and age in mono, and "2 blockers" in the attention
+colour where something holds it up. The board opens on In progress, else
+Ready, else whatever holds anything.
+
+An issue opens to a sheet with its full title, lane, epic and the issues it
+waits on, and a button that copies its id. Everything on it comes from the
+board the phone already holds.
+
+The board is read-only by decision, not by omission. Spec 024 gives issue
+detail and writes to the local owner of a window only, and a phone is a
+remote viewer; changing that is a trust decision for that spec, not a
+layout question for this one. A person who wants to act on an issue has the
+session one tap back.
+
 ## Input
 
 Taking control raises the keyboard and typing goes straight to the session;
@@ -204,4 +256,7 @@ the size it will use and that the computer's size returns on release.
 
 Push notifications, images inside previews, switching the computer's own
 active tab from the phone, in-terminal text selection handles, user-defined key rows and gesture remapping, a two-pane
-tablet layout, and iOS.
+tablet layout, and iOS. Of the project bar and board: issue detail and
+editing, the Flow view of an epic, a run's jobs and steps, dismissing a run,
+opening a run's page from the app, and showing either on the windows screen
+before a session is open.

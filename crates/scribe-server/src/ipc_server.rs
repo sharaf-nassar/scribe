@@ -1,6 +1,7 @@
 mod mobile_control;
 mod session_access;
 mod session_layout;
+mod session_project;
 
 use scribe_remote_core::bootstrap::{Hello as RemoteHello, Preamble};
 use std::borrow::Cow;
@@ -636,10 +637,61 @@ pub type LiveSessionRegistry = Arc<RwLock<HashMap<SessionId, LiveSession>>>;
 /// feature 013.
 pub type WindowShares = Arc<RwLock<HashMap<WindowId, WindowShare>>>;
 
-/// Dismissed CI heads per repository, newest first. A root can display several
-/// concurrent heads, so dismissing one must not un-dismiss another; entries
-/// leave on the head's `Cleared` delta and are bounded by the tracked-head cap.
-pub type CiDismissals = Arc<RwLock<HashMap<PathBuf, Vec<String>>>>;
+/// What every viewer of a repository's CI is shown, by repository root. The
+/// server owns it: windows are sent each change to it, and a phone, which is
+/// never sent anything, asks for it.
+#[derive(Default)]
+pub struct CiViews {
+    /// Dismissed heads, newest first. A root can display several concurrent
+    /// heads, so dismissing one must not un-dismiss another; entries leave on
+    /// the head's `Cleared` delta and are bounded by the tracked-head cap.
+    dismissed: HashMap<PathBuf, Vec<String>>,
+    /// The heads on show, newest first, kept by the rule every window
+    /// applies to what it is sent.
+    shown: HashMap<PathBuf, Vec<scribe_common::protocol::CiRunState>>,
+}
+
+impl CiViews {
+    /// Take a head off show, and say whether it was on.
+    fn hide(&mut self, repo_root: &Path, head_sha: &str) -> bool {
+        let Some(heads) = self.shown.get_mut(repo_root) else { return false };
+        let before = heads.len();
+        heads.retain(|state| state.head_sha != head_sha);
+        let hidden = heads.len() != before;
+        if heads.is_empty() {
+            self.shown.remove(repo_root);
+        }
+        hidden
+    }
+
+    /// Take out every head whose time on show is up, and name each.
+    fn retire(&mut self, now_epoch_secs: u64) -> Vec<(PathBuf, String)> {
+        let retired: Vec<_> = self
+            .shown
+            .iter()
+            .flat_map(|(root, heads)| heads.iter().map(move |state| (root, state)))
+            .filter(|(_, state)| ci_time_is_up(state, now_epoch_secs))
+            .map(|(root, state)| (root.clone(), state.head_sha.clone()))
+            .collect();
+        for (root, head_sha) in &retired {
+            self.hide(root, head_sha);
+        }
+        retired
+    }
+}
+
+/// Whether a head has been on show for as long as its outcome earns it.
+fn ci_time_is_up(state: &scribe_common::protocol::CiRunState, now_epoch_secs: u64) -> bool {
+    state.shown_until_epoch_secs().is_some_and(|until| until <= now_epoch_secs)
+}
+
+fn epoch_secs() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |since| since.as_secs())
+}
+
+pub type SharedCiViews = Arc<RwLock<CiViews>>;
 
 /// Feature 013: identity of the client currently controlling a window under the
 /// single-writer ownership model. `Local` is a Unix-socket client on this
@@ -1209,8 +1261,9 @@ pub struct IpcServerState {
     /// every connected window; in `SingleController` mode each share carries one
     /// participant, so all derived state is byte-identical to feature 013.
     pub window_shares: WindowShares,
-    /// Current dismissed CI head per repo, shared across every attached window.
-    pub ci_dismissals: CiDismissals,
+    /// What every viewer of a repo's CI is shown: the heads on show and the
+    /// ones dismissed, shared across every attached window and phone.
+    pub ci_views: SharedCiViews,
     /// Existing tracker loop; detail interest reuses its auth and scheduler.
     pub github_ci_tracker: GithubCiTrackerHandle,
     pub updater_handle: Arc<UpdaterHandle>,
@@ -7175,17 +7228,30 @@ async fn handle_request_beads_board(
     .await;
 
     if lookup.refresh {
-        let cache = context.server.beads_boards.clone();
-        let writer = Arc::clone(context.writer);
-        tokio::spawn(async move {
-            let state = Box::pin(cache.refresh(lookup.key)).await;
-            send_message(
-                &writer,
-                &ServerMessage::BeadsBoard { workspace_id, protocol_version, state },
-            )
-            .await;
-        });
+        let asker = (workspace_id, Arc::clone(context.writer));
+        spawn_beads_board_refresh(context.server, project_root, lookup.key, Some(asker));
     }
+}
+
+/// Finish the read that [`BeadsBoardCache::lookup`] reserved and send what
+/// it found to every local window on the root, whoever started it, and to
+/// `asker` when a connection did. The cache lets one read run at a time, so
+/// a window that asked while another's was under way was answered with the
+/// old board and no read of its own; this is where it gets the new one.
+fn spawn_beads_board_refresh(
+    server: &IpcServerState,
+    project_root: PathBuf,
+    key: PathBuf,
+    asker: Option<(WorkspaceId, SharedWriter)>,
+) {
+    let cache = server.beads_boards.clone();
+    let workspace_manager = Arc::clone(&server.workspace_manager);
+    let window_shares = Arc::clone(&server.window_shares);
+    tokio::spawn(async move {
+        let state = Box::pin(cache.refresh(key)).await;
+        push_beads_board_for_root(&workspace_manager, &window_shares, &project_root, state, asker)
+            .await;
+    });
 }
 
 async fn handle_request_beads_issue_detail(
@@ -7349,19 +7415,23 @@ async fn handle_beads_issue_write(
     let window_shares = Arc::clone(&context.server.window_shares);
     tokio::spawn(async move {
         let state = cache.refresh_after_write(key, generation, lock).await;
-        push_beads_board_for_root(&workspace_manager, &window_shares, &project_root, state).await;
+        push_beads_board_for_root(&workspace_manager, &window_shares, &project_root, state, None)
+            .await;
     });
 }
 
+/// Send a board to every local window on `project_root`, and to `also`, a
+/// connection that asked for it, unless it is already one of those.
 async fn push_beads_board_for_root(
     workspace_manager: &Arc<RwLock<WorkspaceManager>>,
     window_shares: &WindowShares,
     project_root: &Path,
     state: BeadsBoardState,
+    also: Option<(WorkspaceId, SharedWriter)>,
 ) {
     let placements =
         workspace_manager.read().await.window_workspaces_for_project_root(project_root);
-    let recipients = {
+    let mut recipients = {
         let shares = window_shares.read().await;
         placements
             .into_iter()
@@ -7373,6 +7443,13 @@ async fn push_beads_board_for_root(
             })
             .collect::<Vec<_>>()
     };
+    if let Some(asker) = also
+        && !recipients
+            .iter()
+            .any(|(workspace, writer)| *workspace == asker.0 && Arc::ptr_eq(writer, &asker.1))
+    {
+        recipients.push(asker);
+    }
     for (workspace_id, writer) in recipients {
         send_message(
             &writer,
@@ -10710,37 +10787,85 @@ async fn connected_local_window_writers(window_shares: &WindowShares) -> Vec<Sha
 
 /// Publish one tracker delta to capable participants whose window contains the repo.
 /// A dismissed head stays hidden; publishing a different head clears its dismissal.
+/// News of a head whose time on show is already up shows nothing, and takes
+/// off show whatever older news of that head was there.
 pub async fn publish_ci_run_delta(
     workspace_manager: &Arc<RwLock<WorkspaceManager>>,
     window_shares: &WindowShares,
-    dismissals: &CiDismissals,
+    views: &SharedCiViews,
     repo_root: &Path,
     delta: CiRunDelta,
 ) {
-    {
-        let mut dismissed = dismissals.write().await;
-        match &delta {
+    let told = {
+        let mut views = views.write().await;
+        match delta {
             CiRunDelta::Set(state)
-                if dismissed
+                if views
+                    .dismissed
                     .get(repo_root)
                     .is_some_and(|heads| heads.contains(&state.head_sha)) =>
             {
                 return;
             }
-            CiRunDelta::Set(_) => {}
+            // A run the server lost track of a day ago, say: the copy shown
+            // from before that would otherwise read "running" for good.
+            CiRunDelta::Set(state) if ci_time_is_up(&state, epoch_secs()) => {
+                if !views.hide(repo_root, &state.head_sha) {
+                    return;
+                }
+                CiRunDelta::Cleared { head_sha: state.head_sha }
+            }
+            CiRunDelta::Set(state) => {
+                let heads = views.shown.entry(repo_root.to_path_buf()).or_default();
+                scribe_common::protocol::show_ci_head(heads, state.clone());
+                CiRunDelta::Set(state)
+            }
             // The head is gone, so its dismissal has nothing left to suppress.
             CiRunDelta::Cleared { head_sha } => {
-                let empty = dismissed.get_mut(repo_root).is_some_and(|heads| {
-                    heads.retain(|head| head != head_sha);
+                views.hide(repo_root, &head_sha);
+                let empty = views.dismissed.get_mut(repo_root).is_some_and(|heads| {
+                    heads.retain(|head| *head != head_sha);
                     heads.is_empty()
                 });
                 if empty {
-                    dismissed.remove(repo_root);
+                    views.dismissed.remove(repo_root);
                 }
+                CiRunDelta::Cleared { head_sha }
             }
         }
+    };
+    send_ci_run_delta(workspace_manager, window_shares, repo_root, told).await;
+}
+
+/// Retire the finished heads whose time on show is up, telling every window
+/// that shows them. Nothing else ends a finished head short of a newer push
+/// or a dismissal, and a phone can do neither.
+pub(crate) async fn retire_ci_heads(
+    workspace_manager: &Arc<RwLock<WorkspaceManager>>,
+    window_shares: &WindowShares,
+    views: &SharedCiViews,
+    now_epoch_secs: u64,
+) {
+    let retired = views.write().await.retire(now_epoch_secs);
+    for (repo_root, head_sha) in retired {
+        let delta = CiRunDelta::Cleared { head_sha };
+        send_ci_run_delta(workspace_manager, window_shares, &repo_root, delta).await;
     }
-    send_ci_run_delta(workspace_manager, window_shares, repo_root, delta).await;
+}
+
+/// Look every half minute for finished heads to retire.
+pub fn spawn_ci_view_sweeper(
+    workspace_manager: Arc<RwLock<WorkspaceManager>>,
+    window_shares: WindowShares,
+    views: SharedCiViews,
+) {
+    tokio::spawn(async move {
+        let mut tick = tokio::time::interval(std::time::Duration::from_secs(30));
+        loop {
+            tick.tick().await;
+            retire_ci_heads(&workspace_manager, &window_shares, &views, epoch_secs()).await;
+        }
+    });
 }
 
 async fn send_ci_run_delta(
@@ -10776,7 +10901,7 @@ async fn dismiss_ci_run(context: &ClientDispatchContext<'_>, repo_root: PathBuf,
     apply_ci_dismissal(
         &context.server.workspace_manager,
         &context.server.window_shares,
-        &context.server.ci_dismissals,
+        &context.server.ci_views,
         CiDismissRequest {
             window_id: context.window_id,
             writer: context.writer,
@@ -10847,7 +10972,7 @@ async fn ci_detail_interest_allowed(
 async fn apply_ci_dismissal(
     workspace_manager: &Arc<RwLock<WorkspaceManager>>,
     window_shares: &WindowShares,
-    dismissals: &CiDismissals,
+    views: &SharedCiViews,
     request: CiDismissRequest<'_>,
 ) {
     if request.is_remote {
@@ -10872,8 +10997,9 @@ async fn apply_ci_dismissal(
 
     let delta = CiRunDelta::Cleared { head_sha: request.head_sha.clone() };
     {
-        let mut dismissed = dismissals.write().await;
-        let heads = dismissed.entry(request.repo_root.clone()).or_default();
+        let mut views = views.write().await;
+        views.hide(&request.repo_root, &request.head_sha);
+        let heads = views.dismissed.entry(request.repo_root.clone()).or_default();
         heads.retain(|head| head != &request.head_sha);
         heads.insert(0, request.head_sha);
         heads.truncate(MAX_CI_TRACKED_HEADS);
@@ -16045,6 +16171,7 @@ mod tests {
             &shares,
             &repo,
             BeadsBoardState::Unavailable { message: "refreshed".into() },
+            None,
         )
         .await;
 
@@ -16665,7 +16792,7 @@ mod tests {
         publish_ci_run_delta(
             &manager,
             &shares,
-            &CiDismissals::default(),
+            &SharedCiViews::default(),
             &repo,
             CiRunDelta::Set(ci_state("head-a")),
         )
@@ -16771,7 +16898,7 @@ mod tests {
             shares.insert(sender_window, ci_share(&sender_writer, true));
             shares.insert(peer_window, ci_share(&peer_writer, true));
         }
-        let dismissals = CiDismissals::default();
+        let dismissals = SharedCiViews::default();
 
         apply_ci_dismissal(
             &manager,
@@ -16797,7 +16924,7 @@ mod tests {
                 } if repo_root == &repo && head_sha == "head-a"
             ));
         }
-        assert_eq!(dismissals.read().await.get(&repo), Some(&vec!["head-a".to_owned()]));
+        assert_eq!(dismissals.read().await.dismissed.get(&repo), Some(&vec!["head-a".to_owned()]));
 
         publish_ci_run_delta(
             &manager,
@@ -16814,7 +16941,7 @@ mod tests {
                 if state.head_sha == "head-b"
         ));
         assert_eq!(
-            dismissals.read().await.get(&repo),
+            dismissals.read().await.dismissed.get(&repo),
             Some(&vec!["head-a".to_owned()]),
             "a concurrent head's own updates must not un-dismiss another band"
         );
@@ -16834,7 +16961,7 @@ mod tests {
     async fn assert_dismissal_survives_concurrent_head(
         manager: &Arc<RwLock<WorkspaceManager>>,
         shares: &WindowShares,
-        dismissals: &CiDismissals,
+        dismissals: &SharedCiViews,
         repo: &Path,
         peer_client: &mut (impl tokio::io::AsyncRead + Unpin),
     ) {
@@ -16865,7 +16992,7 @@ mod tests {
         )
         .await;
         assert!(
-            !dismissals.read().await.contains_key(repo),
+            !dismissals.read().await.dismissed.contains_key(repo),
             "retiring the head drops the dismissal it existed to suppress"
         );
     }
@@ -18912,7 +19039,7 @@ mod tests {
             beads_boards: BeadsBoardCache::default(),
             live_sessions,
             window_shares: Arc::clone(&window_shares),
-            ci_dismissals: Arc::default(),
+            ci_views: Arc::default(),
             github_ci_tracker: GithubCiTrackerHandle::default(),
             updater_handle: Arc::new(crate::updater::spawn_updater(
                 window_shares,

@@ -3,7 +3,9 @@ import 'dart:ui' as ui;
 
 import 'package:flutter/material.dart';
 import 'package:flutter/rendering.dart';
+import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
+import 'package:scribe_mobile/board_screen.dart';
 import 'package:scribe_mobile/update.dart';
 import 'package:scribe_mobile/connection.dart';
 import 'package:scribe_mobile/device.dart';
@@ -542,6 +544,218 @@ void main() {
     await _shot(tester, '8-more-keys');
   });
 
+  testWidgets('a session in a project shows its runs and its board', (
+    tester,
+  ) async {
+    final link = _staged();
+    addTearDown(link.dispose);
+    _connect(link);
+    _open(link, control: false);
+    await _pump(tester, link);
+    // A project with neither runs nor a board takes no room.
+    final bare = tester.getSize(find.byType(SessionViewport)).height;
+    expect(find.byKey(const ValueKey('project-ci')), findsNothing);
+    expect(find.byKey(const ValueKey('project-board')), findsNothing);
+    final copied = <String>[];
+    tester.binding.defaultBinaryMessenger.setMockMethodCallHandler(
+      SystemChannels.platform,
+      (call) async {
+        if (call.method == 'Clipboard.setData') {
+          copied.add((call.arguments as Map)['text'] as String);
+        }
+        return null;
+      },
+    );
+    addTearDown(
+      () => tester.binding.defaultBinaryMessenger.setMockMethodCallHandler(
+        SystemChannels.platform,
+        null,
+      ),
+    );
+
+    link
+      ..project = sampleProject()
+      ..lanes = sampleLanes()
+      ..report(null);
+    await _settle(tester);
+    // The push still going speaks for the bar, with the other one counted.
+    expect(
+      find.text('CI running  main +1', findRichText: true),
+      findsOneWidget,
+    );
+    // Sharing the line with the runs, the board says the one thing first.
+    expect(
+      find.text('Beads  2 in progress', findRichText: true),
+      findsOneWidget,
+    );
+    expect(tester.getSize(find.byType(SessionViewport)).height, bare - 44);
+    final semantics = tester.ensureSemantics();
+    expect(
+      tester.getSemantics(find.byKey(const ValueKey('project-ci'))),
+      isSemantics(
+        label: 'CI running on main, and 1 more. Show runs.',
+        isButton: true,
+        hasTapAction: true,
+      ),
+    );
+    expect(
+      tester.getSemantics(find.byKey(const ValueKey('project-board'))),
+      isSemantics(
+        label: 'Beads, 2 in progress · 4 ready · 1 blocked. Show the board.',
+        isButton: true,
+        hasTapAction: true,
+      ),
+    );
+    semantics.dispose();
+    await _shot(tester, '11-project-bar');
+
+    // The runs: every push with each of its workflows, and a link to copy.
+    await tester.tap(find.byKey(const ValueKey('project-ci')));
+    await _settle(tester);
+    expect(find.text('CI runs'), findsOneWidget);
+    expect(find.text('main · b86d60b'), findsOneWidget);
+    expect(find.text('fix/lan-approval · c8fb8aa'), findsOneWidget);
+    expect(find.text('Nightly end-to-end'), findsOneWidget);
+    expect(find.text('took 5m 12s'), findsOneWidget);
+    expect(find.text('not started'), findsOneWidget);
+    expect(find.text('Failed'), findsNWidgets(2));
+    await _shot(tester, '12-ci-runs');
+    await tester.tap(find.text('Mobile'));
+    await _settle(tester);
+    expect(copied, ['https://github.com/acme/scribe/actions/runs/102']);
+    expect(find.text('Copied the link to Mobile.'), findsOneWidget);
+    // A run the computer stops showing leaves the open sheet as it goes.
+    link
+      ..project = ProjectView(
+        revision: BigInt.two,
+        ci: [sampleProject().ci.last],
+        board: sampleProject().board,
+      )
+      ..report(null);
+    await _settle(tester);
+    expect(find.text('main · b86d60b'), findsNothing);
+    expect(
+      find.text('CI failed  fix/lan-approval', findRichText: true),
+      findsOneWidget,
+    );
+    await tester.binding.handlePopRoute();
+    await _settle(tester);
+    expect(find.text('CI runs'), findsNothing);
+    // With no runs showing, the board has the line and says all of it.
+    link
+      ..project = ProjectView(
+        revision: BigInt.zero,
+        ci: const [],
+        board: sampleProject().board,
+      )
+      ..report(null);
+    await _settle(tester);
+    expect(find.byKey(const ValueKey('project-ci')), findsNothing);
+    expect(
+      find.text(
+        'Beads  2 in progress · 4 ready · 1 blocked',
+        findRichText: true,
+      ),
+      findsOneWidget,
+    );
+
+    // The board opens on the work under way, one lane at a time.
+    await tester.tap(find.byKey(const ValueKey('project-board')));
+    await _settle(tester);
+    expect(link.boardOpen, isTrue);
+    expect(find.byType(LaneEntry), findsNWidgets(5));
+    expect(find.text('240'), findsOneWidget);
+    expect(
+      find.text('Show the CI run bar and the Beads board on the phone'),
+      findsOneWidget,
+    );
+    expect(find.text('scribe-8wnk.14 · P1 · 3d'), findsOneWidget);
+    expect(find.text('Publish the phone app to the stores'), findsNothing);
+    await _shot(tester, '13-board');
+    await tester.tap(find.byKey(const ValueKey('lane-blocked')));
+    await _settle(tester);
+    expect(find.text('2 blockers'), findsOneWidget);
+    // An issue opens to what it waits on: a blocker on the board by name,
+    // one that is not by its id alone.
+    await tester.tap(find.byKey(const ValueKey('issue-scribe-8wnk.9')));
+    await _settle(tester);
+    expect(find.text('Android-first mobile session client'), findsOneWidget);
+    expect(
+      find.text(
+        'scribe-8wnk.3 · Ready\nResolve mobile distribution and licensing',
+      ),
+      findsOneWidget,
+    );
+    expect(find.text('scribe-elsewhere'), findsOneWidget);
+    await _shot(tester, '14-issue');
+    await tester.tap(find.byKey(const ValueKey('copy-issue-id')));
+    await _settle(tester);
+    expect(copied.last, 'scribe-8wnk.9');
+    expect(find.byKey(const ValueKey('copy-issue-id')), findsNothing);
+    // A lane holding more than it carries says how much is showing.
+    await tester.tap(find.byKey(const ValueKey('lane-done')));
+    await _settle(tester);
+    expect(find.text('Showing the first 2 of 240.'), findsOneWidget);
+    expect(find.text('2 blockers'), findsNothing);
+
+    // Back returns to the session, which the board never left.
+    await tester.tap(find.byTooltip('Back').last);
+    await _settle(tester);
+    expect(link.boardOpen, isFalse);
+    expect(link.selected, isNotNull);
+    expect(find.byType(BoardScreen), findsNothing);
+    expect(find.text('Take control'), findsOneWidget);
+    // And a computer that is left takes the board with it.
+    link.openBoard();
+    await _settle(tester);
+    expect(find.byType(BoardScreen), findsOneWidget);
+    link.leaveHost();
+    await _settle(tester);
+    expect(find.byType(BoardScreen), findsNothing);
+    expect(link.boardOpen, isFalse);
+    expect(link.project, isNull);
+  });
+
+  testWidgets('a board whose later read failed stays and says so', (
+    tester,
+  ) async {
+    final link = _staged();
+    addTearDown(link.dispose);
+    _connect(link);
+    _open(link, control: false);
+    link
+      ..project = ProjectView(
+        revision: BigInt.one,
+        ci: const [],
+        board: BoardHeadView(
+          revision: BigInt.two,
+          totals: sampleProject().board!.totals,
+          problem: 'bd timed out',
+        ),
+      )
+      ..lanes = sampleLanes();
+    await _pump(tester, link);
+    // With no runs the board has the bar to itself.
+    expect(find.byKey(const ValueKey('project-ci')), findsNothing);
+    await tester.tap(find.byKey(const ValueKey('project-board')));
+    await _settle(tester);
+    expect(
+      find.text('This is the last board the computer could read. bd timed out'),
+      findsOneWidget,
+    );
+    expect(find.byType(LaneEntry), findsNWidgets(5));
+    // So does one whose computer went away.
+    link
+      ..staged = false
+      ..report(null);
+    await _settle(tester);
+    expect(
+      find.text('Not connected. This is the last board received.'),
+      findsOneWidget,
+    );
+    expect(find.byType(LaneEntry), findsNWidgets(5));
+  });
+
   testWidgets('every screen survives a small phone at large text', (
     tester,
   ) async {
@@ -567,10 +781,19 @@ void main() {
     expect(tester.takeException(), isNull);
     await squeeze();
     _open(link, control: false);
-    link.report(null);
+    link
+      ..project = sampleProject()
+      ..lanes = sampleLanes()
+      ..report(null);
     await _settle(tester);
     expect(tester.takeException(), isNull);
     await _shot(tester, '9-small-large-text');
+    link.openBoard();
+    await _settle(tester);
+    expect(tester.takeException(), isNull);
+    await squeeze();
+    link.closeBoard();
+    await _settle(tester);
     link
       ..control = controllingState
       ..report(null);
@@ -599,9 +822,18 @@ void main() {
     expect(tester.takeException(), isNull);
     await _shot(tester, '10-largest-text-windows');
     _open(link, control: false);
-    link.report(null);
+    link
+      ..project = sampleProject()
+      ..lanes = sampleLanes()
+      ..report(null);
     await _settle(tester);
     expect(tester.takeException(), isNull);
+    link.openBoard();
+    await _settle(tester);
+    expect(tester.takeException(), isNull);
+    await _shot(tester, '10-largest-text-board');
+    link.closeBoard();
+    await _settle(tester);
     link
       ..control = controllingState
       ..report(null);

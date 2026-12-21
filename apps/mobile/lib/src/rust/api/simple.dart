@@ -7,10 +7,10 @@ import '../frb_generated.dart';
 
 import 'package:flutter_rust_bridge/flutter_rust_bridge_for_generated.dart';
 
-// These functions are ignored because they are not marked as `pub`: `cancellation`, `connect`, `display_control`, `display_frame`, `display_placement`, `failure`, `fetch_image`, `image_key`, `indexed_color`, `input`, `io_words`, `key`, `over`, `parse_accent`, `parse_pin`, `request`, `resolve_color`, `scene`, `window_view`
+// These functions are ignored because they are not marked as `pub`: `cancellation`, `clock_ahead`, `connect`, `display_control`, `display_frame`, `display_placement`, `failure`, `fetch_image`, `image_key`, `indexed_color`, `input`, `io_words`, `key`, `lane_views`, `over`, `parse_accent`, `parse_pin`, `project_view`, `request`, `resolve_color`, `run_link`, `scene`, `window_view`
 // These types are ignored because they are neither used by any `pub` functions nor (for structs and enums) marked `#[frb(unignore)]`: `PixelCache`
-// These function are ignored because they are on traits that is not defined in current crate (put an empty `#[frb]` on it to unignore): `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `clone`, `clone`, `clone`, `clone`, `eq`, `eq`, `eq`, `eq`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`
-// These functions are ignored (category: IgnoreBecauseExplicitAttribute): `from`, `from`, `from`, `from`
+// These function are ignored because they are on traits that is not defined in current crate (put an empty `#[frb]` on it to unignore): `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`
+// These functions are ignored (category: IgnoreBecauseExplicitAttribute): `from`, `from`, `from`, `from`, `from`
 // These functions are ignored (category: IgnoreBecauseOwnerTyShouldIgnore): `default`
 
 /// Whether a failure means the link to the computer is gone, so that the
@@ -49,6 +49,11 @@ abstract class Dial implements RustOpaqueInterface {
 abstract class RemoteSession implements RustOpaqueInterface {
   Future<void> attach({required String sessionId});
 
+  /// The issues of that project's board, or `None` when they are still
+  /// the revision `known`. Asking tells the computer someone is looking at
+  /// the board, so it reads the board again once its copy has aged.
+  Future<BoardView?> board({required String workspaceId, BigInt? known});
+
   void close();
 
   Future<void> detach();
@@ -70,6 +75,15 @@ abstract class RemoteSession implements RustOpaqueInterface {
   /// returned. Sessions no longer asked for are forgotten, so asking again
   /// later returns them afresh.
   Future<List<PanePreview>> previews({required List<String> sessionIds});
+
+  /// The CI runs and issue-board state of one workspace's project, or
+  /// `None` when they are still the revision `known`. Asking costs the
+  /// computer a read of its memory and nothing more.
+  Future<ProjectView?> project({required String workspaceId, BigInt? known});
+
+  /// Whether this host says what a workspace's project shows. An older
+  /// one must never be asked.
+  bool projectAvailable();
 
   Future<ControlState> releaseControl();
 
@@ -111,6 +125,137 @@ enum AgentState {
   permissionPrompt,
   error,
   waitingForBackground,
+}
+
+/// A project's issue board, without its issues.
+class BoardHeadView {
+  /// Names the issues these totals count: a [`BoardView`] of another
+  /// revision is out of date.
+  final BigInt revision;
+  final BoardTotals totals;
+
+  /// Why the computer's last read failed, when it did and this is an
+  /// earlier one.
+  final String? problem;
+
+  const BoardHeadView({
+    required this.revision,
+    required this.totals,
+    this.problem,
+  });
+
+  @override
+  int get hashCode => revision.hashCode ^ totals.hashCode ^ problem.hashCode;
+
+  @override
+  bool operator ==(Object other) =>
+      identical(this, other) ||
+      other is BoardHeadView &&
+          runtimeType == other.runtimeType &&
+          revision == other.revision &&
+          totals == other.totals &&
+          problem == other.problem;
+}
+
+/// The lanes of an issue board, in the order it lays them out.
+enum BoardQueue { backlog, ready, inProgress, blocked, done }
+
+/// How many issues each lane of the board holds.
+class BoardTotals {
+  final int backlog;
+  final int ready;
+  final int inProgress;
+  final int blocked;
+  final int done;
+
+  const BoardTotals({
+    required this.backlog,
+    required this.ready,
+    required this.inProgress,
+    required this.blocked,
+    required this.done,
+  });
+
+  @override
+  int get hashCode =>
+      backlog.hashCode ^
+      ready.hashCode ^
+      inProgress.hashCode ^
+      blocked.hashCode ^
+      done.hashCode;
+
+  @override
+  bool operator ==(Object other) =>
+      identical(this, other) ||
+      other is BoardTotals &&
+          runtimeType == other.runtimeType &&
+          backlog == other.backlog &&
+          ready == other.ready &&
+          inProgress == other.inProgress &&
+          blocked == other.blocked &&
+          done == other.done;
+}
+
+/// A board's issues, lane by lane.
+class BoardView {
+  /// Names these issues; zero where the computer has no board to show.
+  final BigInt revision;
+
+  /// Empty where there is no board.
+  final List<LaneView> lanes;
+
+  const BoardView({required this.revision, required this.lanes});
+
+  @override
+  int get hashCode => revision.hashCode ^ lanes.hashCode;
+
+  @override
+  bool operator ==(Object other) =>
+      identical(this, other) ||
+      other is BoardView &&
+          runtimeType == other.runtimeType &&
+          revision == other.revision &&
+          lanes == other.lanes;
+}
+
+/// One pushed commit and the runs it started.
+class CiHeadView {
+  final String branch;
+
+  /// The commit, shortened as GitHub shortens it.
+  final String sha;
+  final RunState state;
+
+  /// The computer could not refresh a run still going.
+  final bool stale;
+  final List<WorkflowView> workflows;
+
+  const CiHeadView({
+    required this.branch,
+    required this.sha,
+    required this.state,
+    required this.stale,
+    required this.workflows,
+  });
+
+  @override
+  int get hashCode =>
+      branch.hashCode ^
+      sha.hashCode ^
+      state.hashCode ^
+      stale.hashCode ^
+      workflows.hashCode;
+
+  @override
+  bool operator ==(Object other) =>
+      identical(this, other) ||
+      other is CiHeadView &&
+          runtimeType == other.runtimeType &&
+          branch == other.branch &&
+          sha == other.sha &&
+          state == other.state &&
+          stale == other.stale &&
+          workflows == other.workflows;
 }
 
 class ConnectionOptions {
@@ -494,6 +639,76 @@ class Held {
           control == other.control;
 }
 
+class IssueView {
+  final String id;
+  final String title;
+
+  /// `0` is the most urgent and `4` the least.
+  final int priority;
+  final List<String> blockers;
+
+  /// The title of the epic this issue belongs to.
+  final String? epic;
+
+  /// ISO-8601 as the computer's tracker wrote it, or empty.
+  final String updatedAt;
+
+  const IssueView({
+    required this.id,
+    required this.title,
+    required this.priority,
+    required this.blockers,
+    this.epic,
+    required this.updatedAt,
+  });
+
+  @override
+  int get hashCode =>
+      id.hashCode ^
+      title.hashCode ^
+      priority.hashCode ^
+      blockers.hashCode ^
+      epic.hashCode ^
+      updatedAt.hashCode;
+
+  @override
+  bool operator ==(Object other) =>
+      identical(this, other) ||
+      other is IssueView &&
+          runtimeType == other.runtimeType &&
+          id == other.id &&
+          title == other.title &&
+          priority == other.priority &&
+          blockers == other.blockers &&
+          epic == other.epic &&
+          updatedAt == other.updatedAt;
+}
+
+/// One lane. `total` counts every issue in it; `issues` may hold fewer.
+class LaneView {
+  final BoardQueue queue;
+  final int total;
+  final List<IssueView> issues;
+
+  const LaneView({
+    required this.queue,
+    required this.total,
+    required this.issues,
+  });
+
+  @override
+  int get hashCode => queue.hashCode ^ total.hashCode ^ issues.hashCode;
+
+  @override
+  bool operator ==(Object other) =>
+      identical(this, other) ||
+      other is LaneView &&
+          runtimeType == other.runtimeType &&
+          queue == other.queue &&
+          total == other.total &&
+          issues == other.issues;
+}
+
 /// A session's current screen, for a picker. Text only.
 class PanePreview {
   final String sessionId;
@@ -557,8 +772,51 @@ class PaneView {
           height == other.height;
 }
 
+/// What a workspace's project shows beside its terminals.
+class ProjectView {
+  /// Names this content. Asking again with it gets nothing back until
+  /// something here has changed.
+  final BigInt revision;
+
+  /// Pushes whose runs the computer is showing, newest first.
+  final List<CiHeadView> ci;
+
+  /// `None` where the project has no issue board the computer has read.
+  final BoardHeadView? board;
+
+  const ProjectView({required this.revision, required this.ci, this.board});
+
+  @override
+  int get hashCode => revision.hashCode ^ ci.hashCode ^ board.hashCode;
+
+  @override
+  bool operator ==(Object other) =>
+      identical(this, other) ||
+      other is ProjectView &&
+          runtimeType == other.runtimeType &&
+          revision == other.revision &&
+          ci == other.ci &&
+          board == other.board;
+}
+
+/// Where a CI run stands, or a push's runs taken together.
+enum RunState {
+  queued,
+  running,
+  passed,
+  failed,
+  cancelled,
+
+  /// A state the computer knows and this app does not yet.
+  unknown,
+}
+
 class SessionRow {
   final String id;
+
+  /// The workspace this session is in, which is what its project is
+  /// asked about by.
+  final String workspaceId;
   final String title;
   final String? workspace;
   final String? cwd;
@@ -568,6 +826,7 @@ class SessionRow {
 
   const SessionRow({
     required this.id,
+    required this.workspaceId,
     required this.title,
     this.workspace,
     this.cwd,
@@ -577,6 +836,7 @@ class SessionRow {
   @override
   int get hashCode =>
       id.hashCode ^
+      workspaceId.hashCode ^
       title.hashCode ^
       workspace.hashCode ^
       cwd.hashCode ^
@@ -588,6 +848,7 @@ class SessionRow {
       other is SessionRow &&
           runtimeType == other.runtimeType &&
           id == other.id &&
+          workspaceId == other.workspaceId &&
           title == other.title &&
           workspace == other.workspace &&
           cwd == other.cwd &&
@@ -665,6 +926,48 @@ class WindowView {
           id == other.id &&
           aspect == other.aspect &&
           workspaces == other.workspaces;
+}
+
+/// One workflow run of a push.
+class WorkflowView {
+  final String name;
+  final RunState state;
+
+  /// Seconds since 1970 on this phone's clock, where the computer knows
+  /// them: its own times, moved by however far the two clocks differ.
+  final int? startedAt;
+  final int? updatedAt;
+
+  /// The run's page on GitHub, where its repository is a name GitHub
+  /// could have given one.
+  final String? link;
+
+  const WorkflowView({
+    required this.name,
+    required this.state,
+    this.startedAt,
+    this.updatedAt,
+    this.link,
+  });
+
+  @override
+  int get hashCode =>
+      name.hashCode ^
+      state.hashCode ^
+      startedAt.hashCode ^
+      updatedAt.hashCode ^
+      link.hashCode;
+
+  @override
+  bool operator ==(Object other) =>
+      identical(this, other) ||
+      other is WorkflowView &&
+          runtimeType == other.runtimeType &&
+          name == other.name &&
+          state == other.state &&
+          startedAt == other.startedAt &&
+          updatedAt == other.updatedAt &&
+          link == other.link;
 }
 
 /// One workspace, placed in fractions of its window.

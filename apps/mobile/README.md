@@ -23,7 +23,18 @@ and `dev.scribe.scribe_mobile.test` for the debug and profile builds tests run.
 - A demo computer is always on offer on the first screen: four sample
   sessions that run inside the app, for trying every screen with no computer
   to hand. It uses no network and saves nothing. See "Demo computer" below.
-- Three screens: computers, one computer's windows, one session. Each window
+- A session inside a project shows one line under its header for what the
+  desktop shows around the same terminal: the state of its GitHub CI runs
+  and what its Beads board holds. One half opens every push with its
+  workflows, where tapping a workflow copies the link to its run; the other
+  opens the board, one lane at a time, where an issue opens to its full
+  title and what blocks it. Both are read-only: a phone gets what any remote
+  viewer of a window gets, so there is no issue detail, no editing and no
+  dismissing a run. A finished run leaves on its own: the computer shows one
+  that passed for ten minutes and one that failed for a day. It needs a
+  computer updated to announce it.
+- Four screens: computers, one computer's windows, one session, and that
+  session's board. Each window
   lists its workspaces as entries and draws the chosen one beneath them as
   the desktop draws it: a bar of tabs over the pane cards of the showing tab,
   each pane showing its session's current screen. Tabs switch and panes open
@@ -132,8 +143,10 @@ iPhone. It does not update itself; the App Store would.
 (`rust/src/demo.rs`). It answers the same session protocol as a real
 computer, over an in-memory pipe, so nothing in the app treats it specially:
 the windows screen, the pane previews, taking control, typing, the key row,
-paste, scrollback and fitting a session to the phone all run on it. Its four
-sessions are scripts, and nothing is executed on the phone. One is a shell
+paste, scrollback and fitting a session to the phone all run on it, and so
+do the project bar, its runs and its board: the demo's first workspace is a
+made-up project whose last push finishes a few minutes after the app opens.
+Its four sessions are scripts, and nothing is executed on the phone. One is a shell
 with a few commands (`help` lists them), one an agent that asks permission
 and then works, one a server printing a log, and one a note on connecting a
 real computer. It uses no network, needs no pairing or approval, and is

@@ -101,9 +101,11 @@ The phone client is one Flutter app for Android and iPhone over portable Rust lo
 The server side is [[crates/scribe-server/src/ipc_server/session_access.rs]]
 (catalog, attach, bounded frame pull, pixel pull, detach),
 [[crates/scribe-server/src/ipc_server/session_layout.rs]] (window layout and
-screen previews for the picker) and
+screen previews for the picker),
+[[crates/scribe-server/src/ipc_server/session_project.rs]] (the CI runs and
+issue board of an open session's project, read-only) and
 [[crates/scribe-server/src/ipc_server/mobile_control.rs]] (claims, requests,
-input, resize, desktop decisions), both reached only after transport
+input, resize, desktop decisions), all reached only after transport
 authorization and never through the window dispatcher.
 [[crates/scribe-server/src/session_control.rs]] holds each session's input
 lease, generation, pending request and geometry override;

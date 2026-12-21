@@ -68,6 +68,47 @@ struct CacheEntry {
     /// advances `generation` before its authoritative refresh, fencing Flow
     /// requests off the pre-write graph during that interval.
     source_generation: Option<u64>,
+    /// Names what `last_good` holds; zero while there is none.
+    revision: u64,
+}
+
+/// What a project's board holds, without its issues.
+pub struct BoardSummary {
+    /// The same for as long as the board's issues are, and never zero.
+    pub revision: u64,
+    /// Backlog, ready, in progress, blocked and done.
+    pub totals: [u32; 5],
+    /// Why the last read failed, when it did and an earlier one is kept.
+    pub problem: Option<String>,
+}
+
+/// A name for what a snapshot holds that leaves out when it was read, so
+/// that reading the same board again does not change it.
+fn board_revision(snapshot: &BeadsBoardSnapshot) -> u64 {
+    use std::hash::{Hash as _, Hasher as _};
+    let mut hasher = std::hash::DefaultHasher::new();
+    for (total, issues) in lanes_of(snapshot) {
+        total.hash(&mut hasher);
+        issues.hash(&mut hasher);
+    }
+    // Zero is kept for "no board".
+    hasher.finish().max(1)
+}
+
+/// Each lane's count and the issues it carries, in board order. A snapshot
+/// from before counts were kept carries zero, so a lane counts at least
+/// what it holds.
+fn lanes_of(snapshot: &BeadsBoardSnapshot) -> [(u32, &[BeadsBoardItem]); 5] {
+    fn lane(counted: u32, issues: &[BeadsBoardItem]) -> (u32, &[BeadsBoardItem]) {
+        (counted.max(u32::try_from(issues.len()).unwrap_or(u32::MAX)), issues)
+    }
+    [
+        lane(snapshot.backlog_total, &snapshot.backlog),
+        lane(snapshot.ready_total, &snapshot.ready),
+        lane(snapshot.in_progress_total, &snapshot.in_progress),
+        lane(snapshot.blocked_total, &snapshot.blocked),
+        lane(snapshot.done_total, &snapshot.done),
+    ]
 }
 
 pub struct BeadsIssueWriteOutcome {
@@ -91,6 +132,8 @@ pub struct CacheLookup {
     pub state: BeadsBoardState,
     pub refresh: bool,
     pub key: PathBuf,
+    /// Names the board `state` paints; zero when it paints none.
+    pub revision: u64,
 }
 
 impl BeadsBoardCache {
@@ -106,7 +149,22 @@ impl BeadsBoardCache {
         if refresh {
             entry.in_flight = true;
         }
-        CacheLookup { state: entry.state(stale), refresh, key }
+        CacheLookup { state: entry.state(stale), refresh, key, revision: entry.revision }
+    }
+
+    /// What the board held when it was last read, or `None` where it has not
+    /// been read or there is none. Starts nothing: no refresh is reserved, so
+    /// a caller that only wants to know what is there runs nothing to learn it.
+    pub async fn summary(&self, project_root: &Path) -> Option<BoardSummary> {
+        let key = project_root.canonicalize().unwrap_or_else(|_| project_root.to_path_buf());
+        let entries = self.entries.lock().await;
+        let entry = entries.get(&key)?;
+        let board = entry.last_good.as_ref().filter(|_| entry.detected != Some(false))?;
+        Some(BoardSummary {
+            revision: entry.revision,
+            totals: lanes_of(&board.snapshot).map(|(total, _)| total),
+            problem: entry.last_error.clone(),
+        })
     }
 
     /// Refresh one project previously reserved by [`Self::lookup`].
@@ -274,6 +332,19 @@ impl BeadsBoardCache {
         }
     }
 
+    /// Stand a board in as freshly read, so a test needs no `bd` to read one.
+    #[cfg(test)]
+    pub(crate) async fn seed(&self, project_root: &Path, snapshot: BeadsBoardSnapshot) {
+        let key = project_root.canonicalize().unwrap_or_else(|_| project_root.to_path_buf());
+        let mut entries = self.entries.lock().await;
+        let entry = entries.entry(key).or_default();
+        entry.detected = Some(true);
+        entry.last_attempt = Some(Instant::now());
+        entry.revision = board_revision(&snapshot);
+        entry.last_good =
+            Some(CachedBoard { snapshot, issues: Vec::new(), ready_ids: HashSet::new() });
+    }
+
     /// Force the authoritative post-write board load. A newer committed write
     /// fences this result out before it can replace the cache's last-good data.
     pub async fn refresh_after_write(
@@ -315,9 +386,11 @@ fn apply_refresh_result(entry: &mut CacheEntry, result: Result<LoadResult, Strin
             entry.last_good = None;
             entry.last_error = None;
             entry.source_generation = None;
+            entry.revision = 0;
         }
         Ok(LoadResult::Snapshot(board)) => {
             entry.detected = Some(true);
+            entry.revision = board_revision(&board.snapshot);
             entry.last_good = Some(*board);
             entry.last_error = None;
         }
@@ -2704,5 +2777,68 @@ mod tests {
                 refresh_error: Some(_),
             } if cached == snapshot
         ));
+    }
+
+    async fn change_entry(
+        cache: &BeadsBoardCache,
+        root: &Path,
+        change: impl FnOnce(&mut CacheEntry),
+    ) {
+        change(cache.entries.lock().await.get_mut(root).expect("an entry"));
+    }
+
+    /// A phone asks what a board holds every few seconds. That must cost a
+    /// read of memory and nothing else, and must name the board by what is
+    /// on it, so that reading the same board again is not news.
+    // @lat: [[test#Test Harness#Mobile Project View]]
+    #[tokio::test]
+    async fn a_summary_reads_what_is_held_and_starts_nothing() {
+        let cache = BeadsBoardCache::default();
+        let root = Path::new("/nonexistent/scribe-board-summary");
+        assert!(cache.summary(root).await.is_none());
+        let board = |title: &str, read_at| BeadsBoardSnapshot {
+            refreshed_at_epoch_ms: read_at,
+            ready_total: 9,
+            ready: vec![BeadsBoardItem {
+                id: "scribe-1".into(),
+                title: title.into(),
+                priority: 1,
+                blocker_ids: Vec::new(),
+                parent_epic_name: None,
+                parent_epic_id: None,
+                updated_at: String::new(),
+            }],
+            ..BeadsBoardSnapshot::default()
+        };
+        cache.seed(root, board("One", 1)).await;
+        let first = cache.summary(root).await.expect("a board");
+        assert_eq!(first.totals, [0, 9, 0, 0, 0]);
+        assert!(first.revision != 0 && first.problem.is_none());
+        // The same board read again later keeps its name; a changed one does not.
+        cache.seed(root, board("One", 2)).await;
+        assert_eq!(cache.summary(root).await.expect("a board").revision, first.revision);
+        cache.seed(root, board("Two", 3)).await;
+        let second = cache.summary(root).await.expect("a board").revision;
+        assert_ne!(second, first.revision);
+        assert_eq!(cache.lookup(root).await.revision, second);
+
+        // Aged out, and still nothing is reserved by asking what is there.
+        change_entry(&cache, root, |entry| entry.last_attempt = None).await;
+        assert!(cache.summary(root).await.is_some());
+        change_entry(&cache, root, |entry| assert!(!entry.in_flight)).await;
+        // A later read that failed keeps the board and says why.
+        let failed = |entry: &mut CacheEntry| {
+            apply_refresh_result(entry, Err("bd timed out".into()), root);
+        };
+        change_entry(&cache, root, failed).await;
+        let kept = cache.summary(root).await.expect("the board kept");
+        assert_eq!((kept.revision, kept.problem.as_deref()), (second, Some("bd timed out")));
+        // A project whose board is gone describes none.
+        let gone = |entry: &mut CacheEntry| {
+            apply_refresh_result(entry, Ok(LoadResult::NotDetected), root);
+        };
+        change_entry(&cache, root, gone).await;
+        assert!(cache.summary(root).await.is_none());
+        assert_eq!(cache.lookup(root).await.revision, 0);
     }
 }

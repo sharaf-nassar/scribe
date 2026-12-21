@@ -58,6 +58,39 @@ void main() {
     await _until(() => link.frame != null, 'the session shows its screen');
     expect(transcriptOf(link.frame!), contains('demo computer'));
     expect(link.controlling, isFalse);
+    // The shell is in the demo's project, which has a run going and a board.
+    await _until(() => link.project != null, 'the project says what it shows');
+    expect(link.project!.ci.single.branch, 'main');
+    expect(link.project!.ci.single.workflows, hasLength(3));
+    expect(link.project!.board!.totals.inProgress, 1);
+    // Its issues come with the session, so the board opens with them there.
+    await _until(() => link.lanes.isNotEmpty, 'the board lists its issues');
+    expect(link.lanes.map((lane) => lane.queue), BoardQueue.values);
+    expect(link.lanes[2].issues.single.title, 'Fix the flaky retry test');
+    link.openBoard();
+    expect(link.boardOpen, isTrue);
+    link.closeBoard();
+    // The agent beside the shell is in the same workspace, so going to it
+    // finds the project still here; the notes session is outside it.
+    await link.backToSessions();
+    expect(link.project, isNotNull);
+    final agent = link.sessions.firstWhere(
+      (session) => session.title.startsWith('agent'),
+    );
+    await link.open(agent);
+    expect(link.project!.ci.single.branch, 'main');
+    await link.backToSessions();
+    final notes = link.sessions.firstWhere(
+      (session) => session.workspaceId != shell.workspaceId,
+    );
+    await link.open(notes);
+    await _until(() => link.project != null, 'the notes workspace answers');
+    expect(link.project!.ci, isEmpty);
+    expect(link.project!.board, isNull);
+    expect(link.lanes, isEmpty);
+    await link.backToSessions();
+    await link.open(shell);
+    await _until(() => link.frame != null, 'the shell shows its screen again');
 
     await link.toggleControl();
     expect(link.controlling, isTrue);
@@ -79,6 +112,8 @@ void main() {
     // Leaving and coming back finds the computer as it was left.
     link.leaveHost();
     expect(link.online, isFalse);
+    expect(link.project, isNull);
+    expect(link.lanes, isEmpty);
     await link.connect(demoHost);
     await link.open(shell);
     await _until(() => link.frame != null, 'the session shows its screen');

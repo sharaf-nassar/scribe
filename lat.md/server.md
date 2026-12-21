@@ -393,6 +393,46 @@ are not stored in hot-handoff state.
 
 [[crates/scribe-server/src/handoff.rs#HandoffState]] carries active descriptors, roots, discovery time, and last bounded state without credentials. The successor re-polls each descriptor once, then resumes normal cadence; older named-map handoffs default to no active CI windows.
 
+#### Shown heads
+
+The server owns what every viewer of a repository's CI is shown. Windows are sent each change to it; a phone, which is never sent anything, asks for it.
+
+[[crates/scribe-server/src/ipc_server.rs#CiViews]] keeps, for each root, the
+heads on show beside the heads dismissed. Every delta passes
+[[crates/scribe-server/src/ipc_server.rs#publish_ci_run_delta]], which puts a
+`Set` among the root's heads by
+[[crates/scribe-common/src/protocol.rs#show_ci_head]], the same function a
+window applies to what it is sent, so the two cannot come to differ: a head
+already shown is replaced where it stands, a new one drops finished heads
+but never a run still going, and at most
+[[crates/scribe-common/src/protocol.rs#MAX_CI_TRACKED_HEADS]] remain. A
+dismissed head leaves the view and its later updates never return to it.
+
+A finished head has a stated time on show.
+[[crates/scribe-common/src/protocol.rs#CiRunState#shown_until_epoch_secs]]
+counts from the last change any of its runs reported, which the tracker
+stamps on the server's clock: ten minutes for one that passed or was
+cancelled, a day for one that failed or whose runs the server lost track
+of, and no end for one still going.
+[[crates/scribe-server/src/ipc_server.rs#spawn_ci_view_sweeper]] looks every
+half minute and [[crates/scribe-server/src/ipc_server.rs#retire_ci_heads]]
+takes out each head whose time is up and sends its `Cleared` to the windows
+showing it. News of a head whose time was already up is shown nowhere, and
+takes off show any older news of that head: a run the server lost track of
+a day ago would otherwise read "running" from its last good report for good.
+
+Until 2026-12-20 nothing ended a finished head but a newer push or the
+owner dismissing it. The tracker forgets a settled head two minutes after it
+settles and tells nobody, so a band stayed for as long as the window did,
+and a phone, which cannot dismiss, would have shown "passed" for a push days
+old. The view is memory only, like the dismissals beside it, so a replaced
+server starts with none. Runs still going refill it within seconds, since
+the tracker carries them across and polls again. A finished head is not
+carried: a phone shows nothing for it afterwards, a failure from an hour
+before included, and a window that already had its band retires it itself,
+by the same lifetime
+([[crates/scribe-client/src/ci_bar.rs#CiRunBars#retire]]).
+
 ### Clipboard Gating
 
 OSC 52 clipboard reads and writes from PTY-side programs flow through a per-session policy engine before reaching the host clipboard (spec 010). The in-memory `ServerClipboard` buffer is gone; the host clipboard is now the single source of truth.
@@ -1709,6 +1749,38 @@ reported a tree lists its sessions one tab each. `Previews` captures the
 current screen of up to twelve named sessions with the same capture a read
 uses, text only, with no attachment and no effect on control. A session that
 ended or cannot be captured within a second is left out.
+
+[[crates/scribe-server/src/ipc_server/session_project.rs#dispatch]] answers
+the two project requests the welcome's `project` flag announces. Each names a
+workspace, which gives a project root as it does for a desktop region; a
+workspace outside any project, or a name that is no workspace, shows nothing.
+A phone is the remote viewer that `specs/023-gh-ci-run-bar.md` and
+`specs/024-beads-card-detail.md` describe: it reads the CI band and the
+compact board, and gets no issue detail, no writes, no job trace and no
+dismissal.
+
+`Project` reads memory and starts nothing: the heads on show for the root
+([[server#Server#Sessions#GitHub Actions Tracking#Shown heads]]) and
+[[crates/scribe-server/src/beads_board.rs#BeadsBoardCache#summary]], which
+reserves no refresh. A phone polls it every five seconds, so it must cost
+nothing else, and it once did: it started a board read whenever the cache
+had aged, four `bd` processes every half minute for as long as a session
+was open. `Board` is the request that means someone is looking: it goes
+through [[crates/scribe-server/src/beads_board.rs#BeadsBoardCache#lookup]]
+as a window's request does and may start the one refresh.
+
+The cache names each board it holds with a revision computed from its lanes
+when it is read ([[crates/scribe-server/src/beads_board.rs#board_revision]]),
+leaving out the time of the read. Both replies carry it, and a request that
+already names it is sent no issues.
+
+A refresh has one ending whoever started it:
+[[crates/scribe-server/src/ipc_server.rs#spawn_beads_board_refresh]] sends
+what was read to every local window on the root and to the connection that
+asked, if one did. The cache lets one read run at a time, so a window that
+asked while another's was under way, a phone's or a second window's, was
+answered with the old board and no read of its own. Until this was one
+function a window's own refresh answered only that window.
 
 Desktop window connections opt into full session-control inventories with
 `SessionControlsReady`. Only opted-in participants receive them. An explicit

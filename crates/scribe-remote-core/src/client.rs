@@ -112,13 +112,21 @@ pub struct PixelChunk {
     pub final_chunk: bool,
 }
 
+/// The requests beyond the first profile that a host's welcome said it
+/// answers. One it did not announce must never be sent.
+#[derive(Debug, Clone, Copy, Default)]
+struct Announced {
+    layout: bool,
+    project: bool,
+}
+
 pub struct Observer {
     stream: Option<Link>,
     next_request: u64,
     attachment: Option<String>,
     control: ControlStatus,
     control_available: bool,
-    layout_available: bool,
+    announced: Announced,
     next_input: u64,
 }
 
@@ -171,7 +179,9 @@ impl Observer {
         let reply = tokio::time::timeout(IO_TIMEOUT, framing::read(&mut stream, PREAMBLE_LIMIT))
             .await
             .map_err(|_| ClientError::Timeout)??;
-        let Response::Welcome { version: SESSION_VERSION, control_available, layout, .. } = reply
+        let Response::Welcome {
+            version: SESSION_VERSION, control_available, layout, project, ..
+        } = reply
         else {
             return Err(ClientError::Incompatible);
         };
@@ -181,7 +191,7 @@ impl Observer {
             attachment: None,
             control: ControlStatus::default(),
             control_available,
-            layout_available: layout,
+            announced: Announced { layout, project },
             next_input: 0,
         })
     }
@@ -289,7 +299,7 @@ impl Observer {
     /// Whether this host describes its windows; older hosts only list sessions.
     #[must_use]
     pub const fn layout_available(&self) -> bool {
-        self.layout_available
+        self.announced.layout
     }
 
     /// The host's windows, each validated before it is returned.
@@ -320,6 +330,57 @@ impl Observer {
                     && previews.iter().all(|preview| preview.frame.validate().is_ok()) =>
             {
                 Ok(previews)
+            }
+            _ => self.protocol_error(),
+        }
+    }
+
+    /// Whether this host says what a workspace's project shows; older hosts
+    /// must never be asked.
+    #[must_use]
+    pub const fn project_available(&self) -> bool {
+        self.announced.project
+    }
+
+    /// The CI runs and issue-board state of one workspace's project, with
+    /// the content left out when it is still the revision `known`.
+    pub async fn project(
+        &mut self,
+        workspace_id: String,
+        known: Option<u64>,
+    ) -> Result<crate::project::ProjectAnswer, ClientError> {
+        let request = Request::Project { request_id: self.next_request, workspace_id, known };
+        match self.exchange(request).await? {
+            // Content may be left out only when it is what the request named.
+            Response::Project { revision, now_epoch_secs, project, .. }
+                if project
+                    .as_ref()
+                    .map_or(known == Some(revision), crate::project::Project::valid) =>
+            {
+                Ok(crate::project::ProjectAnswer { revision, now_epoch_secs, project })
+            }
+            _ => self.protocol_error(),
+        }
+    }
+
+    /// The issues of that project's board, left out when they are still the
+    /// revision `known`. Asking has the host read the board again when its
+    /// copy has aged.
+    pub async fn board(
+        &mut self,
+        workspace_id: String,
+        known: Option<u64>,
+    ) -> Result<crate::project::BoardAnswer, ClientError> {
+        let request = Request::Board { request_id: self.next_request, workspace_id, known };
+        match self.exchange(request).await? {
+            // Lanes may be left out when they are what the request named, or
+            // when there is no board, which is revision zero.
+            Response::Board { revision, lanes, .. }
+                if lanes
+                    .as_ref()
+                    .map_or(revision == 0 || known == Some(revision), |lanes| lanes.valid()) =>
+            {
+                Ok(crate::project::BoardAnswer { revision, lanes: lanes.map(|lanes| *lanes) })
             }
             _ => self.protocol_error(),
         }

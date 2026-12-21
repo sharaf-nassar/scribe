@@ -18,8 +18,10 @@ contract and separates offline automation from the required real-GitHub gate.
 - A workspace whose repo is hosted on github.com shows a CI bar at the top
   of the workspace for each locally pushed head still running, newest on
   top and capped at three. All observed workflows for a head contribute to
-  that head's worst-status rollup. Terminal state remains visible until the
-  owner dismisses it or a later observed head replaces it.
+  that head's worst-status rollup. Terminal state remains visible for a
+  stated time (ten minutes once passed or cancelled, a day once failed),
+  unless the owner dismisses it or a later observed head replaces it first.
+  Until 2026-12-20 it had no end of its own.
 - The bar tracks the run in near-realtime: overall status, per-job progress,
   elapsed time, and completion result (success/failure/cancelled).
 - The user is notified when their own push triggers a CI run without Scribe
@@ -346,6 +348,19 @@ stacked bands — so the three cannot drift apart. The server retires the head
 opened first with a `Cleared` delta, and a client-side new head also retires
 that root's already-terminal heads so finished work makes way for running work.
 
+The server owns what is on show for a root, by the one rule
+(`show_ci_head` in `scribe-common`) that it and every window apply, and gives a
+finished head a stated time there: ten minutes for one that passed or was
+cancelled, a day for one that failed or whose runs it lost track of, counted
+from the last change a run reported (`CiRunState::shown_until_epoch_secs`).
+A sweep every half minute sends `Cleared` for each head whose time is up.
+This was added on 2026-12-20, when the phone app began showing the bar: the
+tracker forgets a settled head without telling anyone, a phone cannot dismiss,
+and a band that outlives its news by days helps nobody at a desk either. The
+view is memory only, like dismissal, so a replaced server knows no finished
+heads. A window therefore also retires its own bands by the same lifetime,
+and a phone shows nothing for a head that finished before the replacement.
+
 A terminal head settles rather than disappearing: it stops polling and leaves
 handoff state, but stays reopenable by a same-OID generation until an expiry
 sweep past its own discovery window retires it. Dismissal memory is per head
@@ -447,7 +462,8 @@ evidence with an offline rerun.
   reserves at most its height less three text rows, so a short region shows
   fewer bands rather than no terminal.
 - Terminal snapshots stop polling but stay visible in the client until owner
-  dismissal or replacement by an observed later head.
+  dismissal, replacement by an observed later head, or the end of their time
+  on show, when the server sends their `Cleared`.
 
 ## Historical implementation sequence
 

@@ -68,6 +68,67 @@ async fn the_demo_has_something_for_every_screen() {
     assert!(previews.iter().all(|preview| !text(&preview.frame).is_empty()));
 }
 
+/// The client refuses a project or a board past its bounds, so these too
+/// are valid for having arrived. Neither needs a session open.
+#[tokio::test]
+async fn a_workspace_in_the_project_shows_its_ci_run_and_its_board() {
+    use scribe_remote_core::project::{Project, RunState};
+    let mut phone = connect_to(fresh()).await.unwrap();
+    assert!(phone.project_available());
+    let said = phone.project("project".into(), None).await.unwrap();
+    let shown = said.project.expect("a project");
+    let [head] = shown.ci.as_slice() else { panic!("one push, got {shown:?}") };
+    assert_eq!((head.branch.as_str(), head.state), ("main", RunState::Running));
+    assert_eq!(head.workflows.len(), 3);
+    // Its times are read against the clock the computer says it has.
+    let started = head.workflows[1].started_at_epoch_secs.expect("the tests' start");
+    assert!(started < said.now_epoch_secs);
+    let board = shown.board.expect("a board");
+    let answer = phone.board("project".into(), None).await.unwrap();
+    let lanes = answer.lanes.expect("lanes");
+    assert_eq!(answer.revision, board.revision);
+    let counted: Vec<u32> = lanes.all().iter().map(|lane| lane.total).collect();
+    let totals = board.totals;
+    assert_eq!(
+        counted,
+        [totals.backlog, totals.ready, totals.in_progress, totals.blocked, totals.done]
+    );
+    // Every lane has something to show, and a blocker is an issue on the board.
+    assert!(lanes.all().iter().all(|lane| !lane.issues.is_empty()));
+    let ids: Vec<&str> =
+        lanes.all().iter().flat_map(|lane| &lane.issues).map(|issue| issue.id.as_str()).collect();
+    let blocked = &lanes.blocked.issues[0];
+    assert!(blocked.blocker_ids.iter().all(|id| ids.contains(&id.as_str())));
+    // Asked again by a phone that holds both, it sends neither.
+    let again = phone.project("project".into(), Some(said.revision)).await.unwrap();
+    assert_eq!((again.revision, again.project), (said.revision, None));
+    assert!(phone.board("project".into(), Some(answer.revision)).await.unwrap().lanes.is_none());
+    // The notes workspace is outside the project and shows neither.
+    let notes = phone.project("notes".into(), None).await.unwrap();
+    assert_eq!(notes.project, Some(Project::default()));
+    let bare = phone.board("notes".into(), None).await.unwrap();
+    assert_eq!((bare.revision, bare.lanes), (0, None));
+}
+
+/// The run moves on its own, so the bar has something to report: tests
+/// pass, then the package builds, then the push has passed.
+#[test]
+fn the_demo_run_finishes_a_few_minutes_after_the_computer_starts() {
+    use scribe_remote_core::project::RunState::{Passed, Queued, Running};
+    let states = |seconds| {
+        let head = project::ci(Duration::from_secs(seconds), 1_000);
+        (head.state, head.workflows.iter().map(|run| run.state).collect::<Vec<_>>())
+    };
+    assert_eq!(states(0), (Running, vec![Passed, Running, Queued]));
+    assert_eq!(states(100), (Running, vec![Passed, Passed, Running]));
+    assert_eq!(states(600), (Passed, vec![Passed, Passed, Passed]));
+    // A run that has finished says when, and one that has not does not.
+    let midway = project::ci(Duration::from_secs(100), 1_000);
+    assert_eq!(midway.workflows[1].updated_at_epoch_secs, Some(1_090));
+    assert_eq!(midway.workflows[2].started_at_epoch_secs, Some(1_090));
+    assert_eq!(midway.workflows[2].updated_at_epoch_secs, None);
+}
+
 #[tokio::test]
 async fn a_phone_takes_control_types_fits_the_session_and_gives_it_back() {
     let mut phone = connect_to(fresh()).await.unwrap();

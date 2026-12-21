@@ -68,6 +68,19 @@ class Connection extends ChangeNotifier with WidgetsBindingObserver {
   bool storageReady = false;
   SceneImages? images;
 
+  /// What the project of the open session's workspace shows beside its
+  /// terminal: its CI runs and what its issue board holds. Null until the
+  /// computer says, and always on one too old to say. It belongs to the
+  /// workspace, so another session of the same one finds it still here.
+  ProjectView? project;
+
+  /// The board's issues, lane by lane. Empty until they arrive, and where
+  /// the project has no board.
+  List<LaneView> lanes = const [];
+
+  /// Whether the board is on screen, above the session it belongs to.
+  bool get boardOpen => _boardOpen;
+
   /// Terminal text size, kept while moving between sessions.
   double fontSize = 13;
 
@@ -130,6 +143,13 @@ class Connection extends ChangeNotifier with WidgetsBindingObserver {
   RemoteSession? _remote;
   Timer? _timer;
   Timer? _listTimer;
+  Timer? _projectTimer;
+  bool _boardOpen = false;
+  // The workspace [project] and [lanes] are of, the revision the lanes are,
+  // and when the computer was last asked for them.
+  String? _projectWorkspace;
+  BigInt? _lanesRevision;
+  DateTime? _boardAsked;
   // Which sessions each screen wants previews of, and whether a refresh is
   // running or owed.
   final _wanted = <Object, Set<String>>{};
@@ -170,6 +190,7 @@ class Connection extends ChangeNotifier with WidgetsBindingObserver {
     _generation++;
     _timer?.cancel();
     _listTimer?.cancel();
+    _projectTimer?.cancel();
     _retrying = false;
     _dial?.cancel();
     _dial?.dispose();
@@ -186,6 +207,17 @@ class Connection extends ChangeNotifier with WidgetsBindingObserver {
     _frame = null;
     images?.dispose();
     images = null;
+  }
+
+  /// Drop what a workspace's project showed, for [workspace] or for none.
+  void _forgetProject([String? workspace]) {
+    _projectTimer?.cancel();
+    project = null;
+    lanes = const [];
+    _projectWorkspace = workspace;
+    _lanesRevision = null;
+    _boardAsked = null;
+    _boardOpen = false;
   }
 
   @override
@@ -236,6 +268,7 @@ class Connection extends ChangeNotifier with WidgetsBindingObserver {
       status = 'Connecting to ${target.label}';
       if (!resume) {
         _dropFrame();
+        _forgetProject();
         sessions = [];
         windows = [];
         shownWorkspaces.clear();
@@ -302,6 +335,7 @@ class Connection extends ChangeNotifier with WidgetsBindingObserver {
           _set(() {
             selected = null;
             _dropFrame();
+            _forgetProject();
             error = 'That session has ended. Choose another one.';
           });
         } else {
@@ -465,6 +499,16 @@ class Connection extends ChangeNotifier with WidgetsBindingObserver {
     forgetLayouts();
     _set(() {
       busy = true;
+      // A project is a workspace's: a session of the same one, or the same
+      // session reopened after a dropped link, keeps what it showed.
+      if (_projectWorkspace != session.workspaceId) {
+        _forgetProject(session.workspaceId);
+      }
+      // The board is above one session and goes when another is opened.
+      if (selected?.id != session.id) _boardOpen = false;
+      // Opening a session is looking: the computer is asked for the board
+      // again, which is also what finds one that could not be read before.
+      _boardAsked = null;
       selected = session;
       _dropFrame();
       _offset = 0;
@@ -476,6 +520,7 @@ class Connection extends ChangeNotifier with WidgetsBindingObserver {
       if (!_disposed && generation == _generation) {
         _forceFrame = true;
         _set(() => busy = false);
+        _watchProject(remote, soon: true);
         await _poll(generation);
       }
     } on Failure catch (failure) {
@@ -572,6 +617,86 @@ class Connection extends ChangeNotifier with WidgetsBindingObserver {
     } finally {
       if (generation == _generation) _polling = false;
     }
+  }
+
+  /// Keep what the open session's project shows current while the session
+  /// is open. A computer too old to say is never asked.
+  ///
+  /// Asking what the project shows costs the computer a read of its memory,
+  /// and it sends nothing back while the revision named is still the one it
+  /// has. Asking for the board's issues is different: see [_boardDue].
+  void _watchProject(RemoteSession remote, {bool soon = false}) {
+    _projectTimer?.cancel();
+    final workspace = selected?.workspaceId;
+    if (workspace == null || !remote.projectAvailable()) return;
+    // The computer can move an open session to another workspace, whose
+    // project is then the one to show.
+    if (_projectWorkspace != workspace) _set(() => _forgetProject(workspace));
+    _projectTimer = Timer(
+      soon ? Duration.zero : const Duration(seconds: 5),
+      () async {
+        // What comes back is the workspace's, whichever of its sessions is
+        // open by then, or none.
+        bool current() =>
+            identical(remote, _remote) && _projectWorkspace == workspace;
+        if (!current() || selected == null || !_foreground) return;
+        try {
+          final next = await remote.project(
+            workspaceId: workspace,
+            known: project?.revision,
+          );
+          if (!current()) return;
+          if (next != null) _set(() => project = next);
+          if (_boardDue()) {
+            final asked = DateTime.now();
+            final board = await remote.board(
+              workspaceId: workspace,
+              known: _lanesRevision,
+            );
+            if (!current()) return;
+            _boardAsked = asked;
+            if (board != null) {
+              _set(() {
+                lanes = board.lanes;
+                _lanesRevision = board.revision;
+              });
+            }
+          }
+        } on Failure {
+          // A lost link is the screen poll's to report and retry, and a
+          // refusal leaves what was last shown.
+        }
+        if (current() && selected != null) _watchProject(remote);
+      },
+    );
+  }
+
+  /// Whether to ask for the board's issues on this round. Asking tells the
+  /// computer someone is looking at the board, which has it read the board
+  /// again once its copy has aged, so it is done no more than looking
+  /// warrants: when a session is opened, once a minute while its workspace
+  /// has a board, and every round while the board is on screen. It is also
+  /// done at once when the board described is not the one held.
+  bool _boardDue() {
+    final asked = _boardAsked;
+    if (asked == null || _boardOpen) return true;
+    final board = project?.board;
+    if (board == null) return false;
+    return board.revision != _lanesRevision ||
+        DateTime.now().difference(asked) >= const Duration(minutes: 1);
+  }
+
+  /// Show the open session's board, above the session.
+  void openBoard() {
+    if (selected == null || _boardOpen) return;
+    _set(() => _boardOpen = true);
+    final remote = _remote;
+    if (remote != null) _watchProject(remote, soon: true);
+  }
+
+  /// Return from the board to the session it belongs to.
+  void closeBoard() {
+    if (_boardOpen) _set(() => _boardOpen = false);
   }
 
   static String controlStatus(ControlState control) {
@@ -853,10 +978,13 @@ class Connection extends ChangeNotifier with WidgetsBindingObserver {
     _mods = 0;
     _locked = 0;
     forgetLayouts();
+    // What the workspace's project showed is kept for its next session.
+    _projectTimer?.cancel();
     _set(() {
       selected = null;
       control = null;
       _dropFrame();
+      _boardOpen = false;
       _offset = 0;
       error = null;
       status = remote == null ? 'Disconnected' : 'Connected';
@@ -885,6 +1013,7 @@ class Connection extends ChangeNotifier with WidgetsBindingObserver {
       host = null;
       selected = null;
       _dropFrame();
+      _forgetProject();
       sessions = [];
       windows = [];
       shownWorkspaces.clear();

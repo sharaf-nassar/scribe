@@ -12,6 +12,7 @@ pub mod keyboard;
 pub mod kitty_placeholder;
 pub mod layout;
 pub mod palette;
+pub mod project;
 pub mod session;
 pub mod terminal_images;
 #[cfg(feature = "tls")]

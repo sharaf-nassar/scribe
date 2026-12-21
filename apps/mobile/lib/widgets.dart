@@ -41,10 +41,19 @@ bool needsYou(AgentState? state) =>
 
 /// A state as a dot and a word, so colour is never the only signal.
 class StateMark extends StatelessWidget {
-  const StateMark(this.label, this.tone, {super.key, this.pulse = false});
+  const StateMark(
+    this.label,
+    this.tone, {
+    super.key,
+    this.pulse = false,
+    this.hollow = false,
+  });
   final String label;
   final Tone tone;
   final bool pulse;
+
+  /// A ring instead of a dot, for something that has not started.
+  final bool hollow;
 
   @override
   Widget build(BuildContext context) {
@@ -52,7 +61,7 @@ class StateMark extends StatelessWidget {
     return Row(
       mainAxisSize: MainAxisSize.min,
       children: [
-        StatusDot(color, pulse: pulse),
+        StatusDot(color, pulse: pulse, hollow: hollow),
         const SizedBox(width: 6),
         Flexible(
           child: Text(
@@ -202,8 +211,12 @@ class RowTile extends StatelessWidget {
     this.onTap,
     this.onLongPress,
     this.first = false,
+    this.titleLines = 1,
   });
   final String title;
+
+  /// How many lines the title may take before it is cut short.
+  final int titleLines;
   final Widget? detail;
   final Widget? leading;
   final Widget? trailing;
@@ -253,7 +266,7 @@ class RowTile extends StatelessWidget {
                           children: [
                             Text(
                               title,
-                              maxLines: 1,
+                              maxLines: titleLines,
                               overflow: TextOverflow.ellipsis,
                               style: Face.title,
                             ),

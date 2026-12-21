@@ -471,13 +471,18 @@ async fn run_server_loop(
     // Feature 013: shared remote-control listener handle, threaded into the IPC
     // server state so the `ConfigReloaded` path can start/stop/rebind it live.
     let remote_control = ipc_server::RemoteControl::new();
-    let ci_dismissals = Arc::default();
+    let ci_views = Arc::default();
     let github_ci_tracker = github_ci::spawn_tracker(
         Arc::clone(&git_ref_watcher),
         Arc::clone(&workspace_manager),
         Arc::clone(&window_shares),
-        Arc::clone(&ci_dismissals),
+        Arc::clone(&ci_views),
         restored_ci_windows,
+    );
+    ipc_server::spawn_ci_view_sweeper(
+        Arc::clone(&workspace_manager),
+        Arc::clone(&window_shares),
+        Arc::clone(&ci_views),
     );
     let server_state = ipc_server::IpcServerState {
         session_manager: Arc::clone(&session_manager),
@@ -485,7 +490,7 @@ async fn run_server_loop(
         beads_boards: beads_board::BeadsBoardCache::default(),
         live_sessions: Arc::clone(&live_sessions),
         window_shares: Arc::clone(&window_shares),
-        ci_dismissals,
+        ci_views,
         github_ci_tracker: github_ci_tracker.clone(),
         updater_handle: Arc::clone(&updater_handle),
         release_catalog: Arc::clone(&release_catalog),

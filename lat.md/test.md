@@ -198,9 +198,12 @@ session through control, typing, resize and release. The screen tests require
 the row on the first screen, with and without saved computers.
 `apps/mobile/integration_test/demo_test.dart` is the same on a phone or
 simulator through the interface itself, with no fixture and no computer: it
-opens the demo, answers the agent and waits for it to finish, runs a command
-in the shell, fits and releases it, and checks the demo was not saved. Like
-the other device tests it is run by hand.
+opens the demo, answers the agent and waits for it to finish, opens the
+shell's runs and its board down to the issue a blocked one waits on, runs a
+command in the shell, fits and releases it, and checks the demo was not
+saved. Like the other device tests it is run by hand. Its taps wait a fixed
+moment for a sheet or a screen to arrive and never for everything to come to
+rest, because the bar's dot breathes for as long as the demo's run is going.
 
 ## Mobile Presence
 
@@ -346,6 +349,64 @@ so the phone connects over Wi-Fi; an `adb reverse` tunnel adds tens of
 milliseconds to back-to-back exchanges and is not valid latency evidence.
 Without the flag the fixture stays loopback-only. `--tailscale ADDRESS` binds it to this machine's Tailscale address instead: the fixture then accepts as the Tailscale listener does, and the app adds it as a computer reached over Tailscale, so a phone with Tailscale up runs the same flows over the real tailnet, VPN check and address choice included. The fixture sets
 `TCP_NODELAY` on accepted sockets as the production accept loop does.
+
+## Mobile Project View
+
+A phone must be shown the CI runs and the issue board of a workspace's project as the windows are shown them, sent again only when they changed. See [[client#Client#Mobile Session Client#Project bar and board]].
+
+`a_phone_reads_the_ci_runs_and_board_of_a_workspaces_project` in
+`crates/scribe-server/src/ipc_server/tests/session_observer.rs` puts one of
+the fixture's two workspaces inside a project, publishes runs through the
+path the tracker uses, and stands a board in as freshly read so that no `bd`
+is needed. Over the production observer, with no session attached, it
+requires the welcome to announce the requests; the heads newest first
+without the one that was cleared; each workflow in the state a desktop's
+band draws it; the lane totals to be the lanes' own counts and not the
+number of issues carried; the totals and the lanes to name one revision; a
+request naming what it holds to be sent nothing; and a run dismissed on the
+computer to come back as a new revision, sent whole.
+`a_workspace_outside_any_project_shows_neither_runs_nor_a_board` asks about
+the other workspace and about a name that is no workspace, and requires the
+empty project and revision zero for the board.
+`a_summary_reads_what_is_held_and_starts_nothing` in
+`crates/scribe-server/src/beads_board.rs` holds the cache to what a poll
+every few seconds needs: nothing described before a read, a revision that
+survives reading the same board again and moves when an issue does, no
+refresh reserved by asking even once the copy has aged, a later failed read
+keeping the board with its reason, and a board that is gone describing none.
+
+`crates/scribe-remote-core/src/project.rs` requires a run state a build
+predates to read as unknown and not as a failed reply, a reply with nothing
+in it to be an empty project, a revision to name the content and nothing
+else, and replies past their bounds to be refused. The client tests
+`a_reply_may_leave_out_only_what_the_request_already_named` and
+`a_project_past_its_bounds_or_left_out_unasked_is_refused` require content
+to be left out only for a request that named it, or for a board that does
+not exist, and a host that breaks that or exceeds a bound to be asked
+nothing further.
+
+The phone's Rust side tests the demo's project through the real client with
+no session open, the script its run follows by a clock the test supplies,
+that a run links to GitHub only for a repository GitHub could have named,
+that the app is sent a project and a board only when they changed, and that
+a run's times are moved onto the phone's clock.
+`apps/mobile/test/project_test.dart` covers the choices the screens make:
+which push speaks for the bar, how a board is summed up with the line to
+itself and shared, how long a run has been going on a phone whose clock is
+behind, where a board opens, and an issue's age from the times `bd` writes.
+`screens_test.dart` stages a session in a project and requires the bar to
+take no room until there is something to show and 44 dp after; each half's
+spoken label; the runs sheet with both pushes, a copied link and a push
+leaving while the sheet is open; the board opening on work under way, a
+blocked issue's sheet naming the blocker that is on the board, the copied
+id, the count a capped lane shows, and back returning to a session that was
+never left. It also stages a board whose later read failed and one whose
+computer went away, and takes the bar and the
+board through the small-phone and largest-text checks. `demo_test.dart`
+reads the demo's project through the real `Connection` and requires the
+board's issues to arrive with the session, the project to be kept for
+another session of the same workspace, and a session of another workspace
+to show its own.
 
 ## Mobile Window Layout
 
@@ -691,6 +752,29 @@ and makes no further job request after the last subscriber closes.
 A `ci_run_bar` participant may request jobs for a root visible in its window
 whether it owns or only views the window. Incapable clients and foreign roots
 are rejected, while close remains accepted after the root moves.
+
+### Shown heads and their lifetime
+
+What windows and phones are shown is one view the server owns, and a finished head leaves it by the clock. See [[server#Server#Sessions#GitHub Actions Tracking#Shown heads]].
+
+`a_new_head_makes_way_for_itself_among_finished_ones_only` in
+`crates/scribe-common/src/protocol.rs` tests the one rule the server and
+every window apply: a head already shown is replaced where it stands, a new
+head drops finished ones but not a run still going, and the head cap holds.
+`a_finished_head_is_shown_for_a_stated_time_and_a_running_one_until_it_ends`
+requires ten minutes for passed and cancelled, a day for failed and for a
+run the server lost track of, counted from the last run to report, and no
+end for a run still going or a head with no stamp to count from.
+`a_finished_head_is_retired_from_every_view_when_its_time_is_up` in
+`crates/scribe-server/src/ipc_server/tests/session_observer.rs` holds the
+server to it with a clock the test supplies: a passed head stays until its
+last second and then leaves the view and is `Cleared` to the window showing
+it, a failed one stays the day, a running one is never retired, news of a
+head whose time was already up shows nothing and takes an older copy of
+that head off show, and a dismissed head stays hidden through its later
+updates. `a_band_whose_time_is_up_goes_without_a_server_to_clear_it` in
+`crates/scribe-client/src/ci_bar.rs` requires a window to retire its own
+bands by the same lifetime, detail included, and never a run still going.
 
 ## Agent Control Surface
 

@@ -51,7 +51,9 @@ Future<void> tapVisible(WidgetTester tester, Finder finder) async {
   final deadline = DateTime.now().add(const Duration(seconds: 5));
   while (true) {
     await tester.ensureVisible(finder);
-    await tester.pumpAndSettle();
+    // Long enough for a sheet or a screen to arrive. Waiting for everything
+    // to come to rest would never end where a state dot is breathing.
+    await tester.pump(const Duration(milliseconds: 300));
     if (finder.hitTestable().evaluate().isNotEmpty) break;
     if (DateTime.now().isAfter(deadline)) {
       fail('Control remains clipped: $finder');

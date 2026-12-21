@@ -6,11 +6,12 @@
 //! this file. Nothing is run on the phone: there is no shell behind them.
 
 mod programs;
+mod project;
 mod screen;
 
 use std::{
     sync::{Arc, LazyLock, Mutex, PoisonError},
-    time::Instant,
+    time::{Instant, SystemTime, UNIX_EPOCH},
 };
 
 use scribe_remote_core::{
@@ -57,6 +58,7 @@ async fn serve(mut stream: tokio::io::DuplexStream, host: Shared) {
         connection_id: format!("demo-{connection}"),
         control_available: true,
         layout: true,
+        project: true,
     };
     if framing::write(&mut stream, &welcome, PREAMBLE_LIMIT).await.is_err() {
         return;
@@ -144,6 +146,9 @@ struct Host {
     connections: u64,
     epochs: u64,
     attachments: u64,
+    /// When this computer started, on the clock requests are answered by and
+    /// in seconds since 1970, which is what a CI run's times are told in.
+    started: (Instant, u64),
 }
 
 /// What a connection is attached to: the attachment's id and its session.
@@ -177,7 +182,14 @@ impl Host {
                 Program::guide(),
             ),
         ];
-        Self { sessions, connections: 0, epochs: 0, attachments: 0 }
+        let epoch = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |since| since.as_secs());
+        Self {
+            sessions,
+            connections: 0,
+            epochs: 0,
+            attachments: 0,
+            started: (Instant::now(), epoch),
+        }
     }
 
     fn join(&mut self) -> u64 {
@@ -210,6 +222,25 @@ impl Host {
                 Response::Previews { request_id, previews: self.previews(&session_ids, now) }
             }
             Request::Pixels { .. } => refused(Refusal::ImagesUnavailable),
+            // A project belongs to a workspace, so neither needs a session.
+            Request::Project { workspace_id, known, .. } => {
+                let (started, epoch) = self.started;
+                let elapsed = now.saturating_duration_since(started);
+                let shown = project::project(&workspace_id, elapsed, epoch);
+                let revision = shown.revision();
+                Response::Project {
+                    request_id,
+                    revision,
+                    now_epoch_secs: epoch + elapsed.as_secs(),
+                    project: (known != Some(revision)).then_some(shown),
+                }
+            }
+            Request::Board { workspace_id, known, .. } => {
+                let lanes = project::lanes(&workspace_id);
+                let revision = if lanes.is_some() { project::BOARD } else { 0 };
+                let lanes = lanes.filter(|_| known != Some(revision)).map(Box::new);
+                Response::Board { request_id, revision, lanes }
+            }
             Request::Attach { session_id, .. } => {
                 self.attach(connection, attached, &session_id).map_or_else(refused, |id| {
                     Response::Attached { request_id, attachment_id: id, session_id }

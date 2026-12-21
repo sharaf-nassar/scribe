@@ -14864,12 +14864,19 @@ impl TerminalView {
     /// Match repository-keyed CI snapshots to the regions that own them.
     fn sync_ci_run_strips(&mut self, window: &Window, cx: &mut Context<Self>) {
         let roots = self.shell.region_project_roots(cx);
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_secs();
         self.visible_ci_runs = self.shared.ci_runs.lock().map_or_else(
             |_| {
                 tracing::warn!("CI run state mutex poisoned; hiding bands");
                 Vec::new()
             },
-            |runs| {
+            |mut runs| {
+                // The server clears a finished head when its time on show is
+                // up. One it was replaced before clearing is dropped here.
+                runs.retire(now);
                 roots
                     .into_iter()
                     .flat_map(|(workspace_id, root)| visible_ci_runs(&runs, workspace_id, &root))
@@ -14906,10 +14913,6 @@ impl TerminalView {
         // Measure each band against its region's width before reserving: a
         // crowded run wraps its cells onto more rows, and the strip must
         // reserve exactly the rows the band paints.
-        let now = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_secs();
         let viewport = self.pane_viewport();
         let widths = self
             .shell

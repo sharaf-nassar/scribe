@@ -391,7 +391,7 @@ pub fn pi_launch_metadata(pi_provider: bool) -> (Option<AiLaunchSpec>, Option<Sh
 pub const BEADS_BOARD_PROTOCOL_VERSION: u32 = 1;
 
 /// One issue rendered by the workspace Beads board.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct BeadsBoardItem {
     pub id: String,
     pub title: String,
@@ -674,6 +674,14 @@ pub enum CiRunStatus {
     Cancelled,
 }
 
+impl CiRunStatus {
+    /// Whether every workflow has stopped, so the status will not change.
+    #[must_use]
+    pub const fn finished(self) -> bool {
+        matches!(self, Self::Success | Self::Failure | Self::Cancelled)
+    }
+}
+
 /// GitHub workflow execution phase before its terminal conclusion is known.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -719,6 +727,49 @@ pub struct CiRunState {
     pub rollup: CiRunStatus,
     /// The tracker could not refresh an active run; last-known data remains valid.
     pub stale: bool,
+}
+
+/// How long a head that passed or was cancelled stays on show: long enough to
+/// be seen by whoever pushed it, and no longer.
+pub const CI_PASSED_SHOWN_SECS: u64 = 10 * 60;
+
+/// How long a head that failed stays on show, or one whose runs the server
+/// lost track of: a failure is still news the next morning.
+pub const CI_FAILED_SHOWN_SECS: u64 = 24 * 60 * 60;
+
+impl CiRunState {
+    /// When this head stops being shown, in seconds since 1970, or `None`
+    /// while its runs are still going. Counted from the last change any of
+    /// its runs reported, which the server stamps on its own clock. A head
+    /// carrying no stamp at all is never retired; the tracker stamps every
+    /// run it publishes.
+    #[must_use]
+    pub fn shown_until_epoch_secs(&self) -> Option<u64> {
+        let kept = match self.rollup {
+            CiRunStatus::Success | CiRunStatus::Cancelled => CI_PASSED_SHOWN_SECS,
+            CiRunStatus::Failure => CI_FAILED_SHOWN_SECS,
+            CiRunStatus::Queued | CiRunStatus::Running if self.stale => CI_FAILED_SHOWN_SECS,
+            CiRunStatus::Queued | CiRunStatus::Running => return None,
+        };
+        let changed = self.workflows.iter().filter_map(|run| run.updated_at_epoch_secs).max()?;
+        Some(changed.saturating_add(kept))
+    }
+}
+
+/// Put `state` among one root's shown heads, newest first, and report whether
+/// it is a head not shown before. A head already shown is replaced where it
+/// stands. A new one makes way for itself by dropping finished heads but
+/// never a run still going, so branches running at once stay side by side.
+/// The server and every window apply this one rule, so they show the same.
+pub fn show_ci_head(heads: &mut Vec<CiRunState>, state: CiRunState) -> bool {
+    if let Some(shown) = heads.iter_mut().find(|shown| shown.head_sha == state.head_sha) {
+        *shown = state;
+        return false;
+    }
+    heads.retain(|shown| !shown.rollup.finished());
+    heads.insert(0, state);
+    heads.truncate(MAX_CI_TRACKED_HEADS);
+    true
 }
 
 /// Replacement-sized CI updates. A clear names the head it retires.
@@ -5060,5 +5111,81 @@ mod tests {
         );
         assert_eq!(tree, original);
         assert_eq!(tree.swap_workspaces(workspace_id, workspace_id), Ok(()));
+    }
+
+    fn ci_head(head: &str, rollup: CiRunStatus, changed: Option<u64>) -> CiRunState {
+        CiRunState {
+            repository: "acme/scribe".into(),
+            head_sha: head.into(),
+            branch: "main".into(),
+            workflows: vec![
+                CiWorkflowRun {
+                    run_id: 1,
+                    name: "CI".into(),
+                    status: CiWorkflowStatus::Completed,
+                    conclusion: None,
+                    started_at_epoch_secs: Some(10),
+                    updated_at_epoch_secs: Some(40),
+                },
+                CiWorkflowRun {
+                    run_id: 2,
+                    name: "Mobile".into(),
+                    status: CiWorkflowStatus::Completed,
+                    conclusion: None,
+                    started_at_epoch_secs: Some(10),
+                    updated_at_epoch_secs: changed,
+                },
+            ],
+            rollup,
+            stale: false,
+        }
+    }
+
+    // @lat: [[test#Test Harness#GitHub CI Tracking#Shown heads and their lifetime]]
+    #[test]
+    fn a_finished_head_is_shown_for_a_stated_time_and_a_running_one_until_it_ends() {
+        let until = |rollup| ci_head("a", rollup, Some(1_000)).shown_until_epoch_secs();
+        assert_eq!(until(CiRunStatus::Success), Some(1_000 + CI_PASSED_SHOWN_SECS));
+        assert_eq!(until(CiRunStatus::Cancelled), Some(1_000 + CI_PASSED_SHOWN_SECS));
+        assert_eq!(until(CiRunStatus::Failure), Some(1_000 + CI_FAILED_SHOWN_SECS));
+        assert_eq!(until(CiRunStatus::Running), None);
+        assert_eq!(until(CiRunStatus::Queued), None);
+        // Counted from the last run to report, not the first.
+        let earlier = ci_head("a", CiRunStatus::Success, Some(20)).shown_until_epoch_secs();
+        assert_eq!(earlier, Some(40 + CI_PASSED_SHOWN_SECS));
+        // A run the server lost track of does not stay for ever either.
+        let lost = CiRunState { stale: true, ..ci_head("a", CiRunStatus::Running, Some(1_000)) };
+        assert_eq!(lost.shown_until_epoch_secs(), Some(1_000 + CI_FAILED_SHOWN_SECS));
+        // With no stamp there is nothing to count from.
+        let unstamped =
+            CiRunState { workflows: Vec::new(), ..ci_head("a", CiRunStatus::Failure, None) };
+        assert_eq!(unstamped.shown_until_epoch_secs(), None);
+    }
+
+    // @lat: [[test#Test Harness#GitHub CI Tracking#Shown heads and their lifetime]]
+    #[test]
+    fn a_new_head_makes_way_for_itself_among_finished_ones_only() {
+        let mut heads = Vec::new();
+        let shown = |listed: &Vec<CiRunState>| {
+            listed.iter().map(|head| (head.head_sha.clone(), head.rollup)).collect::<Vec<_>>()
+        };
+        assert!(show_ci_head(&mut heads, ci_head("a", CiRunStatus::Running, None)));
+        assert!(show_ci_head(&mut heads, ci_head("b", CiRunStatus::Running, None)));
+        // A head already shown is replaced where it stands.
+        assert!(!show_ci_head(&mut heads, ci_head("a", CiRunStatus::Success, None)));
+        assert_eq!(
+            shown(&heads),
+            [("b".to_owned(), CiRunStatus::Running), ("a".to_owned(), CiRunStatus::Success)]
+        );
+        assert!(show_ci_head(&mut heads, ci_head("c", CiRunStatus::Queued, None)));
+        assert_eq!(
+            shown(&heads),
+            [("c".to_owned(), CiRunStatus::Queued), ("b".to_owned(), CiRunStatus::Running)]
+        );
+        for head in ["d", "e"] {
+            show_ci_head(&mut heads, ci_head(head, CiRunStatus::Running, None));
+        }
+        assert_eq!(heads.len(), MAX_CI_TRACKED_HEADS);
+        assert_eq!(heads[0].head_sha, "e");
     }
 }

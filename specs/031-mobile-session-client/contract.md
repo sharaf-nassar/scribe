@@ -21,6 +21,22 @@ zero, which never names a lease. Such a status carries no epoch and offers no
 claim, `Claim` and `Resize` are refused, and input is sequenced per
 attachment exactly as a lease would sequence it. An app that predates the
 field sees a session it can only view.
+A host whose welcome carries `project: true` (additive, 2026-12-20) also
+answers `Project` and `Board`: the CI runs the host is showing for a
+workspace's project with what its Beads board holds, and that board's issues
+by lane. Both name a workspace, not an attachment, because a project is a
+workspace's and the connection can already see every session. Both name the
+revision their sender holds and are sent content only when it is not the
+current one. `Project` is a read of the host's memory and starts nothing;
+`Board` says someone is looking and has the host read the board again once
+its copy has aged. They are read-only and give a phone what specs 023 and 024
+give any remote viewer: the run bar and the compact board, with no job
+trace, issue detail, writes or dismissal.
+
+The first shape of these requests, the same day, was scoped to the
+attachment, sent everything on every poll, used the time of a board's read
+as its version, and let the poll itself start board reads. It was replaced
+before any build carrying it was published.
 Viewport reads and accepted input renew a 15-second lease. Request-and-grant
 policy returns `ApprovalRequired` until its approval workflow is implemented.
 Committed text excludes control characters and can explicitly append Enter.

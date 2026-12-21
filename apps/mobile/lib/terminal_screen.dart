@@ -6,6 +6,7 @@ import 'package:flutter/services.dart';
 import 'connection.dart';
 import 'device.dart';
 import 'key_row.dart';
+import 'project_bar.dart';
 import 'src/rust/api/simple.dart';
 import 'terminal_input.dart';
 import 'terminal_view.dart';
@@ -404,6 +405,17 @@ class _TerminalScreenState extends State<TerminalScreen> {
           ],
         ),
       Activity(_link.busy),
+      if (!compact)
+        ProjectBar(
+          _link,
+          onRuns: () => unawaited(showCiRuns(context, _link)),
+          // The keyboard types into the session, so it never stays up over
+          // another screen.
+          onBoard: () {
+            _keyboard.hide();
+            _link.openBoard();
+          },
+        ),
       if (_link.deliveryWarning != null)
         Notice(
           _link.deliveryWarning!,

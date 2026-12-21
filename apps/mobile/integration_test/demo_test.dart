@@ -1,6 +1,7 @@
 import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:integration_test/integration_test.dart';
+import 'package:scribe_mobile/board_screen.dart';
 import 'package:scribe_mobile/main.dart';
 import 'package:scribe_mobile/src/rust/frb_generated.dart';
 import 'package:scribe_mobile/storage.dart';
@@ -83,6 +84,31 @@ void main() {
       tester,
       find.byWidgetPredicate((widget) => _shows(widget, 'demo computer')),
     );
+
+    // The shell is in the demo's project: one line under its header says
+    // how the last push is doing and what the board holds, and each opens.
+    await waitFor(tester, key('project-ci'));
+    await tapVisible(tester, key('project-ci'));
+    await waitFor(tester, find.text('CI runs'));
+    await waitFor(tester, find.text('Tests'));
+    Navigator.of(tester.element(find.text('CI runs'))).pop();
+    await tester.pump(const Duration(milliseconds: 400));
+    await tapVisible(tester, key('project-board'));
+    await waitFor(tester, find.byType(LaneEntry));
+    expect(find.byType(LaneEntry), findsNWidgets(5));
+    // It opens on the work under way, which is what the agent is doing.
+    await waitFor(tester, find.text('Fix the flaky retry test'));
+    await tapVisible(tester, key('lane-blocked'));
+    await waitFor(tester, key('issue-demo-16'));
+    await tapVisible(tester, key('issue-demo-16'));
+    // What it waits on is on the board too, and so is named.
+    await waitFor(tester, find.textContaining('demo-12 · In progress'));
+    Navigator.of(tester.element(key('copy-issue-id'))).pop();
+    await tester.pump(const Duration(milliseconds: 400));
+    await tester.tap(find.byTooltip('Back').hitTestable());
+    await tester.pump(const Duration(milliseconds: 400));
+    expect(find.byType(BoardScreen), findsNothing);
+
     await tapVisible(tester, find.text('Take control'));
     await waitFor(tester, key('you-control'));
     await _enter(tester, 'ls');

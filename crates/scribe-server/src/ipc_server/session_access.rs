@@ -272,6 +272,7 @@ async fn run<R: AsyncRead + Unpin, W: AsyncWrite + Unpin>(
             connection_id: SessionId::new().to_full_string(),
             control_available: true,
             layout: true,
+            project: true,
         },
     )
     .await?;
@@ -370,6 +371,9 @@ async fn dispatch(
         Request::Ping { request_id } => Response::Pong { request_id },
         picker @ (Request::Layout { .. } | Request::Previews { .. }) => {
             super::session_layout::dispatch(picker, server).await
+        }
+        project @ (Request::Project { .. } | Request::Board { .. }) => {
+            super::session_project::dispatch(project, server).await
         }
         Request::Attach { request_id, session_id } => {
             attach(request_id, &session_id, attachment, access).await

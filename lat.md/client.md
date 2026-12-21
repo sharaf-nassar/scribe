@@ -2882,7 +2882,7 @@ Verifies  clears the stored context percent for a closed session.
 
 The GPUI client renders server-owned GitHub Actions state inside each matching workspace region. A collapsed band starts at 40px and grows when its workflow cells wrap.
 
-[[crates/scribe-client/src/ci_bar.rs#CiRunBars#apply]] stores full replacements by trusted repository root and head, and a `Cleared` delta removes only the head it names. One root holds up to [[crates/scribe-common/src/protocol.rs#MAX_CI_TRACKED_HEADS]] snapshots, newest first: a new head retires that root's finished heads but never a run still going, so branches running at the same time stack instead of replacing each other. A refresh of a tracked head updates it in place without reordering, and retiring a head drops its cached detail. [[crates/scribe-client/src/ci_bar.rs#CiBarModel#build]] turns each workflow entry into one collapsed trace cell without fetching job detail.
+[[crates/scribe-client/src/ci_bar.rs#CiRunBars#apply]] stores full replacements by trusted repository root and head through [[crates/scribe-common/src/protocol.rs#show_ci_head]], the function the server applies to the view it owns, and a `Cleared` delta removes only the head it names. The server sends that `Cleared` itself once a finished head has been on show for its stated time ([[server#Server#Sessions#GitHub Actions Tracking#Shown heads]]), so a band that passed leaves after ten minutes and one that failed after a day without anyone dismissing it. [[crates/scribe-client/src/ci_bar.rs#CiRunBars#retire]] applies the same lifetime to what the window holds each time [[crates/scribe-client/src/main.rs#TerminalView#sync_ci_run_strips]] runs, for the band whose `Cleared` cannot come because the server that would have sent it was replaced. One root holds up to [[crates/scribe-common/src/protocol.rs#MAX_CI_TRACKED_HEADS]] snapshots, newest first: a new head retires that root's finished heads but never a run still going, so branches running at the same time stack instead of replacing each other. A refresh of a tracked head updates it in place without reordering, and retiring a head drops its cached detail. [[crates/scribe-client/src/ci_bar.rs#CiBarModel#build]] turns each workflow entry into one collapsed trace cell without fetching job detail.
 
 Every aggregate state pairs a glyph with a word. Running cells also use a square live mark, full-strength text, and an indeterminate shimmer; queued cells use a dashed track. Terminal and stale models disable repeating motion, and GPUI's shared animation policy freezes all motion when configured off.
 
@@ -3835,8 +3835,9 @@ owner of the live link: saved hosts, the dial, the session list, frame
 polling, control, the ordered input queue and reconnect backoff. Screens
 listen to it and never call the bridge. `apps/mobile/lib/main.dart` keeps a
 stack of screens in step with it (`hosts_screen.dart`, `windows_screen.dart`,
-`terminal_screen.dart`), so a session that ends or a host that is left takes
-its screen with it and the back gesture is the same as the back button. Screens slide and never fade, so a transition needs no
+`terminal_screen.dart`, `board_screen.dart`), so a session that ends or a host
+that is left takes its screens with it and the back gesture is the same as the
+back button. Screens slide and never fade, so a transition needs no
 full-screen offscreen buffer. Leaving a session releases control and detaches on the
 same link; only a link that cannot detach is replaced. The look is the
 Console design in `specs/031-mobile-session-client/design.md`, with every
@@ -4045,6 +4046,93 @@ page. `apps/mobile/generate-notices.py` rebuilds that asset from the license
 files of every crate the bridge links, grouped by identical text; rerun it
 after `rust/Cargo.lock` changes.
 
+### Project bar and board
+
+A session inside a project shows one line under its header for what the desktop shows around the same terminal: the state of its CI runs and what its Beads board holds. Each half opens the rest, and nothing here changes a run or an issue.
+
+`apps/mobile/lib/connection.dart` keeps `Connection.project` current while a
+session is open, on a host that announced it
+([[protocol#Mobile Display Frames]]), and
+`apps/mobile/lib/project_bar.dart` draws the line from it. A project is its
+workspace's, so it is asked for by the workspace a session is in and kept
+when another session of the same workspace is opened. A project with
+neither runs nor a board takes no room at all. The runs half speaks for one
+push when several are showing, the one still going, else one that failed,
+else the newest (`leadHead`), as a dot and a word with its branch and a count
+of the others. A run going breathes in
+the colour of work in flight, a queued one is a ring, and a push the
+computer could not refresh says "Stale" in place of a state that may no
+longer hold. The board half names what is open on it: in progress, ready and
+blocked when it has the line to itself, and only the first of those when it
+shares the line. The halves share the line while each has room for its
+words and go one above the other on a narrow phone or at large text. Each is
+a single run of text cut short as a whole, so nothing overflows, and its
+spoken label says all of it.
+
+The bar shows whenever the header does, the keyboard up or not. It costs 44
+dp of terminal, and hiding it under the keyboard would have made the cells
+the session menu offers to resize to disagree with what the phone shows
+once the keyboard is away.
+
+The runs half opens a sheet of every push with each of its workflows: its
+state and how long it has been going or took, which moves each second
+between the computer's reports. Tapping a workflow copies the link to its
+run. The link is built on the Rust side
+([[apps/mobile/rust/src/api/simple.rs#run_link]]) and only for a repository
+GitHub could have named, since the name comes from the computer and ends up
+in a link. It is copied, not opened: that needs no new dependency, and the
+phone's own GitHub app or browser takes it from there.
+
+The board half opens the app's fourth screen, `apps/mobile/lib/board_screen.dart`,
+which is in the stack `main.dart` keeps in step with the connection
+(`Connection.boardOpen`), so the session that ends takes its board with it.
+The keyboard closes as it opens, because the keyboard types into the
+session. A desktop lays five lanes side by side, which a phone has no width
+for, so the lanes are entries that wrap as a window's workspaces do, each
+with its count, and one lane's issues are rows beneath them: a title on up
+to two lines, then id, priority and age, and how many issues block it. The
+board opens on work under way, else on what could be started
+(`openingLane`). A lane that holds more than the 200 it carries says how many
+are showing.
+
+An issue opens to a sheet made only from what the board already carries:
+the title a row cuts short, its lane, its epic, and each issue it waits on,
+by title and lane where that issue is on the board and by id alone where it
+is not. Its id can be copied, to use in the session. There is no issue
+detail and no editing: a phone is a remote viewer, and the computer answers
+those to the local owner of a window only
+([[server#Mobile Session Observation]]).
+
+The app holds the revision of what it shows and names it when it asks, so
+every five seconds it sends a few bytes and is sent a few back until
+something changed; `apps/mobile/rust/src/api/simple.rs` passes both through
+and keeps no copy of its own. Asking what the project shows costs the
+computer nothing but that read. Asking for the board's issues is what has
+the computer read the board again, so `Connection._boardDue` does it no
+more than looking warrants: when a session is opened, which also means the
+board opens with its issues already there and that a board the computer
+could not read before is tried again, once a minute while the workspace has
+a board, which is how often a desktop's pinned board
+reads, and every round while the board is on screen. It also asks at once
+when the totals name a board that is not the one held.
+
+A run's times are the computer's.
+[[apps/mobile/rust/src/api/simple.rs#project_view]] moves them onto the
+phone's clock by how far the two differ, which the reply says, so a run's
+elapsed time is right however wrong either clock is.
+
+The bar has a board half only for a board the computer has read, as a
+desktop shows its mark only then. One whose later read failed stays on
+screen under a line saying why, and so does one whose computer went away. A
+session reopened after a dropped link keeps what its workspace's project
+showed, and the board if that was on screen, and is sent nothing new unless
+something changed while it was away.
+
+A finished run does not stay on the bar: the computer shows one that passed
+for ten minutes and one that failed for a day
+([[server#Server#Sessions#GitHub Actions Tracking#Shown heads]]), and takes a dismissed one
+off the phone as it does off its windows.
+
 ### Demo computer
 
 The first screen always offers a demo computer: sample sessions that run inside the app, so every screen can be tried with no computer to hand. It needs no network, pairing, approval or storage.
@@ -4058,9 +4146,16 @@ serve neither, so the demo is a real host and not a mock of the screens.
 ([[protocol#Mobile Display Frames]]) to the app's own client over an
 in-memory pipe, which [[crates/scribe-remote-core/src/client.rs#Observer#over]]
 accepts in place of a verified TLS stream, so the Rust client, the bridge,
-`Connection` and all three screens run unchanged: the window map with its
+`Connection` and every screen run unchanged: the window map with its
 workspaces, tabs and previews, attaching, taking and releasing control,
-typing, the key row, paste, scrollback, and resizing a session to the phone.
+typing, the key row, paste, scrollback, resizing a session to the phone, and
+the project bar with its runs and board
+([[client#Client#Mobile Session Client#Project bar and board]]).
+`apps/mobile/rust/src/demo/project.rs` makes those up: a push whose tests
+pass a minute and a half after the app opens and whose package builds for a
+minute more, so the bar has something to report, and a board of eight issues
+with one in every lane. The sessions of the first workspace are in that
+project; the notes session is outside it and shows no bar.
 [[apps/mobile/rust/src/demo.rs#Host#answer]] is the whole server: one
 request, one reply. Images are the one thing a session can show that the
 demo does not.

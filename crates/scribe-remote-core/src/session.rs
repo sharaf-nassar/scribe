@@ -77,6 +77,25 @@ pub enum Request {
         request_id: u64,
         session_ids: Vec<String>,
     },
+    /// The CI runs and issue-board state of one workspace's project, when
+    /// they are not the revision `known`. Asking starts nothing on the host.
+    /// Sent only to a host whose welcome announced `project`.
+    Project {
+        request_id: u64,
+        workspace_id: String,
+        #[serde(default)]
+        known: Option<u64>,
+    },
+    /// The issues of that project's board, lane by lane, when they are not
+    /// the revision `known`. Asking says someone is looking at the board, so
+    /// the host reads it again when its copy has aged. Under the same
+    /// announcement as [`Request::Project`].
+    Board {
+        request_id: u64,
+        workspace_id: String,
+        #[serde(default)]
+        known: Option<u64>,
+    },
 }
 
 /// Most sessions one [`Request::Previews`] may name.
@@ -104,7 +123,9 @@ impl Request {
             | Self::Input { request_id, .. }
             | Self::Resize { request_id, .. }
             | Self::Layout { request_id }
-            | Self::Previews { request_id, .. } => *request_id,
+            | Self::Previews { request_id, .. }
+            | Self::Project { request_id, .. }
+            | Self::Board { request_id, .. } => *request_id,
         }
     }
 }
@@ -276,6 +297,10 @@ pub enum Response {
         /// [`Request::Previews`]. Absent from hosts that predate them.
         #[serde(default)]
         layout: bool,
+        /// Whether the host answers [`Request::Project`] and
+        /// [`Request::Board`]. Absent from hosts that predate them.
+        #[serde(default)]
+        project: bool,
     },
     Sessions {
         request_id: u64,
@@ -330,6 +355,21 @@ pub enum Response {
         request_id: u64,
         previews: Vec<Preview>,
     },
+    /// `project` is absent when `revision` is the one the request named.
+    Project {
+        request_id: u64,
+        revision: u64,
+        /// Seconds since 1970 on the host, to read a run's times against.
+        now_epoch_secs: u64,
+        project: Option<crate::project::Project>,
+    },
+    /// `lanes` are absent when `revision` is the one the request named, and
+    /// where the host has no read of a board to show, which is revision zero.
+    Board {
+        request_id: u64,
+        revision: u64,
+        lanes: Option<Box<crate::project::Lanes>>,
+    },
     Refused {
         request_id: u64,
         reason: Refusal,
@@ -350,6 +390,8 @@ impl Response {
             | Self::Pong { request_id }
             | Self::Layout { request_id, .. }
             | Self::Previews { request_id, .. }
+            | Self::Project { request_id, .. }
+            | Self::Board { request_id, .. }
             | Self::Refused { request_id, .. }
             | Self::Control { request_id, .. }
             | Self::Input { request_id, .. } => Some(*request_id),

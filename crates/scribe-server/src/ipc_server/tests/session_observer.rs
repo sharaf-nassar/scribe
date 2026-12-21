@@ -720,11 +720,15 @@ async fn picker_phone(fixture: &TransferFixture) -> (DuplexStream, SessionId) {
             active_tab_index: 1,
         },
     );
+    (connect_phone(server).await, ended)
+}
+
+/// A phone the observer serves until it goes away, past its welcome.
+async fn connect_phone(server: IpcServerState) -> DuplexStream {
     let (mut phone, host) = tokio::io::duplex(256 * 1024);
     let (read, write) = tokio::io::split(host);
     let (revoke, severed) = tokio::sync::oneshot::channel();
     tokio::spawn(async move {
-        // The observer serves until the phone goes away.
         let _revoke = revoke;
         session_access::serve(
             read,
@@ -738,8 +742,11 @@ async fn picker_phone(fixture: &TransferFixture) -> (DuplexStream, SessionId) {
         )
         .await;
     });
-    assert!(matches!(response(&mut phone).await, Response::Welcome { layout: true, .. }));
-    (phone, ended)
+    assert!(matches!(
+        response(&mut phone).await,
+        Response::Welcome { layout: true, project: true, .. }
+    ));
+    phone
 }
 
 // @lat: [[test#Test Harness#Mobile Window Layout]]
@@ -829,4 +836,256 @@ async fn an_ended_lan_approval_is_withdrawn_only_from_windows_that_can_decode_it
     .unwrap()
     .unwrap();
     assert!(matches!(notice, ServerMessage::LanApprovalDismiss { request_id: 8 }));
+}
+
+/// A workflow run as the tracker reports it.
+fn workflow_run(
+    run_id: u64,
+    status: scribe_common::protocol::CiWorkflowStatus,
+    conclusion: Option<scribe_common::protocol::CiRunConclusion>,
+) -> scribe_common::protocol::CiWorkflowRun {
+    scribe_common::protocol::CiWorkflowRun {
+        run_id,
+        name: format!("workflow {run_id}"),
+        status,
+        conclusion,
+        started_at_epoch_secs: Some(1_000),
+        updated_at_epoch_secs: Some(1_060),
+    }
+}
+
+async fn publish(server: &IpcServerState, repo: &Path, delta: CiRunDelta) {
+    publish_ci_run_delta(
+        &server.workspace_manager,
+        &server.window_shares,
+        &server.ci_views,
+        repo,
+        delta,
+    )
+    .await;
+}
+
+/// Put the fixture's left workspace inside a project that has two pushes
+/// showing and a board read. Its right workspace stays outside any project.
+async fn seed_project(fixture: &TransferFixture) {
+    use scribe_common::protocol::{
+        BeadsBoardItem, BeadsBoardSnapshot, CiRunConclusion, CiWorkflowStatus,
+    };
+    let server = &fixture.server;
+    let repo = Path::new("/work/scribe");
+    {
+        let mut workspaces = server.workspace_manager.write().await;
+        workspaces.set_roots(vec![PathBuf::from("/work")]);
+        workspaces.on_cwd_changed(fixture.left_session, &repo.join("src"));
+    }
+    let going = CiRunState {
+        rollup: CiRunStatus::Running,
+        workflows: vec![
+            workflow_run(1, CiWorkflowStatus::InProgress, None),
+            workflow_run(2, CiWorkflowStatus::Completed, Some(CiRunConclusion::Failure)),
+            workflow_run(3, CiWorkflowStatus::Completed, None),
+        ],
+        ..ci_state("head-running")
+    };
+    publish(server, repo, CiRunDelta::Set(going)).await;
+    publish(server, repo, CiRunDelta::Set(ci_state("head-queued"))).await;
+    publish(server, repo, CiRunDelta::Set(ci_state("head-retired"))).await;
+    publish(server, repo, CiRunDelta::Cleared { head_sha: "head-retired".into() }).await;
+    let item = |id: &str, blockers: &[&str]| BeadsBoardItem {
+        id: id.into(),
+        title: format!("Title of {id}"),
+        priority: 1,
+        blocker_ids: blockers.iter().map(|&blocker| blocker.to_owned()).collect(),
+        parent_epic_name: Some("Mobile".into()),
+        parent_epic_id: Some("scribe-epic".into()),
+        updated_at: "2026-12-20T10:00:00Z".into(),
+    };
+    let board = BeadsBoardSnapshot {
+        refreshed_at_epoch_ms: 77,
+        // More issues than the lane carries: the count is the lane's own.
+        ready_total: 9,
+        ready: vec![item("scribe-1", &[])],
+        blocked: vec![item("scribe-2", &["scribe-1"])],
+        ..BeadsBoardSnapshot::default()
+    };
+    server.beads_boards.seed(repo, board).await;
+}
+
+/// What the host says of `workspace` to a phone holding revision `known`.
+async fn project_of(
+    phone: &mut DuplexStream,
+    request_id: u64,
+    workspace: &str,
+    known: Option<u64>,
+) -> (u64, Option<scribe_remote_core::project::Project>) {
+    let asked = Request::Project { request_id, workspace_id: workspace.to_owned(), known };
+    let Response::Project { revision, project, .. } = request(phone, &asked).await else {
+        panic!("missing project")
+    };
+    assert!(project.as_ref().is_none_or(scribe_remote_core::project::Project::valid));
+    (revision, project)
+}
+
+async fn board_of(
+    phone: &mut DuplexStream,
+    request_id: u64,
+    workspace: &str,
+    known: Option<u64>,
+) -> (u64, Option<Box<scribe_remote_core::project::Lanes>>) {
+    let asked = Request::Board { request_id, workspace_id: workspace.to_owned(), known };
+    let Response::Board { revision, lanes, .. } = request(phone, &asked).await else {
+        panic!("missing board")
+    };
+    (revision, lanes)
+}
+
+// @lat: [[test#Test Harness#Mobile Project View]]
+#[tokio::test]
+async fn a_phone_reads_the_ci_runs_and_board_of_a_workspaces_project() {
+    use scribe_remote_core::project::RunState;
+    let fixture = transfer_fixture([None, None]).await;
+    seed_project(&fixture).await;
+    let mut phone = connect_phone(fixture.server.clone()).await;
+    let workspace = fixture.left_workspace.to_full_string();
+    // No session is attached: a project belongs to a workspace.
+    let (revision, project) = project_of(&mut phone, 1, &workspace, None).await;
+    let project = project.expect("a project");
+    assert_eq!(revision, project.revision());
+    // Newest first, without the head that was cleared.
+    let [queued, running] = project.ci.as_slice() else { panic!("two heads, got {project:?}") };
+    assert_eq!((queued.head_sha.as_str(), queued.state), ("head-queued", RunState::Queued));
+    assert_eq!((running.repository.as_str(), running.branch.as_str()), ("acme/scribe", "main"));
+    assert_eq!(running.state, RunState::Running);
+    let states: Vec<_> = running.workflows.iter().map(|run| run.state).collect();
+    assert_eq!(states, [RunState::Running, RunState::Failed, RunState::Cancelled]);
+    assert_eq!(running.workflows[0].started_at_epoch_secs, Some(1_000));
+    let head = project.board.expect("a board");
+    assert!(head.problem.is_none());
+    assert_eq!((head.totals.ready, head.totals.blocked, head.totals.done), (9, 1, 0));
+
+    let (board, lanes) = board_of(&mut phone, 2, &workspace, None).await;
+    let lanes = lanes.expect("lanes");
+    assert!(lanes.valid());
+    // The totals name the issues they count.
+    assert_eq!((board, lanes.ready.total), (head.revision, 9));
+    let [blocked] = lanes.blocked.issues.as_slice() else { panic!("one blocked issue") };
+    assert_eq!((blocked.id.as_str(), blocked.title.as_str()), ("scribe-2", "Title of scribe-2"));
+    assert_eq!(blocked.blocker_ids, ["scribe-1"]);
+    assert_eq!(blocked.epic.as_deref(), Some("Mobile"));
+
+    // A phone that names what it holds is told so in place of being sent it.
+    assert_eq!(project_of(&mut phone, 3, &workspace, Some(revision)).await, (revision, None));
+    assert_eq!(board_of(&mut phone, 4, &workspace, Some(board)).await, (board, None));
+    // News is sent whole: the run still going is dismissed on the computer.
+    fixture.server.ci_views.write().await.hide(Path::new("/work/scribe"), "head-running");
+    let (moved, news) = project_of(&mut phone, 5, &workspace, Some(revision)).await;
+    assert_ne!(moved, revision);
+    assert_eq!(news.expect("the project again").ci.len(), 1);
+}
+
+// @lat: [[test#Test Harness#Mobile Project View]]
+#[tokio::test]
+async fn a_workspace_outside_any_project_shows_neither_runs_nor_a_board() {
+    let fixture = transfer_fixture([None, None]).await;
+    seed_project(&fixture).await;
+    let mut phone = connect_phone(fixture.server.clone()).await;
+    let empty = scribe_remote_core::project::Project::default();
+    let outside = fixture.right_workspace.to_full_string();
+    for (request_id, workspace) in [(1, outside.as_str()), (3, "not-a-workspace")] {
+        let (revision, shown) = project_of(&mut phone, request_id, workspace, None).await;
+        assert_eq!((revision, shown.as_ref()), (empty.revision(), Some(&empty)), "{workspace}");
+        assert_eq!(board_of(&mut phone, request_id + 1, workspace, Some(5)).await, (0, None));
+    }
+}
+
+/// Nothing but a newer push or a dismissal used to end a finished head, and
+/// a phone can do neither. Its time on show is now part of what the server
+/// keeps: passed leaves soon, failed stays a day, and windows are told.
+// @lat: [[test#Test Harness#GitHub CI Tracking#Shown heads and their lifetime]]
+#[tokio::test]
+async fn a_finished_head_is_retired_from_every_view_when_its_time_is_up() {
+    use scribe_common::protocol::{
+        CI_FAILED_SHOWN_SECS, CI_PASSED_SHOWN_SECS, CiRunConclusion, CiWorkflowStatus,
+    };
+    let repo = Path::new("/work/scribe");
+    let window = WindowId::new();
+    let (writer, mut client) = ci_test_writer();
+    let shares = new_window_shares();
+    shares.write().await.insert(window, ci_share(&writer, true));
+    let mut workspaces = WorkspaceManager::new(vec![PathBuf::from("/work")]);
+    add_ci_workspace(&mut workspaces, window, &repo.join("src"));
+    let manager = Arc::new(RwLock::new(workspaces));
+    let views = SharedCiViews::default();
+    // The fixture's runs last changed at 1,060 seconds.
+    let head = |sha: &str, rollup, conclusion| CiRunState {
+        rollup,
+        workflows: vec![workflow_run(1, CiWorkflowStatus::Completed, Some(conclusion))],
+        ..ci_state(sha)
+    };
+    let shown = || async {
+        let views = views.read().await;
+        let heads = views.shown.get(repo).map(Vec::as_slice).unwrap_or_default();
+        heads.iter().map(|state| state.head_sha.clone()).collect::<Vec<_>>()
+    };
+    // Shown directly, since publishing a head this old would be refused.
+    views.write().await.shown.insert(
+        repo.to_path_buf(),
+        vec![
+            head("failed", CiRunStatus::Failure, CiRunConclusion::Failure),
+            head("passed", CiRunStatus::Success, CiRunConclusion::Success),
+            CiRunState { rollup: CiRunStatus::Running, ..ci_state("running") },
+        ],
+    );
+
+    retire_ci_heads(&manager, &shares, &views, 1_060 + CI_PASSED_SHOWN_SECS - 1).await;
+    assert_eq!(shown().await, ["failed", "passed", "running"]);
+    retire_ci_heads(&manager, &shares, &views, 1_060 + CI_PASSED_SHOWN_SECS).await;
+    assert_eq!(shown().await, ["failed", "running"]);
+    assert_eq!(cleared(&mut client, repo).await, "passed");
+    retire_ci_heads(&manager, &shares, &views, 1_060 + CI_FAILED_SHOWN_SECS).await;
+    // A run still going is never retired by the clock.
+    assert_eq!(shown().await, ["running"]);
+    assert_eq!(cleared(&mut client, repo).await, "failed");
+
+    // News of a head whose time was already up shows nothing, anywhere.
+    let late = head("late", CiRunStatus::Success, CiRunConclusion::Success);
+    publish_ci_run_delta(&manager, &shares, &views, repo, CiRunDelta::Set(late)).await;
+    assert_eq!(shown().await, ["running"]);
+    // When such news is of a head on show, the older copy goes: the server
+    // lost track of this run long ago, and nothing else would ever end it.
+    let lost = CiRunState {
+        rollup: CiRunStatus::Running,
+        stale: true,
+        workflows: vec![workflow_run(1, CiWorkflowStatus::InProgress, None)],
+        ..ci_state("running")
+    };
+    publish_ci_run_delta(&manager, &shares, &views, repo, CiRunDelta::Set(lost)).await;
+    assert_eq!(cleared(&mut client, repo).await, "running");
+    assert!(!views.read().await.shown.contains_key(repo), "an emptied root is forgotten");
+
+    // A dismissed head is hidden too, and its later updates stay hidden.
+    let going = || CiRunState { rollup: CiRunStatus::Running, ..ci_state("going") };
+    publish_ci_run_delta(&manager, &shares, &views, repo, CiRunDelta::Set(going())).await;
+    assert_eq!(shown().await, ["going"]);
+    let dismissal = CiDismissRequest {
+        window_id: window,
+        writer: &writer,
+        is_remote: false,
+        repo_root: repo.to_path_buf(),
+        head_sha: "going".into(),
+    };
+    apply_ci_dismissal(&manager, &shares, &views, dismissal).await;
+    publish_ci_run_delta(&manager, &shares, &views, repo, CiRunDelta::Set(going())).await;
+    assert!(shown().await.is_empty());
+}
+
+/// The head the next message to a window clears.
+async fn cleared(client: &mut tokio::net::UnixStream, repo: &Path) -> String {
+    let message: ServerMessage = read_message(client).await.unwrap();
+    let ServerMessage::CiRunState { repo_root, delta: CiRunDelta::Cleared { head_sha } } = message
+    else {
+        panic!("expected a head to be cleared, got {message:?}")
+    };
+    assert_eq!(repo_root, repo);
+    head_sha
 }

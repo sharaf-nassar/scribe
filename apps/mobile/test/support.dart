@@ -216,6 +216,7 @@ const sampleSessions = [
   SessionRow(
     id: '0a1b2c3d-0000-4000-8000-000000000001',
     title: 'claude · LAN approval fix',
+    workspaceId: 'ws-scribe',
     workspace: 'scribe',
     cwd: '/home/mamba/work/scribe',
     state: AgentState.permissionPrompt,
@@ -223,6 +224,7 @@ const sampleSessions = [
   SessionRow(
     id: '0a1b2c3d-0000-4000-8000-000000000002',
     title: 'codex · release notes',
+    workspaceId: 'ws-quill',
     workspace: 'quill',
     cwd: '/home/mamba/work/quill',
     state: AgentState.waitingForInput,
@@ -230,6 +232,7 @@ const sampleSessions = [
   SessionRow(
     id: '0a1b2c3d-0000-4000-8000-000000000003',
     title: 'claude · mobile redesign',
+    workspaceId: 'ws-scribe',
     workspace: 'scribe',
     cwd: '/home/mamba/work/scribe/apps/mobile',
     state: AgentState.processing,
@@ -237,12 +240,14 @@ const sampleSessions = [
   SessionRow(
     id: '0a1b2c3d-0000-4000-8000-000000000004',
     title: 'zsh',
+    workspaceId: 'ws-scribe',
     workspace: 'scribe',
     cwd: '/home/mamba/work/scribe',
   ),
   SessionRow(
     id: '0a1b2c3d-0000-4000-8000-000000000005',
     title: 'pi · beads triage',
+    workspaceId: 'ws-scribe',
     workspace: 'scribe',
     cwd: '/home/mamba/work/scribe',
     state: AgentState.waitingForBackground,
@@ -250,12 +255,14 @@ const sampleSessions = [
   SessionRow(
     id: '9f8e7d6c-0000-4000-8000-000000000006',
     title: 'zsh',
+    workspaceId: 'ws-quill',
     workspace: 'quill',
     cwd: '/home/mamba/work/quill',
   ),
   SessionRow(
     id: '0a1b2c3d-0000-4000-8000-000000000007',
     title: 'claude · indexer',
+    workspaceId: 'ws-quill',
     workspace: 'quill',
     cwd: '/home/mamba/work/quill/crates/index',
     state: AgentState.idlePrompt,
@@ -425,6 +432,7 @@ Map<String, DisplayFrame> samplePreviews() => {
       sessions.add(
         SessionRow(
           id: id,
+          workspaceId: 'dense-ws-$index',
           title: state == null ? '~/work/$name' : 'π - $name task ${tab + 1}',
           workspace: name,
           cwd: '/home/mamba/work/$name',
@@ -469,4 +477,140 @@ Map<String, DisplayFrame> samplePreviews() => {
     ),
     sessions: sessions,
   );
+}
+
+/// What the first sample session's project shows: a push still running
+/// beside one that failed, and a board with something in every lane.
+ProjectView sampleProject() {
+  final now = DateTime.now().millisecondsSinceEpoch ~/ 1000;
+  WorkflowView run(
+    int id,
+    String name,
+    RunState state, {
+    int? started,
+    int? updated,
+  }) => WorkflowView(
+    name: name,
+    state: state,
+    startedAt: started,
+    updatedAt: updated,
+    link: 'https://github.com/acme/scribe/actions/runs/$id',
+  );
+  return ProjectView(
+    revision: BigInt.one,
+    ci: [
+      CiHeadView(
+        branch: 'main',
+        sha: 'b86d60b',
+        state: RunState.running,
+        stale: false,
+        workflows: [
+          run(101, 'CI', RunState.passed, started: 1000, updated: 1312),
+          run(102, 'Mobile', RunState.running, started: now - 140),
+          run(103, 'Nightly end-to-end', RunState.queued),
+        ],
+      ),
+      CiHeadView(
+        branch: 'fix/lan-approval',
+        sha: 'c8fb8aa',
+        state: RunState.failed,
+        stale: false,
+        workflows: [run(99, 'CI', RunState.failed, started: 400, updated: 642)],
+      ),
+    ],
+    board: BoardHeadView(
+      revision: BigInt.two,
+      totals: const BoardTotals(
+        backlog: 12,
+        ready: 4,
+        inProgress: 2,
+        blocked: 1,
+        done: 240,
+      ),
+    ),
+  );
+}
+
+/// The issues of that board. Done holds more than it carries, as a real
+/// board's does once enough has been closed.
+List<LaneView> sampleLanes() {
+  final changed = DateTime.now().toUtc().subtract(const Duration(days: 3));
+  IssueView issue(
+    String id,
+    String title, {
+    int priority = 2,
+    List<String> blockers = const [],
+    String? epic,
+  }) => IssueView(
+    id: id,
+    title: title,
+    priority: priority,
+    blockers: blockers,
+    epic: epic,
+    updatedAt: changed.toIso8601String(),
+  );
+  const mobile = 'Android-first mobile session client';
+  return [
+    LaneView(
+      queue: BoardQueue.backlog,
+      total: 12,
+      issues: [
+        issue('scribe-4q1', 'Tablet layout with two panes', priority: 3),
+        issue('scribe-7ma', 'Let a key row be rearranged', priority: 4),
+      ],
+    ),
+    LaneView(
+      queue: BoardQueue.ready,
+      total: 4,
+      issues: [
+        issue(
+          'scribe-8wnk.3',
+          'Resolve mobile distribution and licensing',
+          priority: 1,
+          epic: mobile,
+        ),
+        issue(
+          'scribe-8wnk.11',
+          '[bug] Diagnose intermittent Flutter integration startup stalls',
+          epic: mobile,
+        ),
+        issue('scribe-2c9', 'Show a pane title for a lone pane'),
+        issue('scribe-5dd', 'Document the remote access settings'),
+      ],
+    ),
+    LaneView(
+      queue: BoardQueue.inProgress,
+      total: 2,
+      issues: [
+        issue(
+          'scribe-8wnk.14',
+          'Show the CI run bar and the Beads board on the phone',
+          priority: 1,
+          epic: mobile,
+        ),
+        issue('scribe-9af', 'Fix the approval prompt staying on other windows'),
+      ],
+    ),
+    LaneView(
+      queue: BoardQueue.blocked,
+      total: 1,
+      issues: [
+        issue(
+          'scribe-8wnk.9',
+          'Publish the phone app to the stores',
+          priority: 1,
+          blockers: ['scribe-8wnk.3', 'scribe-elsewhere'],
+          epic: mobile,
+        ),
+      ],
+    ),
+    LaneView(
+      queue: BoardQueue.done,
+      total: 240,
+      issues: [
+        issue('scribe-8wnk.1', 'Add a demo computer to the phone app'),
+        issue('scribe-8wnk.2', 'Let the released Android app update itself'),
+      ],
+    ),
+  ];
 }

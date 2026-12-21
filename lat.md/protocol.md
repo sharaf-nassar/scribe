@@ -595,6 +595,44 @@ twelve sessions and returns a validated
 never with images. A client must not send either to a host that did not
 announce them: an unknown request ends the connection.
 
+`Welcome.project` (absent, so false, from older hosts) announces two more.
+Both name a workspace, since a project is a workspace's and not a session's,
+and need no attachment; a connection can already list every session and
+look at any screen. Both also name the revision their sender holds, a number
+that stays the same for as long as the content does, and are sent the
+content only when that is not the current one. A phone that polls is
+therefore answered in a few bytes until something it shows has changed.
+
+`Project` returns [[crates/scribe-remote-core/src/project.rs#Project]]: the
+pushed commits whose CI runs the host is showing, newest first, each with
+its branch, rollup and workflow runs, and the project's issue board as lane
+totals with the revision of the issues they count. It is a read of the
+host's memory and starts nothing there. A board is described only once the
+host has read it, so a project with none, and one whose board has never been
+readable, both carry nothing. The reply also says what the host's clock
+read, outside the revision, because a run's times are the host's and a phone
+counts elapsed time on its own.
+[[crates/scribe-remote-core/src/project.rs#Project#revision]] is the one
+definition of a project's revision.
+
+`Board` returns [[crates/scribe-remote-core/src/project.rs#Lanes]], the
+board's issues in five lanes of at most 200 each. Revision zero is no board.
+Unlike `Project`, asking says someone is looking at the board, and the host
+reads it again once its copy has aged. A board's revision names what is on
+it and leaves out when it was read, so reading an unchanged board again is
+not news.
+
+[[crates/scribe-remote-core/src/client.rs#Observer#project]] and
+[[crates/scribe-remote-core/src/client.rs#Observer#board]] refuse a reply
+that leaves its content out without the request having named it, and one
+past its bounds
+([[crates/scribe-remote-core/src/project.rs#Project#valid]],
+[[crates/scribe-remote-core/src/project.rs#Lanes#valid]]). A run's state
+travels as [[crates/scribe-remote-core/src/project.rs#RunState]], whose
+`unknown` catches any name a build predates, so a host newer than a phone
+cannot end its connection by naming a state. The profile has no request that
+changes a run or an issue.
+
 [[crates/scribe-remote-core/src/bootstrap.rs#Preamble]] retains the existing
 `LanHello` name and adds an optional session-version offer.
 An offering client uses reserved desktop version zero; old servers ignore the

@@ -12,6 +12,7 @@ use scribe_remote_core::{
     },
     image_scene::CommittedImageScene,
     keyboard::{KeyInput, KeyLocation, KeyState, KeyToken, Modifiers, NamedKey},
+    project,
     session::{self, ControlStatus, InputAction, InputOutcome, Refusal},
     terminal_images::{
         TerminalImageDefinition, TerminalImagePlacement, TerminalImagePlacementKind,
@@ -243,6 +244,9 @@ impl From<session::AgentState> for AgentState {
 
 pub struct SessionRow {
     pub id: String,
+    /// The workspace this session is in, which is what its project is
+    /// asked about by.
+    pub workspace_id: String,
     pub title: String,
     pub workspace: Option<String>,
     pub cwd: Option<String>,
@@ -361,12 +365,131 @@ pub struct PanePreview {
     pub frame: DisplayFrame,
 }
 
+/// Where a CI run stands, or a push's runs taken together.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RunState {
+    Queued,
+    Running,
+    Passed,
+    Failed,
+    Cancelled,
+    /// A state the computer knows and this app does not yet.
+    Unknown,
+}
+
+#[flutter_rust_bridge::frb(ignore)]
+impl From<project::RunState> for RunState {
+    fn from(state: project::RunState) -> Self {
+        match state {
+            project::RunState::Queued => Self::Queued,
+            project::RunState::Running => Self::Running,
+            project::RunState::Passed => Self::Passed,
+            project::RunState::Failed => Self::Failed,
+            project::RunState::Cancelled => Self::Cancelled,
+            project::RunState::Unknown => Self::Unknown,
+        }
+    }
+}
+
+/// One workflow run of a push.
+pub struct WorkflowView {
+    pub name: String,
+    pub state: RunState,
+    /// Seconds since 1970 on this phone's clock, where the computer knows
+    /// them: its own times, moved by however far the two clocks differ.
+    pub started_at: Option<u32>,
+    pub updated_at: Option<u32>,
+    /// The run's page on GitHub, where its repository is a name GitHub
+    /// could have given one.
+    pub link: Option<String>,
+}
+
+/// One pushed commit and the runs it started.
+pub struct CiHeadView {
+    pub branch: String,
+    /// The commit, shortened as GitHub shortens it.
+    pub sha: String,
+    pub state: RunState,
+    /// The computer could not refresh a run still going.
+    pub stale: bool,
+    pub workflows: Vec<WorkflowView>,
+}
+
+/// How many issues each lane of the board holds.
+pub struct BoardTotals {
+    pub backlog: u32,
+    pub ready: u32,
+    pub in_progress: u32,
+    pub blocked: u32,
+    pub done: u32,
+}
+
+/// A project's issue board, without its issues.
+pub struct BoardHeadView {
+    /// Names the issues these totals count: a [`BoardView`] of another
+    /// revision is out of date.
+    pub revision: u64,
+    pub totals: BoardTotals,
+    /// Why the computer's last read failed, when it did and this is an
+    /// earlier one.
+    pub problem: Option<String>,
+}
+
+/// What a workspace's project shows beside its terminals.
+pub struct ProjectView {
+    /// Names this content. Asking again with it gets nothing back until
+    /// something here has changed.
+    pub revision: u64,
+    /// Pushes whose runs the computer is showing, newest first.
+    pub ci: Vec<CiHeadView>,
+    /// `None` where the project has no issue board the computer has read.
+    pub board: Option<BoardHeadView>,
+}
+
+/// The lanes of an issue board, in the order it lays them out.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BoardQueue {
+    Backlog,
+    Ready,
+    InProgress,
+    Blocked,
+    Done,
+}
+
+pub struct IssueView {
+    pub id: String,
+    pub title: String,
+    /// `0` is the most urgent and `4` the least.
+    pub priority: u8,
+    pub blockers: Vec<String>,
+    /// The title of the epic this issue belongs to.
+    pub epic: Option<String>,
+    /// ISO-8601 as the computer's tracker wrote it, or empty.
+    pub updated_at: String,
+}
+
+/// One lane. `total` counts every issue in it; `issues` may hold fewer.
+pub struct LaneView {
+    pub queue: BoardQueue,
+    pub total: u32,
+    pub issues: Vec<IssueView>,
+}
+
+/// A board's issues, lane by lane.
+pub struct BoardView {
+    /// Names these issues; zero where the computer has no board to show.
+    pub revision: u64,
+    /// Empty where there is no board.
+    pub lanes: Vec<LaneView>,
+}
+
 #[flutter_rust_bridge::frb(opaque)]
 pub struct RemoteSession {
     observer: Mutex<Observer>,
     previous_frame: Mutex<Option<(Frame, ControlStatus)>>,
     pixels: Mutex<PixelCache>,
     layout_available: bool,
+    project_available: bool,
     previous_windows: Mutex<Option<Vec<scribe_remote_core::layout::Window>>>,
     previews: Mutex<std::collections::HashMap<String, Frame>>,
     cancelled: watch::Sender<bool>,
@@ -470,6 +593,7 @@ impl RemoteSession {
         let (cancelled, _) = watch::channel(false);
         Self {
             layout_available: observer.layout_available(),
+            project_available: observer.project_available(),
             observer: Mutex::new(observer),
             previous_frame: Mutex::new(None),
             pixels: Mutex::new(PixelCache::default()),
@@ -493,6 +617,7 @@ impl RemoteSession {
             .into_iter()
             .map(|item| SessionRow {
                 id: item.session_id,
+                workspace_id: item.workspace_id,
                 title: item.title,
                 workspace: item.workspace,
                 cwd: item.cwd,
@@ -557,6 +682,46 @@ impl RemoteSession {
             Ok(())
         })
         .await
+    }
+
+    /// Whether this host says what a workspace's project shows. An older
+    /// one must never be asked.
+    #[flutter_rust_bridge::frb(sync)]
+    pub fn project_available(&self) -> bool {
+        self.project_available
+    }
+
+    /// The CI runs and issue-board state of one workspace's project, or
+    /// `None` when they are still the revision `known`. Asking costs the
+    /// computer a read of its memory and nothing more.
+    pub async fn project(
+        &self,
+        workspace_id: String,
+        known: Option<u64>,
+    ) -> Result<Option<ProjectView>, Failure> {
+        let said = self
+            .request(async { self.observer.lock().await.project(workspace_id, known).await })
+            .await?;
+        let revision = said.revision;
+        let ahead = clock_ahead(said.now_epoch_secs);
+        Ok(said.project.map(|shown| project_view(revision, &shown, ahead)))
+    }
+
+    /// The issues of that project's board, or `None` when they are still
+    /// the revision `known`. Asking tells the computer someone is looking at
+    /// the board, so it reads the board again once its copy has aged.
+    pub async fn board(
+        &self,
+        workspace_id: String,
+        known: Option<u64>,
+    ) -> Result<Option<BoardView>, Failure> {
+        let said = self
+            .request(async { self.observer.lock().await.board(workspace_id, known).await })
+            .await?;
+        Ok((known != Some(said.revision)).then(|| BoardView {
+            revision: said.revision,
+            lanes: said.lanes.as_ref().map(lane_views).unwrap_or_default(),
+        }))
     }
 
     pub async fn detach(&self) -> Result<(), Failure> {
@@ -864,6 +1029,107 @@ impl RemoteSession {
         }
         Ok(receiver)
     }
+}
+
+/// The page of one workflow run, for a repository GitHub could have named.
+/// The name comes from the computer and ends up in a link, so anything else
+/// yields no link at all.
+fn run_link(repository: &str, run_id: u64) -> Option<String> {
+    let named = |part: &str| {
+        !part.is_empty()
+            && part != "."
+            && part != ".."
+            && part.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
+    };
+    let (owner, name) = repository.split_once('/')?;
+    (named(owner) && named(name))
+        .then(|| format!("https://github.com/{repository}/actions/runs/{run_id}"))
+}
+
+/// How far this phone's clock is ahead of a computer's that reads `theirs`
+/// seconds since 1970; negative when it is behind.
+fn clock_ahead(theirs: u64) -> i64 {
+    let ours = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |since| since.as_secs());
+    i64::try_from(ours)
+        .unwrap_or(i64::MAX)
+        .saturating_sub(i64::try_from(theirs).unwrap_or(i64::MAX))
+}
+
+/// A project as the app shows it, with the computer's times moved onto this
+/// phone's clock, which is `ahead` seconds ahead of the computer's. A phone
+/// then counts a run's time against its own clock, however wrong either is.
+fn project_view(revision: u64, shown: &project::Project, ahead: i64) -> ProjectView {
+    let seconds = |at: Option<u64>| {
+        let theirs = i64::try_from(at?).ok()?;
+        u32::try_from(theirs.saturating_add(ahead)).ok()
+    };
+    ProjectView {
+        revision,
+        ci: shown
+            .ci
+            .iter()
+            .map(|head| CiHeadView {
+                branch: head.branch.clone(),
+                sha: head.head_sha.chars().take(7).collect(),
+                state: head.state.into(),
+                stale: head.stale,
+                workflows: head
+                    .workflows
+                    .iter()
+                    .map(|run| WorkflowView {
+                        name: run.name.clone(),
+                        state: run.state.into(),
+                        started_at: seconds(run.started_at_epoch_secs),
+                        updated_at: seconds(run.updated_at_epoch_secs),
+                        link: run_link(&head.repository, run.run_id),
+                    })
+                    .collect(),
+            })
+            .collect(),
+        board: shown.board.as_ref().map(|board| BoardHeadView {
+            revision: board.revision,
+            totals: BoardTotals {
+                backlog: board.totals.backlog,
+                ready: board.totals.ready,
+                in_progress: board.totals.in_progress,
+                blocked: board.totals.blocked,
+                done: board.totals.done,
+            },
+            problem: board.problem.clone(),
+        }),
+    }
+}
+
+fn lane_views(lanes: &project::Lanes) -> Vec<LaneView> {
+    const QUEUES: [BoardQueue; 5] = [
+        BoardQueue::Backlog,
+        BoardQueue::Ready,
+        BoardQueue::InProgress,
+        BoardQueue::Blocked,
+        BoardQueue::Done,
+    ];
+    QUEUES
+        .into_iter()
+        .zip(lanes.all())
+        .map(|(queue, lane)| LaneView {
+            queue,
+            total: lane.total,
+            issues: lane
+                .issues
+                .iter()
+                .map(|issue| IssueView {
+                    id: issue.id.clone(),
+                    title: issue.title.clone(),
+                    priority: issue.priority,
+                    blockers: issue.blocker_ids.clone(),
+                    epic: issue.epic.clone(),
+                    updated_at: issue.updated_at.clone(),
+                })
+                .collect(),
+        })
+        .collect()
 }
 
 fn display_placement(
@@ -1184,6 +1450,84 @@ mod tests {
         let raw = Error::from_raw_os_error(65);
         assert!(raw.to_string().contains("os error"));
         assert!(!Failure::from(ClientError::Io(raw)).message.contains("os error"));
+    }
+
+    #[test]
+    fn a_run_links_to_github_only_for_a_repository_github_could_name() {
+        assert_eq!(
+            run_link("acme/scribe.rs", 42).as_deref(),
+            Some("https://github.com/acme/scribe.rs/actions/runs/42")
+        );
+        for odd in ["acme", "acme/", "/scribe", "acme/a/b", "acme/..", "acme/a?b", "a b/c", "a/b#c"]
+        {
+            assert_eq!(run_link(odd, 42), None, "{odd}");
+        }
+    }
+
+    /// The demo's project through the bridge the app calls: the app holds
+    /// each revision and is sent nothing while it still names the current one.
+    #[tokio::test]
+    async fn the_app_is_sent_a_project_and_a_board_only_when_they_changed() {
+        let dial = Dial::new();
+        let session = dial.connect_demo().await.unwrap();
+        assert!(session.project_available());
+        let rows = session.sessions().await.unwrap();
+        let workspace = rows[0].workspace_id.clone();
+        let shown = session.project(workspace.clone(), None).await.unwrap().expect("a project");
+        assert_eq!(shown.ci[0].sha, "4f2a9c1");
+        let run = &shown.ci[0].workflows[0];
+        assert!(run.link.as_deref().unwrap().ends_with("/scribe-demo/project/actions/runs/1"));
+        let head = shown.board.expect("a board");
+        let board = session.board(workspace.clone(), None).await.unwrap().expect("lanes");
+        let queues: Vec<BoardQueue> = board.lanes.iter().map(|lane| lane.queue).collect();
+        assert_eq!(queues.first(), Some(&BoardQueue::Backlog));
+        assert_eq!(queues.last(), Some(&BoardQueue::Done));
+        assert_eq!((board.lanes.len(), board.revision), (5, head.revision));
+        assert_eq!(head.totals.blocked, board.lanes[3].total);
+        assert!(session.project(workspace.clone(), Some(shown.revision)).await.unwrap().is_none());
+        assert!(session.board(workspace, Some(board.revision)).await.unwrap().is_none());
+        // A workspace outside the project has no board, which is revision
+        // zero and no lanes, and is not sent twice either.
+        let notes = rows[3].workspace_id.clone();
+        let outside = session.project(notes.clone(), None).await.unwrap().expect("a project");
+        assert!(outside.ci.is_empty() && outside.board.is_none());
+        let none = session.board(notes.clone(), None).await.unwrap().expect("no board");
+        assert!(none.revision == 0 && none.lanes.is_empty());
+        assert!(session.board(notes, Some(0)).await.unwrap().is_none());
+    }
+
+    /// A run's times are the computer's, and the two clocks need not agree.
+    #[test]
+    fn a_runs_times_are_moved_onto_the_phones_clock() {
+        let run = project::Workflow {
+            run_id: 1,
+            name: "CI".into(),
+            state: project::RunState::Running,
+            started_at_epoch_secs: Some(1_000),
+            updated_at_epoch_secs: None,
+        };
+        let shown = project::Project {
+            ci: vec![project::CiHead {
+                repository: "acme/scribe".into(),
+                branch: "main".into(),
+                head_sha: "0123456789".into(),
+                state: project::RunState::Running,
+                stale: false,
+                workflows: vec![run],
+            }],
+            board: None,
+        };
+        // A phone five minutes ahead sees the run start five minutes later,
+        // so that counting from its own clock gives the computer's answer.
+        let ahead = project_view(7, &shown, 300);
+        assert_eq!(ahead.ci[0].workflows[0].started_at, Some(1_300));
+        assert_eq!((ahead.revision, ahead.ci[0].workflows[0].updated_at), (7, None));
+        let behind = project_view(7, &shown, -400);
+        assert_eq!(behind.ci[0].workflows[0].started_at, Some(600));
+        // Its own clock read against a computer's it is ahead of.
+        let now =
+            std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs();
+        assert!((299..=301).contains(&clock_ahead(now - 300)));
     }
 
     #[test]

@@ -18,7 +18,7 @@ use tracing::{debug, warn};
 use crate::git_ref_watcher::PushDetected;
 use crate::git_ref_watcher::{GitRefWatcherControl, PushEventReceiver};
 use crate::ipc_server::{
-    CiDismissals, SharedWriter, WindowShares, publish_ci_run_delta, send_message,
+    SharedCiViews, SharedWriter, WindowShares, publish_ci_run_delta, send_message,
 };
 use crate::workspace_manager::WorkspaceManager;
 
@@ -1371,7 +1371,7 @@ pub fn spawn_tracker(
     git_ref_watcher: std::sync::Arc<GitRefWatcherControl>,
     workspace_manager: std::sync::Arc<RwLock<WorkspaceManager>>,
     window_shares: WindowShares,
-    dismissals: CiDismissals,
+    views: SharedCiViews,
     restored: Vec<HandoffCiWindow>,
 ) -> GithubCiTrackerHandle {
     let (detail_tx, detail_rx) = mpsc::unbounded_channel();
@@ -1384,7 +1384,7 @@ pub fn spawn_tracker(
                 git_ref_watcher,
                 workspace_manager,
                 window_shares,
-                dismissals,
+                views,
                 handle: task_handle,
                 detail_rx,
             },
@@ -1400,7 +1400,7 @@ struct TrackerRuntime {
     git_ref_watcher: std::sync::Arc<GitRefWatcherControl>,
     workspace_manager: std::sync::Arc<RwLock<WorkspaceManager>>,
     window_shares: WindowShares,
-    dismissals: CiDismissals,
+    views: SharedCiViews,
     handle: GithubCiTrackerHandle,
     detail_rx: mpsc::UnboundedReceiver<DetailCommand>,
 }
@@ -1409,20 +1409,15 @@ struct TrackerPublisher<'a> {
     handle: &'a GithubCiTrackerHandle,
     workspace_manager: &'a std::sync::Arc<RwLock<WorkspaceManager>>,
     window_shares: &'a WindowShares,
-    dismissals: &'a CiDismissals,
+    views: &'a SharedCiViews,
 }
 
 impl TrackerPublisher<'_> {
     async fn accept_push(&self, tracker: &mut GithubCiTracker, push: PushDetected) {
         let Some(result) = tracker.accept_push(push, Instant::now()) else { return };
         self.handle.replace(tracker.handoff_windows(Instant::now()));
-        publish_all(
-            self.workspace_manager,
-            self.window_shares,
-            self.dismissals,
-            result.publications,
-        )
-        .await;
+        publish_all(self.workspace_manager, self.window_shares, self.views, result.publications)
+            .await;
     }
 }
 
@@ -1431,7 +1426,7 @@ async fn run_tracker(runtime: TrackerRuntime, restored: Vec<HandoffCiWindow>, ap
         git_ref_watcher,
         workspace_manager,
         window_shares,
-        dismissals,
+        views,
         handle,
         mut detail_rx,
     } = runtime;
@@ -1439,7 +1434,7 @@ async fn run_tracker(runtime: TrackerRuntime, restored: Vec<HandoffCiWindow>, ap
         handle: &handle,
         workspace_manager: &workspace_manager,
         window_shares: &window_shares,
-        dismissals: &dismissals,
+        views: &views,
     };
     let mut tracker = GithubCiTracker::restore(restored, Instant::now());
     let mut config_rx = git_ref_watcher.subscribe_changes();
@@ -1449,7 +1444,7 @@ async fn run_tracker(runtime: TrackerRuntime, restored: Vec<HandoffCiWindow>, ap
             pushes = None;
             let publications = tracker.clear();
             handle.replace(tracker.handoff_windows(Instant::now()));
-            publish_all(&workspace_manager, &window_shares, &dismissals, publications).await;
+            publish_all(&workspace_manager, &window_shares, &views, publications).await;
         } else if pushes.is_none() {
             pushes = git_ref_watcher.take_event_receiver();
         }
@@ -1498,7 +1493,7 @@ async fn run_tracker(runtime: TrackerRuntime, restored: Vec<HandoffCiWindow>, ap
                     }
                     PollStep::Complete(publications) => {
                         handle.replace(tracker.handoff_windows(Instant::now()));
-                        publish_all(&workspace_manager, &window_shares, &dismissals, publications).await;
+                        publish_all(&workspace_manager, &window_shares, &views, publications).await;
                     }
                 }
             }
@@ -1521,11 +1516,11 @@ fn apply_detail_command(
 async fn publish_all(
     workspace_manager: &std::sync::Arc<RwLock<WorkspaceManager>>,
     window_shares: &WindowShares,
-    dismissals: &CiDismissals,
+    views: &SharedCiViews,
     publications: Vec<(PathBuf, CiRunDelta)>,
 ) {
     for (root, delta) in publications {
-        publish_ci_run_delta(workspace_manager, window_shares, dismissals, &root, delta).await;
+        publish_ci_run_delta(workspace_manager, window_shares, views, &root, delta).await;
     }
 }
 

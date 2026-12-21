@@ -73,10 +73,28 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   AgentState dco_decode_agent_state(dynamic raw);
 
   @protected
+  BoardHeadView dco_decode_board_head_view(dynamic raw);
+
+  @protected
+  BoardQueue dco_decode_board_queue(dynamic raw);
+
+  @protected
+  BoardTotals dco_decode_board_totals(dynamic raw);
+
+  @protected
+  BoardView dco_decode_board_view(dynamic raw);
+
+  @protected
   bool dco_decode_bool(dynamic raw);
 
   @protected
   AgentState dco_decode_box_autoadd_agent_state(dynamic raw);
+
+  @protected
+  BoardHeadView dco_decode_box_autoadd_board_head_view(dynamic raw);
+
+  @protected
+  BoardView dco_decode_box_autoadd_board_view(dynamic raw);
 
   @protected
   ConnectionOptions dco_decode_box_autoadd_connection_options(dynamic raw);
@@ -94,10 +112,16 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   Held dco_decode_box_autoadd_held(dynamic raw);
 
   @protected
+  ProjectView dco_decode_box_autoadd_project_view(dynamic raw);
+
+  @protected
   int dco_decode_box_autoadd_u_32(dynamic raw);
 
   @protected
   BigInt dco_decode_box_autoadd_u_64(dynamic raw);
+
+  @protected
+  CiHeadView dco_decode_ci_head_view(dynamic raw);
 
   @protected
   ConnectionOptions dco_decode_connection_options(dynamic raw);
@@ -136,13 +160,28 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   int dco_decode_i_32(dynamic raw);
 
   @protected
+  IssueView dco_decode_issue_view(dynamic raw);
+
+  @protected
+  LaneView dco_decode_lane_view(dynamic raw);
+
+  @protected
   List<String> dco_decode_list_String(dynamic raw);
+
+  @protected
+  List<CiHeadView> dco_decode_list_ci_head_view(dynamic raw);
 
   @protected
   List<DisplayImage> dco_decode_list_display_image(dynamic raw);
 
   @protected
   List<DisplayPlacement> dco_decode_list_display_placement(dynamic raw);
+
+  @protected
+  List<IssueView> dco_decode_list_issue_view(dynamic raw);
+
+  @protected
+  List<LaneView> dco_decode_list_lane_view(dynamic raw);
 
   @protected
   List<PanePreview> dco_decode_list_pane_preview(dynamic raw);
@@ -169,6 +208,9 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   List<WindowView> dco_decode_list_window_view(dynamic raw);
 
   @protected
+  List<WorkflowView> dco_decode_list_workflow_view(dynamic raw);
+
+  @protected
   List<WorkspaceView> dco_decode_list_workspace_view(dynamic raw);
 
   @protected
@@ -178,6 +220,12 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   AgentState? dco_decode_opt_box_autoadd_agent_state(dynamic raw);
 
   @protected
+  BoardHeadView? dco_decode_opt_box_autoadd_board_head_view(dynamic raw);
+
+  @protected
+  BoardView? dco_decode_opt_box_autoadd_board_view(dynamic raw);
+
+  @protected
   Credential? dco_decode_opt_box_autoadd_credential(dynamic raw);
 
   @protected
@@ -185,6 +233,9 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
 
   @protected
   DisplayScene? dco_decode_opt_box_autoadd_display_scene(dynamic raw);
+
+  @protected
+  ProjectView? dco_decode_opt_box_autoadd_project_view(dynamic raw);
 
   @protected
   int? dco_decode_opt_box_autoadd_u_32(dynamic raw);
@@ -200,6 +251,12 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
 
   @protected
   PaneView dco_decode_pane_view(dynamic raw);
+
+  @protected
+  ProjectView dco_decode_project_view(dynamic raw);
+
+  @protected
+  RunState dco_decode_run_state(dynamic raw);
 
   @protected
   SessionRow dco_decode_session_row(dynamic raw);
@@ -230,6 +287,9 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
 
   @protected
   WindowView dco_decode_window_view(dynamic raw);
+
+  @protected
+  WorkflowView dco_decode_workflow_view(dynamic raw);
 
   @protected
   WorkspaceView dco_decode_workspace_view(dynamic raw);
@@ -277,10 +337,30 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   AgentState sse_decode_agent_state(SseDeserializer deserializer);
 
   @protected
+  BoardHeadView sse_decode_board_head_view(SseDeserializer deserializer);
+
+  @protected
+  BoardQueue sse_decode_board_queue(SseDeserializer deserializer);
+
+  @protected
+  BoardTotals sse_decode_board_totals(SseDeserializer deserializer);
+
+  @protected
+  BoardView sse_decode_board_view(SseDeserializer deserializer);
+
+  @protected
   bool sse_decode_bool(SseDeserializer deserializer);
 
   @protected
   AgentState sse_decode_box_autoadd_agent_state(SseDeserializer deserializer);
+
+  @protected
+  BoardHeadView sse_decode_box_autoadd_board_head_view(
+    SseDeserializer deserializer,
+  );
+
+  @protected
+  BoardView sse_decode_box_autoadd_board_view(SseDeserializer deserializer);
 
   @protected
   ConnectionOptions sse_decode_box_autoadd_connection_options(
@@ -304,10 +384,16 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   Held sse_decode_box_autoadd_held(SseDeserializer deserializer);
 
   @protected
+  ProjectView sse_decode_box_autoadd_project_view(SseDeserializer deserializer);
+
+  @protected
   int sse_decode_box_autoadd_u_32(SseDeserializer deserializer);
 
   @protected
   BigInt sse_decode_box_autoadd_u_64(SseDeserializer deserializer);
+
+  @protected
+  CiHeadView sse_decode_ci_head_view(SseDeserializer deserializer);
 
   @protected
   ConnectionOptions sse_decode_connection_options(SseDeserializer deserializer);
@@ -346,7 +432,16 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   int sse_decode_i_32(SseDeserializer deserializer);
 
   @protected
+  IssueView sse_decode_issue_view(SseDeserializer deserializer);
+
+  @protected
+  LaneView sse_decode_lane_view(SseDeserializer deserializer);
+
+  @protected
   List<String> sse_decode_list_String(SseDeserializer deserializer);
+
+  @protected
+  List<CiHeadView> sse_decode_list_ci_head_view(SseDeserializer deserializer);
 
   @protected
   List<DisplayImage> sse_decode_list_display_image(
@@ -357,6 +452,12 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   List<DisplayPlacement> sse_decode_list_display_placement(
     SseDeserializer deserializer,
   );
+
+  @protected
+  List<IssueView> sse_decode_list_issue_view(SseDeserializer deserializer);
+
+  @protected
+  List<LaneView> sse_decode_list_lane_view(SseDeserializer deserializer);
 
   @protected
   List<PanePreview> sse_decode_list_pane_preview(SseDeserializer deserializer);
@@ -383,6 +484,11 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   List<WindowView> sse_decode_list_window_view(SseDeserializer deserializer);
 
   @protected
+  List<WorkflowView> sse_decode_list_workflow_view(
+    SseDeserializer deserializer,
+  );
+
+  @protected
   List<WorkspaceView> sse_decode_list_workspace_view(
     SseDeserializer deserializer,
   );
@@ -392,6 +498,16 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
 
   @protected
   AgentState? sse_decode_opt_box_autoadd_agent_state(
+    SseDeserializer deserializer,
+  );
+
+  @protected
+  BoardHeadView? sse_decode_opt_box_autoadd_board_head_view(
+    SseDeserializer deserializer,
+  );
+
+  @protected
+  BoardView? sse_decode_opt_box_autoadd_board_view(
     SseDeserializer deserializer,
   );
 
@@ -411,6 +527,11 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   );
 
   @protected
+  ProjectView? sse_decode_opt_box_autoadd_project_view(
+    SseDeserializer deserializer,
+  );
+
+  @protected
   int? sse_decode_opt_box_autoadd_u_32(SseDeserializer deserializer);
 
   @protected
@@ -426,6 +547,12 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
 
   @protected
   PaneView sse_decode_pane_view(SseDeserializer deserializer);
+
+  @protected
+  ProjectView sse_decode_project_view(SseDeserializer deserializer);
+
+  @protected
+  RunState sse_decode_run_state(SseDeserializer deserializer);
 
   @protected
   SessionRow sse_decode_session_row(SseDeserializer deserializer);
@@ -456,6 +583,9 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
 
   @protected
   WindowView sse_decode_window_view(SseDeserializer deserializer);
+
+  @protected
+  WorkflowView sse_decode_workflow_view(SseDeserializer deserializer);
 
   @protected
   WorkspaceView sse_decode_workspace_view(SseDeserializer deserializer);
@@ -509,11 +639,35 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   void sse_encode_agent_state(AgentState self, SseSerializer serializer);
 
   @protected
+  void sse_encode_board_head_view(BoardHeadView self, SseSerializer serializer);
+
+  @protected
+  void sse_encode_board_queue(BoardQueue self, SseSerializer serializer);
+
+  @protected
+  void sse_encode_board_totals(BoardTotals self, SseSerializer serializer);
+
+  @protected
+  void sse_encode_board_view(BoardView self, SseSerializer serializer);
+
+  @protected
   void sse_encode_bool(bool self, SseSerializer serializer);
 
   @protected
   void sse_encode_box_autoadd_agent_state(
     AgentState self,
+    SseSerializer serializer,
+  );
+
+  @protected
+  void sse_encode_box_autoadd_board_head_view(
+    BoardHeadView self,
+    SseSerializer serializer,
+  );
+
+  @protected
+  void sse_encode_box_autoadd_board_view(
+    BoardView self,
     SseSerializer serializer,
   );
 
@@ -545,10 +699,19 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   void sse_encode_box_autoadd_held(Held self, SseSerializer serializer);
 
   @protected
+  void sse_encode_box_autoadd_project_view(
+    ProjectView self,
+    SseSerializer serializer,
+  );
+
+  @protected
   void sse_encode_box_autoadd_u_32(int self, SseSerializer serializer);
 
   @protected
   void sse_encode_box_autoadd_u_64(BigInt self, SseSerializer serializer);
+
+  @protected
+  void sse_encode_ci_head_view(CiHeadView self, SseSerializer serializer);
 
   @protected
   void sse_encode_connection_options(
@@ -593,7 +756,19 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   void sse_encode_i_32(int self, SseSerializer serializer);
 
   @protected
+  void sse_encode_issue_view(IssueView self, SseSerializer serializer);
+
+  @protected
+  void sse_encode_lane_view(LaneView self, SseSerializer serializer);
+
+  @protected
   void sse_encode_list_String(List<String> self, SseSerializer serializer);
+
+  @protected
+  void sse_encode_list_ci_head_view(
+    List<CiHeadView> self,
+    SseSerializer serializer,
+  );
 
   @protected
   void sse_encode_list_display_image(
@@ -606,6 +781,15 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
     List<DisplayPlacement> self,
     SseSerializer serializer,
   );
+
+  @protected
+  void sse_encode_list_issue_view(
+    List<IssueView> self,
+    SseSerializer serializer,
+  );
+
+  @protected
+  void sse_encode_list_lane_view(List<LaneView> self, SseSerializer serializer);
 
   @protected
   void sse_encode_list_pane_preview(
@@ -650,6 +834,12 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   );
 
   @protected
+  void sse_encode_list_workflow_view(
+    List<WorkflowView> self,
+    SseSerializer serializer,
+  );
+
+  @protected
   void sse_encode_list_workspace_view(
     List<WorkspaceView> self,
     SseSerializer serializer,
@@ -661,6 +851,18 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   @protected
   void sse_encode_opt_box_autoadd_agent_state(
     AgentState? self,
+    SseSerializer serializer,
+  );
+
+  @protected
+  void sse_encode_opt_box_autoadd_board_head_view(
+    BoardHeadView? self,
+    SseSerializer serializer,
+  );
+
+  @protected
+  void sse_encode_opt_box_autoadd_board_view(
+    BoardView? self,
     SseSerializer serializer,
   );
 
@@ -683,6 +885,12 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   );
 
   @protected
+  void sse_encode_opt_box_autoadd_project_view(
+    ProjectView? self,
+    SseSerializer serializer,
+  );
+
+  @protected
   void sse_encode_opt_box_autoadd_u_32(int? self, SseSerializer serializer);
 
   @protected
@@ -699,6 +907,12 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
 
   @protected
   void sse_encode_pane_view(PaneView self, SseSerializer serializer);
+
+  @protected
+  void sse_encode_project_view(ProjectView self, SseSerializer serializer);
+
+  @protected
+  void sse_encode_run_state(RunState self, SseSerializer serializer);
 
   @protected
   void sse_encode_session_row(SessionRow self, SseSerializer serializer);
@@ -729,6 +943,9 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
 
   @protected
   void sse_encode_window_view(WindowView self, SseSerializer serializer);
+
+  @protected
+  void sse_encode_workflow_view(WorkflowView self, SseSerializer serializer);
 
   @protected
   void sse_encode_workspace_view(WorkspaceView self, SseSerializer serializer);
