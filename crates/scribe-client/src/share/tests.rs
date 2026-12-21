@@ -143,8 +143,12 @@ fn roster_drives_presence_and_drains_to_solo() {
     // The share drained back to just the owner: no badge.
     let mut solo = shared_state();
     solo.participants.truncate(1);
-    chrome.apply_roster(solo);
+    chrome.apply_roster(solo.clone());
     assert!(chrome.presence().is_none());
+    assert!(chrome.shared_grid());
+    solo.mode = SharingMode::SingleController;
+    chrome.apply_roster(solo);
+    assert!(!chrome.shared_grid());
 }
 
 // @lat: [[test#GPUI Client Headless Suites#GPUI window sharing#A guest is known by its seat]]
@@ -158,7 +162,13 @@ fn a_guest_is_the_seat_welcome_named_when_another_machine_owns_the_window() {
     assert!(!chrome.is_guest());
     // Seated as the remote laptop in the same roster: a guest.
     chrome.set_self_id(Some(2));
+    assert!(!chrome.shared_grid());
+    chrome.apply_roster(shared_state());
     assert!(chrome.is_guest());
+    let mut remote_only = shared_state();
+    remote_only.participants.remove(0);
+    chrome.apply_roster(remote_only);
+    assert!(!chrome.is_guest());
     chrome.end(ShareEndReason::OwnerClosed);
     assert!(!chrome.is_guest());
 }

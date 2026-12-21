@@ -318,8 +318,8 @@ cheaply re-derivable after hot upgrade (constitution #2/#7).
 - `GithubRepository`: validated owner and name resolved from the push-target
   github.com remote.
 - `CiRunState`: trusted `owner/name`, head SHA, branch, at most 100 workflow
-  entries (run id, name, status, conclusion, observation timestamps),
-  worst-status rollup, and stale flag. Elapsed text is derived client-side.
+  entries (run id, name, status, conclusion, timing), a separate server
+  observation timestamp, worst-status rollup, and stale flag. Elapsed text is derived client-side.
   One repository root holds one `CiRunState` per concurrently tracked head.
 - `CiRunDetails`: head-qualified jobs and steps, fetched only while a matching
   panel is open. Each workflow response is bounded to 100 jobs and each job
@@ -328,9 +328,10 @@ cheaply re-derivable after hot upgrade (constitution #2/#7).
   of `CiRunState` and no credential or token enters either message.
 - Config: `github_ci.enabled`, default false.
 
-The server tracker records each workflow's first and latest local observation
-times. This gives the bar a stable elapsed clock without adding a provider-date
-parser; a re-observed run keeps its first timestamp by run id.
+The tracker uses GitHub's `run_started_at` and the completed run's `updated_at`
+for duration. Local observations fill missing live timing and control expiry.
+A completed workflow does not gain time as its siblings progress. A successful
+conditional revalidation clears stale state even without a new payload.
 
 The tracker normalizes each poll response to the newest run per workflow and
 triggering event at the pushed head, so a superseded run (a retag replacing an
@@ -368,7 +369,8 @@ for the same reason, so dismissing one stacked band cannot be undone by another
 band's ordinary refresh.
 
 Hot handoff carries active repository/head descriptors, remaining discovery
-time, roots, and last bounded run state. It never carries the GitHub token. The
+time, generation baseline, roots, active dismissals and last bounded run state.
+It never carries the GitHub token. The
 successor re-polls each descriptor before returning to the 5 s cadence.
 
 `github_ci.enabled` changes tracking eligibility live. Saving or reloading the
@@ -430,7 +432,7 @@ workflow triggered by `push`. Do not record or print the authentication token.
 | Step | Action | Expected result |
 | --- | --- | --- |
 | 1. Authenticate | Run `gh auth status --hostname github.com`. | The command exits successfully and names the active github.com account that can read Actions for the repository. |
-| 2. Enable | In Scribe Settings, enable Updates > GitHub CI run status. Open a local session whose current directory is inside the repository. | No restart occurs. No CI bar appears before a new local push. This visual check does not prove zero idle HTTP traffic; Docker request logs cover that contract. |
+| 2. Enable | In Scribe Settings, add the repository's parent to Workspaces > Workspace roots and enable Terminal > Status bar > GitHub CI run status. Open the workspace's first local session in the repository. | No restart occurs. No CI bar appears before a new local push. This visual check does not prove zero idle HTTP traffic; Docker request logs cover that contract. |
 | 3. Push | Make a normal harmless commit on the disposable branch, then run `git push origin HEAD` in that Scribe session. Record push completion, GitHub run visibility, and bar appearance times. | GitHub creates run entries for the pushed head. The collapsed bar appears within 10 seconds after those runs become visible and shows the branch plus the first seven head-SHA characters. |
 | 4. Compare | Compare the collapsed glyph, state word, workflow names, completed count, and elapsed time with the repository Actions page. | Scribe matches GitHub's queued/running state. The band occupies only the matching workspace region and keeps a 40px collapsed height. |
 | 5. Expand | Click the band, then close and reopen it with Enter or Space while its toggle has focus. | A loading row gives way to the real jobs and current steps on a shared minute axis. Closing returns the terminal rows and does not type Enter or Space into the terminal. |
@@ -449,8 +451,9 @@ evidence with an offline rerun.
   linked worktrees use real repositories.
 - A remote-tracking OID change or an exact mutating event for a loose tracked
   ref can open a window. A loose tag at an OID already shared by a local branch
-  and tracked remote may also reopen that OID. Tags at untracked OIDs cannot
-  infer a destination. Access events and packed or reftable storage rewrites
+  and a unique tracked remote may also reopen that OID before a tag push.
+  A local ref is not a push receipt. Ambiguous tag destinations, remotes with
+  multiple distinct push URLs and ambiguous worktree roots are skipped. Access events and packed or reftable storage rewrites
   remain non-triggers.
 - Remote SSH pushes, teammate pushes, manual re-runs without a local ref
   event, and no-op pushes that write no ref remain invisible. Scheduled and

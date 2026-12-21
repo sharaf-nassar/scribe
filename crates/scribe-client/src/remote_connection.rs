@@ -1,0 +1,296 @@
+//! Recovery belongs to one remote desktop, never to the local upgrade queue.
+
+use std::sync::{
+    Mutex,
+    atomic::{AtomicBool, Ordering},
+};
+use std::time::{Duration, SystemTime};
+
+use scribe_client::remote::{PickerKey, PickerView, ReconnectAction, ReconnectOverlay};
+use scribe_common::protocol::{LanRefusal, WindowInfo};
+use tokio::io::{AsyncRead, AsyncWrite};
+use tokio::sync::{Notify, oneshot};
+use tokio::time::{sleep, timeout};
+
+use super::{
+    IpcSink, IpcThread, LanConnectOutcome, RemoteChrome, RemoteTarget, Shared, Transport,
+    redial_for_reclaim, remote_dial, serve_connection,
+};
+
+#[cfg(test)]
+mod tests;
+
+const MAX_RETRIES: u32 = 8;
+const PROBE_INTERVAL: Duration = Duration::from_secs(30);
+const REPLY_TIMEOUT: Duration = Duration::from_secs(20);
+
+#[derive(Debug)]
+pub enum Failure {
+    Transport(String),
+    Refused(LanRefusal),
+    ChangedPeer,
+    Cancelled,
+}
+
+/// Only a real approval hold gets the host's full two-minute decision budget.
+pub async fn await_approval(
+    handshake: impl Future<Output = LanConnectOutcome>,
+    pending: &Notify,
+) -> Result<LanConnectOutcome, Failure> {
+    tokio::pin!(handshake);
+    tokio::select! {
+        result = &mut handshake => Ok(result),
+        () = pending.notified() => timeout(Duration::from_secs(130), handshake).await
+            .map_err(|_| Failure::Transport("remote approval timed out".into())),
+        () = sleep(Duration::from_secs(10)) => Err(Failure::Transport("remote preamble timed out".into())),
+    }
+}
+
+struct Prompt {
+    overlay: ReconnectOverlay,
+    response: Option<oneshot::Sender<ReconnectAction>>,
+}
+
+#[derive(Default)]
+pub struct Recovery {
+    prompt: Mutex<Option<Prompt>>,
+    retire_consent: AtomicBool,
+}
+
+impl Recovery {
+    fn show(
+        &self,
+        overlay: ReconnectOverlay,
+        shared: &Shared,
+    ) -> oneshot::Receiver<ReconnectAction> {
+        let (response, rx) = oneshot::channel();
+        *self.prompt.lock().unwrap_or_else(std::sync::PoisonError::into_inner) =
+            Some(Prompt { overlay, response: Some(response) });
+        shared.generation.bump();
+        rx
+    }
+
+    fn clear(&self) {
+        self.prompt.lock().unwrap_or_else(std::sync::PoisonError::into_inner).take();
+    }
+
+    pub(super) fn active(&self) -> bool {
+        self.prompt.lock().is_ok_and(|prompt| prompt.is_some())
+    }
+
+    pub(super) fn view(&self) -> Option<PickerView> {
+        self.prompt.lock().ok()?.as_ref().map(|prompt| prompt.overlay.view())
+    }
+
+    fn retire(&self, shared: &Shared) {
+        if let Ok(mut bridge) = shared.clipboard.lock() {
+            *bridge = super::ClipboardBridge::default();
+        }
+        if let Ok(mut prompts) = shared.agent_prompt.lock() {
+            *prompts = super::AgentPromptSlot::default();
+        }
+        self.retire_consent.store(true, Ordering::Release);
+        shared.generation.bump();
+    }
+
+    pub(super) fn take_retired_consent(&self) -> bool {
+        self.retire_consent.swap(false, Ordering::AcqRel)
+    }
+
+    // A response belongs to this prompt only. Two clicks cannot cancel the next dial.
+    pub(super) fn respond(&self, key: PickerKey) {
+        let Ok(mut state) = self.prompt.lock() else { return };
+        let Some(prompt) = state.as_mut() else { return };
+        let action = prompt.overlay.key_action(key);
+        if action != ReconnectAction::None
+            && let Some(tx) = prompt.response.take()
+            && tx.send(action).is_err()
+        {
+            tracing::debug!("recovery prompt already finished");
+        }
+    }
+}
+
+fn delay(attempt: u32) -> Duration {
+    Duration::from_millis((500_u64 << attempt.saturating_sub(1).min(5)).min(15_000))
+}
+
+/// Only a previously usable window earns automatic retries. A refused device
+/// must not keep raising approval prompts, and a changed host never gets Hello.
+fn settled(
+    target: &RemoteTarget,
+    failure: &Failure,
+    established: bool,
+    attempt: u32,
+) -> Option<ReconnectOverlay> {
+    let peer = || target.label.clone();
+    match *failure {
+        Failure::Cancelled => Some(ReconnectOverlay::settled_cancelled(peer())),
+        Failure::ChangedPeer => Some(ReconnectOverlay::changed_peer(peer())),
+        Failure::Refused(reason) if reason != LanRefusal::Busy => {
+            Some(ReconnectOverlay::settled_refused(peer(), reason))
+        }
+        Failure::Refused(_) | Failure::Transport(_) if established && attempt < MAX_RETRIES => None,
+        Failure::Refused(reason) => Some(ReconnectOverlay::settled_refused(peer(), reason)),
+        Failure::Transport(_) => Some(ReconnectOverlay::settled_unreachable(peer(), target.route)),
+    }
+}
+
+async fn attempt<S: AsyncRead + AsyncWrite + Unpin>(
+    ctx: &mut IpcThread,
+    target: &RemoteTarget,
+    number: u32,
+    first: bool,
+    dial: &impl AsyncFn(&Shared, &RemoteTarget) -> Result<S, Failure>,
+) -> Result<(), Failure> {
+    let response = (number > 0).then(|| {
+        target
+            .recovery
+            .show(ReconnectOverlay::reconnecting(target.label.clone(), number), &ctx.shared)
+    });
+    let run = async {
+        if number > 0 {
+            sleep(delay(number)).await;
+        }
+        if !first && let Ok(mut remote) = ctx.shared.remote.lock() {
+            *remote = RemoteChrome::new();
+        }
+        let stream = dial(&ctx.shared, target).await?;
+        if !first {
+            ctx.sink.reset_remote_outbox();
+        }
+        let transport = Transport::Remote {
+            window_id: ctx.window_claim().or_else(remote_dial::remote_dial_window_from_env),
+            takeover: first && remote_dial::remote_dial_takeover_from_env(),
+        };
+        let (reader, writer) = tokio::io::split(stream);
+        serve_connection(ctx, reader, writer, transport).await.map_err(Failure::Transport)
+    };
+    let Some(response) = response else { return run.await };
+    tokio::select! {
+        biased;
+        Ok(ReconnectAction::Cancel) = response => Err(Failure::Cancelled),
+        result = run => result,
+    }
+}
+
+pub async fn supervise<S: AsyncRead + AsyncWrite + Unpin>(
+    ctx: &mut IpcThread,
+    target: &RemoteTarget,
+    dial: impl AsyncFn(&Shared, &RemoteTarget) -> Result<S, Failure>,
+) {
+    let mut established = false;
+    let mut reclaiming = false;
+    let mut number = 0;
+    let mut first = true;
+    loop {
+        let result = attempt(ctx, target, number, first, &dial).await;
+        first = false;
+        if super::connection_ended(ctx) {
+            established = true;
+            number = 0;
+        }
+        ctx.sink.reset_remote_outbox();
+        target.recovery.retire(&ctx.shared);
+        if ctx.shared.lifecycle.lock().is_ok_and(|state| state.window_closed()) {
+            return;
+        }
+        if redial_for_reclaim(&ctx.shared.reclaim, &mut reclaiming) {
+            number = 0;
+            continue;
+        }
+        let severed = ctx.shared.remote.lock().ok().and_then(|remote| remote.severed());
+        let failure = match (severed, result) {
+            (Some(reason), _) => Failure::Refused(reason),
+            (_, Err(failure)) => failure,
+            (_, Ok(())) => return,
+        };
+        if let Failure::Transport(error) = &failure {
+            tracing::warn!(%error, attempt = number, "remote connection failed");
+        }
+        let Some(overlay) = settled(target, &failure, established, number) else {
+            number += 1;
+            continue;
+        };
+        let response = target.recovery.show(overlay, &ctx.shared);
+        if !matches!(response.await, Ok(ReconnectAction::Reconnect)) {
+            if let Ok(mut lifecycle) = ctx.shared.lifecycle.lock() {
+                lifecycle.on_quit_requested();
+            }
+            ctx.shared.generation.bump();
+            return;
+        }
+        number = 1;
+    }
+}
+
+/// A stale TCP connection may still occupy the window on the host after wake.
+/// Wait for a release or a free seat, then try another *plain* claim. Names
+/// alone cannot prove that the incumbent is our old connection.
+#[derive(Default)]
+pub struct Occupancy(Option<usize>);
+
+impl Occupancy {
+    pub(super) fn released(&mut self, window: &WindowInfo) -> bool {
+        let previous = self.0.replace(window.participant_count);
+        !window.connected || previous.is_some_and(|count| window.participant_count < count)
+    }
+}
+
+/// Monotonic clocks can pause during sleep. A wall-clock gap only asks for
+/// an earlier probe; it never declares a healthy connection dead.
+async fn next_probe_budget() -> Duration {
+    let deadline = tokio::time::Instant::now() + PROBE_INTERVAL;
+    loop {
+        let before = SystemTime::now();
+        sleep(Duration::from_secs(3)).await;
+        if before.elapsed().is_ok_and(|elapsed| elapsed >= Duration::from_secs(12)) {
+            return Duration::from_secs(5);
+        }
+        if tokio::time::Instant::now() >= deadline {
+            return REPLY_TIMEOUT;
+        }
+    }
+}
+
+/// A `WindowList` reply is an ordered round trip behind the new attachments.
+/// Never cancel a partial frame read to probe: a timeout retires the stream.
+#[derive(Default)]
+pub struct LinkWatch {
+    inventory: Notify,
+    reply: Notify,
+}
+
+impl LinkWatch {
+    pub(super) fn inventory_received(&self) {
+        self.inventory.notify_one();
+    }
+
+    pub(super) fn received_reply(&self) {
+        self.reply.notify_one();
+    }
+
+    async fn probe(&self, sink: &IpcSink, budget: Duration) -> Result<(), String> {
+        sink.list_windows().map_err(|error| error.to_string())?;
+        timeout(budget, self.reply.notified())
+            .await
+            .map_err(|_| "remote desktop stopped responding".to_owned())
+    }
+
+    pub(super) async fn monitor(&self, shared: &Shared, sink: &IpcSink) -> Result<(), String> {
+        let Some(target) = &shared.remote_target else { return std::future::pending().await };
+        timeout(REPLY_TIMEOUT, self.inventory.notified())
+            .await
+            .map_err(|_| "remote session list timed out".to_owned())?;
+        self.probe(sink, Duration::from_mins(1)).await?;
+        if shared.remote.lock().is_ok_and(|remote| remote.displaced().is_none()) {
+            sink.finish_remote_restore();
+        }
+        shared.connected.store(true, Ordering::Release);
+        target.recovery.clear();
+        shared.generation.bump();
+        loop {
+            self.probe(sink, next_probe_budget().await).await?;
+        }
+    }
+}

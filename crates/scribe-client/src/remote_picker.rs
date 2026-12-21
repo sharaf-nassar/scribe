@@ -81,12 +81,14 @@ fn picker_list(
         .into_any_element()
 }
 
-/// Rows activate directly. The backdrop and the header button act like Escape.
+/// The picker dismisses on a backdrop click. Recovery can appear under a
+/// click meant for a terminal, so only its explicit controls dismiss it.
 #[must_use]
 pub fn remote_picker_overlay(
     view: &PickerView,
     colors: &RemotePickerColors,
     scroll: &ScrollHandle,
+    dismiss_on_backdrop: bool,
     activate: impl Fn(Option<usize>, &mut App) + Clone + 'static,
 ) -> AnyElement {
     let hover = Rgba { a: 0.10, ..colors.accent };
@@ -102,7 +104,9 @@ pub fn remote_picker_overlay(
         .bg(colors.backdrop)
         .on_mouse_down(MouseButton::Left, move |_, _, cx| {
             cx.stop_propagation();
-            back(None, cx);
+            if dismiss_on_backdrop {
+                back(None, cx);
+            }
         })
         .child(
             div()

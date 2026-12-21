@@ -8,8 +8,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use scribe_common::protocol::{
-    CiJob, CiJobStep, CiRunConclusion, CiRunDelta, CiRunState, CiRunStatus, CiWorkflowRun,
-    CiWorkflowStatus, MAX_CI_TRACKED_HEADS,
+    CiJob, CiJobStep, CiRunConclusion, CiRunDelta, CiRunDetails, CiRunState, CiRunStatus,
+    CiWorkflowRun, CiWorkflowStatus, MAX_CI_TRACKED_HEADS,
 };
 use serde::{Deserialize, Serialize};
 use tokio::sync::{RwLock, mpsc};
@@ -18,7 +18,8 @@ use tracing::{debug, warn};
 use crate::git_ref_watcher::PushDetected;
 use crate::git_ref_watcher::{GitRefWatcherControl, PushEventReceiver};
 use crate::ipc_server::{
-    SharedCiViews, SharedWriter, WindowShares, publish_ci_run_delta, send_message,
+    CiViews, SharedCiViews, SharedWriter, WindowShares, clear_ci_views, deliver_ci_details,
+    publish_ci_run_delta,
 };
 use crate::workspace_manager::WorkspaceManager;
 
@@ -90,7 +91,8 @@ impl GithubRepository {
             }
             path.to_owned()
         };
-        let path = path.trim_end_matches('/').strip_suffix(".git").unwrap_or(&path);
+        let path = path.trim_end_matches('/');
+        let path = path.strip_suffix(".git").unwrap_or(path);
         let mut parts = path.split('/');
         let repository = Self::new(parts.next()?, parts.next()?)?;
         parts.next().is_none().then_some(repository)
@@ -102,7 +104,7 @@ impl GithubRepository {
 }
 
 fn valid_repo_part(part: &str) -> bool {
-    !part.is_empty()
+    !matches!(part, "" | "." | "..")
         && part.len() <= 100
         && part.bytes().all(|byte| byte.is_ascii_alphanumeric() || b"-_.".contains(&byte))
 }
@@ -228,6 +230,7 @@ pub enum ApiError {
     Authentication,
     Permission,
     Transient,
+    InvalidResponse,
     RateLimited(Duration),
     UntrustedEndpoint,
     InvalidPush,
@@ -355,15 +358,24 @@ impl GithubApi for HttpGithubApi {
 
     fn authenticate(&self) -> BoxFuture<'_, Result<SecretToken, ApiError>> {
         Box::pin(async {
-            let output = tokio::process::Command::new("gh")
-                .args(["auth", "token", "--hostname", "github.com"])
-                .env("GH_PROMPT_DISABLED", "1")
-                .stdin(Stdio::null())
-                .stderr(Stdio::null())
-                .kill_on_drop(true)
-                .output()
+            // gh can rotate credentials. A new push cancelling a poll must not kill a refresh.
+            let output = tokio::spawn(async {
+                tokio::time::timeout(
+                    Duration::from_secs(90),
+                    tokio::process::Command::new("gh")
+                        .args(["auth", "token", "--hostname", "github.com"])
+                        .env("GH_PROMPT_DISABLED", "1")
+                        .stdin(Stdio::null())
+                        .stderr(Stdio::null())
+                        .kill_on_drop(true)
+                        .output(),
+                )
                 .await
-                .map_err(|_| ApiError::Authentication)?;
+            })
+            .await
+            .map_err(|_| ApiError::Authentication)?
+            .map_err(|_| ApiError::Authentication)?
+            .map_err(|_| ApiError::Authentication)?;
             if !output.status.success() {
                 return Err(ApiError::Authentication);
             }
@@ -400,15 +412,13 @@ impl GithubApi for HttpGithubApi {
             if status == reqwest::StatusCode::UNAUTHORIZED {
                 return Err(ApiError::Authentication);
             }
-            if !status.is_success()
-                && let Some(delay) = retry_delay(response.headers(), epoch_secs())
-            {
-                return Err(ApiError::RateLimited(delay));
+            if matches!(
+                status,
+                reqwest::StatusCode::FORBIDDEN | reqwest::StatusCode::TOO_MANY_REQUESTS
+            ) {
+                return Err(access_error(response).await);
             }
-            if status == reqwest::StatusCode::TOO_MANY_REQUESTS {
-                return Err(ApiError::RateLimited(Duration::from_mins(1)));
-            }
-            if matches!(status, reqwest::StatusCode::FORBIDDEN | reqwest::StatusCode::NOT_FOUND) {
+            if status == reqwest::StatusCode::NOT_FOUND {
                 return Err(ApiError::Permission);
             }
             if !status.is_success() {
@@ -423,12 +433,12 @@ impl GithubApi for HttpGithubApi {
             match &request.kind {
                 ApiRequestKind::Runs { head_sha } => {
                     let body: GithubRunsResponse =
-                        response.json().await.map_err(|_| ApiError::Transient)?;
+                        response.json().await.map_err(|e| response_error(&e))?;
                     Ok(body.into_response(head_sha, response_etag))
                 }
                 ApiRequestKind::Jobs { run_id } => {
                     let body: GithubJobsResponse =
-                        response.json().await.map_err(|_| ApiError::Transient)?;
+                        response.json().await.map_err(|e| response_error(&e))?;
                     Ok(ApiResponse::Jobs {
                         etag: response_etag,
                         run_id: *run_id,
@@ -440,6 +450,25 @@ impl GithubApi for HttpGithubApi {
     }
 }
 
+async fn access_error(response: reqwest::Response) -> ApiError {
+    if let Some(delay) = retry_delay(response.headers(), epoch_secs()) {
+        return ApiError::RateLimited(delay);
+    }
+    // Secondary limits may arrive as 403 without Retry-After or exhausted quota.
+    let limited = response.status() == reqwest::StatusCode::TOO_MANY_REQUESTS
+        || response.headers().get("x-ratelimit-remaining").is_some_and(|v| v == "0")
+        || response.json::<serde_json::Value>().await.is_ok_and(|body| {
+            body.get("message")
+                .and_then(|msg| msg.as_str())
+                .is_some_and(|msg| msg.contains("secondary rate limit"))
+        });
+    if limited { ApiError::RateLimited(Duration::from_mins(1)) } else { ApiError::Permission }
+}
+
+fn response_error(error: &reqwest::Error) -> ApiError {
+    if error.is_decode() { ApiError::InvalidResponse } else { ApiError::Transient }
+}
+
 #[derive(Deserialize)]
 struct GithubRunsResponse {
     workflow_runs: Vec<GithubWorkflowRun>,
@@ -449,13 +478,14 @@ struct GithubRunsResponse {
 struct GithubWorkflowRun {
     id: u64,
     workflow_id: u64,
-    name: String,
+    name: Option<String>,
     head_sha: String,
-    #[serde(default)]
-    head_branch: String,
+    head_branch: Option<String>,
     #[serde(default)]
     event: String,
-    status: String,
+    run_started_at: Option<String>,
+    updated_at: Option<String>,
+    status: Option<String>,
     conclusion: Option<String>,
 }
 
@@ -492,22 +522,37 @@ impl GithubRunsResponse {
             .filter(|run| run.head_sha == head_sha)
             .take(MAX_WORKFLOWS)
             .map(|run| {
-                if branch.is_empty() {
-                    branch = truncate_text(&run.head_branch, 256);
+                if branch.is_empty()
+                    && let Some(name) = &run.head_branch
+                {
+                    branch = truncate_text(name, 256);
                 }
+                let status = github_status(run.status.as_deref().unwrap_or_default());
                 (
                     (run.workflow_id, truncate_text(&run.event, MAX_EVENT_BYTES)),
                     CiWorkflowRun {
                         run_id: run.id,
-                        name: truncate_text(&run.name, 256),
-                        status: github_status(&run.status),
+                        name: run.name.filter(|s| !s.is_empty()).map_or_else(
+                            || format!("Workflow {}", run.workflow_id),
+                            |name| truncate_text(&name, 256),
+                        ),
+                        status,
                         conclusion: github_conclusion(run.conclusion.as_deref()),
-                        started_at_epoch_secs: None,
-                        updated_at_epoch_secs: None,
+                        started_at_epoch_secs: run
+                            .run_started_at
+                            .as_deref()
+                            .and_then(parse_github_time),
+                        updated_at_epoch_secs: run
+                            .updated_at
+                            .as_deref()
+                            .and_then(parse_github_time),
                     },
                 )
             })
             .collect();
+        if branch.is_empty() {
+            branch = "detached".into();
+        }
         ApiResponse::Runs { etag, branch, workflows }
     }
 }
@@ -567,6 +612,7 @@ fn parse_github_time(value: &str) -> Option<u64> {
     let mut time = time.split(':').map(str::parse::<i64>);
     let (hour, minute, second) = (time.next()?.ok()?, time.next()?.ok()?, time.next()?.ok()?);
     if time.next().is_some()
+        || !(1970..=9999).contains(&year)
         || !(1..=12).contains(&month)
         || day < 1
         || day > days_in_month(year, month)
@@ -617,6 +663,9 @@ fn retry_delay(headers: &reqwest::header::HeaderMap, now_epoch_secs: u64) -> Opt
         .and_then(|value| value.parse::<u64>().ok())
     {
         return Some(Duration::from_secs(seconds));
+    }
+    if headers.get("x-ratelimit-remaining")? != "0" {
+        return None;
     }
     headers
         .get("x-ratelimit-reset")
@@ -720,19 +769,63 @@ pub struct HandoffCiWindow {
     roots: Vec<PathBuf>,
     head_sha: String,
     discovery_remaining_secs: Option<u64>,
+    #[serde(default)]
+    generation_baseline: Option<u64>,
+    #[serde(default)]
+    dismissed_roots: Vec<PathBuf>,
     last_state: Option<CiRunState>,
+}
+
+/// Seed the first attach before the successor's first network response.
+#[must_use]
+pub fn restored_views(windows: &[HandoffCiWindow]) -> SharedCiViews {
+    if !github_ci_enabled() {
+        return SharedCiViews::default();
+    }
+    std::sync::Arc::new(RwLock::new(handoff_views(windows, epoch_secs())))
+}
+
+fn handoff_views(windows: &[HandoffCiWindow], now: u64) -> CiViews {
+    let mut views = CiViews::default();
+    for window in windows {
+        for root in &window.roots {
+            if window.dismissed_roots.contains(root) {
+                views.dismissed.entry(root.clone()).or_default().push(window.head_sha.clone());
+            } else if let Some(state) = &window.last_state
+                && state.shown_until_epoch_secs().is_none_or(|end| end > now)
+            {
+                let heads = views.shown.entry(root.clone()).or_default();
+                heads.insert(0, state.clone());
+                heads.truncate(MAX_CI_TRACKED_HEADS);
+            }
+        }
+    }
+    views
 }
 
 #[derive(Clone, Default)]
 pub struct GithubCiTrackerHandle {
+    views: SharedCiViews,
     active: std::sync::Arc<std::sync::Mutex<Vec<HandoffCiWindow>>>,
     detail_tx: Option<mpsc::UnboundedSender<DetailCommand>>,
 }
 
 impl GithubCiTrackerHandle {
-    #[must_use]
-    pub fn handoff_windows(&self) -> Vec<HandoffCiWindow> {
-        self.active.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clone()
+    pub async fn handoff_windows(&self) -> Vec<HandoffCiWindow> {
+        let views = self.views.read().await;
+        let mut windows =
+            self.active.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clone();
+        for window in &mut windows {
+            window.dismissed_roots = window
+                .roots
+                .iter()
+                .filter(|root| {
+                    views.dismissed.get(*root).is_some_and(|heads| heads.contains(&window.head_sha))
+                })
+                .cloned()
+                .collect();
+        }
+        windows
     }
 
     fn replace(&self, windows: Vec<HandoffCiWindow>) {
@@ -766,12 +859,55 @@ enum DetailCommand {
 
 struct DetailTrace {
     repository: GithubRepository,
-    workflows: Vec<(u64, String)>,
+    workflows: Vec<CiWorkflowRun>,
     subscribers: Vec<SharedWriter>,
+    publish: bool,
+    unavailable: bool,
     jobs: HashMap<u64, Vec<CiJob>>,
     etags: HashMap<u64, String>,
     next_workflow: usize,
     next_attempt: Instant,
+}
+
+impl DetailTrace {
+    fn reconcile(&mut self, state: &CiRunState) {
+        // Refetch once after completion, even if the last active reply had no jobs.
+        let completed = |run: &CiWorkflowRun| run.status == CiWorkflowStatus::Completed;
+        let keep = |id: &u64| {
+            let old = self.workflows.iter().find(|run| run.run_id == *id);
+            let new = state.workflows.iter().find(|run| run.run_id == *id);
+            old.zip(new).is_some_and(|(a, b)| completed(a) == completed(b))
+        };
+        self.jobs.retain(|id, _| keep(id));
+        self.etags.retain(|id, _| keep(id));
+        self.workflows.clone_from(&state.workflows);
+    }
+
+    fn pending(&self) -> Option<(usize, &CiWorkflowRun)> {
+        self.workflows
+            .iter()
+            .enumerate()
+            .cycle()
+            .skip(self.next_workflow)
+            .take(self.workflows.len())
+            .find(|(_, run)| {
+                run.status != CiWorkflowStatus::Completed
+                    || self.jobs.get(&run.run_id).is_none_or(|jobs| {
+                        jobs.iter().any(|job| job.status != CiWorkflowStatus::Completed)
+                    })
+            })
+    }
+
+    fn snapshot(&self, head_sha: &str) -> CiRunDetails {
+        let jobs = self
+            .workflows
+            .iter()
+            .filter_map(|run| self.jobs.get(&run.run_id))
+            .flatten()
+            .cloned()
+            .collect();
+        CiRunDetails { head_sha: head_sha.into(), jobs, unavailable: self.unavailable }
+    }
 }
 
 struct PushResult {
@@ -792,12 +928,22 @@ pub struct GithubCiTracker {
     windows: HashMap<WindowKey, PollWindow>,
     details: HashMap<(PathBuf, String), DetailTrace>,
     scheduler: PollScheduler,
-    token: Option<SecretToken>,
+    token: Option<(Instant, SecretToken)>,
     prefer_details: bool,
 }
 
 impl GithubCiTracker {
+    #[cfg(test)]
     fn accept_push(&mut self, push: PushDetected, now: Instant) -> Option<PushResult> {
+        self.accept_push_with_views(push, now, &CiViews::default())
+    }
+
+    fn accept_push_with_views(
+        &mut self,
+        push: PushDetected,
+        now: Instant,
+        views: &CiViews,
+    ) -> Option<PushResult> {
         let Some(repository) = GithubRepository::from_push_url(&push.remote_repository.push_url)
         else {
             debug!(
@@ -809,8 +955,12 @@ impl GithubCiTracker {
         };
         let key = (repository, push.head_sha.clone());
         if let Some(window) = self.windows.get_mut(&key) {
-            if window.roots.len() < MAX_REPOSITORY_ROOTS {
-                window.roots.insert(push.repository_root);
+            let mut publications = Vec::new();
+            if window.roots.len() < MAX_REPOSITORY_ROOTS
+                && window.roots.insert(push.repository_root.clone())
+                && let Some(state) = &window.observed
+            {
+                publications.push((push.repository_root, CiRunDelta::Set(state.clone())));
             }
             if push.same_oid_generation {
                 // A same-OID generation (retag) at this window's unchanged head: reopen
@@ -828,15 +978,25 @@ impl GithubCiTracker {
             return Some(PushResult {
                 #[cfg(test)]
                 new_head: false,
-                publications: Vec::new(),
+                publications,
             });
         }
         // A concurrent head keeps its own window, so several branches or
         // worktrees can run at once. Only the head cap retires one.
-        self.windows.insert(
-            key.clone(),
-            PollWindow::new(key.0.clone(), push.repository_root, push.head_sha, now),
-        );
+        // Terminal bands can outlive their polling windows. A retag still needs
+        // the previous generation's run IDs after that window was swept.
+        let shown = views.shown.get(&push.repository_root);
+        let mut window = PollWindow::new(key.0.clone(), push.repository_root, push.head_sha, now);
+        if push.same_oid_generation
+            && let Some(heads) = shown
+        {
+            window.observed = heads
+                .iter()
+                .find(|state| state.head_sha == key.1 && state.repository == key.0.full_name())
+                .cloned();
+            window.generation_baseline = window.newest_observed_run();
+        }
+        self.windows.insert(key.clone(), window);
         let publications = self.retire_oldest_heads(&key.0);
         Some(PushResult {
             #[cfg(test)]
@@ -872,7 +1032,12 @@ impl GithubCiTracker {
     }
 
     // @lat: [[server#Sessions#GitHub Actions Tracking]]
-    fn set_detail_interest(&mut self, interest: DetailInterest, now: Instant) {
+    fn set_detail_interest(
+        &mut self,
+        interest: DetailInterest,
+        state: Option<&CiRunState>,
+        now: Instant,
+    ) {
         let key = (interest.repo_root.clone(), interest.head_sha.clone());
         if !interest.interested {
             let empty = self.details.get_mut(&key).is_some_and(|trace| {
@@ -886,25 +1051,15 @@ impl GithubCiTracker {
             }
             return;
         }
-        let Some(window) = self.windows.values().find(|window| {
-            window.head_sha == interest.head_sha && window.roots.contains(&interest.repo_root)
-        }) else {
-            return;
-        };
-        let Some(state) = window.observed.as_ref() else { return };
-        let repository = window.repository.clone();
-        let workflows = state
-            .workflows
-            .iter()
-            .map(|workflow| (workflow.run_id, workflow.name.clone()))
-            .collect::<Vec<_>>();
-        if workflows.is_empty() {
-            return;
-        }
+        let Some(state) = state else { return };
+        let Some((owner, name)) = state.repository.split_once('/') else { return };
+        let Some(repository) = GithubRepository::new(owner, name) else { return };
         let trace = self.details.entry(key).or_insert_with(|| DetailTrace {
             repository,
-            workflows,
+            workflows: state.workflows.clone(),
             subscribers: Vec::new(),
+            publish: false,
+            unavailable: false,
             jobs: HashMap::new(),
             etags: HashMap::new(),
             next_workflow: 0,
@@ -914,6 +1069,7 @@ impl GithubCiTracker {
         {
             trace.subscribers.push(interest.writer);
         }
+        trace.publish |= !trace.jobs.is_empty();
         self.prefer_details = true;
     }
 
@@ -937,7 +1093,7 @@ impl GithubCiTracker {
         let detail_ready = self
             .details
             .iter()
-            .filter(|(_, trace)| trace.next_attempt <= now)
+            .filter(|(_, trace)| trace.next_attempt <= now && trace.pending().is_some())
             .min_by_key(|(_, trace)| trace.next_attempt)
             .map(|(key, _)| key.clone());
         let run_ready = self
@@ -956,6 +1112,18 @@ impl GithubCiTracker {
         self.prefer_details = detail_ready.is_some();
         let Some(key) = run_ready else { return Vec::new() };
         self.poll_run(key, now, observed_epoch_secs, api).await
+    }
+
+    async fn authenticate(&mut self, now: Instant, api: &dyn GithubApi) -> Result<(), ApiError> {
+        if self
+            .token
+            .as_ref()
+            .is_none_or(|(at, _)| now.saturating_duration_since(*at) >= Duration::from_mins(5))
+        {
+            self.token = None;
+            self.token = Some((now, api.authenticate().await?));
+        }
+        Ok(())
     }
 
     async fn poll_run(
@@ -978,28 +1146,27 @@ impl GithubCiTracker {
                 }
             }
         };
-        if self.token.is_none() {
-            match api.authenticate().await {
-                Ok(token) => self.token = Some(token),
-                Err(error) => {
-                    let observed =
-                        self.windows.get(&key).is_some_and(|window| window.observed.is_some());
-                    warn_tracker_error(&key, &error, observed);
-                    return self.stop_failed_window(&key);
-                }
-            }
+        if let Err(error) = self.authenticate(now, api).await {
+            let observed = self.windows.get(&key).is_some_and(|window| window.observed.is_some());
+            warn_tracker_error(&key, &error, observed);
+            return self.stop_failed_window(&key);
         }
         self.scheduler.record(now);
-        let Some(token) = self.token.as_ref() else {
+        let Some((_, token)) = self.token.as_ref() else {
             return Vec::new();
         };
         let etag = self.windows.get(&key).and_then(|window| window.etag.as_deref());
         match api.fetch(&request, token, etag).await {
             Ok(ApiResponse::NotModified) => {
-                if let Some(window) = self.windows.get_mut(&key) {
-                    window.next_attempt = now + POLL_INTERVAL;
-                }
-                Vec::new()
+                let Some(window) = self.windows.get_mut(&key) else { return Vec::new() };
+                window.next_attempt = now + POLL_INTERVAL;
+                window.transient_logged = false;
+                window.offline_backoff = POLL_INTERVAL;
+                let Some(state) = window.observed.as_mut().filter(|state| state.stale) else {
+                    return Vec::new();
+                };
+                state.stale = false;
+                publications(&window.roots, &CiRunDelta::Set(state.clone()))
             }
             Ok(ApiResponse::Runs { etag, branch, workflows }) => self.apply_runs(
                 &key,
@@ -1026,6 +1193,12 @@ impl GithubCiTracker {
                 self.mark_stale_or_backoff(&key, now)
             }
             Err(ApiError::Transient) => self.mark_stale_or_backoff(&key, now),
+            Err(ApiError::InvalidResponse) => {
+                let observed =
+                    self.windows.get(&key).is_some_and(|window| window.observed.is_some());
+                warn_tracker_error(&key, &ApiError::InvalidResponse, observed);
+                self.stop_failed_window(&key)
+            }
             Err(ApiError::UntrustedEndpoint | ApiError::InvalidPush) => {
                 self.windows.remove(&key);
                 Vec::new()
@@ -1034,88 +1207,49 @@ impl GithubCiTracker {
     }
 
     async fn poll_detail(&mut self, key: (PathBuf, String), now: Instant, api: &dyn GithubApi) {
-        let Some((repository, run_id, workflow_name)) = self.details.get(&key).and_then(|trace| {
-            trace
-                .workflows
-                .get(trace.next_workflow)
-                .map(|(run_id, name)| (trace.repository.clone(), *run_id, name.clone()))
-        }) else {
-            self.details.remove(&key);
-            return;
-        };
-        let Ok(request) = api.prepare_jobs(&repository, run_id) else {
-            self.details.remove(&key);
-            return;
-        };
-        if self.token.is_none() {
-            let Ok(token) = api.authenticate().await else {
-                self.details.remove(&key);
-                return;
-            };
-            self.token = Some(token);
+        let Some(pending) = self.details.get(&key) else { return };
+        let Some((index, run)) = pending.pending() else { return };
+        let run_id = run.run_id;
+        let workflow_name = run.name.clone();
+        let request = api.prepare_jobs(&pending.repository, run_id);
+        let response = async {
+            let request = request?;
+            self.authenticate(now, api).await?;
+            let (_, token) = self.token.as_ref().ok_or(ApiError::Authentication)?;
+            let etag = self
+                .details
+                .get(&key)
+                .and_then(|trace| trace.etags.get(&run_id))
+                .map(String::as_str);
+            self.scheduler.record(now);
+            api.fetch(&request, token, etag).await
         }
-        self.scheduler.record(now);
-        let Some(token) = self.token.as_ref() else { return };
-        let etag =
-            self.details.get(&key).and_then(|trace| trace.etags.get(&run_id)).map(String::as_str);
-        match api.fetch(&request, token, etag).await {
-            Ok(ApiResponse::Jobs { etag, run_id: response_run_id, mut jobs }) => {
+        .await;
+        let Some(trace) = self.details.get_mut(&key) else { return };
+        trace.next_attempt = now + POLL_INTERVAL;
+        trace.next_workflow = index + 1;
+        match response {
+            Ok(ApiResponse::Jobs { etag, mut jobs, .. }) => {
                 for job in &mut jobs {
                     job.workflow_name.clone_from(&workflow_name);
                 }
-                if let Some(trace) = self.details.get_mut(&key) {
-                    trace.etags.extend(etag.map(|etag| (response_run_id, etag)));
-                    trace.jobs.insert(response_run_id, jobs);
-                }
-                self.publish_detail(&key).await;
-                self.advance_detail(&key, now);
+                trace.etags.remove(&run_id);
+                trace.etags.extend(etag.map(|tag| (run_id, tag)));
+                trace.jobs.insert(run_id, jobs);
+                trace.publish = true;
             }
-            Ok(ApiResponse::NotModified | ApiResponse::Runs { .. }) => {
-                self.advance_detail(&key, now);
-            }
-            Err(ApiError::Authentication) => {
-                self.token = None;
-                self.details.remove(&key);
-            }
-            Err(ApiError::Permission | ApiError::InvalidPush | ApiError::UntrustedEndpoint) => {
-                self.details.remove(&key);
-            }
+            Ok(ApiResponse::NotModified | ApiResponse::Runs { .. }) | Err(ApiError::Transient) => {}
             Err(ApiError::RateLimited(delay)) => {
                 self.scheduler.blocked_until = now.checked_add(delay);
-                self.defer_detail(&key, now, delay);
             }
-            Err(ApiError::Transient) => self.defer_detail(&key, now, POLL_INTERVAL),
-        }
-    }
-
-    fn advance_detail(&mut self, key: &(PathBuf, String), now: Instant) {
-        if let Some(trace) = self.details.get_mut(key) {
-            trace.next_workflow = (trace.next_workflow + 1) % trace.workflows.len();
-            trace.next_attempt = now + POLL_INTERVAL;
-        }
-    }
-
-    fn defer_detail(&mut self, key: &(PathBuf, String), now: Instant, delay: Duration) {
-        if let Some(trace) = self.details.get_mut(key) {
-            trace.next_attempt = now + delay.max(POLL_INTERVAL);
-        }
-    }
-
-    async fn publish_detail(&self, key: &(PathBuf, String)) {
-        let Some(trace) = self.details.get(key) else { return };
-        let jobs = trace
-            .workflows
-            .iter()
-            .filter_map(|(run_id, _)| trace.jobs.get(run_id))
-            .flatten()
-            .cloned()
-            .collect();
-        let message = scribe_common::protocol::ServerMessage::CiRunDetails {
-            repo_root: key.0.clone(),
-            details: scribe_common::protocol::CiRunDetails { head_sha: key.1.clone(), jobs },
-        };
-        for writer in &trace.subscribers {
-            send_message(writer, &message).await;
+            Err(error) => {
+                if matches!(error, ApiError::Authentication) {
+                    self.token = None;
+                }
+                warn!(?error, run_id, "GitHub CI job detail unavailable");
+                trace.unavailable = true;
+                trace.publish = true;
+            }
         }
     }
 
@@ -1148,25 +1282,42 @@ impl GithubCiTracker {
         }
         for workflow in &mut workflows {
             let previous = seen.get(&workflow.run_id);
-            workflow.started_at_epoch_secs =
-                previous.and_then(|run| run.started_at_epoch_secs).or(Some(observation.epoch_secs));
-            // While a generation is still awaited, every returned run is one
-            // already published; re-stamping them would drift the elapsed
-            // clock of a bar whose runs reported no news.
-            workflow.updated_at_epoch_secs = previous
-                .filter(|run| {
-                    awaiting_generation
-                        && run.status == workflow.status
-                        && run.conclusion == workflow.conclusion
-                })
-                .and_then(|run| run.updated_at_epoch_secs)
-                .or(Some(observation.epoch_secs));
+            workflow.started_at_epoch_secs = workflow
+                .started_at_epoch_secs
+                .or_else(|| previous.and_then(|run| run.started_at_epoch_secs))
+                .or_else(|| {
+                    (workflow.status != CiWorkflowStatus::Completed)
+                        .then_some(observation.epoch_secs)
+                });
+            // Only a completed workflow has a final provider time. Never stretch
+            // a finished sibling's elapsed time while another one is running.
+            let unchanged = previous.filter(|run| {
+                run.status == workflow.status && run.conclusion == workflow.conclusion
+            });
+            let previous_update = unchanged.and_then(|run| run.updated_at_epoch_secs);
+            workflow.updated_at_epoch_secs = if workflow.status == CiWorkflowStatus::Completed {
+                previous_update.or(workflow.updated_at_epoch_secs)
+            } else if awaiting_generation {
+                previous_update
+            } else {
+                None
+            }
+            .or(Some(observation.epoch_secs));
         }
         let state = CiRunState {
             repository: key.0.full_name(),
             head_sha: window.head_sha.clone(),
             branch: observation.branch,
             rollup: aggregate_status(&workflows),
+            replay: false,
+            observed_at_epoch_secs: Some(
+                window
+                    .observed
+                    .as_ref()
+                    .filter(|old| awaiting_generation && old.workflows == workflows)
+                    .and_then(|old| old.observed_at_epoch_secs)
+                    .unwrap_or(observation.epoch_secs),
+            ),
             workflows,
             stale: false,
         };
@@ -1226,24 +1377,23 @@ impl GithubCiTracker {
     /// snapshot per repository it happened to push to once.
     fn expire_discovery(&mut self, now: Instant) {
         self.windows.retain(|_, window| {
-            window.settled_at.map_or_else(
-                || window.discovery_deadline.is_none_or(|deadline| deadline > now),
-                |settled| now.saturating_duration_since(settled) < DISCOVERY_WINDOW,
-            )
+            if let Some(settled) = window.settled_at {
+                return now.saturating_duration_since(settled) < DISCOVERY_WINDOW;
+            }
+            if window.discovery_deadline.is_some_and(|deadline| deadline <= now) {
+                // An unproductive retag ends discovery, not the run it interrupted.
+                window.discovery_deadline = None;
+                window.generation_baseline = None;
+                return window.observed.as_ref().is_some_and(|state| !state.rollup.finished());
+            }
+            true
         });
     }
 
-    fn clear(&mut self) -> Vec<(PathBuf, CiRunDelta)> {
+    fn clear(&mut self) {
         self.token = None;
         self.details.clear();
-        self.windows
-            .drain()
-            .flat_map(|(_, window)| {
-                window.observed.map_or_else(Vec::new, |state| {
-                    publications(&window.roots, &CiRunDelta::Cleared { head_sha: state.head_sha })
-                })
-            })
-            .collect()
+        self.windows.clear();
     }
 
     fn next_wake(&self, now: Instant) -> Option<Instant> {
@@ -1258,6 +1408,7 @@ impl GithubCiTracker {
         let detail = self
             .details
             .values()
+            .filter(|trace| trace.pending().is_some())
             .map(|trace| trace.next_attempt)
             .min()
             .map(|due| self.scheduler.ready_at().map_or(due, |ready| due.max(ready)));
@@ -1265,9 +1416,11 @@ impl GithubCiTracker {
     }
 
     fn handoff_windows(&self, now: Instant) -> Vec<HandoffCiWindow> {
-        self.windows
-            .values()
-            .filter(|window| !window.settled())
+        let mut windows =
+            self.windows.values().filter(|window| !window.settled()).collect::<Vec<_>>();
+        windows.sort_by_key(|window| window.opened_at);
+        windows
+            .into_iter()
             .map(|window| HandoffCiWindow {
                 repository: window.repository.clone(),
                 roots: window.roots.iter().cloned().collect(),
@@ -1275,6 +1428,8 @@ impl GithubCiTracker {
                 discovery_remaining_secs: window
                     .discovery_deadline
                     .map(|deadline| deadline.saturating_duration_since(now).as_secs()),
+                generation_baseline: window.generation_baseline,
+                dismissed_roots: Vec::new(),
                 last_state: window.observed.clone(),
             })
             .collect()
@@ -1297,17 +1452,15 @@ impl GithubCiTracker {
                 saved.repository.clone(),
                 root,
                 saved.head_sha,
-                now + Duration::from_secs(1),
+                now + Duration::from_nanos(tracker.windows.len() as u64),
             );
             window.roots = saved.roots.into_iter().take(MAX_REPOSITORY_ROOTS).collect();
             window.next_attempt = now + Duration::from_secs(1);
             window.discovery_deadline = saved.discovery_remaining_secs.and_then(|remaining| {
                 now.checked_add(Duration::from_secs(remaining.min(DISCOVERY_WINDOW.as_secs())))
             });
-            window.observed = saved.last_state.map(|mut state| {
-                state.stale = false;
-                state
-            });
+            window.generation_baseline = saved.generation_baseline;
+            window.observed = saved.last_state;
             tracker.windows.insert((saved.repository, window.head_sha.clone()), window);
         }
         tracker
@@ -1360,6 +1513,7 @@ fn warn_tracker_error(key: &WindowKey, error: &ApiError, observed: bool) {
         ApiError::UntrustedEndpoint => "SCRIBE_GITHUB_API_URL is not a loopback URL",
         ApiError::InvalidPush => "the pushed Git object ID is invalid",
         ApiError::Transient => "the GitHub API is temporarily unavailable",
+        ApiError::InvalidResponse => "could not decode the GitHub Actions response",
         ApiError::RateLimited(_) => "GitHub API rate limit delayed polling",
     };
     warn!(repository = %key.0.full_name(), head = %key.1, observed, reason, "GitHub CI window stopped");
@@ -1375,8 +1529,11 @@ pub fn spawn_tracker(
     restored: Vec<HandoffCiWindow>,
 ) -> GithubCiTrackerHandle {
     let (detail_tx, detail_rx) = mpsc::unbounded_channel();
-    let handle =
-        GithubCiTrackerHandle { detail_tx: Some(detail_tx), ..GithubCiTrackerHandle::default() };
+    let handle = GithubCiTrackerHandle {
+        views: std::sync::Arc::clone(&views),
+        detail_tx: Some(detail_tx),
+        ..GithubCiTrackerHandle::default()
+    };
     let task_handle = handle.clone();
     tokio::spawn(async move {
         run_tracker(
@@ -1413,8 +1570,80 @@ struct TrackerPublisher<'a> {
 }
 
 impl TrackerPublisher<'_> {
+    async fn detail_command(&self, tracker: &mut GithubCiTracker, command: Option<DetailCommand>) {
+        match command {
+            Some(DetailCommand::Set(interest)) => {
+                let views = self.views.read().await;
+                let state = views
+                    .shown
+                    .get(&interest.repo_root)
+                    .and_then(|heads| heads.iter().find(|head| head.head_sha == interest.head_sha));
+                tracker.set_detail_interest(interest, state, Instant::now());
+            }
+            Some(DetailCommand::DropWriter(writer)) => tracker.drop_detail_writer(&writer),
+            None => tracker.details.clear(),
+        }
+    }
+
+    // A writer can stay connected after a workspace moves. Check both before
+    // scheduling and after HTTP, including when replaying cached jobs.
+    async fn sync_details(&self, tracker: &mut GithubCiTracker) {
+        for ((root, head), trace) in &mut tracker.details {
+            let views = self.views.read().await;
+            let Some(state) = views
+                .shown
+                .get(root)
+                .and_then(|heads| heads.iter().find(|state| &state.head_sha == head))
+            else {
+                trace.subscribers.clear();
+                continue;
+            };
+            if state.repository != trace.repository.full_name() {
+                trace.unavailable = true;
+                trace.publish = true;
+            } else if trace.workflows != state.workflows {
+                trace.reconcile(state);
+            }
+            let message =
+                trace.publish.then(|| scribe_common::protocol::ServerMessage::CiRunDetails {
+                    repo_root: root.clone(),
+                    details: trace.snapshot(head),
+                });
+            self.deliver(trace, root, message.as_ref()).await;
+            drop(views);
+            trace.publish = false;
+        }
+        tracker.details.retain(|_, trace| !trace.unavailable && !trace.subscribers.is_empty());
+    }
+
+    async fn deliver(
+        &self,
+        trace: &mut DetailTrace,
+        root: &std::path::Path,
+        message: Option<&scribe_common::protocol::ServerMessage>,
+    ) {
+        for i in (0..trace.subscribers.len()).rev() {
+            let Some(writer) = trace.subscribers.get(i) else { continue };
+            if !deliver_ci_details(
+                self.workspace_manager,
+                self.window_shares,
+                writer,
+                root,
+                message,
+            )
+            .await
+            {
+                trace.subscribers.swap_remove(i);
+            }
+        }
+    }
+
     async fn accept_push(&self, tracker: &mut GithubCiTracker, push: PushDetected) {
-        let Some(result) = tracker.accept_push(push, Instant::now()) else { return };
+        let views = self.views.read().await;
+        let Some(result) = tracker.accept_push_with_views(push, Instant::now(), &views) else {
+            return;
+        };
+        drop(views);
         self.handle.replace(tracker.handoff_windows(Instant::now()));
         publish_all(self.workspace_manager, self.window_shares, self.views, result.publications)
             .await;
@@ -1438,78 +1667,57 @@ async fn run_tracker(runtime: TrackerRuntime, restored: Vec<HandoffCiWindow>, ap
     };
     let mut tracker = GithubCiTracker::restore(restored, Instant::now());
     let mut config_rx = git_ref_watcher.subscribe_changes();
+    let mut generation = *config_rx.borrow();
     let mut pushes = None;
     loop {
-        if !github_ci_enabled() || !git_ref_watcher.is_running() {
+        let current = *config_rx.borrow_and_update();
+        let enabled = github_ci_enabled() && git_ref_watcher.is_running();
+        if !enabled || current != generation {
+            generation = current;
             pushes = None;
-            let publications = tracker.clear();
-            handle.replace(tracker.handoff_windows(Instant::now()));
-            publish_all(&workspace_manager, &window_shares, &views, publications).await;
-        } else if pushes.is_none() {
+            tracker.clear();
+            clear_ci_views(&workspace_manager, &window_shares, &views).await;
+        }
+        if enabled && pushes.is_none() {
             pushes = git_ref_watcher.take_event_receiver();
+        }
+        publisher.sync_details(&mut tracker).await;
+        if tracker.next_wake(Instant::now()).is_none() {
+            tracker.token = None;
         }
         handle.replace(tracker.handoff_windows(Instant::now()));
 
-        tokio::select! {
+        let step = tokio::select! {
             biased;
-            transition = config_rx.changed() => if transition.is_err() { return },
-            command = detail_rx.recv() => {
-                apply_detail_command(&mut tracker, command, Instant::now());
+            transition = config_rx.changed() => PollStep::Config(transition),
+            command = detail_rx.recv() => PollStep::Detail(command),
+            event = receive_push(&mut pushes) => PollStep::Push(event),
+            publications = async {
+                sleep_until(tracker.next_wake(Instant::now())).await;
+                publisher.sync_details(&mut tracker).await;
+                tracker.poll_one(Instant::now(), epoch_secs(), &api).await
+            } => PollStep::Complete(publications),
+        };
+        match step {
+            PollStep::Config(Err(_)) => return,
+            PollStep::Config(Ok(())) | PollStep::Push(None) => {}
+            PollStep::Detail(command) => {
+                publisher.detail_command(&mut tracker, command).await;
             }
-            event = receive_push(&mut pushes) => {
-                match event {
-                    Some(Ok(push)) => publisher.accept_push(&mut tracker, push).await,
-                    Some(Err(tokio::sync::broadcast::error::RecvError::Lagged(skipped))) => {
-                        warn!(skipped, "GitHub CI push receiver lagged");
-                    }
-                    Some(Err(tokio::sync::broadcast::error::RecvError::Closed)) => pushes = None,
-                    None => {}
-                }
+            PollStep::Push(Some(Ok(push))) => publisher.accept_push(&mut tracker, push).await,
+            PollStep::Push(Some(Err(tokio::sync::broadcast::error::RecvError::Closed))) => {
+                pushes = None;
             }
-            () = sleep_until(tracker.next_wake(Instant::now())) => {
-                let step = {
-                    let polling = tracker.poll_one(Instant::now(), epoch_secs(), &api);
-                    tokio::pin!(polling);
-                    tokio::select! {
-                        biased;
-                        transition = config_rx.changed() => PollStep::Config(transition),
-                        event = receive_push(&mut pushes) => PollStep::Push(event),
-                        command = detail_rx.recv() => PollStep::Detail(command),
-                        publications = &mut polling => PollStep::Complete(publications),
-                    }
-                };
-                match step {
-                    PollStep::Config(Err(_)) => return,
-                    PollStep::Config(Ok(())) | PollStep::Push(None) => {}
-                    PollStep::Detail(command) => {
-                        apply_detail_command(&mut tracker, command, Instant::now());
-                    }
-                    PollStep::Push(Some(Ok(push))) => publisher.accept_push(&mut tracker, push).await,
-                    PollStep::Push(Some(Err(tokio::sync::broadcast::error::RecvError::Closed))) => {
-                        pushes = None;
-                    }
-                    PollStep::Push(Some(Err(tokio::sync::broadcast::error::RecvError::Lagged(skipped)))) => {
-                        warn!(skipped, "GitHub CI push receiver lagged");
-                    }
-                    PollStep::Complete(publications) => {
-                        handle.replace(tracker.handoff_windows(Instant::now()));
-                        publish_all(&workspace_manager, &window_shares, &views, publications).await;
-                    }
-                }
+            PollStep::Push(Some(Err(tokio::sync::broadcast::error::RecvError::Lagged(
+                skipped,
+            )))) => {
+                warn!(skipped, "GitHub CI push receiver lagged");
+            }
+            PollStep::Complete(publications) => {
+                handle.replace(tracker.handoff_windows(Instant::now()));
+                publish_all(&workspace_manager, &window_shares, &views, publications).await;
             }
         }
-    }
-}
-
-fn apply_detail_command(
-    tracker: &mut GithubCiTracker,
-    command: Option<DetailCommand>,
-    now: Instant,
-) {
-    match command {
-        Some(DetailCommand::Set(interest)) => tracker.set_detail_interest(interest, now),
-        Some(DetailCommand::DropWriter(writer)) => tracker.drop_detail_writer(&writer),
-        None => tracker.details.clear(),
     }
 }
 
@@ -1940,6 +2148,7 @@ mod tests {
         assert_eq!(api.job_calls.load(Ordering::Relaxed), 0);
 
         let writer = crate::ipc_server::test_shared_writer(tokio::io::sink());
+        let state = tracker.windows.values().next().unwrap().observed.clone();
         tracker.set_detail_interest(
             DetailInterest {
                 repo_root: "/work/scribe".into(),
@@ -1947,6 +2156,7 @@ mod tests {
                 writer: std::sync::Arc::clone(&writer),
                 interested: true,
             },
+            state.as_ref(),
             start,
         );
         tracker.poll_one(start + Duration::from_secs(5), 105, &api).await;
@@ -1959,6 +2169,7 @@ mod tests {
                 writer,
                 interested: false,
             },
+            None,
             start,
         );
         tracker.poll_one(start + Duration::from_secs(10), 110, &api).await;
@@ -2239,6 +2450,146 @@ mod tests {
         );
     }
 
+    #[tokio::test]
+    async fn nullable_response_uses_provider_time_without_expiring_an_old_run_on_arrival() {
+        let response: super::GithubRunsResponse = serde_json::from_value(serde_json::json!({
+            "workflow_runs": [
+                {"id": 1, "workflow_id": 10, "head_sha": "abc", "head_branch": null,
+                 "name": null, "status": null, "conclusion": null},
+                {"id": 2, "workflow_id": 11, "head_sha": "abc", "head_branch": "main",
+                 "name": "build", "status": "completed", "conclusion": "success",
+                 "run_started_at": "1970-01-01T00:01:40Z", "updated_at": "1970-01-01T00:02:40Z"}
+            ]
+        }))
+        .unwrap();
+        let start = Instant::now();
+        let mut tracker = GithubCiTracker::default();
+        tracker.accept_push(push("git@github.com:acme/widget.git", "/a", "abc"), start);
+        let api = RunsApi::with_responses(vec![
+            response.into_response("abc", None),
+            workflows_response(vec![(
+                pushed(11),
+                run(2, CiWorkflowStatus::Completed, Some(CiRunConclusion::Success)),
+            )]),
+        ]);
+        let first = tracker.poll_one(start, 1_000, &api).await;
+        let CiRunDelta::Set(first) = &first[0].1 else { panic!() };
+        assert_eq!(first.branch, "main");
+        assert_eq!(first.workflows[0].name, "Workflow 10");
+        assert_eq!(first.rollup, CiRunStatus::Queued);
+        let last = tracker.poll_one(start + Duration::from_secs(5), 1_005, &api).await;
+        let CiRunDelta::Set(last) = &last[0].1 else { panic!() };
+        assert_eq!(last.workflows[0].started_at_epoch_secs, Some(100));
+        assert_eq!(last.workflows[0].updated_at_epoch_secs, Some(160));
+        assert_eq!(last.shown_until_epoch_secs(), Some(1_605));
+    }
+
+    #[tokio::test]
+    async fn revalidation_clears_stale_and_renews_old_credentials() {
+        let now = Instant::now();
+        let mut tracker = GithubCiTracker::default();
+        tracker.accept_push(push("git@github.com:acme/widget.git", "/a", "abc"), now);
+        let api = RunsApi::with_responses(vec![runs_response(CiWorkflowStatus::InProgress, None)]);
+        tracker.poll_one(now, 100, &api).await;
+        let offline = tracker.poll_one(now + Duration::from_secs(5), 105, &api).await;
+        assert!(matches!(&offline[0].1, CiRunDelta::Set(state) if state.stale));
+        let online = CountingApi::default();
+        let fresh = tracker.poll_one(now + Duration::from_mins(5), 400, &online).await;
+        assert!(matches!(&fresh[0].1, CiRunDelta::Set(state) if !state.stale));
+        assert_eq!(online.auth_calls.load(Ordering::Relaxed), 1);
+        assert_eq!(tracker.next_wake(now), Some(now + Duration::from_secs(305)));
+    }
+
+    #[tokio::test]
+    async fn retag_timeout_does_not_abandon_a_running_workflow() {
+        let start = Instant::now();
+        let api = RunsApi::with_responses(vec![
+            runs_response(CiWorkflowStatus::InProgress, None),
+            runs_response(CiWorkflowStatus::Completed, Some(CiRunConclusion::Success)),
+        ]);
+        let mut tracker = GithubCiTracker::default();
+        tracker.accept_push(push("git@github.com:acme/widget.git", "/a", "abc"), start);
+        tracker.poll_one(start, 100, &api).await;
+        tracker.accept_push(generation_push("git@github.com:acme/widget.git", "/a", "abc"), start);
+        let finished = tracker.poll_one(start + DISCOVERY_WINDOW, 220, &api).await;
+        assert!(
+            matches!(&finished[0].1, CiRunDelta::Set(state) if state.rollup == CiRunStatus::Success)
+        );
+        assert_eq!(tracker.polling_count(), 0);
+    }
+
+    #[tokio::test]
+    async fn hot_upgrade_preserves_dismissals_and_waits_for_the_new_generation() {
+        let start = Instant::now();
+        let finished =
+            || runs_response(CiWorkflowStatus::Completed, Some(CiRunConclusion::Success));
+        let api = RunsApi::with_responses(vec![finished(), finished()]);
+        let mut tracker = GithubCiTracker::default();
+        tracker.accept_push(push("git@github.com:acme/widget.git", "/a", "abc"), start);
+        tracker.poll_one(start, 100, &api).await;
+        tracker.accept_push(generation_push("git@github.com:acme/widget.git", "/a", "abc"), start);
+        let handle = super::GithubCiTrackerHandle::default();
+        handle.replace(tracker.handoff_windows(start));
+        handle.views.write().await.dismissed.insert("/a".into(), vec!["abc".into()]);
+        let mut saved = handle.handoff_windows().await;
+        assert_eq!(saved[0].dismissed_roots, [std::path::PathBuf::from("/a")]);
+        let mut restored = GithubCiTracker::restore(saved.clone(), start);
+        saved[0].last_state = None;
+        let views = super::handoff_views(&saved, 102);
+        assert_eq!(views.dismissed[std::path::Path::new("/a")], ["abc"]);
+        restored.poll_one(start + Duration::from_secs(2), 102, &api).await;
+        assert_eq!(restored.polling_count(), 1);
+    }
+
+    #[tokio::test]
+    async fn detail_uses_shown_runs_replays_cache_and_stops_on_final_jobs() {
+        let start = Instant::now();
+        let mut tracker = GithubCiTracker::default();
+        tracker.accept_push(push("git@github.com:acme/widget.git", "/a", "abc"), start);
+        let api = RunsApi::with_responses(vec![runs_response(
+            CiWorkflowStatus::Completed,
+            Some(CiRunConclusion::Failure),
+        )]);
+        let initial = tracker.poll_one(start, 100, &api).await;
+        let CiRunDelta::Set(mut shown) = initial[0].1.clone() else { panic!() };
+        tracker.expire_discovery(start + DISCOVERY_WINDOW);
+        assert_eq!(tracker.window_count(), 0);
+        let open = || DetailInterest {
+            repo_root: "/a".into(),
+            head_sha: "abc".into(),
+            writer: crate::ipc_server::test_shared_writer(tokio::io::sink()),
+            interested: true,
+        };
+        let now = start + DISCOVERY_WINDOW;
+        tracker.set_detail_interest(open(), Some(&shown), now);
+        let jobs_api = DetailApi { job_calls: AtomicUsize::new(0) };
+        tracker.poll_one(now, 220, &jobs_api).await;
+        let initial_trace = tracker.details.values_mut().next().unwrap();
+        initial_trace.jobs.get_mut(&1).unwrap()[0].status = CiWorkflowStatus::Completed;
+        initial_trace.publish = false;
+        assert_eq!(tracker.next_wake(now), None);
+        tracker.set_detail_interest(open(), Some(&shown), now);
+        let trace = tracker.details.values_mut().next().unwrap();
+        assert!(trace.publish);
+        assert_eq!(trace.subscribers.len(), 2);
+        assert_eq!(trace.snapshot("abc").jobs[0].workflow_run_id, 1);
+        shown.workflows[0].run_id = 2;
+        trace.reconcile(&shown);
+        assert!(trace.snapshot("abc").jobs.is_empty());
+        tracker.poll_one(now + Duration::from_secs(5), 225, &jobs_api).await;
+        let replaced = tracker.details.values().next().unwrap();
+        assert_eq!(replaced.snapshot("abc").jobs[0].workflow_run_id, 2);
+
+        let mut views = super::CiViews::default();
+        views.shown.insert("/a".into(), vec![shown]);
+        tracker.accept_push_with_views(
+            generation_push("git@github.com:acme/widget.git", "/a", "abc"),
+            now,
+            &views,
+        );
+        assert_eq!(tracker.handoff_windows(now)[0].generation_baseline, Some(2));
+    }
+
     // @lat: [[test#GitHub CI Tracking#Rate-limit delay]]
     #[test]
     fn retry_after_precedes_rate_reset_without_a_quota_probe() {
@@ -2248,6 +2599,10 @@ mod tests {
         assert_eq!(super::retry_delay(&headers, 1_000), Some(Duration::from_secs(30)));
 
         headers.remove(reqwest::header::RETRY_AFTER);
+        assert_eq!(super::retry_delay(&headers, 1_000), None);
+        headers.insert("x-ratelimit-remaining", "4999".parse().unwrap());
+        assert_eq!(super::retry_delay(&headers, 1_000), None);
+        headers.insert("x-ratelimit-remaining", "0".parse().unwrap());
         assert_eq!(super::retry_delay(&headers, 1_000), Some(Duration::from_mins(1)));
     }
 

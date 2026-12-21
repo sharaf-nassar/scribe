@@ -52,13 +52,13 @@ Low-level  management: async file descriptor wrappers for zero-copy PTY I/O, OSC
 
 Long-running daemon that owns PTY sessions, manages  with auto-naming and durable , coordinates  for zero-downtime upgrades via SCM_RIGHTS fd passing, and handles software . Also backs the  panel via the  and the new  message.
 
-Feature 013 adds the owning side of : a Tailscale-gated TCP listener ( for LocalAPI identity) that lets another of the user's tailnet machines attach to a window, off by default.
+[[server#Remote Control]] accepts connections over Tailscale or a trusted LAN. Both listeners default to off. Both require mutual TLS and approval of the connecting device on the host.
 
 ### scribe-client
 
 GPU frontend that renders , handles , manages , renders  from server snapshots, and speaks IPC.
 
-It also owns the connecting side of  (feature 013): the connect picker, the auto-reconnect state machine, and the displaced/lost-control rendering for a window dialed on another tailnet machine.
+The client owns the [[client#Remote Control#Connect Picker|remote picker]], the shared viewport and the reclaim banner. Its [[client#Remote Control#Reconnect State Machine|remote supervisor]] redials the same peer and assigned window after an interruption without replaying input or requesting takeover.
 
 ### Retired renderer
 

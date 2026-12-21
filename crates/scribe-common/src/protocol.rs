@@ -725,6 +725,12 @@ pub struct CiRunState {
     pub branch: String,
     pub workflows: Vec<CiWorkflowRun>,
     pub rollup: CiRunStatus,
+    /// Server observation clock, independent of GitHub's run timing.
+    #[serde(default)]
+    pub observed_at_epoch_secs: Option<u64>,
+    /// Replaying a stack does not supersede its previously delivered finished heads.
+    #[serde(default)]
+    pub replay: bool,
     /// The tracker could not refresh an active run; last-known data remains valid.
     pub stale: bool,
 }
@@ -739,10 +745,8 @@ pub const CI_FAILED_SHOWN_SECS: u64 = 24 * 60 * 60;
 
 impl CiRunState {
     /// When this head stops being shown, in seconds since 1970, or `None`
-    /// while its runs are still going. Counted from the last change any of
-    /// its runs reported, which the server stamps on its own clock. A head
-    /// carrying no stamp at all is never retired; the tracker stamps every
-    /// run it publishes.
+    /// while its runs are still going. Older servers stored their observation
+    /// clock in each workflow's update time.
     #[must_use]
     pub fn shown_until_epoch_secs(&self) -> Option<u64> {
         let kept = match self.rollup {
@@ -751,7 +755,9 @@ impl CiRunState {
             CiRunStatus::Queued | CiRunStatus::Running if self.stale => CI_FAILED_SHOWN_SECS,
             CiRunStatus::Queued | CiRunStatus::Running => return None,
         };
-        let changed = self.workflows.iter().filter_map(|run| run.updated_at_epoch_secs).max()?;
+        let changed = self
+            .observed_at_epoch_secs
+            .or_else(|| self.workflows.iter().filter_map(|run| run.updated_at_epoch_secs).max())?;
         Some(changed.saturating_add(kept))
     }
 }
@@ -761,12 +767,15 @@ impl CiRunState {
 /// stands. A new one makes way for itself by dropping finished heads but
 /// never a run still going, so branches running at once stay side by side.
 /// The server and every window apply this one rule, so they show the same.
-pub fn show_ci_head(heads: &mut Vec<CiRunState>, state: CiRunState) -> bool {
+pub fn show_ci_head(heads: &mut Vec<CiRunState>, mut state: CiRunState) -> bool {
+    let replay = std::mem::take(&mut state.replay);
     if let Some(shown) = heads.iter_mut().find(|shown| shown.head_sha == state.head_sha) {
         *shown = state;
         return false;
     }
-    heads.retain(|shown| !shown.rollup.finished());
+    if !replay {
+        heads.retain(|shown| !shown.rollup.finished());
+    }
     heads.insert(0, state);
     heads.truncate(MAX_CI_TRACKED_HEADS);
     true
@@ -806,6 +815,9 @@ pub struct CiJob {
 pub struct CiRunDetails {
     pub head_sha: String,
     pub jobs: Vec<CiJob>,
+    /// A permanent error ended this subscription. Reopening retries it.
+    #[serde(default)]
+    pub unavailable: bool,
 }
 
 /// Typed outcome of a workspace transfer.
@@ -3955,6 +3967,8 @@ mod tests {
                 updated_at_epoch_secs: Some(1_723_600_030),
             }],
             rollup: CiRunStatus::Failure,
+            observed_at_epoch_secs: Some(1_723_600_050),
+            replay: false,
             stale: true,
         };
         let message = ServerMessage::CiRunState {
@@ -4033,6 +4047,7 @@ mod tests {
     #[test]
     fn ci_run_details_round_trip_through_msgpack_named() {
         let details = CiRunDetails {
+            unavailable: false,
             head_sha: "0123456789abcdef".into(),
             jobs: vec![CiJob {
                 job_id: 7,
@@ -5137,6 +5152,8 @@ mod tests {
                 },
             ],
             rollup,
+            observed_at_epoch_secs: None,
+            replay: false,
             stale: false,
         }
     }

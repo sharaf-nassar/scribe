@@ -1,7 +1,10 @@
+import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:scribe_mobile/board_screen.dart';
+import 'package:scribe_mobile/connection.dart';
 import 'package:scribe_mobile/project_bar.dart';
 import 'package:scribe_mobile/src/rust/api/simple.dart';
+import 'package:scribe_mobile/widgets.dart';
 
 CiHeadView _head(String branch, RunState state, {bool stale = false}) =>
     CiHeadView(
@@ -36,17 +39,16 @@ void main() {
     final passed = _head('old', RunState.passed);
     final failed = _head('fix', RunState.failed);
     final queued = _head('next', RunState.queued);
-    expect(leadHead([passed, failed, queued]).branch, 'next');
+    final stale = _head('main', RunState.running, stale: true);
+    expect(leadHead([stale, passed, failed, queued]).branch, 'next');
+    expect(leadHead([stale, passed, failed]).branch, 'main');
     expect(leadHead([passed, failed]).branch, 'fix');
     expect(
       leadHead([passed, _head('older', RunState.cancelled)]).branch,
       'old',
     );
     // A push the computer lost track of says so in place of its last state.
-    expect(
-      headState(_head('main', RunState.running, stale: true)).label,
-      'Stale',
-    );
+    expect(headState(stale).label, 'Stale');
     expect(headState(failed).label, 'Failed');
   });
 
@@ -73,16 +75,68 @@ void main() {
           startedAt: started,
           updatedAt: updated,
         );
-    expect(runTiming(run(RunState.queued), 500), 'not started');
-    expect(runTiming(run(RunState.running, started: 360), 500), 'for 2m 20s');
+    expect(
+      runTiming(run(RunState.queued, started: 360, updated: 400), 500),
+      'not started',
+    );
+    final running = run(RunState.running, started: 360, updated: 400);
+    expect(runTiming(running, 500), 'for 2m 20s');
+    expect(runTiming(running, 500, stale: true), 'for 40s at last check');
+    expect(runTiming(running, 600, stale: true), 'for 40s at last check');
     expect(
       runTiming(run(RunState.passed, started: 100, updated: 142), 500),
       'took 42s',
     );
-    expect(runTiming(run(RunState.failed, started: 100), 500), '');
+    expect(
+      runTiming(run(RunState.failed, started: 100), 500),
+      'finish time unavailable',
+    );
+    expect(runTiming(run(RunState.running), 500), 'start time unavailable');
+    expect(
+      runTiming(run(RunState.running, started: 360), 500, stale: true),
+      'last check time unavailable',
+    );
+    expect(
+      runTiming(run(RunState.unknown, started: 360, updated: 400), 500),
+      'timing unavailable',
+    );
     expect(span(3600 + 125), '1h 2m');
     // A phone whose clock is behind the computer's never counts backwards.
     expect(runTiming(run(RunState.running, started: 600), 500), 'for 0s');
+  });
+
+  testWidgets('the CI sheet shows stale workflows at their last check', (
+    tester,
+  ) async {
+    final connection = Connection()
+      ..project = ProjectView(
+        revision: BigInt.one,
+        ci: const [
+          CiHeadView(
+            branch: 'main',
+            sha: 'abc1234',
+            state: RunState.running,
+            stale: true,
+            workflows: [
+              WorkflowView(
+                name: 'CI',
+                state: RunState.running,
+                startedAt: 360,
+                updatedAt: 400,
+              ),
+            ],
+          ),
+        ],
+      );
+    addTearDown(connection.dispose);
+    await tester.pumpWidget(
+      MaterialApp(home: Scaffold(body: CiSheet(connection))),
+    );
+    expect(find.text('Stale'), findsOneWidget);
+    expect(find.text('for 40s at last check'), findsOneWidget);
+    final workflow = find.widgetWithText(StateMark, 'Running');
+    expect(tester.widget<StateMark>(workflow).pulse, isFalse);
+    await tester.pumpWidget(const SizedBox.shrink());
   });
 
   test('a board opens on work under way, then on what could be started', () {

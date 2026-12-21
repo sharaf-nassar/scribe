@@ -135,7 +135,13 @@ for snapshot in scenario["runs"]:
     for run in snapshot["workflow_runs"]:
         if run["head_sha"] == "1111111111111111111111111111111111111111":
             run["head_sha"] = flow_head
-            run["head_branch"] = "main"
+            # Real workflow metadata can be null, not merely omitted.
+            run["head_branch"] = None if run["status"] == "queued" else "main"
+            if run["status"] == "queued":
+                run["name"] = None
+            else:
+                run["run_started_at"] = "2025-01-01T00:01:00Z"
+                run["updated_at"] = "2025-01-01T00:03:15Z"
 # One workflow file, two executions: the retag's newer run must collapse the
 # older one out of the rollup, so both carry the same workflow_id and event.
 old = {
@@ -247,6 +253,13 @@ wait_state "$FLOW_HEAD" running false 7000 running_state
 wait_state "$FLOW_HEAD" success false 7000 terminal_state
 [ "$WAIT_ELAPSED" -ge 4000 ] \
     || fail "terminal refresh arrived before the 5s cadence (${WAIT_ELAPSED}ms)"
+scribe-test daemon ci-state --repo-root "$REPO" | python3 -c '
+import json, sys
+state = json.load(sys.stdin)["state"]
+run = state["workflows"][0]
+assert run["updated_at_epoch_secs"] - run["started_at_epoch_secs"] == 135
+assert state["observed_at_epoch_secs"] > run["updated_at_epoch_secs"]
+' || fail "workflow elapsed time should be independent of local observation time"
 [ "$(request_count)" -eq 3 ] \
     || fail "completion used $(request_count) requests instead of 3"
 grep -q '"if_none_match":"\\"runs-0\\"","status":200' "$API_LOG" \

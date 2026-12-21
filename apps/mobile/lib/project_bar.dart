@@ -12,7 +12,7 @@ import 'widgets.dart';
 /// breathes while a run is going and is a ring before it has started.
 typedef RunLook = ({String label, Tone tone, bool pulse, bool hollow});
 
-RunLook runState(RunState state) => switch (state) {
+RunLook runState(RunState state, {bool stale = false}) => switch (state) {
   RunState.queued => (
     label: 'Queued',
     tone: Tone.quiet,
@@ -22,7 +22,7 @@ RunLook runState(RunState state) => switch (state) {
   RunState.running => (
     label: 'Running',
     tone: Tone.live,
-    pulse: true,
+    pulse: !stale,
     hollow: false,
   ),
   RunState.passed => (
@@ -60,17 +60,20 @@ RunLook headState(CiHeadView head) => head.stale
 StateMark runMark(RunLook look) =>
     StateMark(look.label, look.tone, pulse: look.pulse, hollow: look.hollow);
 
-/// The push the bar speaks for when several are showing: one still going,
-/// else one that failed, else the newest.
+/// Prefer a push known to be active, then one last seen active,
+/// then one that failed, then the newest.
 CiHeadView leadHead(List<CiHeadView> heads) {
-  bool going(CiHeadView head) =>
-      head.state == RunState.running || head.state == RunState.queued;
-  return heads.firstWhere(
-    going,
-    orElse: () => heads.firstWhere(
-      (head) => head.state == RunState.failed,
-      orElse: () => heads.first,
-    ),
+  final active = heads.where(
+    (head) => head.state == RunState.running || head.state == RunState.queued,
+  );
+  return active.firstWhere(
+    (head) => !head.stale,
+    orElse: () =>
+        active.firstOrNull ??
+        heads.firstWhere(
+          (head) => head.state == RunState.failed,
+          orElse: () => heads.first,
+        ),
   );
 }
 
@@ -95,12 +98,21 @@ String span(int seconds) {
 }
 
 /// How long a run has been going or took, at [now] seconds since 1970.
-String runTiming(WorkflowView run, int now) {
+String runTiming(WorkflowView run, int now, {bool stale = false}) {
+  if (run.state == RunState.queued) return 'not started';
+  if (run.state == RunState.unknown) return 'timing unavailable';
   final started = run.startedAt;
-  if (started == null) return 'not started';
-  if (run.state == RunState.running) return 'for ${span(now - started)}';
-  final ended = run.updatedAt;
-  return ended == null ? '' : 'took ${span(ended - started)}';
+  if (started == null) return 'start time unavailable';
+  final updated = run.updatedAt;
+  if (run.state == RunState.running) {
+    if (!stale) return 'for ${span(now - started)}';
+    return updated == null
+        ? 'last check time unavailable'
+        : 'for ${span(updated - started)} at last check';
+  }
+  return updated == null
+      ? 'finish time unavailable'
+      : 'took ${span(updated - started)}';
 }
 
 /// One line under a session's header for what its project shows: the state
@@ -275,7 +287,7 @@ class _CiSheetState extends State<CiSheet> {
   @override
   void initState() {
     super.initState();
-    // A running workflow's time moves between the computer's reports.
+    // A fresh running workflow's time moves between the computer's reports.
     _tick = Timer.periodic(const Duration(seconds: 1), (_) => setState(() {}));
   }
 
@@ -323,12 +335,12 @@ class _CiSheetState extends State<CiSheet> {
       RowTile(
         first: index == 0,
         title: run.name,
-        detail: DataText(runTiming(run, now)),
+        detail: DataText(runTiming(run, now, stale: head.stale)),
         trailing: ConstrainedBox(
           constraints: BoxConstraints(
             maxWidth: largeText(context) ? double.infinity : 130,
           ),
-          child: runMark(runState(run.state)),
+          child: runMark(runState(run.state, stale: head.stale)),
         ),
         onTap: run.link == null ? null : () => unawaited(_copy(run)),
       ),

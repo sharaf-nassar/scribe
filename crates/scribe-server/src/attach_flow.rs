@@ -101,6 +101,8 @@ pub async fn attach_sessions(
     live_sessions: &LiveSessionRegistry,
     client: AttachClientContext<'_>,
 ) -> HashSet<SessionId> {
+    // A shared attach reports a viewport, never an unconditional PTY resize.
+    let dimensions = if client.additive { &[] } else { dimensions };
     let entries = prepare_attach_entries(session_ids, dimensions, live_sessions).await;
     attach_prepared_entries(
         entries,
@@ -231,6 +233,8 @@ async fn attach_one_session(
     attached_ids: &AttachedSessionIds,
     additive: bool,
 ) -> bool {
+    let order = Arc::clone(&crate::ipc_server::lock_sinks(&entry.client_writer).replay_order);
+    let _order = order.lock().await;
     let Ok(_slot) = REPLAY_BUILD_SLOTS.acquire().await else {
         warn!(session_id = %entry.session_id, "replay build admission closed; attach abandoned");
         return false;
@@ -245,9 +249,11 @@ async fn attach_one_session(
         return false;
     }
     begin_sink_attach(&entry.client_writer, writer, additive).await;
-    // A newly attached desktop must not inherit an invisible input block.
-    // Advance the generation so a claim awaiting policy cannot undo this revoke.
-    entry.input_authority.lock().unwrap_or_else(std::sync::PoisonError::into_inner).revoke();
+    // Sharing has no exclusive phone lease. Advancing the epoch on a join
+    // would invalidate other desktops' keys until the replay finishes.
+    if !additive {
+        entry.input_authority.lock().unwrap_or_else(std::sync::PoisonError::into_inner).revoke();
+    }
     let snapshot_commit = send_attach_replay(entry, writer, live_sessions).await;
     finish_sink_attach(&entry.client_writer, writer, snapshot_commit, entry.session_id);
     // The text replay this sink just received carries no images, and on a quiet

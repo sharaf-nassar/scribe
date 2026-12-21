@@ -111,11 +111,17 @@ import -window "$WID" +repage /output/ci-run-details-expanded.png
 identify /output/ci-run-details-expanded.png >/dev/null \
     || fail "expanded screenshot is unreadable"
 WIDTH=$(identify -format %w /output/ci-run-details-expanded.png)
-PANEL_DIFF=$(compare -metric AE -crop "${WIDTH}x116+0+74" \
+PANEL_DIFF=$(compare -metric AE -crop "${WIDTH}x116+0+76" \
     /output/ci-run-details-collapsed.png /output/ci-run-details-expanded.png null: 2>&1 || true)
 PANEL_DIFF=${PANEL_DIFF%%.*}
 [ "${PANEL_DIFF:-0}" -gt 8000 ] \
     || fail "expanded trace panel changed only ${PANEL_DIFF:-0} pixels"
+
+# The first minute fills a quarter of the four-minute axis. Sample inside
+# that span, beyond the name column and the bar's minimum width.
+JOB_GREEN=$(convert /output/ci-run-details-expanded.png -crop '100x14+230+110' +repage \
+    -format '%[fx:round(255*(mean.g-mean.r))]' info:)
+[ "$JOB_GREEN" -gt 45 ] || fail "first job did not span its minute on the axis (green delta $JOB_GREEN)"
 
 # Pointer activation leaves focus on the toggle. One Space must close it once
 # without reopening it or forwarding a byte to the terminal.

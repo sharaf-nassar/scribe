@@ -210,7 +210,7 @@ The registry's flat grouping is bookkeeping only; the window's actual regions an
 
 The local IPC supervisor redials an upgraded server without restarting the GPUI process.
 
- retains one window's IPC queues across a local server handoff, redials with bounded backoff, and sends `Hello` plus `ListSessions` before queued UI traffic. A successful connection resets the backoff to its 100 ms initial delay, so each later outage gets a fresh fast retry instead of inheriting an earlier outage's 2 s ceiling. The reply follows , rebuilding the registry, workspace metadata, and tab strip, then  replays every visible pane's connection-local attachment at its retained grid dimensions. LAN and tailnet dials keep their one-shot refusal behavior so a rejected peer never becomes an endless local-looking retry.
+[[crates/scribe-client/src/main.rs#supervise_connection]] retains one window's IPC queues across a local server handoff, redials with bounded backoff, and sends `Hello` plus `ListSessions` before queued UI traffic. A successful connection resets the backoff from at most 2 s to 100 ms. [[crates/scribe-client/src/main.rs#on_session_list]] rebuilds the registry, workspace metadata and tab strip, then reattaches retained panes. [[client#Remote Control#Reconnect State Machine|Remote desktops]] have a separate retry policy because a network interruption can change which machine answers.
 
 #### Created and exited transitions
 
@@ -352,7 +352,7 @@ What this window shows about the other devices using it: the roster of a shared 
 
 [[crates/scribe-client/src/share.rs#ShareChrome]] is the shared aggregate: the mirrored roster, the connected devices, the sessions phones control, the pending request and the transient hint, plus this connection's own seat from `Welcome`. The reader folds `ShareRoster`, `ShareEnded` and the session-control inventory into it, repainting on every change; a roster that drains back to a single participant tears the roster surfaces down. There are two sharing modes and neither has window-level turn taking: in a shared window everyone types, so the roster names no holder, and under take control another desktop displaces this window outright ([[client#Remote Control#Displaced and Lost Control]]).
 
-A phone's pending request for control is a full-window modal, so it is answered before any binding, overlay or PTY byte; every other key reaches [[crates/scribe-client/src/share.rs#ShareChrome#intercept_session_key]] after the configured bindings. A key in a session a phone controls raises the hint naming the phone and is dropped, Enter while that hint is up takes the session back, and the prompt's Enter or Esc grants or denies. Each decision leaves through the sink as `ReclaimSession` or `SessionControlDecision`. A guest in a window another machine owns ([[crates/scribe-client/src/share.rs#ShareChrome#is_guest]]) types like anyone, but its window-arranging actions are offered to the owner as `DispatchAction`, because the server takes those only from the owning machine.
+A phone's pending request for control is a full-window modal, so it is answered before any binding, overlay or PTY byte; every other key reaches [[crates/scribe-client/src/share.rs#ShareChrome#intercept_session_key]] after the configured bindings. A key in a session a phone controls raises the hint naming the phone and is dropped, Enter while that hint is up takes the session back, and the prompt's Enter or Esc grants or denies. Each decision leaves through the sink as `ReclaimSession` or `SessionControlDecision`. A guest in a shared window ([[crates/scribe-client/src/share.rs#ShareChrome#is_guest]]) can create tabs and panes directly, so the requesting desktop gets the session and can place it in the intended split. Palette actions to close panes or tabs or open a separate host window still go to the owner as `DispatchAction`.
 
 Rendering has two halves. [[crates/scribe-client/src/share.rs#share_overlay]] draws the roster panel, the hint strip and the dimmed modal on the window's overlay layer, and the status bar carries the share badge and the device span. A hint contributes its exact expiry deadline to [[crates/scribe-client/src/main.rs#TerminalView#redraw_deadline]], so a notice also clears when terminal traffic has stopped.
 
@@ -430,11 +430,11 @@ Provider absence in `SessionList` is not treated as a clear because it is also t
 
 This path is independent of the cold-restart snapshot below and never touches it. A surviving server means the snapshot is not replayed at all, and burning a claim to read prompt text out of it would cost a later cold restart the layout it needs.
 
-The same list drives the reattach itself, and a Codex pane is the exception there. [[crates/scribe-client/src/main.rs#reattach_visible_sessions|reattach_visible_sessions]] replays the window's attached set onto the replacement connection with each pane's live display grid — except for a session the list calls `CodexCode`, which [[crates/scribe-client/src/main.rs#reattach_panes|reattach_panes]] gives a zero-sized `TerminalSize` through [[crates/scribe-client/src/restore_replay.rs#attach_dimensions_for_session|attach_dimensions_for_session]]. The server's `attach_flow::send_attach_replay` runs its pre-replay `resize_term` + `TIOCSWINSZ` only for a size with a grid, so a zero leaves the PTY alone while the replay restores the pane's history; Codex renders through Ink, which repaints on `SIGWINCH` and would paint over that history the moment it arrived.
+[[crates/scribe-client/src/main.rs#reattach_visible_sessions]] restores the surviving attachments from `SessionList`. [[crates/scribe-client/src/main.rs#reattach_panes]] defers sizing for Codex and for every shared pane. Codex may repaint over restored history on `SIGWINCH`. A shared grid may reflect a smaller viewer's dimensions rather than this desktop's viewport.
 
-Announcing nothing is only two thirds of the port. The retired client also skipped the follow-up `Resize` (the GPUI client sends one per reattached pane, and a resize landing right behind the attach would size the PTY anyway) and cleared the pane's last-sent grid so the real size arrived later through the ordinary publish. The GPUI equivalent of that clear is `Shared::deferred_grids`: the reader parks the Codex session ids there because `pane_sizes` lives on the view, and [[crates/scribe-client/src/main.rs#TerminalView#publish_pane_sizes|publish_pane_sizes]] drops each parked entry so its next pass re-sends the real grid instead of skipping a pane whose cached size still matches.
+Deferred panes announce a zero `TerminalSize` and skip the immediate `Resize`. The reader parks their ids in `Shared::deferred_grids` so [[crates/scribe-client/src/main.rs#TerminalView#publish_pane_sizes]] sends the next measured viewport even when it matches the previous report. A shared pane keeps its authoritative display grid until the host sends a replacement.
 
-Only the reconnect path takes the exception. [[crates/scribe-client/src/main.rs#attach_session|attach_session]] and [[crates/scribe-client/src/main.rs#TerminalView#stream_session|stream_session]] are the tab-switch and pane-adopt attaches, where the pane is already correctly sized and a zero would leave it unsized until the next publish — worse than announcing the grid. Ink's actual repaint behaviour is unverified: there is no Codex binary in the harness, so [[test#Visual E2E Tests#Codex reattach announces no grid]] pins the announced wire shape and nothing beyond it.
+On a tab switch, [[crates/scribe-client/src/main.rs#TerminalView#stream_session]] can report a measured placement directly. The reader's [[crates/scribe-client/src/main.rs#attach_session]] has no layout, so it defers sizing in a share. [[test#Visual E2E Tests#Codex reattach announces no grid]] verifies the wire behavior without running Codex itself.
 
 #### Session list seeds the AI chrome
 
@@ -572,7 +572,7 @@ A session seeded with a replayed pane's prompt history keeps its rows when the r
 
 #### Codex reattach sends zero size
 
-`attach_dimensions_for_session` returns the sized grid for a normal session but a zero-sized `TerminalSize` for a Codex session, encoding the exception that leaves Codex PTY sizing to its own SIGWINCH.
+[[crates/scribe-client/src/restore_replay.rs#attach_dimensions_for_session]] returns a zero-sized `TerminalSize` when the caller defers sizing. This applies to Codex and to every pane on a shared reconnect.
 
 Its one caller is the reconnect path described under [[client#Client#GPUI Client Spike#Hot Restart Reattach|Hot Restart Reattach]], which pairs the zero with a deferred republish so the pane's real grid still reaches the server — after the replay, as an ordinary resize.
 
@@ -1098,7 +1098,9 @@ With `SCRIBE_LAN_DIAL` set,  reaches a peer over TCP and pinned mutual TLS inste
 
  fetches this machine's device identity from its co-located server over the local-socket-only `GetLanDialIdentity` — the sealed key is granted only to the binary that created it, so the client must never read the keyring itself — and builds the dialer from the server-owned `LanTls`, which keeps the SPKI-pinning verifier in one place rather than duplicating it client-side.
 
- then sends `LanHello` and reads the owning side's approval gate: an unknown device is answered `LanApprovalPending` and held with no timeout of our own (the owning user's decision legitimately takes as long as it takes, and the peer already bounds the hold), which surfaces as "Waiting for approval on the peer…"; a trusted device is admitted straight to `LanApprovalResult { approved: true }`. Anything short of acceptance ends the process rather than falling back to the local server, because silently attaching the user to the wrong machine is worse than not connecting. Past the gate the encrypted stream is interchangeable with the Unix socket, so both transports converge on .
+[[crates/scribe-client/src/lan_dial.rs#LanDialer#connect_to_peer]] gives TCP and TLS five seconds each. A desktop window remembers the server's first TLS device identity in memory and checks it on later dials before sending `LanHello`. This check protects continuity within that window; there is no persistent client-side server pin store.
+
+[[crates/scribe-client/src/remote_connection.rs#await_approval]] allows ten seconds for the preamble. Only `LanApprovalPending` extends the wait, allowing 130 seconds for a decision. No window data crosses the connection before approval.
 
 `LanDialIdentity` carries private key material, so it is never stored in shared state and never logged: 's arm for one arriving out of band on the session connection logs only the presence flag.
 
@@ -1130,7 +1132,7 @@ The probe once also learned the Tailscale account this machine was signed in to,
 
 With `SCRIBE_REMOTE_DIAL` set, the client reaches a peer at its Tailscale address instead of the local Unix socket, by the same mutual TLS and device approval as a peer on the local network ([[client#Remote Control#LAN Dial]]).
 
-[[crates/scribe-client/src/remote_dial.rs#target_from_env]] reads both dial hooks and names the route each stands for. The route sets the default port (46061 for Tailscale, 46062 for the local network), what a failed dial is called on the status bar, and the accepted route's status label ([[crates/scribe-client/src/lan.rs#LanChrome#transport_label]]). The local network wins a double-set, as the preferred route to the same machine. Everything else is one path, `run_remote_connection` in the shell.
+[[crates/scribe-client/src/remote_dial.rs#target_from_env]] reads both dial hooks and names the route each stands for. The route sets the default port (46061 for Tailscale, 46062 for the local network), what a failed dial is called on the status bar, and the accepted route's status label ([[crates/scribe-client/src/lan.rs#LanChrome#transport_label]]). The local network wins a double-set, as the preferred route to the same machine. Both routes use [[crates/scribe-client/src/main.rs#dial_remote]].
 
 Tailscale had a dial of its own until 2026-12-19: plain TCP and a `RemoteHandshake` preamble, with no identity for this process to present because the owning side asked Tailscale's WhoIs who was calling. That rule admitted nobody on a tagged machine ([[server#Remote Control]]), so the dial went with it.
 
@@ -1138,9 +1140,11 @@ Tailscale had a dial of its own until 2026-12-19: plain TCP and a `RemoteHandsha
 
 The local command palette's `Connect to remote machine…` row opens a modal picker for tailnet and LAN devices. In a remote window that row becomes `Disconnect remote window` and names the host.
 
-The picker captures keys before terminal and titlebar controls. Text committed by an input method goes to manual device entry, never to the terminal. Arrow keys and Tab or Shift+Tab move one highlight and scroll it into view. Enter opens that row. Clicking a device or window uses the same checks as Enter. The window list shows workspace names, a short window id, session count and occupancy. The **New window** row sends a fresh id so the server cannot choose a detached window instead. Back or Escape drops the probe task, including its approval notifications. A stalled list request times out after ten seconds; the overall limit allows the host's two-minute approval hold.
+The picker captures keys before terminal and titlebar controls. Text committed by an input method goes to manual device entry, never to the terminal. Arrow keys and Tab or Shift+Tab move one highlight and scroll it into view. Enter opens that row. Clicking a device or window uses the same checks as Enter. The window list shows workspace names, a short window id, session count and occupancy. The **New window** row sends a fresh id so the server cannot choose a detached window instead. An empty first session list starts one shell on the host, including when the new window is the only participant in a share. Back or Escape drops the probe task, including its approval notifications. A stalled list request times out after ten seconds; the overall limit allows the host's two-minute approval hold.
 
  resets the transport-free  state, requests both local discovery lists, and  folds the reader-owned snapshots into its peer step.  renders the picker above ordinary overlays. A LAN advertisement with another protocol version remains visible as a disabled row that names both protocol versions and tells the user which machine needs a Scribe update; it never emits a probe, and it does not hide a usable same-name Tailscale route. Selecting a compatible peer by either route builds this machine's identity, completes mutual TLS plus `LanHello` approval, then sends `ListWindows`. Selecting a listed window launches a new client with the chosen dial environment, leaving the local window untouched. The visual E2E proves the overlay paints a discovered peer and sends the probe over real mutual TLS ([[test#Visual E2E Tests#Tailnet remote control]]).
+
+A remote desktop opens at the picker's zoom until the user changes zoom in a remote window. [[crates/scribe-client/src/main.rs#remote_opening_zoom]] prefers the last explicit remote delta (including reset) saved in this client's `remote-zoom` state file. All remote desktops on this client share that preference and rebase it on the local font. The child never restores local sessions or writes the peer's window id into the local restore index.
 
 The picker starts its probes through  on the app-global Tokio bridge, rather than GPUI's foreground executor: TCP timers and sockets therefore always have a Tokio reactor, while every result and LAN approval notice returns through a GPUI task before changing the view. This keeps the handshake asynchronous without letting a network task touch GPUI state.
 
@@ -2882,7 +2886,7 @@ Verifies  clears the stored context percent for a closed session.
 
 The GPUI client renders server-owned GitHub Actions state inside each matching workspace region. A collapsed band starts at 40px and grows when its workflow cells wrap.
 
-[[crates/scribe-client/src/ci_bar.rs#CiRunBars#apply]] stores full replacements by trusted repository root and head through [[crates/scribe-common/src/protocol.rs#show_ci_head]], the function the server applies to the view it owns, and a `Cleared` delta removes only the head it names. The server sends that `Cleared` itself once a finished head has been on show for its stated time ([[server#Server#Sessions#GitHub Actions Tracking#Shown heads]]), so a band that passed leaves after ten minutes and one that failed after a day without anyone dismissing it. [[crates/scribe-client/src/ci_bar.rs#CiRunBars#retire]] applies the same lifetime to what the window holds each time [[crates/scribe-client/src/main.rs#TerminalView#sync_ci_run_strips]] runs, for the band whose `Cleared` cannot come because the server that would have sent it was replaced. One root holds up to [[crates/scribe-common/src/protocol.rs#MAX_CI_TRACKED_HEADS]] snapshots, newest first: a new head retires that root's finished heads but never a run still going, so branches running at the same time stack instead of replacing each other. A refresh of a tracked head updates it in place without reordering, and retiring a head drops its cached detail. [[crates/scribe-client/src/ci_bar.rs#CiBarModel#build]] turns each workflow entry into one collapsed trace cell without fetching job detail.
+[[crates/scribe-client/src/ci_bar.rs#CiRunBars#apply]] stores full replacements by trusted repository root and head through [[crates/scribe-common/src/protocol.rs#show_ci_head]], the function the server applies to the view it owns, and a `Cleared` delta removes only the head it names. The server sends that `Cleared` itself once a finished head has been on show for its stated time ([[server#Server#Sessions#GitHub Actions Tracking#Shown heads]]), so a band that passed leaves after ten minutes and one that failed after a day without anyone dismissing it. [[crates/scribe-client/src/ci_bar.rs#CiRunBars#retire]] applies the same lifetime to what the window holds each time [[crates/scribe-client/src/main.rs#TerminalView#sync_ci_run_strips]] runs, for the band whose `Cleared` cannot come because the server that would have sent it was replaced. One root holds up to [[crates/scribe-common/src/protocol.rs#MAX_CI_TRACKED_HEADS]] snapshots, newest first: a new head retires that root's finished heads but never a run still going, so branches running at the same time stack instead of replacing each other. A refresh of a tracked head updates it in place without reordering, and retiring a head drops its cached detail. [[crates/scribe-client/src/ci_bar.rs#CiBarModel#build]] renders up to six workflows without fetching job detail. For longer lists it shows the first five active or failed workflows, or the first five overall if none qualify. A `+N more` cell counts all hidden workflows.
 
 Every aggregate state pairs a glyph with a word. Running cells also use a square live mark, full-strength text, and an indeterminate shimmer; queued cells use a dashed track. Terminal and stale models disable repeating motion, and GPUI's shared animation policy freezes all motion when configured off.
 
@@ -2894,13 +2898,13 @@ The collapsed cell cluster is a grid, not a single flex row: a run with more wor
 
 [[crates/scribe-client/src/ci_bar.rs#CiBandLayout#fit]] uses the longest visible cell name plus an 11px live-mark allowance to choose a preferred slot width, clamped between 72px and 200px. That width determines how many columns fit, not a maximum rendered column width. Cells then share equal-width grid columns across the fewest rows needed, balancing six cells as three and three when four columns would fit. Names truncate within their columns. [[crates/scribe-client/src/ci_bar.rs#CiBarModel#slots]] counts the `+N more` counter as its own slot; zero available width still yields one column, and an empty model retains one row.
 
-[[crates/scribe-client/src/main.rs#TerminalView#sync_ci_run_strips]] builds and measures each visible band once per frame against its region rect, storing both in [[crates/scribe-client/src/main.rs#CiBandFrame]]. Reservation and [[crates/scribe-client/src/main.rs#TerminalView#render_ci_run_bars]] consume that same frame, so they agree on row count as region widths or labels change. [[crates/scribe-client/src/ci_bar.rs#CiBandLayout#height]] yields 40px for one row plus 28px for each additional row.
+[[crates/scribe-client/src/main.rs#TerminalView#sync_ci_run_strips]] builds the collapsed model and any expanded trace once per repository and head per frame. Regions sharing a head reuse those models but measure their own widths. [[crates/scribe-client/src/main.rs#CiBandFrame]] retains the models and each region's layout. Reservation and [[crates/scribe-client/src/main.rs#TerminalView#render_ci_run_bars]] consume that same frame, so they agree on row count as region widths or labels change. [[crates/scribe-client/src/ci_bar.rs#CiBandLayout#height]] yields 40px for one row plus 28px for each additional row.
 
 ### Region placement and reflow
 
 Each band spans only its repository-owning region, below that region's title or tab chrome and above its panes. A region tracking several heads stacks their bands, newest on top.
 
-[[crates/scribe-client/src/main.rs#TerminalView#sync_ci_run_strips]] reserves the sum of each region's measured collapsed heights and any expanded panels, capped to preserve three terminal text rows. [[crates/scribe-client/src/pane_shell.rs#PaneShell#ci_band_rect]] clips each band's offset and height to that reservation and yields no rect once the strip is spent. Painting and pane geometry use the same clipped area. Width changes that alter wrapping therefore update the owning region's PTY sizes without reserving space in neighboring regions.
+[[crates/scribe-client/src/main.rs#TerminalView#sync_ci_run_strips]] reserves the sum of each region's measured collapsed heights and any expanded panels, capped to preserve three terminal text rows. [[crates/scribe-client/src/pane_shell.rs#PaneShell#ci_rect]] budgets visible header and panel space after tab chrome and the terminal floor. Painting and pane geometry use the same clipped area. Width changes that alter wrapping therefore update the owning region's PTY sizes without reserving space in neighboring regions.
 
 The band sits above a pinned Beads board when both are visible. Its bottom hairline uses the owning workspace accent at 28% alpha — a quiet ownership mark rather than a highlighted edge — except failure and stale replace it with their semantic theme colors at full strength.
 
@@ -2924,9 +2928,7 @@ animation freezes it.
 expanded band. For stale runs it uses the latest workflow update timestamp,
 falling back to the current time only when no workflow supplies one.
 
-The loading panel is 54px high. Loaded detail reserves 38px plus 26px per job
-and uses a minimum four-minute axis. [[crates/scribe-client/src/pane_shell.rs#PaneShell#set_ci_strips]]
-reserves the measured collapsed height plus panel inside only the owning region.
+The trace uses at most six time intervals, even on multi-hour runs. A virtual list builds only visible job rows. The region budgets headers first and scrolls jobs within the space above three terminal rows. If the headers and one job row cannot fit, the whole stack scrolls. A permanent failure replaces loading with a retry hint. [[crates/scribe-client/src/pane_shell.rs#PaneShell#set_ci_strips]] reserves this space only inside the owning region.
 Closing the panel returns its space while retaining the wrapped collapsed band.
 
 ### Demand-driven job data
@@ -2934,14 +2936,11 @@ Closing the panel returns its space while retaining the wrapped collapsed band.
 Job and step demand exists only while a capable visible window keeps its panel
 open.
 
-[[crates/scribe-client/src/main.rs#TerminalView#toggle_ci_trace]] sends
-[[crates/scribe-client/src/ipc_bridge.rs#IpcSink#set_ci_run_details_interest]]
-only on open/close edges. A root/head replacement or disappearing region sends
-the close edge before dropping local state. Owning and read-only windows render
+[[crates/scribe-client/src/main.rs#TerminalView#toggle_ci_trace]] changes expansion per region. The window sends [[crates/scribe-client/src/ipc_bridge.rs#IpcSink#set_ci_run_details_interest]] once per distinct visible root/head and closes it after the last panel disappears. Reconnect replaces cached heads and restores demand after initial replay. Owning and read-only windows render
 and request the same panel; only the owner's browser and dismissal controls
 remain local-only.
 
-Incoming detail is cached only when its head matches the visible run. A closed
+Incoming detail is cached only when its head matches the visible run, and jobs from superseded run IDs are discarded. A closed
 panel paints no trace, retains collapsed rendering unchanged, and owns no
 server demand.
 
@@ -3656,17 +3655,17 @@ The GPUI reporter owns the *decisions* around the encoders as pure functions too
 
 Pane geometry is published from the GPUI layout pass, once per frame, and every whole-pane rebuild carries the geometry it was rendered at so it can be replayed at that shape rather than at whatever size the client has meanwhile moved to.
 
-[[crates/scribe-client/src/main.rs#TerminalView#publish_pane_sizes]] measures each placement against the live cell metrics, skips the panes whose `TerminalSize` is unchanged, and for the rest does three things in order: reshapes the local display grid, sends `Resize`, and sends `RequestSnapshot` — the snapshot only when the reshape actually changed the grid's dimensions, because a grid already at exactly the published size holds a rebuild applied at that size and asking again pays a full replay for identical bytes. The per-frame layout pass is the coalescing — a drag that crosses a cell boundary many times a second publishes only on the frames where the cell count actually changed, so a redraw storm never becomes a `RequestSnapshot` storm. The outbound channel is a single ordered FIFO, so the server still processes `Resize` before any `KeyInput` queued behind it and `SIGWINCH` reaches the PTY ahead of the bytes. This client owns no PTY and never reflows on its own, which is why the local reshape is paired with a request for the authoritative screen instead of standing on its own.
+[[crates/scribe-client/src/main.rs#TerminalView#publish_pane_sizes]] sends `Resize` only for changed measurements. Exclusive windows and the first measurement of a fresh grid reshape locally and ask for a snapshot if dimensions changed. The server processes reports and keys in order, but a deferred reflow may land after a key.
 
-The two sides are therefore routinely out of step for the length of one round trip: the client narrows its grid immediately, while the server debounces its own `Term` resize and answers `RequestSnapshot` from the size it still has. That gap is what makes rebuild geometry load-bearing.
+In a share, the measured viewport is an upper bound. During zoom and resize, the client keeps the last authoritative grid and waits for the server to push a replay if the minimum changes. Asking for full scrollback on every step would block input behind snapshots of the old grid. [[crates/scribe-client/src/share.rs#ShareChrome#shared_grid]] tracks this even when one participant remains and the badge is hidden.
 
 #### Attach announces the adopting pane's grid
 
 A tab switch locally places its selected session before attaching, so the attach replay can use the exact grid that session will paint on its first frame.
 
-`focused_pane_size` describes the outgoing tab, and the two are not interchangeable: a per-tab prompt strip removes rows from only the tab that owns it. [[crates/scribe-client/src/main.rs#TerminalView#switch_tab]] therefore assigns and focuses the selected session locally first, then [[crates/scribe-client/src/main.rs#TerminalView#stream_session]] resolves [[crates/scribe-client/src/main.rs#TerminalView#placed_pane_size]] from that session's measured placement through the same [[crates/scribe-client/src/main.rs#TerminalView#painted_pane_rect]] and [[crates/scribe-client/src/main.rs#TerminalView#grid_size_for]] used by normal publication. It reshapes and caches that grid before sending `AttachSessions`; the server's first `SessionReplay` is already authoritative, and the following publish sees the cached size rather than issuing a corrective `Resize` / `RequestSnapshot` round trip.
+`focused_pane_size` describes the outgoing tab, and the two are not interchangeable: a per-tab prompt strip removes rows from only the tab that owns it. [[crates/scribe-client/src/main.rs#TerminalView#switch_tab]] therefore assigns and focuses the selected session locally first, then [[crates/scribe-client/src/main.rs#TerminalView#stream_session]] resolves [[crates/scribe-client/src/main.rs#TerminalView#placed_pane_size]] from that session's measured placement through the same [[crates/scribe-client/src/main.rs#TerminalView#painted_pane_rect]] and [[crates/scribe-client/src/main.rs#TerminalView#grid_size_for]] used by normal publication. It caches that viewport before sending `AttachSessions`. Exclusive panes also reshape immediately. A shared attach replays the current minimum instead, without forcing the switching viewer's viewport on other desktops.
 
-Hidden-but-open tabs also keep their `pane_sizes` entry: [[crates/scribe-client/src/main.rs#TerminalView#publish_pane_sizes]] retains every session still in the tab strip and only [[crates/scribe-client/src/main.rs#TerminalView#detach_session]] (close or exit) drops one. That memory is the second source `stream_session` falls back on, so a switch back re-attaches at the grid the session already has — the server-side pre-snapshot resize and the follow-up publish are then both no-ops. This is the terminal-standard rule (tmux resizes a pane only when its size actually changed, commit 5864d71); attaching at the outgoing tab's size instead resized the PTY off its real grid and back on every switch, a SIGWINCH storm plus a doubled replay. The reader-thread attach paths obey the same rule: the strip-reconcile [[crates/scribe-client/src/main.rs#attach_session]] and reconnect [[crates/scribe-client/src/main.rs#reattach_visible_sessions]] both announce the session's own display-grid dimensions and use the focused size only for a session this window has never painted.
+Hidden-but-open tabs also keep their `pane_sizes` entry: [[crates/scribe-client/src/main.rs#TerminalView#publish_pane_sizes]] retains every session still in the tab strip and only [[crates/scribe-client/src/main.rs#TerminalView#detach_session]] (close or exit) drops one. That memory is the second source `stream_session` falls back on, so a switch back re-attaches at the grid the session already has — the server-side pre-snapshot resize and the follow-up publish are then both no-ops. This is the terminal-standard rule (tmux resizes a pane only when its size actually changed, commit 5864d71); attaching at the outgoing tab's size instead resized the PTY off its real grid and back on every switch, a SIGWINCH storm plus a doubled replay. On exclusive connections the reader can use the session's display dimensions. In a share, [[crates/scribe-client/src/main.rs#attach_session]] and [[crates/scribe-client/src/main.rs#reattach_visible_sessions]] defer the report to the next measured layout pass. Otherwise a larger desktop could reconnect at the smaller viewer's grid and prevent regrowth when that viewer leaves.
 
 Local adoption performs no wire operation, so the attach still precedes any publish that could send `Resize` or `RequestSnapshot`; the server never sees a resize for an unattached session. The seed `terminal_size` remains only for a brand-new window or cold-restart launch where no measured placement exists yet.
 
@@ -4057,14 +4056,14 @@ session is open, on a host that announced it
 workspace's, so it is asked for by the workspace a session is in and kept
 when another session of the same workspace is opened. A project with
 neither runs nor a board takes no room at all. The runs half speaks for one
-push when several are showing, the one still going, else one that failed,
-else the newest (`leadHead`), as a dot and a word with its branch and a count
-of the others. A run going breathes in
-the colour of work in flight, a queued one is a ring, and a push the
-computer could not refresh says "Stale" in place of a state that may no
-longer hold. The board half names what is open on it: in progress, ready and
-blocked when it has the line to itself, and only the first of those when it
-shares the line. The halves share the line while each has room for its
+push when several are showing: one known to be active, else one that was
+active at its last check, else one that failed, else the newest (`leadHead`).
+It shows a dot and a word with the branch and a count of the others. A fresh
+running push breathes in the colour of work in flight, a queued one is a ring,
+and a push the computer could not refresh says "Stale" in place of a state
+that may no longer hold. The board half names what is open on it: in progress,
+ready and blocked when it has the line to itself, and only the first of those
+when it shares the line. The halves share the line while each has room for its
 words and go one above the other on a narrow phone or at large text. Each is
 a single run of text cut short as a whole, so nothing overflows, and its
 spoken label says all of it.
@@ -4074,14 +4073,16 @@ dp of terminal, and hiding it under the keyboard would have made the cells
 the session menu offers to resize to disagree with what the phone shows
 once the keyboard is away.
 
-The runs half opens a sheet of every push with each of its workflows: its
-state and how long it has been going or took, which moves each second
-between the computer's reports. Tapping a workflow copies the link to its
-run. The link is built on the Rust side
-([[apps/mobile/rust/src/api/simple.rs#run_link]]) and only for a repository
-GitHub could have named, since the name comes from the computer and ends up
-in a link. It is copied, not opened: that needs no new dependency, and the
-phone's own GitHub app or browser takes it from there.
+The runs half opens a sheet of every push with each of its workflows. Queued
+workflows say "not started" regardless of timestamps. A fresh running
+workflow's elapsed time advances each second; a stale running workflow no
+longer pulses and shows its elapsed time at the last observation. Finished
+workflows show their duration. Missing times and unknown states say why no
+duration is shown. Tapping a workflow copies the link to its run. The link is
+built on the Rust side ([[apps/mobile/rust/src/api/simple.rs#run_link]]) and
+only for a repository GitHub could have named, since the name comes from the
+computer and ends up in a link. It is copied, not opened: that needs no new
+dependency, and the phone's own GitHub app or browser takes it from there.
 
 The board half opens the app's fourth screen, `apps/mobile/lib/board_screen.dart`,
 which is in the stack `main.dart` keeps in step with the connection
@@ -4285,19 +4286,19 @@ Feature 015 turns the connecting side into a live participant in a shared window
 
 When `SCRIBE_REMOTE_DIAL` is set, the client dials the peer's `host:port` instead of the local Unix socket, over mutual TLS with the `LanHello` preamble before any `Hello` ([[client#GPUI Remote Tailnet Surface#Connecting side: the tailnet dial]]).
 
-Unlike the local path this is strictly connect-only — it never starts or upgrades the peer's server.  returns an  carrying the command sender plus, for a remote process only, a  switch.  lets other code (the reclaim path, status suppression) tell whether this process is a controlling-side window and re-dial the same peer.
+[[crates/scribe-client/src/main.rs#supervise_connection]] races the entire remote supervisor, including waits between attempts, against the user's disconnect request. Neither route starts or upgrades the peer's server or falls back to a local terminal.
 
 ### Reconnect State Machine
 
-The live GPUI supervisor only automatically retries local connections. Remote connections end on failure, except for an explicit reclaim. The following describes the earlier reconnect design, not the current desktop behavior.
+After an established remote desktop loses its link, [[crates/scribe-client/src/remote_connection.rs#supervise]] retries the same host and the window assigned by `Welcome`. Only explicit reclaim can request takeover on a redial.
 
-The earlier design reconnects with capped exponential backoff (research D6):  retries up to  times, delay from  (500 ms base, 15 s cap), re-running the preamble and re-claiming the SAME window with `Hello { takeover: false }` on each attempt.
+A transient failure or busy host gets up to eight retries, starting at 500 ms and doubling to a 15 s cap. An initial failure, changed device identity, definitive refusal or policy sever stops automatic attempts. [[crates/scribe-client/src/remote.rs#ReconnectOverlay]] names the peer and attempt. Escape cancels the delay or in-flight dial. Once disconnected, Enter retries and Escape closes this client window. Key repeat and backdrop clicks cannot dismiss a recovery prompt.
 
-Each attempt emits `UiEvent::RemoteReconnecting { attempt }`, driving a cancelable  ("Reconnecting to `<peer>`… (attempt n)"); success emits `RemoteReconnected` and exhaustion emits `RemoteReconnectFailed` (one-action reconnect). Because reconnect always uses `takeover = false`, a window reclaimed by someone else mid-outage lands the client in lost control rather than silently re-seizing it (FR-011). Cancel — via the overlay () or the `RemoteReconnectCancel` switch — settles into a disconnected state, and a delivered `RemoteDisconnect` sever notice ends the loop and reports the disable as fact.
+[[crates/scribe-client/src/ipc_bridge.rs#IpcSink#reset_remote_outbox]] drops old commands, pending creates and input at disconnection and before rejoining. An interrupted create may already have run. The new `SessionList` supplies the truth instead of replaying a command. [[crates/scribe-client/src/main.rs#reattach_visible_sessions]] restores surviving subscriptions and requests fresh viewport measurements. An occupied window stays behind its reclaim banner. If the host still counts the old stream when the replacement arrives, [[crates/scribe-client/src/remote_connection.rs#Occupancy#released]] watches subsequent window lists for a release or a drop in the participant count. The client then retries a plain claim. A matching device name never grants takeover.
 
-Each attempt is cancel-aware end to end (FR-011):  races the whole connect → handshake → `Hello` sequence — run as  returning a  — against , so a Cancel or delivered sever fired mid-attempt drops the in-flight (half-open) stream instead of completing and emitting `RemoteReconnected` over a settled overlay. Because `try_reconnect_attempt` emits no UI events the caller alone decides whether the attempt goes live, and  now carries the same `is_settled()` overlay guard as , so a late success never revives a window the user already settled.
+A failed first launch and a last terminal exiting while disconnected are different cases. If no terminal was acknowledged and the new inventory is still empty, the initial shell can start. If previously attached sessions are all gone, the window exits as it would after a live last-session exit. A retired stream loses its clipboard jobs, consent prompts and capability state. The next stream must receive `Welcome` before dispatching application work.
 
-The status-bar connection dot reflects the down link (see ): `server_connected` flips false in `handle_remote_reconnecting` and  — the remote read task deliberately emits no `ServerDisconnected`, so nothing else clears it — and is restored true only by a successful , so it stays red through every retry, failure, and severed state.
+[[crates/scribe-client/src/remote_connection.rs#LinkWatch]] waits up to 20 s for the inventory and then up to a minute for a `WindowList` reply ordered behind attachment requests. That round trip releases the reconnect overlay. During normal use the client checks the link every 30 s with a 20 s reply budget. [[crates/scribe-client/src/remote_connection.rs#next_probe_budget]] samples wall time every three seconds because [Rust does not guarantee that `Instant` includes suspend time](https://doc.rust-lang.org/std/time/struct.Instant.html). A gap of at least 12 seconds triggers an early probe with a five-second budget, never a disconnect by itself. A missed deadline retires the stream: [Tokio's framed reads are not safe to cancel and restart mid-frame](https://docs.rs/tokio/latest/tokio/macro.select.html#cancellation-safety).
 
 ### Connect Picker
 
@@ -4331,7 +4332,7 @@ The one remote dial, built as feature 014's LAN path: when a dial hook names a p
 
  reads the env;  obtains this machine's own  — the client links the `scribe-server` crate's LAN identity/TLS layer rather than a separate stack — and builds the  that presents it. Crucially the identity is FETCHED from this machine's own local server over the local-socket-only  exchange () and rebuilt via , never reading the OS keyring from the client binary: on macOS the keyring's legacy `SecKeychain` per-item ACL trusts only the creating binary (`scribe-server`), so a cross-binary key read is denied and the server stays the sole keychain accessor. Any fetch failure (server down, identity unavailable, malformed reply) fails closed to a `ConnectionFailure` outcome, so the dial never proceeds without a valid identity.  drives the connection:  runs the TLS connect + `LanHello` (bundled as a ),  completes the first attach, and  hands the split TLS stream to the transport-agnostic session loop shared with the tailnet path.
 
-While the owner holds an unknown device pending approval the dialer receives `LanApprovalPending` and emits `::LanAwaitingApproval` — a cancelable "waiting for approval on `<peer>`" state (FR-014, US2.5); the terminal result surfaces exactly once as `UiEvent::LanDialOutcome` carrying a  whose refusal copy mirrors the  taxonomy. A dropped LAN link auto-reconnects like the tailnet path via  ( returning a ), re-claiming the same window with `takeover = false` so a window reclaimed mid-outage lands in lost control (FR-011).
+[[crates/scribe-client/src/main.rs#dial_remote]] reports `LanApprovalPending` while the host waits for a decision. Only an accepted handshake reaches `Hello`. LAN and Tailscale follow the same [[client#Remote Control#Reconnect State Machine|disconnect behavior]] after admission.
 
 ### LAN Approval Prompt
 
@@ -4818,7 +4819,7 @@ The GPUI rebuild ports the feature 013/014/015 multi-machine surfaces into the `
 
 Each is the transport-free core of a winit  module with the `CellInstance` painting dropped in favour of flattened views the GPUI chrome will consume; the frozen IPC protocol is unchanged.
 
- ports the winit  picker: the tailnet/LAN merge and dedup (compatible LAN preferred, incompatible LAN rows retained with update guidance, online-first sort), the peer → windows → failed step transitions, and the typed  intents. It consumes a framework-neutral  (the GPUI view lowers a `KeyDownEvent` at the call site) and exposes a flattened  instead of quads; the auto-reconnect  ports alongside it.
+[[crates/scribe-client/src/remote.rs#RemoteConnect]] merges LAN and Tailscale discoveries, prefers compatible LAN routes and keeps incompatible rows visible with update guidance. It shares the [[crates/scribe-client/src/remote.rs#PickerView]] renderer with the [[client#Remote Control#Reconnect State Machine|recovery overlay]]. The picker dismisses on a backdrop click. Recovery requires an explicit action because it can appear while the user is clicking a terminal.
 
 [[crates/scribe-client/src/remote_dial.rs]] holds the `SCRIBE_REMOTE_DIAL` / `SCRIBE_LAN_DIAL` / `SCRIBE_REMOTE_WINDOW` dial-env spawn hooks, split from the env read so the grammar stays testable without mutating process env. It also ported the winit client's plaintext `RemoteHandshake` preamble, removed on 2026-12-19 when the Tailscale dial became the mutual-TLS one.
 

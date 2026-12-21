@@ -611,11 +611,21 @@ impl PaneShell {
         Rect { x: rect.x, y: rect.y + reserved, width: rect.width, height: rect.height - reserved }
     }
 
-    /// The collapsed CI strip inside one raw region rect, directly below tabs.
-    fn ci_rect(rect: Rect, tab_bar_height: f32, strip: f32) -> Option<Rect> {
-        let tab = if Self::is_lower_region(rect) { tab_bar_height } else { 0.0 };
-        let height = strip.min((rect.height - tab).max(0.0));
-        (height > 0.0).then_some(Rect { x: rect.x, y: rect.y + tab, width: rect.width, height })
+    /// Budget every header before the job viewport. When even one row cannot
+    /// fit with the headers, the whole stack scrolls inside the clipped strip.
+    pub fn ci_rect(
+        rect: Rect,
+        tab_bar_height: f32,
+        terminal: f32,
+        headers: f32,
+        panel: f32,
+    ) -> Option<(Rect, f32)> {
+        let content = Self::content_rect(rect, tab_bar_height, 0.0, 0.0);
+        let height = (headers + panel).min((content.height - terminal).max(0.0));
+        let one_row = scribe_client::ci_bar::CI_TRACE_BASE_HEIGHT
+            + scribe_client::ci_bar::CI_TRACE_ROW_HEIGHT;
+        let viewport = panel.min((height - headers).max(one_row));
+        (height > 0.0).then_some((Rect { height, ..content }, viewport))
     }
 
     fn ci_strip(&self, workspace_id: WorkspaceId) -> f32 {
@@ -625,42 +635,6 @@ impl PaneShell {
     /// Publish each visible CI region's collapsed or expanded reservation.
     pub fn set_ci_strips(&mut self, strips: HashMap<WorkspaceId, f32>) {
         self.ci_strips = strips;
-    }
-
-    /// One band's slice of a region's CI strip: `offset` below the strip's top,
-    /// `height` tall, clipped to what the strip has left. A band with no room
-    /// resolves to `None` rather than painting over its neighbor or the panes.
-    fn ci_band_rect(strip: Rect, offset: f32, height: f32) -> Option<Rect> {
-        let height = height.min(strip.height - offset);
-        (offset >= 0.0 && height > 0.0).then_some(Rect {
-            x: strip.x,
-            y: strip.y + offset,
-            width: strip.width,
-            height,
-        })
-    }
-
-    /// Resolve one visible CI band against the region layout. Stacked bands
-    /// share the region's reserved strip: `band` is one band's `(offset from
-    /// the strip's top, height)`.
-    pub fn ci_bar_rect(
-        &self,
-        workspace_id: WorkspaceId,
-        band: (f32, f32),
-        geometry: RegionGeometry,
-        cx: &App,
-    ) -> Option<Rect> {
-        let (offset, height) = band;
-        self.workspace
-            .read(cx)
-            .layout()
-            .compute_workspace_rects(geometry.viewport)
-            .into_iter()
-            .find(|(id, _)| *id == workspace_id)
-            .and_then(|(_, rect)| {
-                Self::ci_rect(rect, geometry.tab_bar_height, self.ci_strip(workspace_id))
-            })
-            .and_then(|strip| Self::ci_band_rect(strip, offset, height))
     }
 
     /// The strip a pinned board reserves inside `workspace_id`'s region, which
@@ -732,7 +706,7 @@ impl PaneShell {
     /// The strip a pinned board card reserves from the top of its region.
     #[must_use]
     pub fn pinned_board_strip(card: Rect) -> f32 {
-        card.height + PANE_CARD_MARGIN
+        if card.height > 0.0 { card.height + PANE_CARD_MARGIN } else { 0.0 }
     }
 
     fn reserved_board_height(content: f32, requested: f32, terminal_reservation: f32) -> f32 {
@@ -2213,8 +2187,9 @@ mod tests {
     #[test]
     fn ci_band_reflows_only_its_workspace_region() {
         let top = Rect { x: 400.0, y: 0.0, width: 400.0, height: 600.0 };
-        let band = PaneShell::ci_rect(top, 80.0, scribe_client::ci_bar::CI_BAR_HEIGHT)
-            .expect("region has room for CI band");
+        let (band, _) =
+            PaneShell::ci_rect(top, 80.0, 90.0, scribe_client::ci_bar::CI_BAR_HEIGHT, 0.0)
+                .expect("region has room for CI band");
         assert!((band.x - top.x).abs() < f32::EPSILON);
         assert!((band.y - top.y).abs() < f32::EPSILON);
         assert!((band.width - top.width).abs() < f32::EPSILON);
@@ -2232,8 +2207,8 @@ mod tests {
         let expanded = scribe_client::ci_bar::CI_BAR_HEIGHT
             + scribe_client::ci_bar::CI_TRACE_BASE_HEIGHT
             + 3.0 * scribe_client::ci_bar::CI_TRACE_ROW_HEIGHT;
-        let trace =
-            PaneShell::ci_rect(top, 80.0, expanded).expect("region has room for trace panel");
+        let (trace, _) = PaneShell::ci_rect(top, 80.0, 90.0, band.height, expanded - band.height)
+            .expect("region has room for trace panel");
         assert!((trace.height - expanded).abs() < f32::EPSILON);
         let traced_content = PaneShell::content_rect(top, 80.0, expanded, 0.0);
         assert!((traced_content.y - expanded).abs() < f32::EPSILON);
@@ -2242,31 +2217,27 @@ mod tests {
 
     // @lat: [[test#GPUI CI Run Bar#Stacked bands slice one region strip]]
     #[test]
-    fn stacked_ci_bands_slice_their_region_strip_in_order() {
-        let bar = scribe_client::ci_bar::CI_BAR_HEIGHT;
-        let region = Rect { x: 400.0, y: 0.0, width: 400.0, height: 600.0 };
-        let strip =
-            PaneShell::ci_rect(region, 80.0, 2.0 * bar).expect("region has room for two bands");
-
-        let first = PaneShell::ci_band_rect(strip, 0.0, bar).expect("first band");
-        let second = PaneShell::ci_band_rect(strip, bar, bar).expect("second band");
-        assert!((first.y - strip.y).abs() < f32::EPSILON);
-        assert!((second.y - (strip.y + bar)).abs() < f32::EPSILON);
-        assert!((first.height - bar).abs() < f32::EPSILON, "a band keeps its own height");
-        assert!((second.height - bar).abs() < f32::EPSILON);
-        assert!((first.x - strip.x).abs() < f32::EPSILON, "bands keep the region's columns");
-        assert!((second.width - strip.width).abs() < f32::EPSILON);
-        assert!(
-            (second.y + second.height - (strip.y + strip.height)).abs() < f32::EPSILON,
-            "the stack ends exactly where the reserved strip ends"
+    fn stacked_ci_headers_and_lower_tabs_leave_three_terminal_rows() {
+        use scribe_client::ci_bar::{CI_BAR_HEIGHT, CI_TRACE_BASE_HEIGHT, CI_TRACE_ROW_HEIGHT};
+        let lower = Rect { x: 400.0, y: 300.0, width: 400.0, height: 400.0 };
+        let floor = 3.0 * 18.0 + 34.0;
+        let headers = 3.0 * CI_BAR_HEIGHT;
+        let (strip, panel) = PaneShell::ci_rect(lower, 40.0, floor, headers, 2600.0).unwrap();
+        assert_eq!(strip, Rect { y: 340.0, height: 272.0, ..lower });
+        assert!((panel + headers - strip.height).abs() < f32::EPSILON);
+        let content = PaneShell::content_rect(lower, 40.0, strip.height, 0.0);
+        assert!((content.height - floor).abs() < f32::EPSILON);
+        let board = PaneShell::pinned_board_card(
+            content,
+            BoardReservation { height: 246.0, terminal: floor },
         );
+        assert!(PaneShell::pinned_board_strip(board).abs() < f32::EPSILON);
 
-        let clipped = PaneShell::ci_band_rect(strip, 1.5 * bar, bar).expect("partial band");
-        assert!(
-            (clipped.height - 0.5 * bar).abs() < f32::EPSILON,
-            "a band past the strip's end is clipped, never drawn over the panes"
-        );
-        assert!(PaneShell::ci_band_rect(strip, 2.0 * bar, bar).is_none(), "no room, no band");
+        let tiny = Rect { height: 160.0, ..lower };
+        let (tiny_strip, row) = PaneShell::ci_rect(tiny, 40.0, floor, headers, 2600.0).unwrap();
+        assert!((tiny_strip.height - 32.0).abs() < f32::EPSILON);
+        assert!((row - CI_TRACE_BASE_HEIGHT - CI_TRACE_ROW_HEIGHT).abs() < f32::EPSILON);
+        assert!(PaneShell::ci_rect(tiny, 80.0, floor, headers, 2600.0).is_none());
     }
 
     /// A pinned board takes its strip out of its own region's content, stacking

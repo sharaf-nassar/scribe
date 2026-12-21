@@ -38,9 +38,11 @@ use std::time::Duration;
 use scribe_common::framing::{read_message, write_message};
 use scribe_common::protocol::{ClientMessage, REMOTE_PROTOCOL_VERSION, ServerMessage};
 use scribe_server::lan::identity::{self, DeviceIdentity};
-use scribe_server::lan::tls::{DeviceId, DevicePins, LanTls};
+use scribe_server::lan::tls::{DevicePins, LanTls};
 use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::net::TcpStream;
+
+pub use scribe_server::lan::tls::DeviceId;
 
 use crate::remote::LanConnectOutcome;
 
@@ -49,6 +51,7 @@ use crate::remote::LanConnectOutcome;
 /// reachable; anything slower is indistinguishable from unreachable to a user
 /// waiting on a window.
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
+const TLS_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// The dialer-side encrypted stream once the mutual-TLS handshake completes.
 pub type LanStream = tokio_rustls::client::TlsStream<TcpStream>;
@@ -56,11 +59,26 @@ pub type LanStream = tokio_rustls::client::TlsStream<TcpStream>;
 /// Why a dial could not be started or completed, in the shape the shell
 /// surfaces on the status bar.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct LanDialError(String);
+pub struct LanDialError {
+    message: String,
+    peer_changed: bool,
+}
+
+impl LanDialError {
+    fn new(message: String) -> Self {
+        Self { message, peer_changed: false }
+    }
+
+    /// Whether the peer's TLS identity differed from the expected device.
+    #[must_use]
+    pub fn peer_changed(&self) -> bool {
+        self.peer_changed
+    }
+}
 
 impl std::fmt::Display for LanDialError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str(&self.0)
+        f.write_str(&self.message)
     }
 }
 
@@ -76,9 +94,9 @@ pub fn local_device_name() -> String {
 
 /// The connecting side keeps no trusted-*server* pin store: device approval is
 /// owning-side (the listener gates the dialer, not the reverse), so the
-/// reused verifier only has to encrypt the link and prove the peer holds its
-/// key. Every server is therefore classified as first-seen, and the
-/// classification is recorded but unused on this side.
+/// reused verifier encrypts the link and proves the peer holds its key. The
+/// dialer can compare the observed identity to a window's expected peer without
+/// using the verifier's known/pending classification.
 struct NoServerPins;
 
 impl DevicePins for NoServerPins {
@@ -106,7 +124,7 @@ impl LanDialer {
     pub async fn build(host: String, port: u16) -> Result<Self, LanDialError> {
         let (cert_der, key_der) = fetch_dial_identity().await?;
         let identity = DeviceIdentity::from_der(cert_der, key_der)
-            .map_err(|error| LanDialError(format!("device identity is unusable: {error}")))?;
+            .map_err(|error| LanDialError::new(format!("device identity is unusable: {error}")))?;
         tracing::info!(
             device_id = %identity.device_id_hex(),
             "built the dial identity from the local server"
@@ -124,30 +142,61 @@ impl LanDialer {
         (&self.host, self.port)
     }
 
-    /// Dial the peer over TCP and complete the pinned mutual-TLS handshake.
+    /// Dial the peer over TCP and mutual TLS without an expected device identity.
     ///
     /// # Errors
-    /// Returns [`LanDialError`] on a connect timeout, a refused connection, or a
-    /// failed handshake. All three are the connecting side's single
-    /// `ConnectionFailure` outcome (FR-004); the message distinguishes them for
-    /// the log without inventing new UX states.
+    /// Returns [`LanDialError`] on a TCP or TLS failure, including timeout.
     pub async fn connect(&self) -> Result<LanStream, LanDialError> {
+        self.connect_to_peer(None).await.map(|(stream, _)| stream)
+    }
+
+    /// Dial over TCP and mutual TLS, returning the server's authenticated identity.
+    /// If `expected` is set, only return the stream when the identity matches, so
+    /// the caller cannot send `LanHello` to a different peer.
+    ///
+    /// # Errors
+    /// Returns [`LanDialError`] on a TCP or TLS failure, including timeout, or
+    /// when the peer's device identity differs from `expected`.
+    pub async fn connect_to_peer(
+        &self,
+        expected: Option<DeviceId>,
+    ) -> Result<(LanStream, DeviceId), LanDialError> {
         let address = format!("{}:{}", self.host, self.port);
         let tcp = tokio::time::timeout(CONNECT_TIMEOUT, TcpStream::connect(&address))
             .await
-            .map_err(|_| LanDialError(format!("dial to {address} timed out")))?
-            .map_err(|error| LanDialError(format!("dial to {address} failed: {error}")))?;
+            .map_err(|_| LanDialError::new(format!("dial to {address} timed out")))?
+            .map_err(|error| LanDialError::new(format!("dial to {address} failed: {error}")))?;
         // Nagle would coalesce keystroke frames into the previous packet, which
         // is exactly the latency the local socket never has.
         if let Err(error) = tcp.set_nodelay(true) {
             tracing::debug!(%error, "failed to set TCP_NODELAY on the remote connection");
         }
-        let (stream, _peer) = self.tls.connect(tcp).await.map_err(|error| {
-            LanDialError(format!("mutual TLS handshake with {address} failed: {error}"))
-        })?;
+        let (stream, peer) = tokio::time::timeout(TLS_HANDSHAKE_TIMEOUT, self.tls.connect(tcp))
+            .await
+            .map_err(|_| {
+                LanDialError::new(format!("mutual TLS handshake with {address} timed out"))
+            })?
+            .map_err(|error| {
+                LanDialError::new(format!("mutual TLS handshake with {address} failed: {error}"))
+            })?;
+        check_peer_identity(&address, expected, peer.device_id)?;
         tracing::info!(host = %self.host, port = self.port, "mutual TLS established");
-        Ok(stream)
+        Ok((stream, peer.device_id))
     }
+}
+
+fn check_peer_identity(
+    address: &str,
+    expected: Option<DeviceId>,
+    observed: DeviceId,
+) -> Result<(), LanDialError> {
+    if expected.is_some_and(|expected| expected != observed) {
+        return Err(LanDialError {
+            message: format!("remote peer identity changed at {address}"),
+            peer_changed: true,
+        });
+    }
+    Ok(())
 }
 
 /// Run the LAN preamble on a freshly established mutual-TLS stream: send
@@ -245,13 +294,13 @@ async fn fetch_dial_identity() -> Result<(Vec<u8>, Vec<u8>), LanDialError> {
     match transient_local_request(ClientMessage::GetLanDialIdentity).await? {
         ServerMessage::LanDialIdentity { available, cert_der, private_key_pkcs8_der } => {
             if !available || cert_der.is_empty() || private_key_pkcs8_der.is_empty() {
-                return Err(LanDialError(String::from(
+                return Err(LanDialError::new(String::from(
                     "the local server reports no LAN device identity available",
                 )));
             }
             Ok((cert_der, private_key_pkcs8_der))
         }
-        other => Err(LanDialError(format!(
+        other => Err(LanDialError::new(format!(
             "expected LanDialIdentity from the local server, got {}",
             server_message_name(&other)
         ))),
@@ -269,7 +318,7 @@ async fn fetch_dial_identity() -> Result<(Vec<u8>, Vec<u8>), LanDialError> {
 /// 013's `GetRemoteEnv` probe so both open their sockets identically; only the
 /// error shape is this module's.
 async fn transient_local_request(request: ClientMessage) -> Result<ServerMessage, LanDialError> {
-    crate::remote_dial::transient_local_request(request).await.map_err(LanDialError)
+    crate::remote_dial::transient_local_request(request).await.map_err(LanDialError::new)
 }
 
 /// Name a [`ServerMessage`] for an error string without formatting its payload
@@ -289,7 +338,7 @@ fn server_message_name(message: &ServerMessage) -> &'static str {
 /// shell's status copy verbatim.
 impl From<identity::IdentityError> for LanDialError {
     fn from(error: identity::IdentityError) -> Self {
-        Self(format!("LAN device identity error: {error}"))
+        Self::new(format!("LAN device identity error: {error}"))
     }
 }
 

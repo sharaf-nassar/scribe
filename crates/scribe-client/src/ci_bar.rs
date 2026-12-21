@@ -1,8 +1,9 @@
 //! Collapsed GitHub Actions trace band: pure state/model plus GPUI lowering.
 
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     path::{Path, PathBuf},
+    rc::Rc,
     sync::Arc,
     time::Duration,
 };
@@ -10,6 +11,7 @@ use std::{
 use gpui::{
     Animation, AnimationExt as _, App, ElementId, FocusHandle, Font, MouseButton, Rgba, Role,
     TextRun, Window, div, linear_color_stop, linear_gradient, prelude::*, px, relative,
+    uniform_list,
 };
 use scribe_common::{
     protocol::{
@@ -19,9 +21,7 @@ use scribe_common::{
     theme::Theme,
 };
 
-use crate::{
-    animation::AnimationSettings, button::stop_activation_key, layout::Rect, opacity::scale_slot,
-};
+use crate::{animation::AnimationSettings, button::stop_activation_key, opacity::scale_slot};
 
 /// Height of a single-row collapsed band. Every further cell row adds
 /// [`CI_BAR_ROW_HEIGHT`], so a crowded run wraps instead of overlapping.
@@ -52,10 +52,10 @@ pub const CI_TRACE_LOADING_HEIGHT: f32 = 54.0;
 
 /// Server-owned CI snapshots keyed by their trusted repository root. One root
 /// holds one snapshot per concurrently tracked head, newest first.
-#[derive(Debug, Default)]
+#[derive(Debug, Clone, Default)]
 pub struct CiRunBars {
     states: HashMap<PathBuf, Vec<CiRunState>>,
-    details: HashMap<(PathBuf, String), CiRunDetails>,
+    details: HashMap<(PathBuf, String), Arc<CiRunDetails>>,
 }
 
 impl CiRunBars {
@@ -63,6 +63,12 @@ impl CiRunBars {
     pub fn apply(&mut self, repo_root: PathBuf, delta: CiRunDelta) {
         match delta {
             CiRunDelta::Set(state) => {
+                let key = (repo_root.clone(), state.head_sha.clone());
+                if let Some(details) = self.details.get_mut(&key)
+                    && !retain_current_jobs(Arc::make_mut(details), &state)
+                {
+                    self.details.remove(&key);
+                }
                 let heads = self.states.entry(repo_root.clone()).or_default();
                 // The rule the server applies to the view it keeps.
                 if scribe_common::protocol::show_ci_head(heads, state) {
@@ -114,22 +120,39 @@ impl CiRunBars {
         self.states.get(repo_root).map(Vec::as_slice).unwrap_or_default()
     }
 
-    /// Store detail only when it belongs to one of the root's visible heads.
-    pub fn apply_details(&mut self, repo_root: PathBuf, details: CiRunDetails) {
-        if self
-            .states
-            .get(&repo_root)
-            .is_some_and(|heads| heads.iter().any(|state| state.head_sha == details.head_sha))
+    /// A late response can name the right SHA but an obsolete workflow run.
+    pub fn apply_details(&mut self, repo_root: PathBuf, mut details: CiRunDetails) {
+        if let Some(state) =
+            self.get(&repo_root).iter().find(|state| state.head_sha == details.head_sha)
+            && retain_current_jobs(&mut details, state)
         {
-            self.details.insert((repo_root, details.head_sha.clone()), details);
+            self.details.insert((repo_root, details.head_sha.clone()), Arc::new(details));
         }
     }
 
     /// Detail for exactly `head_sha`; old cached heads never enter a new panel.
     #[must_use]
     pub fn details(&self, repo_root: &Path, head_sha: &str) -> Option<&CiRunDetails> {
-        self.details.get(&(repo_root.to_path_buf(), head_sha.to_owned()))
+        self.details.get(&(repo_root.to_path_buf(), head_sha.to_owned())).map(AsRef::as_ref)
     }
+
+    /// A fresh subscription starts in the loading state after a permanent failure.
+    pub fn retry_unavailable(&mut self, key: &(PathBuf, String)) -> bool {
+        if self.details.get(key).is_some_and(|details| details.unavailable) {
+            self.details.remove(key);
+            return true;
+        }
+        false
+    }
+}
+
+fn retain_current_jobs(details: &mut CiRunDetails, state: &CiRunState) -> bool {
+    if details.jobs.is_empty() {
+        return true;
+    }
+    let runs = state.workflows.iter().map(|run| run.run_id).collect::<HashSet<_>>();
+    details.jobs.retain(|job| runs.contains(&job.workflow_run_id));
+    details.unavailable || !details.jobs.is_empty()
 }
 
 /// Whether a rollup has stopped moving.
@@ -226,18 +249,17 @@ impl CiBarModel {
     #[must_use]
     pub fn build(state: &CiRunState, now: u64, owner_controls: bool) -> Self {
         let (state_glyph, state_word, tone) = state_label(state);
-        let all_cells = state.workflows.iter().map(TraceCellModel::from).collect::<Vec<_>>();
-        let cells = if all_cells.len() <= 6 {
-            all_cells.clone()
-        } else {
-            all_cells
-                .iter()
-                .filter(|cell| matches!(cell.kind, TraceCellKind::Active | TraceCellKind::Failure))
-                .take(5)
-                .cloned()
-                .collect()
-        };
-        let hidden_cells = all_cells.len().saturating_sub(cells.len());
+        let mut cells = state.workflows.iter().map(TraceCellModel::from).collect::<Vec<_>>();
+        if cells.len() > 6 {
+            let actionable = |cell: &TraceCellModel| {
+                matches!(cell.kind, TraceCellKind::Active | TraceCellKind::Failure)
+            };
+            if cells.iter().any(actionable) {
+                cells.retain(actionable);
+            }
+            cells.truncate(5);
+        }
+        let hidden_cells = state.workflows.len() - cells.len();
         let completed = state
             .workflows
             .iter()
@@ -389,6 +411,7 @@ pub struct CiTraceRowModel {
 /// Display-independent expanded job trace on one shared minute axis.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CiTraceModel {
+    pub unavailable: bool,
     pub axis_labels: Vec<String>,
     pub rows: Vec<CiTraceRowModel>,
     pub motion: bool,
@@ -414,14 +437,18 @@ impl CiTraceModel {
                 .unwrap_or(origin)
         };
         let axis_minutes = end.saturating_sub(origin).div_ceil(60).max(4);
-        let axis_seconds = axis_minutes.saturating_mul(60);
+        // Keep a uniform scale without allocating a label and grid line per minute.
+        let step = axis_minutes.div_ceil(6);
+        let intervals = axis_minutes.div_ceil(step);
+        let axis_seconds = (intervals * step).saturating_mul(60);
         let rows = details
             .jobs
             .iter()
             .map(|job| trace_row(job, origin, axis_seconds, now))
             .collect::<Vec<_>>();
         Self {
-            axis_labels: (0..=axis_minutes).map(|minute| format!("{minute}m")).collect(),
+            unavailable: details.unavailable,
+            axis_labels: (0..=intervals).map(|tick| format!("{}m", tick * step)).collect(),
             motion: !stale
                 && details.jobs.iter().any(|job| job.status == CiWorkflowStatus::InProgress),
             accessibility_label: format!("CI job trace, {} jobs", rows.len()),
@@ -431,6 +458,9 @@ impl CiTraceModel {
 
     #[must_use]
     pub fn height(&self) -> f32 {
+        if self.unavailable {
+            return CI_TRACE_LOADING_HEIGHT;
+        }
         let rows = u16::try_from(self.rows.len()).unwrap_or(u16::MAX);
         CI_TRACE_BASE_HEIGHT + f32::from(rows) * CI_TRACE_ROW_HEIGHT
     }
@@ -494,8 +524,9 @@ fn job_state(job: &CiJob) -> (TraceCellKind, &'static str) {
 }
 
 fn axis_basis_points(seconds: u64, axis_seconds: u64) -> u16 {
-    seconds.saturating_mul(10_000).checked_div(axis_seconds.max(1)).unwrap_or_default().min(10_000)
-        as u16
+    u16::try_from(u128::from(seconds) * 10_000 / u128::from(axis_seconds.max(1)))
+        .unwrap_or(10_000)
+        .min(10_000)
 }
 
 fn duration_label(seconds: u64) -> String {
@@ -533,7 +564,7 @@ fn elapsed_label(state: &CiRunState, now: u64, terminal: bool) -> String {
     let Some(start) =
         state.workflows.iter().filter_map(|workflow| workflow.started_at_epoch_secs).min()
     else {
-        return "queued".to_owned();
+        return if terminal { "—" } else { "queued" }.to_owned();
     };
     let end = if terminal || state.stale {
         state
@@ -545,12 +576,7 @@ fn elapsed_label(state: &CiRunState, now: u64, terminal: bool) -> String {
     } else {
         now
     };
-    let seconds = end.saturating_sub(start);
-    if seconds < 3600 {
-        format!("{}m {:02}s", seconds / 60, seconds % 60)
-    } else {
-        format!("{}h {:02}m", seconds / 3600, (seconds % 3600) / 60)
-    }
+    duration_label(end.saturating_sub(start))
 }
 
 /// Theme-derived colors for the trace direction.
@@ -613,15 +639,14 @@ pub struct CiBarRender {
     pub trace_id: ElementId,
     pub open_id: ElementId,
     pub dismiss_id: ElementId,
-    pub rect: Rect,
-    /// Cell rows and columns measured against `rect.width` by [`measure_layout`].
+    pub panel_height: f32,
+    /// Cell rows and columns measured against the region width by [`measure_layout`].
     pub layout: CiBandLayout,
     /// The terminal face the band shapes in; `"monospace"` is not a real one.
     pub font_family: String,
     pub accent: [f32; 4],
     pub animations: AnimationSettings,
-    pub expanded: bool,
-    pub trace: Option<CiTraceModel>,
+    pub trace: Option<Rc<CiTraceModel>>,
     pub toggle_focus: FocusHandle,
     pub open_focus: Option<FocusHandle>,
     pub dismiss_focus: Option<FocusHandle>,
@@ -633,15 +658,13 @@ pub struct CiBarRender {
 /// Lower a pure collapsed model onto the approved 40px trace direction.
 pub fn render(model: &CiBarModel, colors: &CiBarColors, render: CiBarRender) -> gpui::AnyElement {
     let band = collapsed_band(model, colors, &render);
-    let panel = render
-        .expanded
-        .then(|| trace_panel(render.trace_id, render.trace.as_ref(), colors, render.animations));
+    let panel = (render.panel_height > 0.0).then(|| {
+        trace_panel(render.trace_id, render.trace, render.panel_height, colors, render.animations)
+    });
     div()
-        .absolute()
-        .left(px(render.rect.x))
-        .top(px(render.rect.y))
-        .w(px(render.rect.width))
-        .h(px(render.rect.height))
+        .flex_none()
+        .w_full()
+        .h(px(render.layout.height() + render.panel_height))
         .overflow_hidden()
         .flex()
         .flex_col()
@@ -734,14 +757,14 @@ fn collapsed_toggle(
     let toggle_label = format!(
         "{}. CI job trace is {}",
         model.accessibility_label,
-        if render.expanded { "expanded" } else { "collapsed" }
+        if render.panel_height > 0.0 { "expanded" } else { "collapsed" }
     );
     div()
         .id(render.id.clone())
         .role(Role::Button)
         .aria_label(toggle_label)
         .aria_description("Press Enter or Space to toggle job details")
-        .aria_expanded(render.expanded)
+        .aria_expanded(render.panel_height > 0.0)
         .track_focus(&render.toggle_focus)
         .flex()
         .flex_1()
@@ -769,6 +792,7 @@ fn collapsed_band(
     div()
         .relative()
         .h(px(render.layout.height()))
+        .flex_none()
         .flex()
         .items_center()
         .gap(px(BAND_GAP))
@@ -787,49 +811,66 @@ fn collapsed_band(
 
 fn trace_panel(
     id: ElementId,
-    model: Option<&CiTraceModel>,
+    model: Option<Rc<CiTraceModel>>,
+    height: f32,
     colors: &CiBarColors,
     animations: AnimationSettings,
 ) -> gpui::AnyElement {
     let panel = div()
         .id(id)
         .role(Role::List)
-        .aria_label(
-            model.map_or("CI job trace loading", |trace| trace.accessibility_label.as_str()),
-        )
         .w_full()
+        .h(px(height))
+        .flex_none()
+        .overflow_hidden()
         .flex()
         .flex_col()
         .px(px(14.0))
-        .pt(px(12.0))
-        .pb(px(14.0))
+        .pt(px(10.0))
+        .pb(px(9.0))
         .bg(rgba(colors.panel_background))
         .border_b_1()
         .border_color(rgba(colors.divider));
-    let Some(model) = model else {
-        return panel
-            .h(px(CI_TRACE_LOADING_HEIGHT))
-            .text_size(px(11.0))
-            .text_color(rgba(colors.muted))
-            .child("loading job trace…")
-            .into_any_element();
+    let message = match model {
+        None => "loading job trace…",
+        Some(trace) if trace.unavailable => "Job trace unavailable. Close and reopen to retry.",
+        Some(trace) => {
+            let scrollable = trace.height() > height;
+            let colors = *colors;
+            return panel
+                .aria_label(trace.accessibility_label.clone())
+                .child(trace_axis(&trace, &colors))
+                .child(
+                    uniform_list("ci-jobs", trace.rows.len(), move |range, _, _| {
+                        range
+                            .filter_map(|index| {
+                                let row = trace.rows.get(index)?;
+                                Some(trace_row_element(row, index, &trace, &colors, animations))
+                            })
+                            .collect()
+                    })
+                    // Don't move the outer header stack with the job list.
+                    .when(scrollable, |list| {
+                        list.on_scroll_wheel(|_, _, cx| cx.stop_propagation())
+                    })
+                    .flex_1()
+                    .min_h(px(0.0)),
+                )
+                .into_any_element();
+        }
     };
     panel
-        .h(px(model.height()))
-        .child(trace_axis(model, colors))
-        .children(
-            model
-                .rows
-                .iter()
-                .enumerate()
-                .map(|(index, row)| trace_row_element(row, index, model, colors, animations)),
-        )
+        .aria_label(message)
+        .text_size(px(11.0))
+        .text_color(rgba(colors.muted))
+        .child(message)
         .into_any_element()
 }
 
 fn trace_axis(model: &CiTraceModel, colors: &CiBarColors) -> gpui::AnyElement {
     div()
         .h(px(12.0))
+        .flex_none()
         .ml(px(168.0))
         .mr(px(68.0))
         .mb(px(6.0))
@@ -855,12 +896,13 @@ fn trace_row_element(
         .flex()
         .flex_col()
         .text_size(px(12.0))
-        .line_height(px(16.0))
+        .line_height(px(14.0))
         .child(div().truncate().child(format!("{} {}", row.glyph, row.name)))
         .child(
             div()
                 .truncate()
                 .text_size(px(10.0))
+                .line_height(px(12.0))
                 .text_color(rgba(colors.muted))
                 .child(row.workflow_name.clone()),
         );
@@ -885,6 +927,8 @@ fn trace_row_element(
         .id(("ci-job-row", row.job_id))
         .role(Role::ListItem)
         .aria_label(row.accessibility_label.clone())
+        // Uniform list items are layout roots, so the flex track needs a definite width.
+        .w_full()
         .h(px(CI_TRACE_ROW_HEIGHT))
         .flex()
         .items_center()
@@ -1223,6 +1267,8 @@ mod tests {
             branch: "main".to_owned(),
             workflows: vec![workflow(42, "quality", status, conclusion)],
             rollup,
+            observed_at_epoch_secs: None,
+            replay: false,
             stale,
         }
     }
@@ -1270,6 +1316,15 @@ mod tests {
             assert_eq!(model.motion, rollup == CiRunStatus::Running && !stale);
             assert!(model.accessibility_label.contains(word));
         }
+    }
+
+    #[test]
+    fn terminal_run_without_a_start_time_has_unknown_duration() {
+        let mut run = state(CiRunStatus::Failure, true);
+        run.workflows[0].started_at_epoch_secs = None;
+        assert_eq!(CiBarModel::build(&run, 220, true).elapsed, "—");
+        run.rollup = CiRunStatus::Queued;
+        assert_eq!(CiBarModel::build(&run, 220, true).elapsed, "queued");
     }
 
     // @lat: [[test#GPUI CI Run Bar#Head-qualified clears preserve newer runs]]
@@ -1344,7 +1399,10 @@ mod tests {
             // finished heads to make way for the next.
             bars.states.entry(root.clone()).or_default().push(shown);
         }
-        bars.apply_details(root.clone(), CiRunDetails { head_sha: "passed".into(), jobs: vec![] });
+        bars.apply_details(
+            root.clone(),
+            CiRunDetails { unavailable: false, head_sha: "passed".into(), jobs: vec![] },
+        );
         let heads = |held: &CiRunBars| {
             held.get(&root).iter().map(|shown| shown.head_sha.clone()).collect::<Vec<_>>()
         };
@@ -1400,6 +1458,22 @@ mod tests {
         assert_eq!(model.hidden_cells, 7);
     }
 
+    #[test]
+    fn long_queued_and_finished_runs_keep_workflow_names() {
+        for status in [CiRunStatus::Queued, CiRunStatus::Success] {
+            let mut run = state(status, false);
+            let first = run.workflows.remove(0);
+            run.workflows = (1..=8)
+                .map(|id| workflow(id, &format!("task-{id}"), first.status, first.conclusion))
+                .collect();
+            let model = CiBarModel::build(&run, 220, false);
+            assert_eq!(model.slots(), 6);
+            assert_eq!(model.hidden_cells, 3);
+            assert_eq!(model.cells[0].name, "task-1");
+            assert_eq!(model.cells[4].name, "task-5");
+        }
+    }
+
     // @lat: [[test#GPUI CI Run Bar#Crowded cells wrap onto balanced rows]]
     #[test]
     fn crowded_cells_wrap_onto_balanced_rows() {
@@ -1451,6 +1525,7 @@ mod tests {
     #[test]
     fn trace_panel_uses_one_minute_axis_and_non_color_job_cues() {
         let details = CiRunDetails {
+            unavailable: false,
             head_sha: "head-a".to_owned(),
             jobs: vec![
                 job(
@@ -1507,6 +1582,61 @@ mod tests {
         assert!(!stale.motion);
     }
 
+    #[test]
+    fn long_running_trace_bounds_ticks_without_losing_time_scale() {
+        let details = CiRunDetails {
+            head_sha: "head".into(),
+            unavailable: false,
+            jobs: vec![job(
+                1,
+                "quality",
+                "lint",
+                (CiWorkflowStatus::InProgress, None),
+                (Some(0), None, "lint"),
+            )],
+        };
+        let day = CiTraceModel::build(&details, 86_400, false);
+        assert_eq!(day.axis_labels, ["0m", "240m", "480m", "720m", "960m", "1200m", "1440m"]);
+        assert_eq!(day.rows[0].width, 10_000);
+        let extreme = CiTraceModel::build(&details, u64::MAX, false);
+        assert!(extreme.axis_labels.len() <= 7);
+        assert_eq!(extreme.rows[0].width, 10_000);
+    }
+
+    #[test]
+    fn same_sha_refresh_filters_replaced_jobs_and_late_replies() {
+        let root = PathBuf::from("/repo");
+        let mut bars = CiRunBars::default();
+        let mut run = state(CiRunStatus::Running, false);
+        let head = run.head_sha.clone();
+        run.workflows.push(workflow(43, "docs", CiWorkflowStatus::InProgress, None));
+        bars.apply(root.clone(), CiRunDelta::Set(run.clone()));
+        let first = job(
+            1,
+            "quality",
+            "lint",
+            (CiWorkflowStatus::InProgress, None),
+            (Some(100), None, "lint"),
+        );
+        let second = CiJob { job_id: 2, workflow_run_id: 43, ..first.clone() };
+        let old = CiRunDetails {
+            head_sha: head.clone(),
+            jobs: vec![first, second.clone()],
+            unavailable: false,
+        };
+        bars.apply_details(root.clone(), old.clone());
+        run.workflows.remove(0);
+        bars.apply(root.clone(), CiRunDelta::Set(run.clone()));
+        assert_eq!(bars.details(&root, &head).unwrap().jobs, std::slice::from_ref(&second));
+        bars.apply_details(root.clone(), old.clone());
+        assert_eq!(bars.details(&root, &head).unwrap().jobs, [second]);
+        run.workflows[0].run_id = 44;
+        bars.apply(root.clone(), CiRunDelta::Set(run));
+        assert!(bars.details(&root, &head).is_none());
+        bars.apply_details(root.clone(), old);
+        assert!(bars.details(&root, &head).is_none());
+    }
+
     // @lat: [[test#GPUI CI Run Bar#Detail snapshots follow current head]]
     #[test]
     fn detail_snapshots_are_head_qualified() {
@@ -1518,11 +1648,18 @@ mod tests {
 
         bars.apply_details(
             root.clone(),
-            CiRunDetails { head_sha: "older-head".to_owned(), jobs: Vec::new() },
+            CiRunDetails {
+                unavailable: false,
+                head_sha: "older-head".to_owned(),
+                jobs: Vec::new(),
+            },
         );
         assert!(bars.details(&root, &head).is_none());
 
-        bars.apply_details(root.clone(), CiRunDetails { head_sha: head.clone(), jobs: Vec::new() });
+        bars.apply_details(
+            root.clone(),
+            CiRunDetails { unavailable: false, head_sha: head.clone(), jobs: Vec::new() },
+        );
         assert!(bars.details(&root, &head).is_some());
 
         bars.apply(root.clone(), CiRunDelta::Cleared { head_sha: head.clone() });

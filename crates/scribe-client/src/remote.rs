@@ -786,8 +786,17 @@ impl ReconnectOverlay {
     /// Build the settled state after the capped backoff was exhausted — the
     /// combined connection-failure copy (offline / not running / disabled).
     #[must_use]
-    pub fn settled_unreachable(peer: String) -> Self {
-        let lines = connection_failure_lines(PeerTransport::Tailnet, &peer);
+    pub fn settled_unreachable(peer: String, route: PeerTransport) -> Self {
+        let lines = connection_failure_lines(route, &peer);
+        Self { peer, stage: ReconnectStage::Settled { lines } }
+    }
+
+    /// The address now presents a different host identity. Never follow it automatically.
+    #[must_use]
+    pub fn changed_peer(peer: String) -> Self {
+        let lines = vec![format!(
+            "{peer} presented a different device key. Check the host before opening a new connection."
+        )];
         Self { peer, stage: ReconnectStage::Settled { lines } }
     }
 
@@ -846,13 +855,10 @@ impl ReconnectOverlay {
             },
             ReconnectStage::Settled { lines } => PickerView {
                 title: String::from("Disconnected"),
-                subtitle: None,
-                rows: lines
-                    .iter()
-                    .map(|line| PickerRow { text: line.clone(), dim: false })
-                    .collect(),
-                selectable: false,
-                selected: None,
+                subtitle: Some(lines.join("\n")),
+                rows: vec![PickerRow { text: String::from("Reconnect"), dim: false }],
+                selectable: true,
+                selected: Some(0),
                 escape_label: "Close",
                 footer: Some(String::from("Enter reconnect  Esc close")),
             },

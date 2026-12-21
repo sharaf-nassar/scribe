@@ -204,7 +204,7 @@ Two additive variants drive the OSC 52 gating reply path (spec 010 C3 / [[server
 
 CI run messages carry server-owned state while keeping dismissal local to an authorized owning client.
 
-`Hello.ci_run_bar` advertises support for the additive CI server message. `DismissCiRun { repo_root, head_sha }` asks the server to hide only that tracked head; the server rejects remote viewers, incapable senders, and roots absent from the sender's window.
+`Hello.ci_run_bar` advertises support for the additive CI server message. `DismissCiRun { repo_root, head_sha }` asks the server to hide only that tracked head; the server rejects local and remote viewers, incapable senders, and roots absent from the owner's window.
 
 `SetCiRunDetailsInterest { repo_root, head_sha, interested }` opens or closes
 job-detail demand for one visible head. It carries no token or credential, and
@@ -500,12 +500,12 @@ All three variants honour the attach-time `clipboard_gating` negotiation: the se
 
 `CiRunState { repo_root, delta }` carries a bounded full replacement or head-identified clear for one of a repository's active pushed heads. Every delta names its head, so one root can carry up to [[crates/scribe-common/src/protocol.rs#MAX_CI_TRACKED_HEADS]] independent snapshots.
 
-The replacement contains trusted `owner/name`, head SHA, branch, at most 100 per-workflow run id/name/status/conclusion/timestamp entries, queued-to-terminal rollup, and stale overlay. Elapsed text and dismissal are derived state, not wire fields.
+The replacement contains trusted `owner/name`, head SHA, branch, at most 100 per-workflow run id/name/status/conclusion/timestamp entries, queued-to-terminal rollup, and stale overlay. `observed_at_epoch_secs` records the server clock for expiry separately from provider duration. Older snapshots without it use the latest workflow update. Elapsed text and dismissal are derived state, not wire fields.
 
 `CiRunDetails { repo_root, details }` carries a head-qualified, bounded job
 snapshot only to a participant with matching open demand. Each workflow keeps
 at most 100 jobs, each job keeps at most 100 steps, and clients discard details
-for a head other than the visible replacement.
+for a head or workflow run ID outside the visible replacement. The additive `unavailable` flag defaults to false. A true value ends loading after a permanent error.
 
 #### State message round trip
 
@@ -520,6 +520,8 @@ together with the repository routing key and head qualifier.
 
 The server sends CI frames only to `ci_run_bar` participants attached to windows containing a workspace with the same project root.
 
+Initial replay follows `Welcome` before the first `SessionList`. A replayed `Set` carries `replay: true` so inserting the next head does not retire finished siblings. The bit defaults to false and is consumed before storing the head. Losing a root clears its bands; acquiring a root replays its unexpired heads. The server checks detail visibility again before fetching jobs and delivering them.
+
 #### Synchronized dismissal
 
 The server stores the dismissed `(repo_root, head_sha)`, broadcasts `Cleared { head_sha }` to every capable matching participant, and suppresses that head.
@@ -532,7 +534,7 @@ One root can display several concurrent heads, so a root retains a dismissed hea
 
 `SessionInfo.launch_id` is a local-only restore selector and is absent from remote/shared session lists.
 
-The server returns it only when the requesting window owns the environment envelope, and remote session creation remains controller-gated, so a viewer cannot read or replay another window's environment. Older payloads default the additive field to none.
+The server returns it only when a local requesting window owns the environment envelope. It clears `CreateSession.env_envelope_id` on remote connections before checking membership, so a shared desktop can start a new shell but cannot select saved environment or recovery data. Older payloads default the additive field to none.
 
 When `SessionList` also includes a workspace tree, that tree is the authoritative workspace layout. The `split_direction` field is only needed for the legacy reconnect fallback where older servers omit the tree and the client must repair the linear default layout once during startup.
 
@@ -743,14 +745,12 @@ They still write one, empty ([[crates/scribe-common/src/protocol.rs#LegacyLogin]
 
 ### Takeover
 
-`ClientMessage::Hello` gains `takeover: bool` (serde-default `false`) to claim a currently-connected window: `false` never displaces the current controller, `true` atomically swaps the window's writer.
+`ClientMessage::Hello.takeover` defaults to `false`. The picker names a window without requesting takeover. [[crates/scribe-server/src/ipc_server.rs#claim_mode_for]] combines the claim with the host's sharing mode and the caller's transport.
 
-`true` is an explicit user action only — a first attach from the picker or a lost-control reclaim. The four outcomes turn on `takeover` and whether the claimant is local or remote:
-
-- **Local, no takeover, window connected** — today's behavior exactly: a different or fresh window is assigned to the claimant.
-- **Remote, no takeover, window connected** — the owner completes `Welcome` for the requested window then immediately sends `WindowTakenOver` naming the current controller, with no sessions attached. This is the auto-reconnect lost-control path (FR-011): a dropped remote client resumes normally when its window is free (the common case) but lands displaced — never a silent seizure — when someone took the window mid-outage.
-- **Takeover, window connected** — the owner swaps the writer under the claim lock, sends `ServerMessage::WindowTakenOver { device_name }` to the displaced client, and runs the normal attach flow for the claimant. Reclaim is the same message from the other side, so local and remote claims share one path.
-- `Hello { window_id: None }` over remote creates a fresh window (remote create).
+- A plain local claim of an occupied window gets a different window. An explicit local share join can join a shared window.
+- A remote claim of an occupied shared window joins subject to the participant limit, even if it requests takeover. It cannot evict the other participants.
+- A plain remote claim of an occupied exclusive window receives `Welcome` followed by `WindowTakenOver`. An explicit reclaim can replace the controller in exclusive mode.
+- An unnamed `Hello` can adopt a detached window. The picker's **New window** row supplies a fresh id instead. Selecting an existing id after a lost connection reopens that window's sessions.
 
 All per-connection state — the `clipboard_gating` capability bit and clipboard-bridge routing — follows the NEW controller's `Hello` from the moment of the swap; no stale capability survives a takeover ([[server#Remote Control#Takeover and Control]]). On `WindowTakenOver` the displaced client stops sending input, dims and freezes its last frame under a banner naming the controller, and offers one-action reclaim; it expects no further `PtyOutput` (no fan-out in v1) — see [[client#Remote Control#Displaced and Lost Control]].
 
@@ -764,7 +764,9 @@ Only the `SCRIBE_JOIN_WINDOW` launch path sets the bit. The server requires it b
 
 `ServerMessage::RemoteDisconnect { reason }` is a best-effort final frame the owner sends before closing a remote connection for a policy reason; v1's only reason is `Disabled` (remote access turned off).
 
-The close follows regardless of whether the frame is delivered. The delivered notice is what lets the connecting side state "remote access was turned off on `<peer>`" as fact rather than inference. If it is lost (crash, dead link) the client falls back to its reconnect path, where the vanished listener yields the combined connection-failure copy — a disabled machine is deliberately indistinguishable from an unreachable one on a cold connect because FR-001 forbids leaving anything listening. Owning-side sessions are untouched. See [[server#Remote Control#Disable and Sever]].
+The host closes the stream even if it cannot deliver the notice. Without that frame a client cannot distinguish an unreachable host from a disabled listener. The host retains its sessions. See [[server#Remote Control#Disable and Sever]] and [[client#Remote Control#Reconnect State Machine]].
+
+An established desktop uses the existing `ListWindows` and `WindowList` pair as a round trip on the authenticated session stream. It allows one outstanding probe, independent of terminal output. A timeout closes the whole stream rather than continuing after a partial frame. This requires no new message or version change. See [[client#Remote Control#Reconnect State Machine]].
 
 ### Peer Discovery
 
@@ -798,11 +800,11 @@ The sharing layer of the remote protocol: a full-state roster broadcast, a share
 
 The owning-side handling is [[server#Remote Control#Sharing]] and the connecting side is [[client#Remote Control]]. Version `13` removed the take-turns mode and with it the `ControlClaim`, `ControlRequest` and `ControlGrant` client frames, the `ControlRequested` and `ControlDenied` server frames, the roster's `holder` and each entry's `is_holder`: sharing has two modes, and in neither does control pass between machines attached to one window.
 
-`ShareRoster { window_id, participants, mode }` is a full-state broadcast, never a delta, on every join, leave, ejection, mode change and committed workspace move ([[server#Workspace Move#Share route migration]]); each `participants` entry is a [[crates/scribe-common/src/protocol.rs#ParticipantInfo]] (`participant_id`, `device_name`, `login_name`, `is_local`) reusing the `device_name`/`login_name` pair of [[crates/scribe-common/src/protocol.rs#ControllerInfo]]. `ShareEnded { window_id, reason }` (a [[crates/scribe-common/src/protocol.rs#ShareEndReason]]: `OwnerClosed` / `WindowClosed` / `ModeChangedToSingleController`) is sent to remote participants when the owner closes the window or session or switches to take control; for that switch they also receive the legacy `WindowTakenOver`.
+`ShareRoster { window_id, participants, mode }` is a full-state broadcast, never a delta, on every join, leave, ejection, mode change and committed workspace move ([[server#Workspace Move#Share route migration]]); each `participants` entry is a [[crates/scribe-common/src/protocol.rs#ParticipantInfo]] (`participant_id`, `device_name`, `login_name`, `is_local`) reusing the `device_name`/`login_name` pair of [[crates/scribe-common/src/protocol.rs#ControllerInfo]]. `ShareEnded { window_id, reason }` (a [[crates/scribe-common/src/protocol.rs#ShareEndReason]]: `OwnerClosed` / `WindowClosed` / `ModeChangedToSingleController`) is sent to remote participants when the owner closes the window or session or switches to take control; for that switch they also receive the legacy `WindowTakenOver`. The remaining desktop gets a final `ShareRoster` with `SingleController` so it resumes exclusive resizing. A mode change invalidates cached viewport reports.
 
 `WindowTakenOver { device_name }` is the take-control frame: sent for an exclusive takeover and for the switch from share to take control, it freezes the displaced window under its banner ([[client#Remote Control#Displaced and Lost Control]]). It is never sent for a shared join, which keeps every machine live and uses `ShareRoster`.
 
-`Resize { session_id, size }` keeps its exact v2 wire shape but changes meaning in a share (v3): each participant's `size` is stored under `session_id` rather than setting the grid directly, and the server drives that session's grid to `min(rows)` × `min(cols)` across participants reporting that same session, debounced 250 ms (data-model `AuthoritativeGrid`, [[server#Remote Control#Sharing]]). In a shared window it is accepted from any attached participant, so a smaller window can drive smallest-wins; only `SingleController` keeps the legacy controller-gated direct grid-set. It is wire-identical to v2, but a v2 peer never shares, so the reinterpretation only applies among v3 peers.
+`Resize { session_id, size }` keeps its exact v2 wire shape but changes meaning in a share (v3): each participant's `size` is stored under `session_id` rather than setting the grid directly, and the server drives that session's grid to `min(rows)` × `min(cols)` across participants reporting that same session, batched for 50 ms after idle and paced at 250 ms during a drag ([[server#Remote Control#Sharing]]). In a shared window it is accepted from any attached participant, so a smaller window can drive smallest-wins; only `SingleController` keeps the legacy controller-gated direct grid-set. It is wire-identical to v2, but a v2 peer never shares, so the reinterpretation only applies among v3 peers.
 
 `Welcome` gains an additive `participant_id: Option<u64>` (`#[serde(default)]`) carrying the connection's own server-assigned id in the window's share, so a client matches itself in a later `ShareRoster` exactly (its own `is_holder`) rather than by device name; `None` from an older server or a claim that registered no participant (a lost-control landing). `Hello` is unchanged — a joiner needs no new field because sharing is the owner's mode, not the joiner's request, and `takeover: true` keeps its exact 013 meaning (an exclusive claim that ends any share). The participant-limit refusal reuses the existing `Busy` refusal — no new variant (FR-018) — and the local Unix-socket path is completely unchanged (SC-006).
 

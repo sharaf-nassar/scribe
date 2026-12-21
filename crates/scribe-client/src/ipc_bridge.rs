@@ -762,10 +762,18 @@ enum TearRequest {
     Pending,
 }
 
+#[derive(Debug, PartialEq, Eq)]
+enum OutboundAdmission {
+    Open,
+    RestoringRemote,
+    Closed,
+}
+
 /// The bounded outbound queue's contents plus the bookkeeping the tear-on-cap
 /// policy runs on.
 #[derive(Debug)]
 struct OutboundState {
+    admission: OutboundAdmission,
     frames: VecDeque<ClientMessage>,
     paste_bytes: usize,
     /// True from the first refusal until the writer has pulled the backlog back
@@ -774,7 +782,6 @@ struct OutboundState {
     refusing: bool,
     tear: TearRequest,
     senders: usize,
-    receiver_alive: bool,
 }
 
 impl OutboundState {
@@ -788,8 +795,21 @@ impl OutboundState {
     /// failure all-or-nothing, and the refusal is reported to the caller so it
     /// can be shown rather than logged.
     fn admit(&mut self, message: ClientMessage) -> Result<(), SinkError> {
-        if !self.receiver_alive {
+        if self.admission == OutboundAdmission::Closed {
             return Err(SinkError::Closed);
+        }
+        if self.admission == OutboundAdmission::RestoringRemote
+            && !matches!(
+                message,
+                ClientMessage::SessionControlsReady
+                    | ClientMessage::AttachSessions { .. }
+                    | ClientMessage::Subscribe { .. }
+                    | ClientMessage::Resize { .. }
+                    | ClientMessage::RequestSnapshot { .. }
+                    | ClientMessage::ListWindows
+            )
+        {
+            return Err(SinkError::InputNotReady);
         }
         let paste_bytes = queued_paste_bytes(&message);
         if paste_bytes > scribe_common::protocol::MAX_ATOMIC_PASTE_BYTES {
@@ -884,12 +904,12 @@ pub struct OutboundTear {
 pub fn outbound_channel() -> (OutboundSender, OutboundReceiver) {
     let shared = Arc::new(OutboundShared {
         state: Mutex::new(OutboundState {
+            admission: OutboundAdmission::Open,
             frames: VecDeque::new(),
             paste_bytes: 0,
             refusing: false,
             tear: TearRequest::Idle,
             senders: 1,
-            receiver_alive: true,
         }),
         ready: Notify::new(),
         tear: Notify::new(),
@@ -1037,7 +1057,7 @@ impl OutboundReceiver {
 impl Drop for OutboundReceiver {
     fn drop(&mut self) {
         let mut state = lock_outbound(&self.shared);
-        state.receiver_alive = false;
+        state.admission = OutboundAdmission::Closed;
         state.frames.clear();
         state.paste_bytes = 0;
     }
@@ -1262,8 +1282,8 @@ impl IpcSink {
     }
 
     /// A new connection is about to say Hello: nothing may type until its
-    /// Welcome answers what it supports, and nothing queued for the old
-    /// connection may ride into it.
+    /// Welcome answers what it supports, and queued input from the old
+    /// connection may not ride into it.
     pub fn reset_session_controls(&self) {
         if let Ok(mut controlled) = self.controlled_sessions.lock() {
             *controlled = SessionInputState::Pending;
@@ -1281,6 +1301,36 @@ impl IpcSink {
         });
         state.paste_bytes = 0;
         state.refusing = state.frames.len() >= OUTBOUND_QUEUE_FRAMES;
+    }
+
+    /// Discard all work queued for a remote stream and wait for fresh input controls.
+    /// Call after the old reader and writer stop, and again before the redial's
+    /// `Hello` to discard work queued during the outage. The caller must keep
+    /// producers from enqueueing stale work after the reset.
+    pub fn reset_remote_outbox(&self) {
+        if let Ok(mut controlled) = self.controlled_sessions.lock() {
+            *controlled = SessionInputState::Pending;
+        }
+        // Hold the pending lock through the queue reset, as for create admission.
+        // Dropping a completion can lock the outbox, so clear pending creates first.
+        let mut pending = self.pending_creates.lock().unwrap_or_else(PoisonError::into_inner);
+        *pending = PendingCreates::default();
+        let mut state = lock_outbound(&self.tx.shared);
+        if state.admission != OutboundAdmission::Closed {
+            state.admission = OutboundAdmission::RestoringRemote;
+        }
+        state.frames.clear();
+        state.paste_bytes = 0;
+        state.refusing = false;
+        state.tear = TearRequest::Idle;
+    }
+
+    /// The replacement stream has acknowledged the restored attachments.
+    pub fn finish_remote_restore(&self) {
+        let mut state = lock_outbound(&self.tx.shared);
+        if state.admission == OutboundAdmission::RestoringRemote {
+            state.admission = OutboundAdmission::Open;
+        }
     }
 
     /// A legacy sink without control negotiation keeps existing paste chunking.
@@ -1459,8 +1509,8 @@ impl IpcSink {
     /// Retire origin authority, not queued delivery or pane/tab completions.
     ///
     /// Errors carry no request identity, and a disconnected stream may have lost
-    /// a create acknowledgement. Neither draining this FIFO nor reconnecting
-    /// proves alignment again. Only a new sink starts with trusted fallback;
+    /// a create acknowledgement. Reconnecting with the old FIFO cannot restore
+    /// alignment. A remote reset drops the old FIFO and its frames together;
     /// session-keyed retained origin and server metadata remain independent.
     pub fn invalidate_pending_create_origin(&self) {
         self.pending_creates.lock().unwrap_or_else(PoisonError::into_inner).origin_uncertain = true;
@@ -2793,6 +2843,60 @@ mod tests {
         let message = out_rx.recv().await.unwrap();
         out_rx.requeue(message);
         assert!(matches!(out_rx.recv().await, Some(ClientMessage::ListWindows)));
+    }
+
+    #[test]
+    fn reset_remote_outbox_discards_old_frames_and_create_claims() {
+        let (sink, mut out_rx) = idle_sink();
+        let pane = SessionId::new();
+        let launch = sample_launch();
+        let workspace_id = launch.workspace_id;
+        sink.create_session(sample_launch()).unwrap();
+        // This create reached the writer but never got an acknowledgement.
+        assert!(matches!(out_rx.try_recv(), Some(ClientMessage::CreateSession { .. })));
+        sink.invalidate_pending_create_origin();
+        sink.create_pane_session_for_action(launch, sink.action_completion(42)).unwrap();
+        sink.report_workspace_tree(WorkspaceTreeNode::Leaf {
+            workspace_id,
+            session_ids: vec![pane],
+            pane_trees: vec![],
+            active_tab_index: 0,
+        })
+        .unwrap();
+        sink.dispatch_action(None, AutomationAction::CloseTab).unwrap();
+        sink.set_session_controls([], HashMap::from([(pane, 1)]));
+        sink.negotiate_session_controls(true).unwrap();
+        sink.key_input(pane, b"old".to_vec(), true).unwrap();
+        let paste = "x".repeat(scribe_common::protocol::MAX_ATOMIC_PASTE_BYTES);
+        assert!(sink.atomic_paste(pane, &paste).unwrap());
+        assert!(sink.atomic_paste(pane, &paste).unwrap());
+        assert_eq!(sink.atomic_paste(pane, "over budget"), Err(SinkError::Refused));
+
+        sink.clone().reset_remote_outbox();
+
+        assert!(out_rx.try_recv().is_none());
+        assert!(sink.claim_pending_create().is_none());
+        assert!(!out_rx.is_refusing());
+        assert!(!out_rx.take_tear_request());
+        assert_eq!(sink.key_input(pane, b"early".to_vec(), true), Err(SinkError::InputNotReady));
+        assert_eq!(sink.atomic_paste(pane, "early"), Err(SinkError::InputNotReady));
+        assert_eq!(sink.close_session(pane), Err(SinkError::InputNotReady));
+        assert_eq!(sink.create_session(sample_launch()), Err(SinkError::InputNotReady));
+        sink.list_windows().unwrap();
+        assert!(matches!(out_rx.try_recv(), Some(ClientMessage::ListWindows)));
+        sink.finish_remote_restore();
+        sink.create_session(sample_launch()).unwrap();
+        assert!(matches!(out_rx.try_recv(), Some(ClientMessage::CreateSession { .. })));
+        assert!(matches!(
+            sink.claim_pending_create(),
+            Some((PendingCreate::Tab(None), Some(false)))
+        ));
+        sink.set_session_controls([], HashMap::from([(pane, 2)]));
+        assert!(sink.atomic_paste(pane, "new").unwrap());
+        assert!(matches!(
+            out_rx.try_recv(),
+            Some(ClientMessage::PasteInput { generation: Some(2), .. })
+        ));
     }
 
     // @lat: [[test#GPUI IPC Bridge#Wedged socket tears at the cap]]

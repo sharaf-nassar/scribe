@@ -471,7 +471,7 @@ async fn run_server_loop(
     // Feature 013: shared remote-control listener handle, threaded into the IPC
     // server state so the `ConfigReloaded` path can start/stop/rebind it live.
     let remote_control = ipc_server::RemoteControl::new();
-    let ci_views = Arc::default();
+    let ci_views = github_ci::restored_views(&restored_ci_windows);
     let github_ci_tracker = github_ci::spawn_tracker(
         Arc::clone(&git_ref_watcher),
         Arc::clone(&workspace_manager),
@@ -483,6 +483,8 @@ async fn run_server_loop(
         Arc::clone(&workspace_manager),
         Arc::clone(&window_shares),
         Arc::clone(&ci_views),
+        Arc::clone(&live_sessions),
+        Arc::clone(&git_ref_watcher),
     );
     let server_state = ipc_server::IpcServerState {
         session_manager: Arc::clone(&session_manager),

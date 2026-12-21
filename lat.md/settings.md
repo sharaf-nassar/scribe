@@ -146,6 +146,19 @@ images" configuration subsection, and the operator sequence lives in
 
 Status bar stat toggles remain on the Terminal page under the Status Bar section.
 
+`github_ci.enabled` appears there as "GitHub CI run status" with setup
+instructions. Run `gh auth login` on the Scribe server and add the repository's
+parent under Workspaces → Workspace roots. The first session's current
+directory sets the workspace project (see [[server#Workspaces#Auto-Naming]]).
+The Git root must match that project exactly, so a Git root nested inside it
+does not match. The server infers pushes from local Git ref changes for
+`github.com`. A touched tag matching exactly one remote's tracked tip can
+start discovery even without a confirmed push. The existing reader and
+apply path persist the toggle immediately, then `ConfigReloaded`
+updates [[crates/scribe-server/src/github_ci.rs#github_ci_enabled]] without
+restarting Scribe. Startup and saving perform no automatic authentication
+probe or GitHub request.
+
 ### Smart Selection Keys
 
 Smart Selection settings live in their own Terminal page section and persist as one global `terminal.smart_selection` payload.
@@ -191,8 +204,6 @@ The Updates page exposes `update.enabled` and `update.check_interval_hours` for 
 The old Releases page is folded into Updates. "Check for updates" remains beside the automatic-update controls and still bypasses the periodic schedule when `update.enabled = false`.
 
 Opening Updates lazily requests `ListReleases`; the worker also converts every sanitized body into typed GPUI blocks before returning to the UI thread. The bottom viewer uses its own 360px scroll region; a centered title sits between equal arrow slots, and an arrow exists only when that direction has another release.
-
-`github_ci.enabled` appears on the Terminal page under Status bar as "GitHub CI run status". Its existing reader and apply path persist it immediately, then `ConfigReloaded` updates [[crates/scribe-server/src/github_ci.rs#github_ci_enabled]] without restarting Scribe. Enabling it only makes later qualifying local pushes eligible for CI tracking; saving performs no `gh` authentication probe or GitHub request, so idle traffic stays zero.
 
 ### Notification Keys
 

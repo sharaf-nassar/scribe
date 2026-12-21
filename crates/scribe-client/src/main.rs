@@ -4,6 +4,7 @@ mod ipc_bridge;
 mod mirror_size;
 mod mirror_window;
 mod pane_shell;
+mod remote_connection;
 mod session_lifecycle;
 mod sync_frames;
 mod terminal;
@@ -776,11 +777,52 @@ impl RedrawSignal {
 
 /// The destination is known even before approval and after a lost connection.
 struct RemoteTarget {
+    recovery: remote_connection::Recovery,
+    peer: OnceLock<lan_dial::DeviceId>,
+    opening_zoom: ZoomState,
     route: PeerTransport,
     host: String,
     port: u16,
     label: String,
     disconnect: Notify,
+}
+
+impl RemoteTarget {
+    fn from_env() -> Option<Self> {
+        let (route, host, port) = remote_dial::target_from_env()?;
+        let label = std::env::var(remote_dial::REMOTE_NAME_ENV)
+            .ok()
+            .filter(|name| !name.trim().is_empty())
+            .unwrap_or_else(|| host.clone());
+        let saved = remote_zoom_path().and_then(|path| std::fs::read_to_string(path).ok());
+        let inherited = std::env::var(REMOTE_ZOOM_ENV).ok();
+        let opening_zoom = remote_opening_zoom(saved.as_deref(), inherited.as_deref());
+        Some(Self {
+            recovery: remote_connection::Recovery::default(),
+            peer: OnceLock::new(),
+            opening_zoom,
+            route,
+            host,
+            port,
+            label,
+            disconnect: Notify::new(),
+        })
+    }
+}
+
+const REMOTE_ZOOM_ENV: &str = "SCRIBE_REMOTE_ZOOM";
+
+fn remote_zoom_path() -> Option<PathBuf> {
+    scribe_common::app::current_state_dir().map(|dir| dir.join("remote-zoom"))
+}
+
+fn remote_opening_zoom(saved: Option<&str>, inherited: Option<&str>) -> ZoomState {
+    [saved, inherited]
+        .into_iter()
+        .flatten()
+        .find_map(|text| text.trim().parse().ok())
+        .map(ZoomState::at_level)
+        .unwrap_or_default()
 }
 
 fn native_titlebar(remote: Option<&RemoteTarget>) -> TitlebarOptions {
@@ -873,7 +915,7 @@ struct Shared {
     /// the confirmation modal a click on that CTA resolves to.
     update: Arc<Mutex<UpdateState>>,
     /// Server-owned CI snapshots keyed by repository root.
-    ci_runs: Arc<Mutex<CiRunBars>>,
+    ci_runs: Arc<Mutex<CiWindow>>,
     /// Host actions exist only on this machine's owning local connection.
     ci_owner_controls: bool,
     /// Grids a program renders for this window's tab mirrors; see
@@ -2103,13 +2145,97 @@ impl CursorBlink {
     }
 }
 
-type VisibleCiRun = (WorkspaceId, PathBuf, CiRunState, Option<CiRunDetails>);
+type CiKey = (PathBuf, String);
 
-/// One frame's collapsed band, measured once so the strip a region reserves
-/// and the band it paints share a row count.
+/// Expansion belongs to a region; the server subscribes once per connection and head.
+#[derive(Default)]
+struct CiWindow {
+    runs: CiRunBars,
+    expanded: HashMap<WorkspaceId, CiKey>,
+    subscribed: HashSet<CiKey>,
+    replaying: bool,
+}
+
+impl CiWindow {
+    fn begin_replay(&mut self) {
+        self.runs = CiRunBars::default();
+        self.subscribed.clear();
+        self.replaying = true;
+    }
+
+    fn toggle(&mut self, workspace_id: WorkspaceId, key: CiKey) {
+        if self.expanded.get(&workspace_id) == Some(&key) {
+            self.expanded.remove(&workspace_id);
+        } else {
+            if self.runs.retry_unavailable(&key) {
+                self.subscribed.remove(&key);
+            }
+            self.expanded.insert(workspace_id, key);
+        }
+    }
+
+    fn sync_interest(
+        &mut self,
+        roots: &[(WorkspaceId, PathBuf)],
+        visible: impl Fn(WorkspaceId) -> bool,
+        sink: &IpcSink,
+    ) {
+        // Welcome clears stale heads. The first SessionList ends the replay;
+        // an intervening frame must not forget the user's open panels.
+        if self.replaying {
+            return;
+        }
+        self.expanded.retain(|workspace_id, (root, head)| {
+            roots.iter().any(|(id, path)| id == workspace_id && path == root)
+                && self.runs.get(root).iter().any(|run| run.head_sha == *head)
+        });
+        let wanted = self
+            .expanded
+            .iter()
+            .filter(|(id, _)| visible(**id))
+            .map(|(_, key)| key.clone())
+            .collect::<HashSet<_>>();
+        self.subscribed.retain(|key| {
+            if wanted.contains(key) {
+                return true;
+            }
+            if let Err(error) =
+                sink.set_ci_run_details_interest(key.0.clone(), key.1.clone(), false)
+            {
+                tracing::warn!(%error, "CI detail close dropped");
+                return true;
+            }
+            false
+        });
+        for key in wanted {
+            if self.subscribed.contains(&key) {
+                continue;
+            }
+            if let Err(error) = sink.set_ci_run_details_interest(key.0.clone(), key.1.clone(), true)
+            {
+                tracing::warn!(%error, "CI detail open dropped");
+                continue;
+            }
+            self.subscribed.insert(key);
+        }
+    }
+}
+
+struct CiRegionFrame {
+    workspace_id: WorkspaceId,
+    repo_root: PathBuf,
+    rect: Rect,
+    terminal_floor: f32,
+    bands: Vec<CiBandFrame>,
+}
+
+/// Reservation and painting consume the same measured headers and job models.
 struct CiBandFrame {
-    model: CiBarModel,
+    model: Rc<CiBarModel>,
     layout: ci_bar::CiBandLayout,
+    live: bool,
+    panel_height: f32,
+    trace: Option<Rc<ci_bar::CiTraceModel>>,
 }
 
 struct TerminalView {
@@ -2363,12 +2489,8 @@ struct TerminalView {
     /// rebuilt: a fresh handle every frame would reset Tab order and drop an
     /// armed keyboard move's own focus on every repaint (A2-I6).
     row_focus: HashMap<WorkspaceId, HashMap<String, FocusHandle>>,
-    /// CI snapshots matched to the regions that currently own their repository.
-    visible_ci_runs: Vec<VisibleCiRun>,
-    /// This frame's measured collapsed bands, parallel to `visible_ci_runs`.
-    ci_band_frames: Vec<CiBandFrame>,
-    /// Client-local open panel identity; the server sees only interest changes.
-    ci_expanded: HashMap<WorkspaceId, (PathBuf, String)>,
+    /// Visible CI stacks measured against their owning regions.
+    ci_regions: Vec<CiRegionFrame>,
     /// Stable tab stops for each region's toggle plus owner-only actions.
     ci_action_focus: HashMap<(WorkspaceId, String), (FocusHandle, FocusHandle, FocusHandle)>,
     /// Stable tab stops for visible per-pane jump-to-bottom controls.
@@ -3099,6 +3221,9 @@ impl TerminalView {
         // window that has never been moved has no saved position at all. The
         // live rect is what "centre it on the window I opened it from" means.
         self.last_window_bounds = Some(bounds);
+        if self.shared.remote_target.is_some() {
+            return;
+        }
         let (board_pins, lane_pins, board_heights, board_text_scale) = self
             .shared
             .beads_boards
@@ -3156,8 +3281,15 @@ impl TerminalView {
     /// the only place it survived the quit. The font is built at the effective
     /// size here rather than rebuilt a frame later, so the window never paints
     /// a frame at the configured size on its way to the restored one.
-    fn opening_font(config: &ConfigRuntime, seed: &WindowSeed) -> (ZoomState, GridFont) {
-        let zoom = ZoomState::at_level(seed.restore_geometry.as_ref().map_or(0, |geom| geom.zoom));
+    fn opening_font(
+        config: &ConfigRuntime,
+        seed: &WindowSeed,
+        remote: Option<&RemoteTarget>,
+    ) -> (ZoomState, GridFont) {
+        let zoom = remote.map_or_else(
+            || ZoomState::at_level(seed.restore_geometry.as_ref().map_or(0, |geom| geom.zoom)),
+            |target| target.opening_zoom,
+        );
         (zoom, zoomed_font(&config.config().config.appearance, zoom))
     }
 
@@ -3228,7 +3360,7 @@ impl TerminalView {
         );
         let beads_editor =
             cx.new(|ctx| BeadsEditor::new(Arc::clone(&shared.beads_panels), window, ctx));
-        let (zoom, mut font) = Self::opening_font(&config, &seed);
+        let (zoom, mut font) = Self::opening_font(&config, &seed, shared.remote_target.as_deref());
         font.resolve_family(cx);
         let stats_config = config.config().config.terminal.status_bar_stats.clone();
         let terminal = &config.config().config.terminal;
@@ -3334,9 +3466,7 @@ impl TerminalView {
             flow_band_focus: HashMap::new(),
             flow_focused_node: HashMap::new(),
             row_focus: HashMap::new(),
-            visible_ci_runs: Vec::new(),
-            ci_band_frames: Vec::new(),
-            ci_expanded: HashMap::new(),
+            ci_regions: Vec::new(),
             ci_action_focus: HashMap::new(),
             jump_button_focus: HashMap::new(),
             x11_focus,
@@ -3418,7 +3548,7 @@ impl TerminalView {
     /// through the ordinary `KeyInput` path as UTF-8, exactly as the winit
     /// client's `Ime::Commit` arm did.
     fn commit_ime_text(&mut self, text: String, cx: &mut Context<Self>) {
-        if text.is_empty() {
+        if text.is_empty() || self.remote_recovering() || self.window_displaced() {
             return;
         }
         if let Some(palette) = &self.command_palette {
@@ -3777,27 +3907,6 @@ impl TerminalView {
             "config hot-reloaded"
         );
         cx.notify();
-    }
-
-    /// Republish every pane's grid size after a font edit changed cell metrics,
-    /// then resync each pane from the server's authoritative screen.
-    ///
-    /// The `Resize` re-runs `TIOCSWINSZ` on the server's PTY, which raises
-    /// `SIGWINCH` in the foreground process; a full-screen app answers by
-    /// redrawing against the new metrics and a line-oriented shell answers with
-    /// nothing at all. Either way this display-only client cannot re-derive the
-    /// resulting grid — it owns no PTY and never replays locally — so the
-    /// `Resize` is followed by a `RequestSnapshot` on the same ordered channel.
-    /// The server answers with the post-resize per-cell grid plus scrollback,
-    /// and [`dispatch_server_message`]'s `ScreenSnapshot` arm resets the pane
-    /// and replays it, so the window repaints from server state instead of
-    /// waiting for the next prompt.
-    ///
-    /// The cached sizes are cleared first, because new cell metrics change
-    /// every pane's cell count even though no split moved.
-    fn report_cell_metrics(&mut self, cx: &mut Context<Self>) {
-        self.pane_sizes.clear();
-        self.publish_pane_sizes(cx);
     }
 
     /// Apply live tab-row and status-band height edits and invalidate every
@@ -4475,6 +4584,9 @@ impl TerminalView {
     /// instead of discarding it.
     fn apply_zoom(&mut self, step: impl FnOnce(&mut ZoomState), cx: &mut Context<Self>) {
         step(&mut self.zoom);
+        if self.shared.remote_target.is_some() {
+            self.restore.geometry_dirty_since = Some(Instant::now());
+        }
         self.rebuild_font(cx);
         tracing::info!(level = self.zoom.level(), size = self.font.size, "terminal zoom changed");
     }
@@ -4485,7 +4597,8 @@ impl TerminalView {
         let appearance = self.config.config().config.appearance.clone();
         self.font = zoomed_font(&appearance, self.zoom);
         self.font.resolve_family(cx);
-        self.report_cell_metrics(cx);
+        // TerminalSize includes pixel metrics, so a font change needs no cache reset.
+        self.publish_pane_sizes(cx);
         cx.notify();
     }
 
@@ -4838,7 +4951,7 @@ impl TerminalView {
                     _ => WindowId::new(),
                 };
                 let label = self.remote_connect.peer_label();
-                if spawn_remote_picker_client(transport, host, port, id, &label) {
+                if spawn_remote_picker_client(transport, (host, port), id, &label, self.zoom) {
                     self.remote_connect.close();
                 } else {
                     self.remote_connect.launch_failed();
@@ -4949,7 +5062,12 @@ impl TerminalView {
         }
         if let Some(key_action) = key_action_for_automation(&action) {
             if origin == ActionOrigin::Local
-                && matches!(key_action, KeyAction::Layout(_))
+                && matches!(
+                    action,
+                    AutomationAction::ClosePane
+                        | AutomationAction::CloseTab
+                        | AutomationAction::NewWindow
+                )
                 && self.shared.share.lock().is_ok_and(|share| share.is_guest())
             {
                 self.offer_action_to_owner(action);
@@ -5233,6 +5351,9 @@ impl TerminalView {
     /// the approval prompt is an explicit Decline that still has to reach the
     /// server, because a peer is being held open waiting for it.
     fn route_dialog_outcome(&mut self, outcome: DialogOutcome, cx: &mut Context<Self>) {
+        if self.dismiss_retired_consent(cx) {
+            return;
+        }
         // Four consumers read state the dialog parked on the view, so take the
         // pending URI, the pending approval id and the pending clipboard prompt
         // up front and clear the update kind only once the update route (which
@@ -6531,11 +6652,16 @@ impl TerminalView {
         self.poll_window_list();
         self.poll_beads_board(window);
         self.poll_lan_approval(cx);
-        self.poll_agent_prompt(cx);
-        self.poll_clipboard(cx);
-        self.poll_remote_actions(window, cx);
+        self.dismiss_retired_consent(cx);
+        if !self.remote_recovering() && !self.window_displaced() {
+            self.poll_agent_prompt(cx);
+            self.poll_clipboard(cx);
+            self.poll_remote_actions(window, cx);
+        }
         if self.shared.remote_target.is_none() {
             self.poll_restore(cx);
+        } else {
+            self.flush_geometry_if_due();
         }
     }
 
@@ -6739,10 +6865,8 @@ impl TerminalView {
                     },
                 )
             });
-        let live_ci = self
-            .visible_ci_runs
-            .iter()
-            .any(|(_, _, state, _)| !state.stale && !ci_bar::terminal(state.rollup));
+        let live_ci =
+            self.ci_regions.iter().any(|region| region.bands.iter().any(|band| band.live));
         if live_prompt || live_ci {
             return Some(Duration::from_secs(1));
         }
@@ -7108,6 +7232,19 @@ impl TerminalView {
 
     /// Write the window's geometry now, keyed by the id `Welcome` assigned.
     fn flush_geometry_now(&mut self) {
+        if self.shared.remote_target.is_some() {
+            // Only an explicit zoom edit changes the default for later remote windows.
+            if self.restore.geometry_dirty_since.take().is_some()
+                && let Some(path) = remote_zoom_path()
+                && let Err(error) = scribe_common::config::write_atomic(
+                    &path,
+                    self.zoom.level().to_string().as_bytes(),
+                )
+            {
+                tracing::warn!(%error, "failed to save remote zoom");
+            }
+            return;
+        }
         self.restore.geometry_dirty_since = None;
         let (Some(window_id), Some(geometry)) =
             (self.restore.window_id, self.restore.geometry.clone())
@@ -7350,7 +7487,9 @@ impl TerminalView {
         // environment under the same id the next snapshot will point at.
         let binding = launch_binding_for(&launch, cwd.clone());
         let launch_id = binding.launch_id.clone();
-        self.restore.requested.push_back(binding);
+        if self.shared.remote_target.is_none() {
+            self.restore.requested.push_back(binding);
+        }
         let session_launch = SessionLaunch {
             workspace_id,
             size: self.focused_pane_size,
@@ -7587,7 +7726,9 @@ impl TerminalView {
             .or_else(|| self.pane_sizes.get(&session_id).copied())
             .unwrap_or(self.focused_pane_size);
         self.pane_sizes.insert(session_id, size);
-        self.resize_pane_grid(session_id, size);
+        if !self.shared.share.lock().is_ok_and(|share| share.shared_grid()) {
+            self.resize_pane_grid(session_id, size);
+        }
         if self.shell.focused_session(cx) == Some(session_id) {
             self.adopt_focused_pane_size(size);
         }
@@ -7977,7 +8118,9 @@ impl TerminalView {
         };
         let binding = launch_binding_for(&SessionLaunchValues::default(), cwd.clone());
         let launch_id = binding.launch_id.clone();
-        self.restore.requested.push_back(binding);
+        if self.shared.remote_target.is_none() {
+            self.restore.requested.push_back(binding);
+        }
         let session_launch = SessionLaunch {
             workspace_id,
             size: self.focused_pane_size,
@@ -8048,6 +8191,9 @@ impl TerminalView {
     /// it is exact rather than heuristic because the reported value *is* the
     /// wire payload.
     fn report_workspace_tree(&mut self, cx: &mut Context<Self>) {
+        if self.remote_recovering() || self.window_displaced() {
+            return;
+        }
         // The strip is the region tab lists the report carries, so it is read
         // once here and handed down rather than reached for per region.
         let tabs = self.shared.tabs.lock().map(|tabs| tabs.clone()).unwrap_or_default();
@@ -8142,13 +8288,8 @@ impl TerminalView {
             .map(|placement| self.grid_size_for(self.painted_pane_rect(placement)))
     }
 
-    /// Tell the server (and each local grid) how big every pane now is.
-    ///
-    /// A `Resize` alone would leave the pane showing a grid it can no longer
-    /// hold, because this client owns no PTY and never reflows locally, so each
-    /// changed pane also reshapes its display grid and asks for the
-    /// authoritative screen back. Unchanged panes are skipped, so a redraw
-    /// storm never turns into a `RequestSnapshot` storm.
+    /// Publish each changed viewport. In a share, the PTY may stay smaller
+    /// than this pane. Keep rendering its grid until the server pushes a reflow.
     fn publish_pane_sizes(&mut self, cx: &mut Context<Self>) {
         // Before the first paint the only viewport on offer is the synthetic
         // COLUMNS x ROWS fallback, which is not the band this window will have.
@@ -8174,10 +8315,14 @@ impl TerminalView {
         // A pane the reader reattached without announcing a grid
         // ([`reattach_visible_sessions`]) has to be re-published even though
         // nothing about the layout moved, so forget what was last sent for it.
-        if let Ok(mut deferred) = self.shared.deferred_grids.lock() {
-            for session_id in deferred.drain(..) {
-                self.pane_sizes.remove(&session_id);
-            }
+        let deferred = self
+            .shared
+            .deferred_grids
+            .lock()
+            .map(|mut ids| std::mem::take(&mut *ids))
+            .unwrap_or_default();
+        for id in &deferred {
+            self.pane_sizes.remove(id);
         }
         let placements = self.shell.placements(viewport, self.tab_bar_height, cx);
         let live: HashSet<SessionId> =
@@ -8194,6 +8339,7 @@ impl TerminalView {
             |tabs| tabs.entries().map(|tab| tab.session_id).collect(),
         );
         self.pane_sizes.retain(|session, _| live.contains(session) || open.contains(session));
+        let shared_grid = self.shared.share.lock().is_ok_and(|share| share.shared_grid());
         for placement in placements {
             let size = self.grid_size_for(self.painted_pane_rect(&placement));
             if placement.focused {
@@ -8203,13 +8349,10 @@ impl TerminalView {
             if self.pane_sizes.get(&session_id) == Some(&size) {
                 continue;
             }
-            self.pane_sizes.insert(session_id, size);
-            // A grid already at exactly this size holds a rebuild applied at
-            // this size — the authoritative screen. Asking for another
-            // snapshot would pay a full replay for identical bytes; only the
-            // `Resize` still goes out so the server owns the size (a no-op
-            // there too when it matches, per the tmux rule).
-            let reshaped = self.resize_pane_grid(session_id, size);
+            let first = self.pane_sizes.insert(session_id, size).is_none();
+            // Fresh shells have no attach replay to seed their display grid.
+            let needs_seed = first && !deferred.contains(&session_id);
+            let reshaped = (!shared_grid || needs_seed) && self.resize_pane_grid(session_id, size);
             let mut result = self.sink.resize(session_id, size);
             if reshaped {
                 result = result.and_then(|()| self.sink.request_snapshot(session_id));
@@ -8301,7 +8444,14 @@ impl TerminalView {
         // earlier departure; retaining the collapsed local tree would strand
         // its returning tabs without a region.
         let unused = self.shell.is_unused(cx);
-        if !topology.should_adopt(unused, &self.reported_trees, &self.shell.region_workspaces(cx)) {
+        let interrupted_split = self.shared.remote_target.is_some() && self.shell.has_pending();
+        if !interrupted_split
+            && !topology.should_adopt(
+                unused,
+                &self.reported_trees,
+                &self.shell.region_workspaces(cx),
+            )
+        {
             tracing::info!("window already has a layout; ignoring the server workspace tree");
             return false;
         }
@@ -11641,9 +11791,14 @@ impl TerminalView {
     ) -> Option<Rect> {
         let geometry = self.region_geometry();
         if pinned {
+            let terminal = self
+                .ci_regions
+                .iter()
+                .find(|region| region.workspace_id == workspace_id)
+                .map_or(self.font.line_height * 3.0, |region| region.terminal_floor);
             self.shell.reserved_board_rect(
                 workspace_id,
-                BoardReservation { height, terminal: self.font.line_height * 3.0 },
+                BoardReservation { height, terminal },
                 geometry,
                 cx,
             )
@@ -13571,6 +13726,8 @@ impl TerminalView {
     /// types; legacy mode and every other Kitty flag continue to swallow them.
     fn on_key_up(&mut self, event: &KeyUpEvent) {
         if self.remote_connect.is_active()
+            || self.remote_recovering()
+            || self.window_displaced()
             || self.disconnect_dialog.is_some()
             || self.command_palette.is_some()
         {
@@ -14117,35 +14274,14 @@ fn ci_action_ids(workspace_id: WorkspaceId, head_sha: &str) -> (ElementId, Eleme
     )
 }
 
-fn visible_ci_runs(runs: &CiRunBars, workspace_id: WorkspaceId, root: &Path) -> Vec<VisibleCiRun> {
-    runs.get(root)
-        .iter()
-        .map(|state| {
-            let details = runs.details(root, &state.head_sha).cloned();
-            (workspace_id, root.to_path_buf(), state.clone(), details)
-        })
-        .collect()
-}
-
-fn ci_panel_height(details: Option<&CiRunDetails>, stale: bool) -> f32 {
-    details.map_or(ci_bar::CI_TRACE_LOADING_HEIGHT, |details| {
-        ci_bar::CiTraceModel::build(details, 0, stale).height()
-    })
-}
-
 /// The expanded job trace for `state`, frozen at its last refresh when stale.
-fn ci_trace_model(
-    state: &CiRunState,
-    details: Option<&CiRunDetails>,
-    now: u64,
-) -> Option<ci_bar::CiTraceModel> {
+fn ci_trace_model(state: &CiRunState, details: &CiRunDetails, now: u64) -> ci_bar::CiTraceModel {
     let trace_now = if state.stale {
         state.workflows.iter().filter_map(|workflow| workflow.updated_at_epoch_secs).max()
     } else {
         None
     };
-    details
-        .map(|details| ci_bar::CiTraceModel::build(details, trace_now.unwrap_or(now), state.stale))
+    ci_bar::CiTraceModel::build(details, trace_now.unwrap_or(now), state.stale)
 }
 
 impl TerminalView {
@@ -14861,95 +14997,109 @@ impl TerminalView {
         self.shared.generation.bump();
     }
 
+    fn ci_snapshot(&self, now: u64) -> (CiRunBars, HashMap<WorkspaceId, CiKey>) {
+        let Ok(mut ci) = self.shared.ci_runs.lock() else {
+            tracing::warn!("CI run state mutex poisoned; hiding bands");
+            return (CiRunBars::default(), HashMap::new());
+        };
+        ci.runs.retire(now);
+        // Job snapshots are shared; release the reader before shaping text.
+        (ci.runs.clone(), ci.expanded.clone())
+    }
+
     /// Match repository-keyed CI snapshots to the regions that own them.
     fn sync_ci_run_strips(&mut self, window: &Window, cx: &mut Context<Self>) {
         let roots = self.shell.region_project_roots(cx);
-        let now = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_secs();
-        self.visible_ci_runs = self.shared.ci_runs.lock().map_or_else(
-            |_| {
-                tracing::warn!("CI run state mutex poisoned; hiding bands");
-                Vec::new()
-            },
-            |mut runs| {
-                // The server clears a finished head when its time on show is
-                // up. One it was replaced before clearing is dropped here.
-                runs.retire(now);
-                roots
-                    .into_iter()
-                    .flat_map(|(workspace_id, root)| visible_ci_runs(&runs, workspace_id, &root))
-                    .collect()
-            },
-        );
-        let visible = self
-            .visible_ci_runs
-            .iter()
-            .map(|(workspace_id, repo_root, state, _)| {
-                (*workspace_id, repo_root.clone(), state.head_sha.clone())
-            })
-            .collect::<HashSet<_>>();
-        let closed = self
-            .ci_expanded
-            .iter()
-            .filter(|(workspace_id, (repo_root, head_sha))| {
-                !visible.contains(&(**workspace_id, repo_root.clone(), head_sha.clone()))
-            })
-            .map(|(workspace_id, request)| (*workspace_id, request.clone()))
-            .collect::<Vec<_>>();
-        for (workspace_id, (repo_root, head_sha)) in closed {
-            self.ci_expanded.remove(&workspace_id);
-            self.set_ci_detail_interest(repo_root, head_sha, false);
-        }
-        let bands = visible
-            .iter()
-            .map(|(workspace_id, _, head_sha)| (*workspace_id, head_sha.clone()))
-            .collect::<HashSet<_>>();
-        self.ci_action_focus.retain(|band, _| bands.contains(band));
-        for (workspace_id, head_sha) in &bands {
-            self.ensure_ci_action_focus(*workspace_id, head_sha.clone(), cx);
-        }
-        // Measure each band against its region's width before reserving: a
-        // crowded run wraps its cells onto more rows, and the strip must
-        // reserve exactly the rows the band paints.
+        let now =
+            scribe_common::protocol::epoch_secs(std::time::SystemTime::now()).unwrap_or_default();
+        let (runs, expanded) = self.ci_snapshot(now);
         let viewport = self.pane_viewport();
-        let widths = self
-            .shell
-            .workspace_rects(viewport, cx)
-            .into_iter()
-            .map(|(workspace_id, rect)| (workspace_id, rect.width))
-            .collect::<HashMap<_, _>>();
-        self.ci_band_frames = self
-            .visible_ci_runs
-            .iter()
-            .map(|(workspace_id, _, state, _)| {
-                let model = CiBarModel::build(state, now, self.shared.ci_owner_controls);
-                let width = widths.get(workspace_id).copied().unwrap_or(viewport.width);
-                let layout = ci_bar::measure_layout(&model, &self.font.family, width, window);
-                CiBandFrame { model, layout }
-            })
-            .collect();
-        let mut strips: HashMap<WorkspaceId, f32> = HashMap::new();
-        for ((workspace_id, repo_root, state, details), frame) in
-            self.visible_ci_runs.iter().zip(&self.ci_band_frames)
-        {
-            let expanded = self
-                .ci_expanded
-                .get(workspace_id)
-                .is_some_and(|open| open.0 == *repo_root && open.1 == state.head_sha);
-            let panel = if expanded { ci_panel_height(details.as_ref(), state.stale) } else { 0.0 };
-            *strips.entry(*workspace_id).or_default() += frame.layout.height() + panel;
-        }
-        // Stacked bands and an open panel yield before the terminal does, on
-        // the same three-row floor a pinned Beads board reserves.
-        let floor = self.font.line_height * 3.0;
-        for (workspace_id, rect) in self.shell.workspace_rects(viewport, cx) {
-            if let Some(strip) = strips.get_mut(&workspace_id) {
-                *strip = strip.min((rect.height - floor).max(0.0));
+        let rects: HashMap<_, _> = self.shell.workspace_rects(viewport, cx).into_iter().collect();
+        let mut models = HashMap::new();
+        let mut traces = HashMap::new();
+        let owner = self.shared.ci_owner_controls;
+        let mut models_for = |key: CiKey, state: &CiRunState, open: bool| {
+            let model = models
+                .entry(key.clone())
+                .or_insert_with(|| Rc::new(CiBarModel::build(state, now, owner)));
+            if !open {
+                return (Rc::clone(model), None, 0.0);
             }
+            let trace = runs.details(&key.0, &key.1).map(|details| {
+                Rc::clone(
+                    traces
+                        .entry(key)
+                        .or_insert_with(|| Rc::new(ci_trace_model(state, details, now))),
+                )
+            });
+            let height = trace
+                .as_deref()
+                .map_or(ci_bar::CI_TRACE_LOADING_HEIGHT, ci_bar::CiTraceModel::height);
+            (Rc::clone(model), trace, height)
+        };
+        let mut strips = HashMap::new();
+        let mut visible = HashSet::new();
+        self.ci_regions.clear();
+        for (workspace_id, repo_root) in &roots {
+            let Some(region) = rects.get(workspace_id) else { continue };
+            let heads @ [_, ..] = runs.get(repo_root) else { continue };
+            let mut bands = Vec::with_capacity(heads.len());
+            let (mut headers, mut panel) = (0.0, 0.0);
+            for state in heads {
+                let key = (repo_root.clone(), state.head_sha.clone());
+                let open = expanded.get(workspace_id) == Some(&key);
+                let (model, trace, panel_height) = models_for(key, state, open);
+                let layout =
+                    ci_bar::measure_layout(&model, &self.font.family, region.width, window);
+                headers += layout.height();
+                panel += panel_height;
+                bands.push(CiBandFrame {
+                    model,
+                    layout,
+                    live: !state.stale && !ci_bar::terminal(state.rollup),
+                    panel_height,
+                    trace,
+                });
+            }
+            let terminal_floor = self.terminal_floor(*workspace_id);
+            let Some((rect, panel_viewport)) =
+                PaneShell::ci_rect(*region, self.tab_bar_height, terminal_floor, headers, panel)
+            else {
+                continue;
+            };
+            for band in &mut bands {
+                band.panel_height = band.panel_height.min(panel_viewport);
+                let head = band.model.head_sha.clone();
+                self.ensure_ci_action_focus(*workspace_id, head.clone(), cx);
+                visible.insert((*workspace_id, head));
+            }
+            strips.insert(*workspace_id, rect.height);
+            self.ci_regions.push(CiRegionFrame {
+                workspace_id: *workspace_id,
+                repo_root: repo_root.clone(),
+                rect,
+                terminal_floor,
+                bands,
+            });
         }
+        if let Ok(mut ci) = self.shared.ci_runs.lock() {
+            ci.sync_interest(&roots, |id| strips.contains_key(&id), &self.sink);
+        }
+        self.ci_action_focus.retain(|key, _| visible.contains(key));
         self.shell.set_ci_strips(strips);
+    }
+
+    /// Leave three text rows inside the pane card, after its insets and prompt strip.
+    fn terminal_floor(&self, workspace_id: WorkspaceId) -> f32 {
+        let prompt = self
+            .shell
+            .region_shown_session(workspace_id)
+            .and_then(|tab| self.shell.tab_focused_session(tab))
+            .map_or(0.0, |session| self.pane_prompt_bar_height(session));
+        (self.font.line_height * 3.0
+            + prompt
+            + 2.0 * (PANE_CARD_MARGIN + PANE_BORDER_WIDTH + PANE_CONTENT_PADDING))
+            .ceil()
     }
 
     fn ensure_ci_action_focus(
@@ -14984,12 +15134,6 @@ impl TerminalView {
         })
     }
 
-    fn set_ci_detail_interest(&self, repo_root: PathBuf, head_sha: String, interested: bool) {
-        if let Err(error) = self.sink.set_ci_run_details_interest(repo_root, head_sha, interested) {
-            tracing::warn!(%error, "CI detail interest dropped: IPC writer closed");
-        }
-    }
-
     // @lat: [[client#GPUI CI Run Bar#Demand-driven job data]]
     fn toggle_ci_trace(
         &mut self,
@@ -14998,20 +15142,8 @@ impl TerminalView {
         head_sha: String,
         cx: &mut Context<Self>,
     ) {
-        if self
-            .ci_expanded
-            .get(&workspace_id)
-            .is_some_and(|open| open.0 == repo_root && open.1 == head_sha)
-        {
-            self.ci_expanded.remove(&workspace_id);
-            self.set_ci_detail_interest(repo_root, head_sha, false);
-        } else {
-            if let Some((old_root, old_head)) =
-                self.ci_expanded.insert(workspace_id, (repo_root.clone(), head_sha.clone()))
-            {
-                self.set_ci_detail_interest(old_root, old_head, false);
-            }
-            self.set_ci_detail_interest(repo_root, head_sha, true);
+        if let Ok(mut ci) = self.shared.ci_runs.lock() {
+            ci.toggle(workspace_id, (repo_root, head_sha));
         }
         cx.notify();
     }
@@ -15031,80 +15163,65 @@ impl TerminalView {
         })
     }
 
-    fn ci_run_rect(&self, workspace_id: WorkspaceId, band: (f32, f32), cx: &App) -> Option<Rect> {
-        self.shell.ci_bar_rect(workspace_id, band, self.region_geometry(), cx)
-    }
-
-    /// Paint one collapsed trace band in each region whose repository has CI state.
+    /// The stack itself scrolls only if its headers and one job exceed the strip.
     fn render_ci_run_bars(&self, cx: &mut Context<Self>) -> Vec<gpui::AnyElement> {
-        let now = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_secs();
         let colors = CiBarColors::from_theme(&self.config.config().theme, self.opacity);
         let animations = AnimationSettings::from_config(&self.config.config().config);
-        let mut offsets: HashMap<WorkspaceId, f32> = HashMap::new();
-        self.visible_ci_runs
+        self.ci_regions
             .iter()
-            .zip(&self.ci_band_frames)
-            .filter_map(|((workspace_id, repo_root, state, details), frame)| {
-                let CiBandFrame { model, layout } = frame;
-                let (open_id, dismiss_id) = ci_action_ids(*workspace_id, &state.head_sha);
-                let (toggle_focus, open_focus, dismiss_focus) = self
-                    .ci_action_focus
-                    .get(&(*workspace_id, state.head_sha.clone()))
-                    .cloned()
-                    .map(|(toggle, open, dismiss)| (toggle, Some(open), Some(dismiss)))?;
-                let expanded = self
-                    .ci_expanded
-                    .get(workspace_id)
-                    .is_some_and(|open| open.0 == *repo_root && open.1 == state.head_sha);
-                let height = layout.height()
-                    + if expanded { ci_panel_height(details.as_ref(), state.stale) } else { 0.0 };
-                let offset = offsets.entry(*workspace_id).or_default();
-                let rect = self.ci_run_rect(*workspace_id, (*offset, height), cx);
-                *offset += height;
-                let rect = rect?;
-                let trace =
-                    expanded.then(|| ci_trace_model(state, details.as_ref(), now)).flatten();
-                let on_open = model.open_url.clone().map(Self::ci_open_handler);
-                let on_dismiss = self
-                    .shared
-                    .ci_owner_controls
-                    .then(|| self.ci_dismiss_handler(repo_root.clone(), model.head_sha.clone()));
-                let on_toggle = Self::ci_toggle_handler(
-                    *workspace_id,
-                    repo_root.clone(),
-                    model.head_sha.clone(),
-                    cx,
-                );
-                Some(ci_bar::render(
-                    model,
-                    &colors,
-                    ci_bar::CiBarRender {
-                        id: gpui::ElementId::Name(
-                            format!("ci-run-{workspace_id}-{}", state.head_sha).into(),
-                        ),
-                        trace_id: gpui::ElementId::Name(
-                            format!("ci-trace-{workspace_id}-{}", state.head_sha).into(),
-                        ),
-                        open_id,
-                        dismiss_id,
-                        rect,
-                        layout: *layout,
-                        font_family: self.font.family.clone(),
-                        accent: self.region_accent(*workspace_id, cx),
-                        animations,
-                        expanded,
-                        trace,
-                        toggle_focus,
-                        open_focus,
-                        dismiss_focus,
-                        on_toggle,
-                        on_open,
-                        on_dismiss,
-                    },
-                ))
+            .map(|region| {
+                let CiRegionFrame { workspace_id, repo_root, rect, bands, .. } = region;
+                let region_id = workspace_id.to_full_string();
+                let accent = self.region_accent(*workspace_id, cx);
+                let children = bands.iter().filter_map(|frame| {
+                    let model = &frame.model;
+                    let head = &model.head_sha;
+                    let (open_id, dismiss_id) = ci_action_ids(*workspace_id, head);
+                    let (toggle_focus, open_focus, dismiss_focus) =
+                        self.ci_action_focus.get(&(*workspace_id, head.clone())).cloned()?;
+                    let on_open = model.open_url.clone().map(Self::ci_open_handler);
+                    let on_dismiss = self
+                        .shared
+                        .ci_owner_controls
+                        .then(|| self.ci_dismiss_handler(repo_root.clone(), head.clone()));
+                    let on_toggle =
+                        Self::ci_toggle_handler(*workspace_id, repo_root.clone(), head.clone(), cx);
+                    Some(ci_bar::render(
+                        model,
+                        &colors,
+                        ci_bar::CiBarRender {
+                            id: ElementId::from(format!("ci-run-{region_id}-{head}")),
+                            trace_id: ElementId::from(format!("ci-trace-{region_id}-{head}")),
+                            open_id,
+                            dismiss_id,
+                            panel_height: frame.panel_height,
+                            layout: frame.layout,
+                            font_family: self.font.family.clone(),
+                            accent,
+                            animations,
+                            trace: frame.trace.clone(),
+                            toggle_focus,
+                            open_focus: Some(open_focus),
+                            dismiss_focus: Some(dismiss_focus),
+                            on_toggle,
+                            on_open,
+                            on_dismiss,
+                        },
+                    ))
+                });
+                div()
+                    .id(ElementId::from(format!("ci-stack-{region_id}")))
+                    .absolute()
+                    .left(px(rect.x))
+                    .top(px(rect.y))
+                    .w(px(rect.width))
+                    .h(px(rect.height))
+                    .overflow_hidden()
+                    .overflow_y_scroll()
+                    .flex()
+                    .flex_col()
+                    .children(children)
+                    .into_any_element()
             })
             .collect()
     }
@@ -15444,7 +15561,45 @@ impl TerminalView {
         Some((pane, anchor))
     }
 
-    /// Build the active remote-connect picker above normal terminal chrome.
+    /// Never send a decision from a previous connection to its replacement.
+    fn dismiss_retired_consent(&mut self, cx: &mut Context<Self>) -> bool {
+        if self
+            .shared
+            .remote_target
+            .as_ref()
+            .is_some_and(|target| target.recovery.take_retired_consent())
+            && (self.clipboard.pending_prompt.take().is_some()
+                || self.pending_agent_prompt.take().is_some())
+        {
+            self.dialog = None;
+            cx.notify();
+            return true;
+        }
+        false
+    }
+
+    fn remote_recovering(&self) -> bool {
+        self.shared.remote_target.as_ref().is_some_and(|target| target.recovery.active())
+    }
+
+    fn build_reconnect_overlay(&self) -> Option<gpui::AnyElement> {
+        let target = self.shared.remote_target.clone()?;
+        let view = target.recovery.view()?;
+        Some(remote_picker_overlay(
+            &view,
+            &RemotePickerColors::from(&self.chrome),
+            &self.remote_scroll,
+            false,
+            move |row, _| {
+                target.recovery.respond(if row.is_some() {
+                    PickerKey::Enter
+                } else {
+                    PickerKey::Escape
+                });
+            },
+        ))
+    }
+
     fn build_remote_picker_overlay(&self, cx: &Context<Self>) -> Option<gpui::AnyElement> {
         if !self.remote_connect.is_active() {
             return None;
@@ -15454,6 +15609,7 @@ impl TerminalView {
             &self.remote_connect.view(),
             &RemotePickerColors::from(&self.chrome),
             &self.remote_scroll,
+            true,
             move |index, app| {
                 let Some(view) = view.upgrade() else { return };
                 view.update(app, |this, ctx| {
@@ -15565,9 +15721,25 @@ impl TerminalView {
         self.on_key_down(event, cx);
     }
 
+    fn capture_reconnect_key(&self, event: &KeyDownEvent) -> bool {
+        let Some(target) = &self.shared.remote_target else { return false };
+        if self.disconnect_dialog.is_some() || !target.recovery.active() {
+            return false;
+        }
+        if event.is_held {
+            return true;
+        }
+        match event.keystroke.key.as_str() {
+            "escape" => target.recovery.respond(PickerKey::Escape),
+            "enter" | "return" => target.recovery.respond(PickerKey::Enter),
+            _ => {}
+        }
+        true
+    }
+
     fn attach_root_interactions(root: gpui::Div, cx: &mut Context<Self>) -> gpui::Div {
         root.capture_key_down(cx.listener(|view, event: &KeyDownEvent, window, ctx| {
-            if view.compositor_overlay_active(event) {
+            if view.capture_reconnect_key(event) || view.compositor_overlay_active(event) {
                 ctx.stop_propagation();
                 return;
             }
@@ -15763,6 +15935,7 @@ impl Render for TerminalView {
             .children(workspace_drag_layers)
             .children(tab_drag_overlay)
             .children(displaced)
+            .children(self.build_reconnect_overlay())
             // Leaving must stay possible even when another device has control.
             .children(self.disconnect_dialog.clone())
     }
@@ -15862,10 +16035,10 @@ async fn probe_picker_windows(
 /// remote attachment is a fresh client process with its own GPUI window.
 fn spawn_remote_picker_client(
     transport: PeerTransport,
-    host: &str,
-    port: u16,
+    (host, port): (&str, u16),
     window_id: WindowId,
     label: &str,
+    zoom: ZoomState,
 ) -> bool {
     let exe = std::env::current_exe().unwrap_or_else(|_| std::path::PathBuf::from("scribe-client"));
     let mut command = std::process::Command::new(&exe);
@@ -15881,6 +16054,7 @@ fn spawn_remote_picker_client(
     }
     command.env(remote_dial::REMOTE_WINDOW_ENV, window_id.to_full_string());
     command.env(remote_dial::REMOTE_NAME_ENV, label);
+    command.env(REMOTE_ZOOM_ENV, zoom.level().to_string());
     command.env_remove(remote_dial::REMOTE_TAKEOVER_ENV);
     match command.spawn() {
         Ok(child) => {
@@ -15955,9 +16129,12 @@ fn default_terminal_size() -> TerminalSize {
 /// with them. The result is clamped to the
 /// display so a large `appearance.font_size` cannot push the status bar off the
 /// screen instead of off the window.
-fn startup_window_size(cx: &App) -> Size<Pixels> {
+fn startup_window_size(cx: &App, remote: Option<&RemoteTarget>) -> Size<Pixels> {
     let appearance = load_config().unwrap_or_default().appearance;
-    let font = GridFont::from_appearance(&appearance);
+    let font = zoomed_font(
+        &appearance,
+        remote.map_or_else(ZoomState::default, |target| target.opening_zoom),
+    );
     let wanted = window_chrome::default_window_size(
         COLUMNS,
         ROWS,
@@ -16165,13 +16342,7 @@ fn prepare_window_backend(
 ) -> PreparedWindowBackend {
     let WindowBackend { claim, join_intent, initial_session, initial_action_completion, fan_out } =
         window;
-    let remote_target = remote_dial::target_from_env().map(|(route, host, port)| {
-        let label = std::env::var(remote_dial::REMOTE_NAME_ENV)
-            .ok()
-            .filter(|name| !name.trim().is_empty())
-            .unwrap_or_else(|| host.clone());
-        Arc::new(RemoteTarget { route, host, port, label, disconnect: Notify::new() })
-    });
+    let remote_target = RemoteTarget::from_env().map(Arc::new);
     let ci_owner_controls =
         matches!(join_intent, LocalJoinIntent::Plain) && remote_target.is_none();
     let Some(process_shutdown) = PROCESS_SHUTDOWN.get().map(Arc::clone) else {
@@ -16208,7 +16379,7 @@ fn prepare_window_backend(
         chrome_metadata: Arc::new(Mutex::new(ChromeMetadata::new())),
         share: Arc::new(Mutex::new(ShareChrome::new())),
         update: Arc::new(Mutex::new(UpdateState::default())),
-        ci_runs: Arc::new(Mutex::new(CiRunBars::default())),
+        ci_runs: Arc::new(Mutex::new(CiWindow::default())),
         ci_owner_controls,
         mirror_feeds: Arc::default(),
         lifecycle: Arc::new(Mutex::new(WindowLifecycle::new())),
@@ -17147,9 +17318,9 @@ fn open_window(
     terminal_size: TerminalSize,
     cold_start: ColdStart,
 ) -> Option<WindowHandle<TerminalView>> {
-    let bounds = cold_start
-        .initial_bounds
-        .unwrap_or_else(|| Bounds::centered(None, startup_window_size(cx), cx));
+    let bounds = cold_start.initial_bounds.unwrap_or_else(|| {
+        Bounds::centered(None, startup_window_size(cx, shared.remote_target.as_deref()), cx)
+    });
     #[cfg(target_os = "linux")]
     let x11_initial_position = x11_fresh_window_position(&cold_start, bounds);
     // A cold-restart window knows its record before it opens, so its pinned
@@ -17351,15 +17522,13 @@ const OUTBOUND_TEAR_REASON: &str = "outbound queue full; the server is not drain
 /// listener owns the socket. The reader therefore returns normally from the
 /// user's perspective, but it must not be the lifetime of the window's IPC
 /// thread: the next dial repeats the protocol handshake and lets `SessionList`
-/// rebuild the existing topology. Remote dials retain their explicit
-/// one-shot failure contract, because retrying a rejected peer would leave a
-/// window indefinitely aimed at the wrong machine.
+/// rebuild the existing topology. Remote recovery has separate rules for
+/// approval, user cancellation and uncertain input.
 // @lat: [[client#GPUI Client Spike#Session Lifecycle#Server upgrade reconnect]]
 async fn supervise_connection(mut ctx: IpcThread) {
     const INITIAL_RECONNECT_DELAY: Duration = Duration::from_millis(100);
     const MAX_RECONNECT_DELAY: Duration = Duration::from_secs(2);
 
-    let retry_local = ctx.shared.remote_target.is_none();
     let mut reconnect_delay = INITIAL_RECONNECT_DELAY;
     // Whether the dial now running was made to take a displaced window back.
     let mut reclaiming = false;
@@ -17380,8 +17549,16 @@ async fn supervise_connection(mut ctx: IpcThread) {
         Arc::clone(&ctx.shared.prompt_marks),
     );
 
+    if let Some(target) = ctx.shared.remote_target.clone() {
+        tokio::select! {
+            biased;
+            () = target.disconnect.notified() => {},
+            () = remote_connection::supervise(&mut ctx, &target, dial_remote) => {},
+        }
+        return;
+    }
     loop {
-        let result = run_connection(&mut ctx).await;
+        let result = run_local_connection(&mut ctx).await;
         // A killed window's backend is done: its sessions are destroyed and its
         // window is gone from the workspace manager, so a redial would claim
         // (see [`IpcThread::window_claim`]) a window id the server no longer
@@ -17395,18 +17572,8 @@ async fn supervise_connection(mut ctx: IpcThread) {
         // so the Result alone cannot distinguish them from failed dial attempts.
         // Consume the shared connection marker before choosing the next delay:
         // every new outage starts at the short initial retry interval.
-        if ctx.shared.connected.swap(false, Ordering::AcqRel) {
+        if connection_ended(&ctx) {
             reconnect_delay = INITIAL_RECONNECT_DELAY;
-            let torn = ctx
-                .shared
-                .workspace_transfers
-                .lock()
-                .is_ok_and(|mut transfers| transfers.disconnected());
-            let moved =
-                ctx.shared.workspace_moves.lock().is_ok_and(|mut moves| moves.disconnected());
-            if torn || moved {
-                ctx.shared.generation.bump();
-            }
         }
 
         if redial_for_reclaim(&ctx.shared.reclaim, &mut reclaiming) {
@@ -17421,19 +17588,7 @@ async fn supervise_connection(mut ctx: IpcThread) {
                 // autostart, a rejected dial — is the first thing anyone
                 // diagnosing a dead window needs, long after the window is gone.
                 tracing::warn!(%error, "server connection failed");
-                if !retry_local {
-                    set_status(
-                        &ctx.shared.status,
-                        &ctx.shared.generation,
-                        format!("server connection failed: {error}"),
-                    );
-                    return;
-                }
             }
-        }
-
-        if !retry_local {
-            return;
         }
 
         // A queue still at its cap outranks the generic "connection lost" line:
@@ -17471,23 +17626,17 @@ fn redial_for_reclaim(reclaim: &AtomicBool, reclaiming: &mut bool) -> bool {
     false
 }
 
-/// Establish this client's one connection and serve it until it closes.
-///
-/// The default is the local Unix socket. A dial hook
-/// ([`remote_dial::target_from_env`]) instead points the client at another
-/// machine, by its local-network address or its Tailscale one. Either way it is
-/// reached over TCP + pinned mutual TLS and gated by the owning side's device
-/// approval before a single byte of window state flows. Past that gate the
-/// streams are interchangeable, so both paths converge on [`serve_connection`].
-async fn run_connection(ctx: &mut IpcThread) -> Result<(), String> {
-    if let Some(target) = ctx.shared.remote_target.clone() {
-        return tokio::select! {
-            biased;
-            () = target.disconnect.notified() => Ok(()),
-            result = run_remote_connection(ctx, target.route, target.host.clone(), target.port) => result,
-        };
+fn connection_ended(ctx: &IpcThread) -> bool {
+    if !ctx.shared.connected.swap(false, Ordering::AcqRel) {
+        return false;
     }
-    run_local_connection(ctx).await
+    let torn =
+        ctx.shared.workspace_transfers.lock().is_ok_and(|mut transfers| transfers.disconnected());
+    let moved = ctx.shared.workspace_moves.lock().is_ok_and(|mut moves| moves.disconnected());
+    if torn || moved {
+        ctx.shared.generation.bump();
+    }
+    true
 }
 
 /// Connect to this machine's own server over the local Unix socket.
@@ -17548,73 +17697,53 @@ async fn run_local_connection(ctx: &mut IpcThread) -> Result<(), String> {
     serve_connection(ctx, reader, writer, Transport::Local(probes)).await
 }
 
-/// Dial a peer by `route` over TCP + pinned mutual TLS, run the `LanHello`
-/// preamble and the owning side's device-approval gate, and only then serve the
-/// connection.
-///
-/// Every failure short of acceptance is terminal for this process: the client
-/// was launched to control that peer, so falling back to the local server would
-/// silently attach the user to the wrong machine. The typed refusal is
-/// published to the window before the process gives up, so the last thing on
-/// screen names why (UX-002).
-async fn run_remote_connection(
-    ctx: &mut IpcThread,
-    route: PeerTransport,
-    host: String,
-    port: u16,
-) -> Result<(), String> {
-    let lan = Arc::clone(&ctx.shared.lan);
-    let status = Arc::clone(&ctx.shared.status);
-    let generation = Arc::clone(&ctx.shared.generation);
+/// Every replacement stream must prove the same identity and pass approval
+/// before the supervisor can claim the window.
+async fn dial_remote(
+    shared: &Shared,
+    target: &RemoteTarget,
+) -> Result<lan_dial::LanStream, remote_connection::Failure> {
+    use remote_connection::Failure;
+    let (host, port, route) = (target.host.clone(), target.port, target.route);
+    let lan = &shared.lan;
+    let status = &shared.status;
+    let generation = &shared.generation;
     tracing::info!(%host, port, ?route, "dialing a remote peer instead of the local socket");
-    publish_lan_status(&lan, &status, &generation, false, |chrome| chrome.begin_dial(route));
+    publish_lan_status(lan, status, generation, false, |chrome| chrome.begin_dial(route));
 
-    let dialer = LanDialer::build(host, port).await.map_err(|error| error.to_string())?;
-    let mut stream = dialer.connect().await.map_err(|error| error.to_string())?;
+    let dialer = LanDialer::build(host, port)
+        .await
+        .map_err(|error| Failure::Transport(error.to_string()))?;
+    let (mut stream, peer) =
+        dialer.connect_to_peer(target.peer.get().copied()).await.map_err(|error| {
+            if error.peer_changed() {
+                Failure::ChangedPeer
+            } else {
+                Failure::Transport(error.to_string())
+            }
+        })?;
+    target.peer.get_or_init(|| peer);
 
     // The gate can block on a human for as long as the peer's approval hold
     // allows, so the interim "waiting" state is pushed to the window the moment
     // the peer reports it rather than after the decision.
-    let pending_lan = Arc::clone(&lan);
-    let pending_status = Arc::clone(&status);
-    let pending_generation = Arc::clone(&generation);
-    let outcome = lan_dial::handshake(&mut stream, lan_dial::local_device_name(), move || {
-        publish_lan_status(
-            &pending_lan,
-            &pending_status,
-            &pending_generation,
-            true,
-            LanChrome::awaiting_approval,
-        );
-    })
-    .await;
+    let pending = Notify::new();
+    let handshake = lan_dial::handshake(&mut stream, lan_dial::local_device_name(), || {
+        pending.notify_one();
+        publish_lan_status(lan, status, generation, true, LanChrome::awaiting_approval);
+    });
+    let outcome = remote_connection::await_approval(handshake, &pending).await?;
 
-    publish_lan_status(
-        &lan,
-        &status,
-        &generation,
-        outcome != LanConnectOutcome::Accepted,
-        |chrome| chrome.settle_dial(outcome),
-    );
-    if outcome != LanConnectOutcome::Accepted {
-        let (peer_host, peer_port) = dialer.target();
-        return Err(format!("dial to {peer_host}:{peer_port} was not accepted"));
+    publish_lan_status(lan, status, generation, outcome != LanConnectOutcome::Accepted, |chrome| {
+        chrome.settle_dial(outcome);
+    });
+    match outcome {
+        LanConnectOutcome::Accepted => Ok(stream),
+        LanConnectOutcome::Refused(reason) => Err(Failure::Refused(reason)),
+        LanConnectOutcome::ConnectionFailure => {
+            Err(Failure::Transport("device handshake failed".into()))
+        }
     }
-
-    // Approved: the encrypted link now behaves exactly like the local socket,
-    // and the claim the picker asked for rides the ordinary `Hello`.
-    ctx.shared.connected.store(true, Ordering::Release);
-    let (reader, writer) = tokio::io::split(stream);
-    serve_connection(
-        ctx,
-        reader,
-        writer,
-        Transport::Remote {
-            window_id: ctx.claim.or_else(remote_dial::remote_dial_window_from_env),
-            takeover: remote_dial::remote_dial_takeover_from_env(),
-        },
-    )
-    .await
 }
 
 /// Apply `mutate` to the LAN chrome, publishing only warning/error copy.
@@ -17683,7 +17812,7 @@ async fn serve_connection<R, W>(
 ) -> Result<(), String>
 where
     R: AsyncReadExt + Unpin,
-    W: AsyncWriteExt + Unpin + Send + 'static,
+    W: AsyncWriteExt + Unpin,
 {
     // Handshake is queued ahead of any sink traffic on the same ordered channel.
     // A local connection claims the window this backend was started for (see
@@ -17782,9 +17911,11 @@ where
         adopt_lan_surface(&reader_ctx, probes.lan_env);
         adopt_remote_surface(&reader_ctx, probes.remote_env);
     }
+    let watch = remote_connection::LinkWatch::default();
     let result = tokio::select! {
-        result = run_reader(reader, reader_ctx) => result,
+        result = run_reader(reader, reader_ctx, &watch, claim_window) => result,
         result = run_writer(writer, &mut ctx.out_rx) => result,
+        result = watch.monitor(&ctx.shared, &ctx.sink), if ctx.shared.remote_target.is_some() => result,
     };
     // A fully written create may never have been acknowledged. Invalidate
     // before any redial can dispatch replies against the surviving FIFO.
@@ -18322,7 +18453,7 @@ struct ReaderCtx {
     /// Update availability / progress the centred status-bar CTA renders from.
     update: Arc<Mutex<UpdateState>>,
     /// Repository-keyed CI snapshots the workspace-region bands render from.
-    ci_runs: Arc<Mutex<CiRunBars>>,
+    ci_runs: Arc<Mutex<CiWindow>>,
     /// Program-rendered mirror grids; see the `mirror_feeds` field of `Shared`.
     mirror_feeds: mirror_window::MirrorFeeds,
     /// Window-lifecycle state the reader adopts a window id into and folds the
@@ -19504,23 +19635,84 @@ async fn forward_replay(ctx: &ReaderCtx, session_id: SessionId, replay: SessionR
     }
 }
 
-async fn run_reader<R>(mut reader: R, ctx: ReaderCtx) -> Result<(), String>
+async fn run_reader<R>(
+    mut reader: R,
+    ctx: ReaderCtx,
+    watch: &remote_connection::LinkWatch,
+    claim: Option<WindowId>,
+) -> Result<(), String>
 where
     R: AsyncReadExt + Unpin,
 {
     let mut registry = session_lifecycle::SessionRegistry::new();
     let mut first_session_list = true;
+    let resuming = ctx.is_remote && ctx.session_list_seen.load(Ordering::Acquire);
+    let mut occupancy = remote_connection::Occupancy::default();
+    let mut displaced = false;
     loop {
         let message: ServerMessage =
             read_message(&mut reader).await.map_err(|error| error.to_string())?;
+        match &message {
+            _ if !ctx.is_remote => {}
+            ServerMessage::RemoteDisconnect { .. } => {
+                on_remote_message(&ctx, message);
+                return Ok(());
+            }
+            ServerMessage::Welcome { window_id, .. }
+                if registry.adopted_window().is_some()
+                    || claim.is_some_and(|id| id != *window_id) =>
+            {
+                return Err("unexpected remote window assignment".into());
+            }
+            ServerMessage::Welcome { .. } => {}
+            _ if registry.adopted_window().is_none() => {
+                return Err("remote application frame arrived before Welcome".into());
+            }
+            ServerMessage::WindowList { windows } => {
+                if resuming
+                    && displaced
+                    && first_session_list
+                    && let Some(window) = windows.iter().find(|row| Some(row.window_id) == claim)
+                    && occupancy.released(window)
+                {
+                    return Err("remote window is available to rejoin".into());
+                }
+                watch.received_reply();
+                continue;
+            }
+            ServerMessage::WindowTakenOver { .. } => {
+                displaced = true;
+                ctx.sink.reset_session_controls();
+                on_remote_message(&ctx, message);
+                watch.inventory_received();
+                continue;
+            }
+            ServerMessage::QuitRequested | ServerMessage::WindowClosed { .. } => {}
+            _ if displaced => continue,
+            ServerMessage::SessionList { sessions, .. }
+                if resuming && first_session_list && sessions.is_empty() =>
+            {
+                if ctx.attached.lock().is_ok_and(|ids| !ids.is_empty()) {
+                    // The last PTY exited while offline. Match a live last-session exit.
+                    update_lifecycle(&ctx, WindowLifecycle::on_quit_requested);
+                    return Ok(());
+                }
+                // No shell was ever acknowledged and the host still has none.
+                ctx.initial_session.armed.store(true, Ordering::Release);
+            }
+            _ => {}
+        }
         let is_session_list = matches!(&message, ServerMessage::SessionList { .. });
         // The focused tab is shared state: the view moves it for `next_tab` /
         // `select_tab_N`, so output gating reads it fresh on every message
         // rather than caching a local `attached`.
         let attached = ctx.active_session.lock().ok().and_then(|guard| *guard);
         dispatch_server_message(message, &ctx, &mut registry, attached, first_session_list).await?;
-        if is_session_list {
+        if is_session_list && first_session_list {
             first_session_list = false;
+            if ctx.is_remote {
+                watch.inventory_received();
+            }
         }
         // This window's own close was just acknowledged. The server does not
         // hang up — it answered and moved on — so nothing else ever ends this
@@ -19569,6 +19761,10 @@ async fn dispatch_server_message(
             }
             park_server_topology(ctx, registry, &sessions, workspace_tree, first_session_list);
             on_session_list(ctx, registry, &sessions, &workspaces, first_session_list)?;
+            if first_session_list && let Ok(mut ci) = ctx.ci_runs.lock() {
+                ci.replaying = false;
+                ctx.generation.bump();
+            }
         }
         ServerMessage::SessionCreated {
             session_id,
@@ -19947,6 +20143,10 @@ fn request_initial_session(
     if !ctx.initial_session.claim(first_on_connection, session_count) {
         return Ok(());
     }
+    // A manual retry may be the first successful dial of a new remote window.
+    if ctx.is_remote {
+        ctx.sink.finish_remote_restore();
+    }
 
     let workspace_id = WorkspaceId::new();
     let binding = restore_replay::new_shell_binding(None);
@@ -20025,6 +20225,7 @@ fn reattach_panes(
     retained: &[SessionId],
     grids: &[GridSize],
     cell_size: (f32, f32),
+    shared_grid: bool,
 ) -> Vec<ReattachPane> {
     let codex: HashSet<SessionId> =
         sessions.iter().filter(|info| is_codex_session(info)).map(|info| info.session_id).collect();
@@ -20032,11 +20233,12 @@ fn reattach_panes(
         .iter()
         .zip(grids)
         .map(|(session_id, grid)| {
-            let is_codex = codex.contains(session_id);
+            // A shared display grid may be another participant's smaller size.
+            let defer = shared_grid || codex.contains(session_id);
             ReattachPane {
                 session_id: *session_id,
-                size: attach_dimensions_for_session(Some(*grid), cell_size, is_codex),
-                resize_now: !is_codex,
+                size: attach_dimensions_for_session(Some(*grid), cell_size, defer),
+                resize_now: !defer,
             }
         })
         .collect()
@@ -20048,8 +20250,8 @@ fn reattach_panes(
 /// but an `AttachSessions` grant belongs to one IPC connection. A server
 /// handoff therefore needs to replay the set after the replacement connection's
 /// first `SessionList`. Dimensions come from each pane's existing display grid
-/// so split panes keep their geometry across the handoff — except for a Codex
-/// pane, which [`reattach_panes`] defers to the next publish.
+/// so exclusive split panes keep their geometry across the handoff. Shared
+/// and Codex panes wait for the next measured publish.
 fn reattach_visible_sessions(ctx: &ReaderCtx, sessions: &[SessionInfo]) -> Result<(), String> {
     let live: HashSet<_> = sessions.iter().map(|session| session.session_id).collect();
     let retained = ctx.attached.lock().map_or_else(
@@ -20079,7 +20281,8 @@ fn reattach_visible_sessions(ctx: &ReaderCtx, sessions: &[SessionInfo]) -> Resul
         },
     );
     let cell_size = (f32::from(focused.cell_width), f32::from(focused.cell_height));
-    let panes = reattach_panes(sessions, &retained, &grids, cell_size);
+    let shared_grid = ctx.share.lock().is_ok_and(|share| share.shared_grid());
+    let panes = reattach_panes(sessions, &retained, &grids, cell_size, shared_grid);
 
     tracing::info!(sessions = retained.len(), "reattaching visible sessions");
     for pane in &panes {
@@ -20501,22 +20704,22 @@ fn on_update_message(ctx: &ReaderCtx, message: ServerMessage) {
 
 /// Fold one repository-scoped CI replacement or clear onto workspace chrome.
 fn on_ci_run_message(ctx: &ReaderCtx, message: ServerMessage) {
-    let Ok(mut runs) = ctx.ci_runs.lock() else {
+    let Ok(mut ci) = ctx.ci_runs.lock() else {
         tracing::warn!("CI run state mutex poisoned; dropping update");
         return;
     };
     match message {
-        ServerMessage::CiRunState { repo_root, delta } => runs.apply(repo_root, delta),
+        ServerMessage::CiRunState { repo_root, delta } => ci.runs.apply(repo_root, delta),
         ServerMessage::CiRunDetails { repo_root, details } => {
-            runs.apply_details(repo_root, details);
+            ci.runs.apply_details(repo_root, details);
         }
         other => {
-            drop(runs);
+            drop(ci);
             unhandled_server_message(&other);
             return;
         }
     }
-    drop(runs);
+    drop(ci);
     ctx.generation.bump();
 }
 
@@ -20778,6 +20981,9 @@ fn on_welcome(
         return;
     };
     registry.adopt_window(window_id);
+    if let Ok(mut ci) = ctx.ci_runs.lock() {
+        ci.begin_replay();
+    }
     ctx.sink.reset_session_controls();
     if let Err(error) = ctx.sink.negotiate_session_controls(session_controls) {
         set_status(&ctx.status, &ctx.generation, format!("session input unavailable: {error}"));
@@ -21035,9 +21241,20 @@ fn dispatch_share_message(message: ServerMessage, ctx: &ReaderCtx) {
     match message {
         ServerMessage::ShareRoster { window_id, participants, mode } => {
             tracing::info!(%window_id, count = participants.len(), ?mode, "share roster");
+            let mut mode_changed = false;
             update_share_chrome(ctx, |share| {
+                let was_shared = share.shared_grid();
                 share.apply_roster(ShareState { window_id, participants, mode });
+                mode_changed = was_shared != share.shared_grid();
             });
+            // A live mode switch clears the server's viewport inventory.
+            if mode_changed
+                && let Ok(attached) = ctx.attached.lock()
+                && let Ok(mut deferred) = ctx.deferred_grids.lock()
+            {
+                deferred.extend(attached.iter().copied());
+                ctx.generation.bump();
+            }
         }
         ServerMessage::ShareEnded { window_id, reason } => {
             tracing::info!(%window_id, ?reason, "share ended");
@@ -21187,10 +21404,13 @@ fn attach_session(ctx: &ReaderCtx, session_id: SessionId) -> Result<(), String> 
     // PTY to it crushes the session's real screen. A zero size makes the
     // server replay at the session's current dimensions; the deferred entry
     // makes the first measured publish announce the real grid.
-    let size =
+    let size = if ctx.share.lock().is_ok_and(|share| share.shared_grid()) {
+        None
+    } else {
         ctx.panes.lock().ok().and_then(|panes| pane_display_grid(&panes, session_id)).map(|grid| {
             TerminalSize { cols: grid.cols, rows: grid.rows, ..reader_attach_size(ctx) }
-        });
+        })
+    };
     let announced = size.unwrap_or_default();
     tracing::info!(
         %session_id,
@@ -21353,7 +21573,7 @@ mod tests {
         assert!(rule.g < 1.0 && (rule.a - edge.a).abs() < f32::EPSILON, "same hue, same alpha");
     }
 
-    fn suspend_test_backend() -> PreparedWindowBackend {
+    pub fn suspend_test_backend() -> PreparedWindowBackend {
         PROCESS_SHUTDOWN.get_or_init(ProcessShutdown::for_test);
         prepare_window_backend(TerminalSize::default(), WindowBackend::claimed(WindowId::new()))
     }
@@ -21498,11 +21718,23 @@ mod tests {
         })).unwrap();
     }
 
+    #[test]
+    fn remote_zoom_inherits_then_remembers_edits_including_reset() {
+        assert_eq!(remote_opening_zoom(None, Some("-2")).level(), -2);
+        assert_eq!(remote_opening_zoom(Some("-4"), Some("-2")).level(), -4);
+        assert_eq!(remote_opening_zoom(Some("0"), Some("-2")).level(), 0);
+        assert_eq!(remote_opening_zoom(Some("bad"), None).level(), 0);
+        assert_eq!(remote_opening_zoom(Some("-99"), None).level(), -7);
+    }
+
     // @lat: [[client#Dialogs#Close Dialog]]
     #[gpui::test]
     fn remote_disconnect_can_cover_a_prompt_without_answering_it(cx: &mut gpui::TestAppContext) {
         let mut backend = suspend_test_backend();
         backend.shared.remote_target = Some(Arc::new(RemoteTarget {
+            recovery: remote_connection::Recovery::default(),
+            peer: OnceLock::new(),
+            opening_zoom: ZoomState::default(),
             route: PeerTransport::Lan,
             host: "192.0.2.1".into(),
             port: 46062,
@@ -23046,6 +23278,81 @@ mod tests {
             .unwrap();
     }
 
+    #[test]
+    fn ci_detail_interest_follows_the_union_of_regions_across_replay_and_retry() {
+        use scribe_common::protocol::{CiRunDelta, CiRunStatus};
+        let (tx, mut rx) = outbound_channel();
+        let sink = IpcSink::new(tx);
+        let mut ci = CiWindow::default();
+        let root = PathBuf::from("/repo");
+        let key = (root.clone(), "head".to_owned());
+        let state = CiRunState {
+            repository: "acme/scribe".into(),
+            head_sha: key.1.clone(),
+            branch: "main".into(),
+            workflows: vec![],
+            rollup: CiRunStatus::Running,
+            observed_at_epoch_secs: None,
+            replay: false,
+            stale: false,
+        };
+        let first = WorkspaceId::new();
+        let second = WorkspaceId::new();
+        let roots = [(first, root.clone()), (second, root.clone())];
+        let mut receive = || {
+            let ClientMessage::SetCiRunDetailsInterest { repo_root, head_sha, interested } =
+                rx.try_recv()?
+            else {
+                panic!("unexpected CI message")
+            };
+            assert_eq!((repo_root, head_sha), key);
+            Some(interested)
+        };
+        ci.runs.apply(root.clone(), CiRunDelta::Set(state.clone()));
+        ci.toggle(first, key.clone());
+        ci.sync_interest(&roots, |_| true, &sink);
+        assert_eq!(receive(), Some(true));
+        ci.toggle(second, key.clone());
+        ci.sync_interest(&roots, |_| true, &sink);
+        ci.toggle(first, key.clone());
+        ci.sync_interest(&roots, |_| true, &sink);
+        assert!(receive().is_none(), "a second region neither opens again nor closes the first");
+
+        ci.sync_interest(&roots, |_| false, &sink);
+        assert_eq!(receive(), Some(false));
+        ci.sync_interest(&roots, |_| true, &sink);
+        assert_eq!(receive(), Some(true));
+
+        ci.begin_replay();
+        ci.sync_interest(&roots, |_| true, &sink);
+        assert!(ci.runs.get(&root).is_empty());
+        assert!(receive().is_none());
+        ci.runs.apply(root.clone(), CiRunDelta::Set(state));
+        ci.replaying = false;
+        ci.sync_interest(&roots, |_| true, &sink);
+        ci.sync_interest(&roots, |_| true, &sink);
+        assert_eq!(receive(), Some(true));
+        assert!(receive().is_none());
+
+        ci.runs.apply_details(
+            root.clone(),
+            CiRunDetails { head_sha: key.1.clone(), jobs: vec![], unavailable: true },
+        );
+        ci.sync_interest(&roots, |_| true, &sink);
+        assert!(receive().is_none(), "permanent errors must not trigger a retry loop");
+        ci.toggle(second, key.clone());
+        ci.sync_interest(&roots, |_| true, &sink);
+        assert_eq!(receive(), Some(false));
+        ci.toggle(second, key.clone());
+        ci.sync_interest(&roots, |_| true, &sink);
+        assert!(ci.runs.details(&root, &key.1).is_none());
+        assert_eq!(receive(), Some(true));
+        ci.sync_interest(&[], |_| true, &sink);
+        assert_eq!(receive(), Some(false));
+        assert!(ci.expanded.is_empty());
+        assert!(receive().is_none());
+    }
+
     // @lat: [[test#Test Harness#GPUI CI Run Bar#Owner action identities are region-scoped]]
     #[test]
     fn ci_action_ids_are_scoped_to_workspace_and_head() {
@@ -23238,7 +23545,7 @@ mod tests {
     }
 
     /// A `SessionInfo` carrying only what the reattach decision reads.
-    fn listed_session(session_id: SessionId, provider: Option<AiProvider>) -> SessionInfo {
+    pub fn listed_session(session_id: SessionId, provider: Option<AiProvider>) -> SessionInfo {
         SessionInfo {
             session_id,
             workspace_id: WorkspaceId::new(),
@@ -23285,7 +23592,9 @@ mod tests {
         let retained = [codex, shell];
         let grids = [GridSize { cols: 100, rows: 30 }, GridSize { cols: 90, rows: 20 }];
 
-        let panes = reattach_panes(&sessions, &retained, &grids, (8.0, 16.0));
+        let shared = reattach_panes(&sessions, &retained, &grids, (8.0, 16.0), true);
+        assert!(shared.iter().all(|pane| !pane.resize_now && !pane.size.has_grid()));
+        let panes = reattach_panes(&sessions, &retained, &grids, (8.0, 16.0), false);
 
         // Codex: nothing for the server to pre-size against, and no resize
         // riding in behind the attach to undo that.
@@ -23547,6 +23856,59 @@ mod tests {
                 })
                 .unwrap();
         }
+    }
+
+    #[gpui::test]
+    fn shared_zoom_reports_viewports_without_rebuilding_the_authoritative_grid(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let mut backend = suspend_test_backend();
+        let session = SessionId::new();
+        backend.shared.tabs.lock().unwrap().insert_active(TabEntry::new(
+            session,
+            WorkspaceId::new(),
+            "bash".into(),
+        ));
+        *backend.shared.active_session.lock().unwrap() = Some(session);
+        backend.shared.share.lock().unwrap().apply_roster(ShareState {
+            window_id: WindowId::new(),
+            participants: Vec::new(),
+            mode: scribe_common::config::SharingMode::FreeForAll,
+        });
+        let window = suspend_test_window(cx, &backend);
+        window
+            .update(cx, |probe, _, cx| {
+                probe.0.update(cx, |view, cx| {
+                    view.sync_tabs(cx);
+                    view.reconcile_panes(cx);
+                    view.grid_area
+                        .set(Some(Bounds::new(point(px(0.), px(0.)), size(px(800.), px(600.)))));
+                    view.publish_pane_sizes(cx);
+                    let pane = view.pane_for(session).unwrap();
+                    pane.with_terminal(|terminal| terminal.resize(40, 10));
+                    while backend.ipc.out_rx.try_recv().is_some() {}
+                    for _ in 0..4 {
+                        view.apply_zoom(ZoomState::zoom_out, cx);
+                        view.publish_pane_sizes(cx);
+                    }
+                    let mut reports = 0;
+                    while let Some(message) = backend.ipc.out_rx.try_recv() {
+                        match message {
+                            ClientMessage::Resize { .. } => reports += 1,
+                            ClientMessage::RequestSnapshot { .. } => {
+                                panic!("zoom requested a stale replay")
+                            }
+                            _ => {}
+                        }
+                    }
+                    assert!(reports > 0);
+                    assert_eq!(
+                        pane.with_terminal(|terminal| terminal.dimensions()).unwrap(),
+                        (40, 10)
+                    );
+                });
+            })
+            .unwrap();
     }
 
     // @lat: [[test#Window geometry compat#X11 restore has one state transition]]

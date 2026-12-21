@@ -65,8 +65,8 @@ pub enum GitRefWatchError {
 
 #[derive(Clone, Debug)]
 struct Repository {
-    root: PathBuf,
-    git_dir: PathBuf,
+    // Canonical worktree root -> private Git directory.
+    worktrees: BTreeMap<PathBuf, PathBuf>,
     common_dir: PathBuf,
 }
 
@@ -101,101 +101,144 @@ impl Repository {
     }
 
     fn from_resolved_paths(root: PathBuf, git_dir: PathBuf, common_dir: PathBuf) -> Self {
-        Self { root, git_dir, common_dir }
+        Self { worktrees: BTreeMap::from([(root, git_dir)]), common_dir }
     }
 }
 
-#[derive(Clone, Debug, Eq, Ord, PartialEq, PartialOrd)]
-struct RemoteRef {
-    remote_name: String,
-    ref_name: String,
+struct RemoteMapping {
+    name: String,
+    push_url: Option<String>,
+    fetch_specs: String,
 }
 
-#[derive(Clone, Debug, Eq, PartialEq)]
-struct RemoteTip {
-    oid: String,
-    push_url: String,
+impl RemoteMapping {
+    // Invert the fetch destination to recover the branch on the remote. Git's
+    // for-each-ref patterns alone also match subdirectories of exact names.
+    fn source_for(&self, name: &str) -> Option<String> {
+        self.fetch_specs.lines().find_map(|spec| {
+            let (source, destination) = spec.trim_start_matches('+').split_once(':')?;
+            let matched = refspec_match(destination, name)?;
+            let source = source.replace('*', matched);
+            let excluded = self
+                .fetch_specs
+                .lines()
+                .filter_map(|s| s.strip_prefix('^'))
+                .any(|pattern| refspec_match(pattern, &source).is_some());
+            (!excluded).then_some(source)
+        })
+    }
 }
 
-#[derive(Clone, Debug, Default, Eq, PartialEq)]
+fn refspec_match<'a>(pattern: &str, name: &'a str) -> Option<&'a str> {
+    pattern.split_once('*').map_or_else(
+        || (name == pattern).then_some(""),
+        |(prefix, suffix)| name.strip_prefix(prefix)?.strip_suffix(suffix),
+    )
+}
+
 struct LogicalSnapshot {
-    local_heads: BTreeSet<String>,
+    // OID -> local branch ref -> checkout path (empty for unchecked-out branches).
+    local_heads: BTreeMap<String, BTreeMap<String, PathBuf>>,
     local_tags: BTreeMap<String, String>,
-    remote_refs: BTreeMap<RemoteRef, RemoteTip>,
+    refs: BTreeMap<String, String>,
+    remotes: Vec<RemoteMapping>,
 }
 
 fn logical_snapshot(repository: &Repository) -> Result<LogicalSnapshot, GitRefWatchError> {
-    let local_heads = parse_refs(&git_output(
-        &repository.root,
-        "local branch snapshot",
-        ["for-each-ref", "--format=%(refname)%00%(objectname)", "refs/heads"],
-    )?)
-    .into_values()
-    .collect();
-    let local_tags = parse_refs(&git_output(
-        &repository.root,
+    let root = repository
+        .worktrees
+        .keys()
+        .find(|root| root.join(".git").exists())
+        .ok_or_else(|| GitRefWatchError::IncompleteDiscovery(repository.common_dir.clone()))?;
+    let mut local_heads = BTreeMap::<String, BTreeMap<String, PathBuf>>::new();
+    let mut refs = BTreeMap::new();
+    let output = git_output(
+        root,
+        "branch and tracking ref snapshot",
+        ["for-each-ref", "--format=%(refname)%00%(objectname)%00%(symref)%00%(worktreepath)"],
+    )?;
+    for line in output.lines() {
+        let mut fields = line.split('\0');
+        let (Some(name), Some(oid), Some(""), Some(path)) =
+            (fields.next(), fields.next(), fields.next(), fields.next())
+        else {
+            continue;
+        };
+        if name.starts_with("refs/heads/") {
+            local_heads.entry(oid.to_owned()).or_default().insert(name.to_owned(), path.into());
+        } else if !name.starts_with("refs/tags/") {
+            refs.insert(name.to_owned(), oid.to_owned());
+        }
+    }
+    let tag_output = git_output(
+        root,
         "local tag snapshot",
         [
             "for-each-ref",
             "--format=%(refname)%00%(if)%(*objectname)%(then)%(*objectname)%(else)%(objectname)%(end)",
             "refs/tags",
         ],
-    )?);
-
-    let mut remote_refs = BTreeMap::new();
-    let remote_names = git_output(&repository.root, "remote list", ["remote"])?;
-    for remote_name in remote_names.lines().filter(|name| !name.is_empty()) {
-        let key = format!("remote.{remote_name}.fetch");
-        let fetch_specs = git_optional_output(
-            &repository.root,
-            "remote fetch refspecs",
-            ["config", "--get-all", &key],
-        )?;
-        let patterns: Vec<String> =
-            fetch_specs.lines().filter_map(fetch_destination_pattern).collect();
-        if patterns.is_empty() {
-            continue;
-        }
-        let push_url = git_output(
-            &repository.root,
-            "remote push URL",
-            ["remote", "get-url", "--push", remote_name],
-        )?
-        .trim()
-        .to_owned();
-        let mut args =
-            vec![String::from("for-each-ref"), String::from("--format=%(refname)%00%(objectname)")];
-        args.extend(patterns);
-        for (ref_name, oid) in
-            parse_refs(&git_output(&repository.root, "remote ref snapshot", args)?)
-        {
-            remote_refs.insert(
-                RemoteRef { remote_name: remote_name.to_owned(), ref_name },
-                RemoteTip { oid, push_url: push_url.clone() },
-            );
-        }
-    }
-    Ok(LogicalSnapshot { local_heads, local_tags, remote_refs })
-}
-
-fn fetch_destination_pattern(refspec: &str) -> Option<String> {
-    let refspec = refspec.strip_prefix('+').unwrap_or(refspec);
-    if refspec.starts_with('^') {
-        return None;
-    }
-    let (_, destination) = refspec.split_once(':')?;
-    if destination.is_empty() {
-        return None;
-    }
-    Some(destination.split_once('*').map_or(destination, |(prefix, _)| prefix).to_owned())
-}
-
-fn parse_refs(output: &str) -> BTreeMap<String, String> {
-    output
+    )?;
+    let local_tags = tag_output
         .lines()
         .filter_map(|line| line.split_once('\0'))
         .map(|(name, oid)| (name.to_owned(), oid.to_owned()))
-        .collect()
+        .collect();
+
+    let mut remotes = Vec::new();
+    let remote_names = git_output(root, "remote list", ["remote"])?;
+    for name in remote_names.lines().filter(|name| !name.is_empty()) {
+        let key = format!("remote.{name}.fetch");
+        let fetch_specs =
+            git_optional_output(root, "remote fetch refspecs", ["config", "--get-all", &key])?;
+        if fetch_specs.is_empty() {
+            continue;
+        }
+        // A broken remote still counts toward ambiguous ownership. Git's
+        // stderr may include credentials, so never log the get-url error.
+        let urls = git_output(
+            root,
+            "remote push URL",
+            ["remote", "get-url", "--push", "--all", "--", name],
+        )
+        .ok();
+        let push_url = urls.as_deref().and_then(|urls| {
+            urls.lines()
+                .next()
+                .filter(|url| !url.is_empty() && urls.lines().all(|other| other == *url))
+        });
+        if push_url.is_none() {
+            debug!("could not resolve a unique Git push URL; skipping this remote");
+        }
+        remotes.push(RemoteMapping {
+            name: name.to_owned(),
+            push_url: push_url.map(str::to_owned),
+            fetch_specs,
+        });
+    }
+    Ok(LogicalSnapshot { local_heads, local_tags, refs, remotes })
+}
+
+fn push_root<'a>(
+    repository: &'a Repository,
+    branches: &'a BTreeMap<String, PathBuf>,
+    source: Option<&str>,
+) -> Option<&'a PathBuf> {
+    if let Some(root) = source.and_then(|name| branches.get(name))
+        && !root.as_os_str().is_empty()
+    {
+        return repository.worktrees.contains_key(root).then_some(root);
+    }
+    let mut observed = branches.values().filter(|root| repository.worktrees.contains_key(*root));
+    if let Some(root) = observed.next() {
+        return observed.next().is_none().then_some(root);
+    }
+    // An explicit push of an unchecked-out branch has no checkout to identify it.
+    if repository.worktrees.len() == 1 && branches.values().all(|path| path.as_os_str().is_empty())
+    {
+        return repository.worktrees.keys().next();
+    }
+    None
 }
 
 fn detect_pushes(
@@ -204,64 +247,79 @@ fn detect_pushes(
     after: &LogicalSnapshot,
     changed_paths: Option<&BTreeSet<PathBuf>>,
 ) -> Vec<PushDetected> {
-    let same_oid_generations = changed_paths
-        .filter(|paths| {
-            !paths.contains(&repository.common_dir.join("packed-refs"))
-                && !paths
-                    .iter()
-                    .any(|path| path.starts_with(repository.common_dir.join("reftable")))
-        })
-        .map(|paths| {
-            let mut oids = after
-                .remote_refs
+    let loose_paths = changed_paths.filter(|paths| {
+        !paths.contains(&repository.common_dir.join("packed-refs"))
+            && !paths.iter().any(|path| path.starts_with(repository.common_dir.join("reftable")))
+    });
+    let touched = |name: &str| {
+        loose_paths.is_some_and(|paths| paths.contains(&repository.common_dir.join(name)))
+    };
+    let mut pushes = BTreeMap::new();
+    let mut emit =
+        |remote: &RemoteMapping, oid: &String, source: Option<&str>, same_oid_generation| {
+            let Some(push_url) = &remote.push_url else { return };
+            let Some(branches) = after.local_heads.get(oid) else { return };
+            let Some(root) = push_root(repository, branches, source) else { return };
+            pushes.entry((remote.name.clone(), oid.clone(), root.clone())).or_insert_with(|| {
+                PushDetected {
+                    repository_root: root.clone(),
+                    head_sha: oid.clone(),
+                    remote_repository: RemoteRepository {
+                        remote_name: remote.name.clone(),
+                        push_url: push_url.clone(),
+                    },
+                    same_oid_generation,
+                }
+            });
+        };
+    for (name, oid) in &after.refs {
+        let unchanged = before.refs.get(name) == Some(oid);
+        if unchanged && !touched(name) {
+            continue;
+        }
+        let mut owners =
+            after.remotes.iter().filter_map(|remote| Some((remote, remote.source_for(name)?)));
+        if let Some((remote, source)) = owners.next()
+            && owners.next().is_none()
+        {
+            emit(remote, oid, Some(&source), unchanged);
+        }
+    }
+    // A local tag carries no destination. Multiple matching refs on one remote
+    // are fine, but a fork and upstream sharing a tip are not distinguishable.
+    for (name, oid) in &after.local_tags {
+        if !touched(name) {
+            continue;
+        }
+        let mut owners = after.remotes.iter().filter(|remote| {
+            after
+                .refs
                 .iter()
-                .filter(|(remote_ref, _)| {
-                    paths.contains(&repository.common_dir.join(&remote_ref.ref_name))
-                })
-                .map(|(_, tip)| tip.oid.clone())
-                .collect::<BTreeSet<_>>();
-            oids.extend(
-                after
-                    .local_tags
-                    .iter()
-                    .filter(|(ref_name, _)| paths.contains(&repository.common_dir.join(ref_name)))
-                    .map(|(_, oid)| oid.clone()),
-            );
-            oids
-        })
-        .unwrap_or_default();
-    let mut seen = BTreeSet::new();
-    after
-        .remote_refs
-        .iter()
-        .filter(|(remote_ref, tip)| {
-            before.remote_refs.get(*remote_ref).is_none_or(|old| old.oid != tip.oid)
-                || same_oid_generations.contains(&tip.oid)
-        })
-        .filter(|(_, tip)| after.local_heads.contains(&tip.oid))
-        .filter(|(remote_ref, tip)| {
-            seen.insert((remote_ref.remote_name.clone(), tip.push_url.clone(), tip.oid.clone()))
-        })
-        .map(|(remote_ref, tip)| PushDetected {
-            repository_root: repository.root.clone(),
-            head_sha: tip.oid.clone(),
-            remote_repository: RemoteRepository {
-                remote_name: remote_ref.remote_name.clone(),
-                push_url: tip.push_url.clone(),
-            },
-            same_oid_generation: before
-                .remote_refs
-                .get(remote_ref)
-                .is_some_and(|old| old.oid == tip.oid)
-                && same_oid_generations.contains(&tip.oid),
-        })
-        .collect()
+                .any(|(tracking, tip)| tip == oid && remote.source_for(tracking).is_some())
+        });
+        if let Some(remote) = owners.next()
+            && owners.next().is_none()
+        {
+            emit(remote, oid, None, true);
+        }
+    }
+    pushes.into_values().collect()
 }
 
-fn watch_paths(repository: &Repository) -> Vec<(PathBuf, RecursiveMode)> {
+fn watch_paths(repository: &Repository, native: bool) -> Vec<(PathBuf, RecursiveMode)> {
     let mut paths = BTreeMap::new();
-    paths.insert(repository.git_dir.clone(), RecursiveMode::NonRecursive);
-    paths.insert(repository.common_dir.clone(), RecursiveMode::NonRecursive);
+    if native {
+        paths.extend(
+            repository.worktrees.values().cloned().map(|path| (path, RecursiveMode::NonRecursive)),
+        );
+        paths.insert(repository.common_dir.clone(), RecursiveMode::NonRecursive);
+    } else {
+        // Content polling the parent would also hash each worktree's index.
+        let packed = repository.common_dir.join("packed-refs");
+        if packed.is_file() {
+            paths.insert(packed, RecursiveMode::NonRecursive);
+        }
+    }
     let refs = repository.common_dir.join("refs");
     if refs.is_dir() {
         paths.insert(refs, RecursiveMode::Recursive);
@@ -295,29 +353,44 @@ impl WatchBackend {
         worker: &std::sync::mpsc::Sender<WorkerEvent>,
     ) -> Result<Self, GitRefWatchError> {
         let key = repository.common_dir.clone();
-        let mut watcher = notify::recommended_watcher(notify_handler(key, worker.clone()))
-            .map_err(|source| GitRefWatchError::WatchSetup(Box::new(source)))?;
-        let paths = watch_paths(repository);
+        let mut watcher = RecommendedWatcher::new(
+            notify_handler(key, worker.clone()),
+            Config::default().with_follow_symlinks(false),
+        )
+        .map_err(|source| GitRefWatchError::WatchSetup(Box::new(source)))?;
+        let paths = watch_paths(repository, true);
         add_paths(&mut watcher, &paths)?;
         Ok(Self { handle: WatchHandle::Native(watcher), paths: paths.into_iter().collect() })
     }
 
     fn poll(
         repository: &Repository,
-        git_dirs: &BTreeSet<PathBuf>,
         worker: &std::sync::mpsc::Sender<WorkerEvent>,
     ) -> Result<Self, GitRefWatchError> {
         let key = repository.common_dir.clone();
-        let config = Config::default().with_poll_interval(POLL_INTERVAL);
+        // PollWatcher compares mtimes at second resolution, so rapid pushes
+        // can otherwise replace a ref without changing its observed timestamp.
+        let config = Config::default()
+            .with_poll_interval(POLL_INTERVAL)
+            .with_follow_symlinks(false)
+            .with_compare_contents(true);
         let mut watcher = PollWatcher::new(notify_handler(key, worker.clone()), config)
             .map_err(|source| GitRefWatchError::WatchSetup(Box::new(source)))?;
-        let paths = all_watch_paths(repository, git_dirs);
+        let paths = watch_paths(repository, false);
         add_paths(&mut watcher, &paths)?;
         Ok(Self { handle: WatchHandle::Poll(watcher), paths: paths.into_iter().collect() })
     }
 
     fn is_native(&self) -> bool {
         matches!(self.handle, WatchHandle::Native(_))
+    }
+
+    fn unwatch(&mut self, path: &Path) {
+        let WatchHandle::Native(watcher) = &mut self.handle else { return };
+        self.paths.remove(path);
+        if let Err(error) = watcher.unwatch(path) {
+            debug!(%error, path = %path.display(), "git dir watch already gone");
+        }
     }
 
     fn watch(&mut self, path: &Path, mode: RecursiveMode) -> Result<(), GitRefWatchError> {
@@ -344,13 +417,29 @@ fn notify_handler(
                 repository: repository.clone(),
                 reason: String::from("native watcher requested a full rescan"),
             },
+            // Git's own snapshot reads generate Linux OPEN events. Even an
+            // empty Changed message would schedule the next snapshot forever.
+            Ok(event) if event.kind.is_access() => return,
             Ok(event) => {
-                let paths = matches!(
+                let mut paths = event.paths;
+                paths.retain(|path| {
+                    path.starts_with(repository.join("refs"))
+                        || path.starts_with(repository.join("reftable"))
+                        || path == &repository.join("packed-refs")
+                        || matches!(
+                            path.file_name().and_then(OsStr::to_str),
+                            Some("HEAD" | "config" | "config.worktree")
+                        )
+                });
+                if paths.is_empty() {
+                    return;
+                }
+                if !matches!(
                     event.kind,
                     EventKind::Create(_) | EventKind::Modify(_) | EventKind::Remove(_)
-                )
-                .then_some(event.paths)
-                .unwrap_or_default();
+                ) {
+                    paths.clear();
+                }
                 WorkerEvent::Changed { repository: repository.clone(), paths }
             }
             Err(error) => {
@@ -374,18 +463,8 @@ fn add_paths<W: notify::Watcher>(
     Ok(())
 }
 
-fn all_watch_paths(
-    repository: &Repository,
-    git_dirs: &BTreeSet<PathBuf>,
-) -> Vec<(PathBuf, RecursiveMode)> {
-    let mut paths: BTreeMap<PathBuf, RecursiveMode> = watch_paths(repository).into_iter().collect();
-    paths.extend(git_dirs.iter().cloned().map(|path| (path, RecursiveMode::NonRecursive)));
-    paths.into_iter().collect()
-}
-
 struct WatchedRepository {
     repository: Repository,
-    git_dirs: BTreeSet<PathBuf>,
     snapshot: LogicalSnapshot,
     backend: WatchBackend,
 }
@@ -393,37 +472,36 @@ struct WatchedRepository {
 impl WatchedRepository {
     fn new(
         repository: Repository,
-        snapshot: LogicalSnapshot,
         worker: &std::sync::mpsc::Sender<WorkerEvent>,
     ) -> Result<Self, GitRefWatchError> {
-        let git_dirs = BTreeSet::from([repository.git_dir.clone()]);
         let backend = match WatchBackend::native(&repository, worker) {
             Ok(backend) => backend,
             Err(error) => {
-                warn!(%error, repository = %repository.root.display(), "native git ref watcher unavailable; using polling fallback");
-                WatchBackend::poll(&repository, &git_dirs, worker)?
+                warn!(%error, repository = %repository.common_dir.display(), "native git ref watcher unavailable; using polling fallback");
+                WatchBackend::poll(&repository, worker)?
             }
         };
-        Ok(Self { repository, git_dirs, snapshot, backend })
+        // Install watches before taking the baseline so registration has no blind spot.
+        let snapshot = logical_snapshot(&repository)?;
+        Ok(Self { repository, snapshot, backend })
     }
 
-    fn add_git_dir(
-        &mut self,
-        git_dir: PathBuf,
-        worker: &std::sync::mpsc::Sender<WorkerEvent>,
-    ) -> Result<bool, GitRefWatchError> {
-        let inserted = self.git_dirs.insert(git_dir);
-        if inserted {
-            self.ensure_paths(worker)?;
-        }
-        Ok(inserted)
+    fn retain_roots(&mut self, roots: &BTreeSet<PathBuf>) -> bool {
+        self.repository.worktrees.retain(|root, git_dir| {
+            let keep = roots.contains(root);
+            if !keep && git_dir != &self.repository.common_dir {
+                self.backend.unwatch(git_dir);
+            }
+            keep
+        });
+        !self.repository.worktrees.is_empty()
     }
 
     fn ensure_paths(
         &mut self,
         worker: &std::sync::mpsc::Sender<WorkerEvent>,
     ) -> Result<(), GitRefWatchError> {
-        let missing: Vec<_> = all_watch_paths(&self.repository, &self.git_dirs)
+        let missing: Vec<_> = watch_paths(&self.repository, self.backend.is_native())
             .into_iter()
             .filter(|(path, _)| !self.backend.paths.contains_key(path))
             .collect();
@@ -443,8 +521,8 @@ impl WatchedRepository {
         if !self.backend.is_native() {
             return Err(error);
         }
-        warn!(%error, repository = %self.repository.root.display(), "native git ref watcher failed; using polling fallback");
-        self.backend = WatchBackend::poll(&self.repository, &self.git_dirs, worker)?;
+        warn!(%error, repository = %self.repository.common_dir.display(), "native git ref watcher failed; using polling fallback");
+        self.backend = WatchBackend::poll(&self.repository, worker)?;
         Ok(())
     }
 
@@ -453,7 +531,7 @@ impl WatchedRepository {
         worker: &std::sync::mpsc::Sender<WorkerEvent>,
     ) -> Result<(), GitRefWatchError> {
         if self.backend.is_native() {
-            self.backend = WatchBackend::poll(&self.repository, &self.git_dirs, worker)?;
+            self.backend = WatchBackend::poll(&self.repository, worker)?;
         }
         Ok(())
     }
@@ -523,6 +601,29 @@ impl GitRefWatcherControl {
         self.lock().as_ref().map_or(Ok(false), |running| running.watcher.watch_cwd(cwd))
     }
 
+    /// Drop watches no longer covered by a session. Run on the blocking pool;
+    /// this canonicalizes paths but never invokes Git.
+    pub fn retain_cwds(&self, cwds: &[PathBuf]) {
+        let running = self.lock();
+        let Some(running) = running.as_ref() else { return };
+        let mut repositories = lock_repositories(&running.watcher.repositories);
+        if repositories.is_empty() {
+            return;
+        }
+        let roots: BTreeSet<_> = repositories
+            .values()
+            .flat_map(|watched| watched.repository.worktrees.keys().map(PathBuf::as_path))
+            .collect();
+        let retained = cwds
+            .iter()
+            .filter_map(|cwd| cwd.canonicalize().ok())
+            .filter_map(|cwd| {
+                cwd.ancestors().find(|ancestor| roots.contains(*ancestor)).map(Path::to_path_buf)
+            })
+            .collect();
+        repositories.retain(|_, watched| watched.retain_roots(&retained));
+    }
+
     /// Transfer the internal push stream to its single server-side consumer.
     pub fn take_event_receiver(&self) -> Option<PushEventReceiver> {
         self.lock().as_mut().and_then(|running| running.events.take())
@@ -580,10 +681,12 @@ impl GitRefWatcher {
         let key = repository.common_dir.clone();
         let mut repositories = lock_repositories(&self.repositories);
         if let Some(watched) = repositories.get_mut(&key) {
-            return watched.add_git_dir(repository.git_dir, &self.worker_tx);
+            let count = watched.repository.worktrees.len();
+            watched.repository.worktrees.extend(repository.worktrees);
+            watched.ensure_paths(&self.worker_tx)?;
+            return Ok(count != watched.repository.worktrees.len());
         }
-        let snapshot = logical_snapshot(&repository)?;
-        let watched = WatchedRepository::new(repository, snapshot, &self.worker_tx)?;
+        let watched = WatchedRepository::new(repository, &self.worker_tx)?;
         repositories.insert(key, watched);
         Ok(true)
     }
@@ -636,10 +739,14 @@ fn worker_loop(
                 }
             }
             Some(WorkerEvent::Fallback { repository, reason }) => {
+                let mut repositories = lock_repositories(repositories);
+                let Some(watched) =
+                    repositories.get_mut(&repository).filter(|entry| entry.backend.is_native())
+                else {
+                    continue;
+                };
                 warn!(repository = %repository.display(), %reason, "git ref watcher overflow or error; switching to polling fallback");
-                if let Some(watched) = lock_repositories(repositories).get_mut(&repository)
-                    && let Err(error) = watched.use_polling(worker)
-                {
+                if let Err(error) = watched.use_polling(worker) {
                     warn!(repository = %repository.display(), %error, "git ref polling fallback failed");
                 }
                 pending.insert(repository, (Instant::now() + DEBOUNCE, None));
@@ -855,17 +962,14 @@ mod tests {
         let (tx, rx) = std::sync::mpsc::channel();
         let mut handler = notify_handler(repository.clone(), tx);
 
-        handler(Ok(Event::new(EventKind::Access(AccessKind::Read)).add_path(tag)));
-
-        match rx.recv().expect("watcher event") {
-            WorkerEvent::Changed { repository: observed, paths } => {
-                assert_eq!(observed, repository);
-                assert!(paths.is_empty());
-            }
-            WorkerEvent::Fallback { .. } | WorkerEvent::Stop => {
-                panic!("access event changed watcher mode")
-            }
+        for access in [AccessKind::Read, AccessKind::Open(notify::event::AccessMode::Any)] {
+            handler(Ok(Event::new(EventKind::Access(access)).add_path(tag.clone())));
         }
+        handler(Ok(Event::new(EventKind::Create(notify::event::CreateKind::File))
+            .add_path(repository.join("index.lock"))));
+        assert!(matches!(rx.try_recv(), Err(std::sync::mpsc::TryRecvError::Empty)));
+        handler(Ok(Event::new(EventKind::Other).set_flag(notify::event::Flag::Rescan)));
+        assert!(matches!(rx.try_recv(), Ok(WorkerEvent::Fallback { .. })));
     }
 
     // @lat: [[test#GitHub CI Tracking#Git ref-state detection#Loose tags mark same-OID generations]]
@@ -900,6 +1004,84 @@ mod tests {
 
         assert_eq!(detected.len(), 1, "annotated tag at the pushed head inferred no generation");
         assert!(detected[0].same_oid_generation);
+    }
+
+    #[test]
+    fn a_touched_tracking_ref_identifies_its_remote_but_a_shared_tag_does_not() {
+        let fixture = Fixture::new();
+        let work = &fixture.work;
+        run(work, ["remote", "add", "fork", "https://github.com/fork/example"]);
+        run(work, ["remote", "set-url", "--push", "fork", "git@github.com:fork/pushed.git"]);
+        run(work, ["update-ref", "refs/remotes/fork/main", "HEAD"]);
+        run(work, ["tag", "-a", "release", "-m", "release"]);
+        let repo = Repository::discover(work).expect("discover").expect("repo");
+        let snapshot = logical_snapshot(&repo).expect("snapshot");
+        let mut paths = BTreeSet::from([repo.common_dir.join("refs/tags/release")]);
+        assert!(detect_pushes(&repo, &snapshot, &snapshot, Some(&paths)).is_empty());
+
+        paths.insert(repo.common_dir.join("refs/remotes/fork/main"));
+        let events = detect_pushes(&repo, &snapshot, &snapshot, Some(&paths));
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0].remote_repository.remote_name, "fork");
+        assert_eq!(events[0].remote_repository.push_url, "git@github.com:fork/pushed.git");
+        assert!(events[0].same_oid_generation);
+
+        run(work, ["remote", "set-url", "--add", "--push", "fork", "git@github.com:other/repo"]);
+        let ambiguous = logical_snapshot(&repo).expect("multiple push URLs");
+        assert!(detect_pushes(&repo, &snapshot, &ambiguous, Some(&paths)).is_empty());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn unreadable_push_url_does_not_disable_the_other_remotes() {
+        use std::os::unix::ffi::OsStrExt as _;
+
+        let fixture = Fixture::new();
+        run(&fixture.work, ["remote", "add", "broken", "https://github.com/fork/example"]);
+        run(
+            &fixture.work,
+            [
+                OsStr::new("config"),
+                OsStr::new("remote.broken.pushurl"),
+                OsStr::from_bytes(b"bad\xff"),
+            ],
+        );
+        run(&fixture.work, ["update-ref", "refs/remotes/broken/main", "HEAD"]);
+        run(&fixture.work, ["tag", "release"]);
+        let repo = Repository::discover(&fixture.work).expect("discover").expect("repo");
+        let snapshot = logical_snapshot(&repo).expect("snapshot with broken remote");
+        let paths = BTreeSet::from([repo.common_dir.join("refs/tags/release")]);
+        assert!(detect_pushes(&repo, &snapshot, &snapshot, Some(&paths)).is_empty());
+        let events = detected_after_push(&fixture);
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0].remote_repository.remote_name, "origin");
+    }
+
+    #[test]
+    fn mapped_tracking_refs_require_an_exact_unique_non_excluded_destination() {
+        let fixture = Fixture::new();
+        let work = &fixture.work;
+        let repo = Repository::discover(work).expect("discover").expect("repo");
+        let key = "remote.origin.fetch";
+        run(work, ["config", key, "+refs/heads/main:refs/ci/exact"]);
+        run(work, ["config", "--add", key, "+refs/heads/team-*:refs/ci/topic-*/tip"]);
+        run(work, ["config", "--add", key, "^refs/heads/team-private*"]);
+        let before = logical_snapshot(&repo).expect("baseline");
+        for name in ["refs/ci/exact/child", "refs/ci/topic-private/tip", "refs/ci/topic-test/other"]
+        {
+            run(work, ["update-ref", name, "HEAD"]);
+        }
+        run(work, ["symbolic-ref", "refs/ci/topic-alias/tip", "refs/heads/main"]);
+        let unrelated = logical_snapshot(&repo).expect("unrelated refs");
+        assert!(detect_pushes(&repo, &before, &unrelated, None).is_empty());
+
+        run(work, ["update-ref", "refs/ci/topic-test/tip", "HEAD"]);
+        let mapped = logical_snapshot(&repo).expect("mapped ref");
+        assert_eq!(detect_pushes(&repo, &unrelated, &mapped, None).len(), 1);
+        run(work, ["remote", "add", "fork", "https://github.com/fork/example"]);
+        run(work, ["config", "remote.fork.fetch", "+refs/heads/main:refs/ci/topic-test/tip"]);
+        let overlapping = logical_snapshot(&repo).expect("overlapping mappings");
+        assert!(detect_pushes(&repo, &unrelated, &overlapping, None).is_empty());
     }
 
     // @lat: [[test#GitHub CI Tracking#Git ref-state detection#Disabled construction creates no watcher]]
@@ -986,6 +1168,10 @@ mod tests {
             .expect("fixture is a repository");
         let before = logical_snapshot(&repo).expect("snapshot before pack");
         run(&fixture.work, ["pack-refs", "--all"]);
+        assert!(
+            watch_paths(&repo, false)
+                .contains(&(repo.common_dir.join("packed-refs"), RecursiveMode::NonRecursive))
+        );
         let after = logical_snapshot(&repo).expect("snapshot after pack");
 
         assert!(detect_pushes(&repo, &before, &after, None).is_empty());
@@ -1005,9 +1191,10 @@ mod tests {
             .expect("fixture is a linked worktree");
 
         assert!(linked.join(".git").is_file());
-        assert_ne!(repo.git_dir, repo.common_dir);
+        let git_dir = &repo.worktrees[&linked];
+        assert_ne!(git_dir, &repo.common_dir);
         assert_eq!(repo.common_dir, fixture.work.join(".git"));
-        assert!(watch_paths(&repo).contains(&(repo.git_dir.clone(), RecursiveMode::NonRecursive)));
+        assert!(watch_paths(&repo, true).contains(&(git_dir.clone(), RecursiveMode::NonRecursive)));
 
         let before = logical_snapshot(&repo).expect("snapshot linked worktree");
         fs::write(linked.join("linked.txt"), "linked\n").expect("write linked revision");
@@ -1021,6 +1208,100 @@ mod tests {
         assert_eq!(detected[0].repository_root, linked);
         assert_eq!(detected[0].head_sha, head);
         assert_eq!(detected[0].remote_repository.remote_name, "origin");
+    }
+
+    #[test]
+    fn a_shared_tip_without_a_matching_branch_cannot_identify_a_worktree() {
+        let fixture = Fixture::new();
+        let linked = fixture.base.join("linked");
+        run(&fixture.work, ["worktree", "add", "-b", "linked", linked.to_str().expect("path")]);
+        run(&fixture.work, ["tag", "release"]);
+        let mut repo = Repository::discover(&fixture.work).expect("discover").expect("main");
+        let before = logical_snapshot(&repo).expect("baseline");
+        run(&linked, ["push", "origin", "linked"]);
+        let after = logical_snapshot(&repo).expect("linked push");
+        assert!(detect_pushes(&repo, &before, &after, None).is_empty(), "unobserved checkout");
+
+        repo.worktrees
+            .extend(Repository::discover(&linked).expect("discover").expect("linked").worktrees);
+        let tags = BTreeSet::from([repo.common_dir.join("refs/tags/release")]);
+        assert!(detect_pushes(&repo, &after, &after, Some(&tags)).is_empty(), "ambiguous checkout");
+        run(&linked, ["push", "origin", "HEAD:other"]);
+        let other = logical_snapshot(&repo).expect("renamed push");
+        assert!(detect_pushes(&repo, &after, &other, None).is_empty(), "ambiguous branch");
+    }
+
+    #[tokio::test]
+    async fn shared_watches_follow_checked_out_branches_and_release_inactive_roots() {
+        let fixture = Fixture::new();
+        let linked = fixture.base.join("linked");
+        let linked_path = linked.to_str().expect("fixture path");
+        run(&fixture.work, ["worktree", "add", "-b", "linked", linked_path]);
+        let linked_dir = PathBuf::from(run(&linked, ["rev-parse", "--absolute-git-dir"]));
+        let control = GitRefWatcherControl::new(true);
+        let mut events = control.take_event_receiver().expect("receiver");
+        assert!(control.watch_cwd(&linked).expect("watch linked first"));
+        assert!(control.watch_cwd(&fixture.work).expect("watch main"));
+        assert!(!control.watch_cwd(&linked).expect("reuse watch"));
+        // Both checkouts point at HEAD. The branch identifies the linked root.
+        run(&linked, ["push", "origin", "linked"]);
+        let linked_event = tokio::time::timeout(Duration::from_secs(5), events.recv())
+            .await
+            .expect("push timeout")
+            .expect("linked push");
+        assert_eq!(linked_event.repository_root, linked);
+
+        let subdir = fixture.work.join("subdir");
+        fs::create_dir(&subdir).expect("create subdir");
+        control.retain_cwds(&[subdir]);
+        {
+            let running = control.lock();
+            let watcher = &running.as_ref().expect("running").watcher;
+            let repositories = super::lock_repositories(&watcher.repositories);
+            assert_eq!(repositories.len(), 1);
+            let entry = &repositories[&fixture.work.join(".git")];
+            assert_eq!(entry.repository.worktrees.len(), 1);
+            assert!(!entry.backend.paths.contains_key(&linked_dir));
+        }
+        run(&fixture.work, ["worktree", "remove", linked_path]);
+        let head = fixture.commit("two\n");
+        fixture.push();
+        let event = tokio::time::timeout(Duration::from_secs(5), events.recv())
+            .await
+            .expect("push timeout")
+            .expect("main push");
+        assert_eq!(event.repository_root, fixture.work);
+        assert_eq!(event.head_sha, head);
+        control.retain_cwds(&[]);
+        assert!(control.watch_cwd(&fixture.work).expect("watch was released"));
+    }
+
+    #[tokio::test]
+    async fn polling_fallback_detects_a_ref_replaced_with_the_same_mtime() {
+        let fixture = Fixture::new();
+        let head = fixture.commit("two\n");
+        let (watcher, mut events) = GitRefWatcher::start(true).expect("start").expect("enabled");
+        watcher.watch_cwd(&fixture.work).expect("watch");
+        let common = fixture.work.join(".git");
+        let tracking = common.join("refs/remotes/origin/main");
+        let mtime = fs::metadata(&tracking).expect("tracking ref").modified().expect("mtime");
+        {
+            let mut repositories = super::lock_repositories(&watcher.repositories);
+            let entry = repositories.get_mut(&common).expect("repository");
+            entry.use_polling(&watcher.worker_tx).expect("switch to polling");
+            assert!(!entry.backend.paths.contains_key(&common));
+            assert!(entry.backend.paths.contains_key(&common.join("refs")));
+        }
+        fixture.push();
+        fs::File::open(&tracking)
+            .expect("open tracking ref")
+            .set_modified(mtime)
+            .expect("restore mtime");
+        let event = tokio::time::timeout(Duration::from_secs(5), events.recv())
+            .await
+            .expect("poll timeout")
+            .expect("push");
+        assert_eq!(event.head_sha, head);
     }
 
     // Host Git 2.43 cannot create reftable repositories. This synthetic fixture
@@ -1038,7 +1319,7 @@ mod tests {
         let repo =
             Repository::from_resolved_paths(base.clone(), git_dir.clone(), common_dir.clone());
 
-        let paths = watch_paths(&repo);
+        let paths = watch_paths(&repo, true);
         assert!(paths.contains(&(git_dir, RecursiveMode::NonRecursive)));
         assert!(paths.contains(&(common_dir.clone(), RecursiveMode::NonRecursive)));
         assert!(paths.contains(&(common_dir.join("refs"), RecursiveMode::Recursive)));

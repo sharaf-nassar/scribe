@@ -4069,6 +4069,28 @@ impl SettingsWindow {
                 previous_section = Some(section);
             }
             rows.push(self.render_control(&control, first_in_section, window, cx));
+            if control.key == "github_ci.enabled" {
+                let setup = "Run `gh auth login` on the Scribe server. In Workspaces → Workspace roots, \
+                    add the Git repository’s parent folder. The first session’s current directory sets \
+                    the workspace project. The Git root must be that project, a direct child of the \
+                    configured root; Git roots nested inside it don’t match. Only local pushes to \
+                    github.com trigger tracking. Scribe doesn’t probe authentication at startup or \
+                    when you enable this.";
+                rows.push(
+                    div()
+                        .id("settings-github-ci-setup")
+                        .role(Role::Note)
+                        .aria_label(setup)
+                        .w_full()
+                        .flex_none()
+                        .pb(px(8.0))
+                        .font_family(UI_FONT)
+                        .text_size(px(12.0))
+                        .text_color(self.colors.quiet_text)
+                        .child(Text::new_inaccessible(setup.into()))
+                        .into_any_element(),
+                );
+            }
         }
         if self.page == SettingsPage::Terminal
             && !smart_inserted

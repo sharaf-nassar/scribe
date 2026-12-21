@@ -252,7 +252,7 @@ fn reconnect_overlay_key_and_click_actions() {
     overlay.set_attempt(4);
     assert!(overlay.view().rows[0].text.contains("Attempt 4"));
 
-    let settled = ReconnectOverlay::settled_unreachable("alpha".to_owned());
+    let settled = ReconnectOverlay::settled_unreachable("alpha".to_owned(), PeerTransport::Lan);
     assert!(settled.is_settled());
     assert_eq!(settled.key_action(PickerKey::Enter), ReconnectAction::Reconnect);
     assert_eq!(settled.key_action(PickerKey::Escape), ReconnectAction::Close);

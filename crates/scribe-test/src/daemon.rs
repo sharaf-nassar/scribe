@@ -2630,6 +2630,8 @@ mod tests {
                         updated_at_epoch_secs: None,
                     }],
                     rollup: CiRunStatus::Queued,
+                    observed_at_epoch_secs: None,
+                    replay: false,
                     stale: false,
                 }),
             },

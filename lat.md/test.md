@@ -391,9 +391,11 @@ that a run links to GitHub only for a repository GitHub could have named,
 that the app is sent a project and a board only when they changed, and that
 a run's times are moved onto the phone's clock.
 `apps/mobile/test/project_test.dart` covers the choices the screens make:
-which push speaks for the bar, how a board is summed up with the line to
-itself and shared, how long a run has been going on a phone whose clock is
-behind, where a board opens, and an issue's age from the times `bd` writes.
+a fresh active push leads before a stale one, queued runs never get a
+completion time, stale running workflows freeze at their last check without
+pulsing, and missing times are explained. It also checks elapsed time on a
+phone whose clock is behind, how a board is summed up with the line to itself
+and shared, where a board opens, and an issue's age from the times `bd` writes.
 `screens_test.dart` stages a session in a project and requires the bar to
 take no room until there is something to show and 44 dp after; each half's
 spoken label; the runs sheet with both pushes, a copied link and a push
@@ -670,6 +672,8 @@ An annotated tag's snapshot OID is peeled to its tagged commit, so it marks the 
 
 A real linked-worktree push resolves its private git dir and shared common dir through Git, then emits that worktree's canonical root and pushed branch-tip SHA.
 
+Shared watches route by checkout, skip ambiguous tips and retain the surviving worktree after cleanup.
+
 #### Reftable path fixture
 
 Host Git 2.43 cannot create reftable repositories, so a synthetic resolved-path fixture verifies the documented `reftable` watch alongside `refs`, common dir, and private git dir paths.
@@ -728,7 +732,9 @@ Production and loopback request URLs use the exact head-scoped run-list query wi
 
 ### Observation timestamps and terminal stop
 
-Each workflow keeps its first observation time across polls, updates its latest observation, and stops tracking after terminal rollup.
+Provider timing survives subsequent polls and does not drive local view expiry. Nullable fields do not invalidate siblings.
+
+Without provider timing a live run keeps its first observation. Revalidation clears stale state and a terminal rollup stops run polling.
 
 ### No-run discovery expiry
 
@@ -736,22 +742,27 @@ An empty discovery window expires at 120 seconds after exactly 24 permitted atte
 
 ### Rate-limit delay
 
-`Retry-After` takes precedence over `X-RateLimit-Reset`, and both delay the shared scheduler without a quota-probe request.
+On rate-limit responses `Retry-After` takes precedence. `X-RateLimit-Reset` delays the shared scheduler only with zero remaining quota. An ordinary error with 4,999 remaining does not block other repositories.
 
 ### Hot-upgrade active window
 
-Handoff state preserves an active run without its token, and the successor re-polls it while retaining stale-state fallback.
+Handoff preserves dismissals even before the first observation, and keeps the generation baseline without the token. A retag recovers its baseline from a still-visible head after sweep. Expiring the retag wait keeps active runs polling.
 
 ### Detail scheduler follows subscribers
 
-The server makes no job request without a detail subscriber, begins on open,
-and makes no further job request after the last subscriber closes.
+The server fetches jobs only for open panels, even after a shown run leaves the tracker. A second subscriber gets cached jobs. Final jobs stop scheduling and a replacement run at the same SHA invalidates cached rows.
 
 ### Detail interest authorization
 
 A `ci_run_bar` participant may request jobs for a root visible in its window
 whether it owns or only views the window. Incapable clients and foreign roots
 are rejected, while close remains accepted after the root moves.
+
+### Replay and workspace moves
+
+A capable attachment gets `Welcome`, unexpired heads oldest first, then `SessionList`. Reconnecting restores the same three-head stack, including finished siblings, without duplicating snapshots or revealing hidden roots.
+
+A CWD change clears the old root and replays the new one. Disabling clears all retained heads and dismissals. In a single-controller move the source gets a clear, the target gets a replay, and each gets its updated `SessionList`. A subsequent job snapshot reaches only the target. A local participant joining an owner's window cannot dismiss the owner's head.
 
 ### Shown heads and their lifetime
 
@@ -763,8 +774,9 @@ every window apply: a head already shown is replaced where it stands, a new
 head drops finished ones but not a run still going, and the head cap holds.
 `a_finished_head_is_shown_for_a_stated_time_and_a_running_one_until_it_ends`
 requires ten minutes for passed and cancelled, a day for failed and for a
-run the server lost track of, counted from the last run to report, and no
-end for a run still going or a head with no stamp to count from.
+run the server lost track of. Expiry uses the server observation time, or the
+last workflow update on older messages. Live heads and heads without either
+timestamp have no deadline.
 `a_finished_head_is_retired_from_every_view_when_its_time_is_up` in
 `crates/scribe-server/src/ipc_server/tests/session_observer.rs` holds the
 server to it with a clock the test supplies: a passed head stays until its
@@ -1454,6 +1466,8 @@ owns those release checks against a real repository.
 ### Push-gated client state progression
 
 A local bare-repository push produces the first visible state within 10 seconds, progresses to success, and leaves the last running state stale when the API disappears.
+
+The queued reply has a null name and branch. The final run lasts 135 seconds on GitHub's clock despite the faster fixture and remains visible on the server's observation clock.
 
 After a failed run 104, a loose tag delete and recreate at the same tracked OID opens a new generation. An old-only response stays in discovery, then run 105 alone owns the running and successful rollups and browser URL.
 
@@ -3307,7 +3321,9 @@ Grayscale pixel masks require each state to retain both its glyph and word witho
 
 #### Forty-pixel frame stability
 
-The single-row running fixture moves the grid down by 40px without changing its columns, marker cells, or shifted frame pixels. Its background and one-pixel ownership underline match the trace mockup; this fixture does not verify wrapping.
+The single-row running fixture moves the grid down by 40px without changing columns, marker cells or terminal pixels. It checks the background and one-pixel ownership underline below the 36px tab bar.
+
+The pixel comparison starts inside the pane, after its 6px margin and 1px border. Inserting the band separates the active tab from that border, so the join itself should change. This fixture does not verify wrapping.
 
 `docker/entrypoint-visual.sh` starts Xvfb, an `openbox` window manager, `scribe-server`, the daemon, and the GPUI client, then runs the test script. The image also ships `scribe-hook-helper` and the entrypoint exports `SCRIBE_RUNTIME_DIR`, so a test that needs a provider event (task label, AI state, context %) drives the real hook channel instead of forging a frame. The image pins `VK_ICD_FILENAMES` to lavapipe's software Vulkan ICD (shipped in `mesa-vulkan-drivers`) so the client renders deterministically with no GPU, and sets `SCRIBE_DISABLE_ANIMATIONS=1` so consecutive frames are byte-identical. Tests drive the client through `xdotool`/`xclip` and capture frames with `scrot`. An optional `SCRIBE_EXTRA_CONFIG` env var seeds `config.toml` before the *server* starts so a test can exercise opt-in settings (e.g. `terminal.paste_confirmation`); the shared-pane rig appends to the same file, which is why both are written up front rather than one clobbering the other. `SCRIBE_VISUAL_APP=settings` swaps the client launch for `scribe-client --settings` (logged to `/output/settings.log`) so the settings window can be driven as its own app, and `SCRIBE_SEED_TRUST=1` plants a trusted network and an approved device into the server's LAN trust stores before it starts.
 
@@ -4335,7 +4351,7 @@ Draining afterwards must yield the original run byte for byte, in order, with no
 
 [[crates/scribe-client/src/ipc_bridge.rs#OutboundTear#wait]] stays parked while the queue is healthy and resolves as soon as a send is refused, which is what lets a refusal interrupt the wedged write rather than wait it out.
 
-[[crates/scribe-client/src/ipc_bridge.rs#OutboundReceiver#requeue]] must discard uncertain input. Connection-end discard drops queued keys and paste while typing stays possible afterwards; non-input messages retain their existing retry policy.
+[[crates/scribe-client/src/ipc_bridge.rs#OutboundReceiver#requeue]] must discard uncertain input. Local connection-end discard drops queued keys and paste but retains non-input work. A remote disconnect clears the entire old outbox. Only attachment, measurement, repair and probe traffic is admitted while the replacement stream restores the window.
 
 ### Wedged socket tears at the cap
 
@@ -6612,7 +6628,11 @@ A refusal with no reason, a frame that is not the gate at all, and a peer that h
 
 A displaced window is taken back by one handshake that says so. Every other handshake claims its window plainly and displaces no one.
 
-The test drives the real `serve_connection` against a duplex peer and reads the `Hello` it opens with: an ordinary dial names the window without `takeover`, the dial a reclaim asked for names it with `takeover`, and the one after that is plain again. `redial_for_reclaim` owes a pending reclaim exactly one immediate dial, owes an ordinary ending none, and drops a reclaim whose dial never reached its handshake instead of spinning on it.
+The test drives the real `serve_connection` against a duplex peer and reads the `Hello` it opens with: an ordinary dial names the window without `takeover`, the dial a reclaim asked for names it with `takeover`, and the one after that is plain again. `redial_for_reclaim` owes a pending reclaim exactly one immediate dial, owes an ordinary ending none, and drops a reclaim whose dial never reached its handshake instead of spinning on it. This verifies explicit reclaim. [[crates/scribe-client/src/remote/tests.rs#reconnect_overlay_key_and_click_actions]] covers the cancel, retry and close actions.
+
+[[crates/scribe-client/src/remote_connection/tests.rs#a_dropped_stream_rejoins_the_assigned_window_and_a_sever_stops_retries]] drives the remote supervisor over three duplex streams. After a drop the host still lists the old connection as occupying the window, then reports its release. Both redials must name the assigned window without takeover. The old terminal is attached before the round trip completes. Offline input is refused, stale clipboard jobs disappear, new input reaches the replacement stream and a policy sever stops retries.
+
+The companion tests check a silent stream, cancellation during backoff and the retry cap. [[crates/scribe-client/src/remote_connection/tests.rs#retry_of_an_unacknowledged_first_shell_uses_the_new_inventory]] checks a retry with no acknowledged shell asks for a terminal only after the host confirms the window is still empty. The regression for [[crates/scribe-client/src/ipc_bridge.rs#IpcSink#reset_remote_outbox]] checks that queued commands and pending create acknowledgements cannot cross connections. [[crates/scribe-client/src/lan_dial/tests.rs#check_peer_identity_rejects_a_changed_expected_device]] checks host continuity. [[crates/scribe-server/src/ipc_server/tests/session_observer.rs#silent_tcp_peer_cannot_hold_a_tls_handshake_slot]] bounds a stalled TLS handshake over loopback with a paused clock.
 
 ### GPUI window sharing
 
@@ -6636,7 +6656,7 @@ The decision leaves as `SessionControlDecision` with `accept` true or false. A r
 
 #### A guest is known by its seat
 
-The seat `Welcome` named decides whether this client is a guest: seated as the roster's local entry or outside any share it is not, seated as the remote entry it is, and an ended share leaves no guest.
+The seat `Welcome` named is a guest when another desktop owns the window. A remote alone on a sharing host can manage its window. The badge disappears when the roster drains to one, while shared sizing persists until a mode switch or reconnect.
 
 #### Ended notice
 
@@ -7035,6 +7055,8 @@ The same check verifies the scheduler rests after the final clearing frame, stat
 
 Covers the runtime font-zoom math in  — the in/out/reset point delta the GPUI shell applies over the configured font size, isolated so clamping and the size floor are verifiable without a window.
 
+The remote opener inherits the calling window's zoom until an explicit remote edit or reset. A burst of zoom steps in a shared GPUI pane must report sizes without changing the authoritative grid or queuing snapshot requests. The server tests interleave ten resize and input reports on a real PTY, check both viewers' final geometry, and verify that a replay precedes any echo it does not contain.
+
 ### Zoom steps clamp to the point range
 
 Repeated  and  calls saturate at the `+7` / `-7` point bounds rather than overflowing the level.
@@ -7071,7 +7093,7 @@ A new head retires the root's finished heads but never a run still going, keeps 
 
 ### Stacked bands slice one region strip
 
-Bands take successive offsets inside the reservation their region already made, keep its columns, clip at the strip's end, and resolve to no rect once it is spent, so a stack can never paint over the panes below it.
+A stack budgets headers before job rows. The strip clips to the space after local tabs and the terminal floor. If even a row cannot fit, the stack itself scrolls; a region with no available space has no strip.
 
 ### Owner actions stay local
 
@@ -7083,7 +7105,7 @@ Open and dismiss controls derive distinct GPUI element identities from each regi
 
 ### Long traces keep actionable cells
 
-A trace beyond six workflows retains failed and active cells and reports the hidden count, keeping the useful part of a crowded run visible.
+A trace beyond six workflows keeps at most five failed or active cells in input order and reports the hidden count. When none qualify it shows the first five names beside the count.
 
 ### Crowded cells wrap onto balanced rows
 
@@ -7108,16 +7130,15 @@ The ordered IPC sink emits `DismissCiRun` with both the repository root and visi
 ### Shared minute grid and non-color job cues
 
 Expanded jobs share minute positions and expose workflow, current step,
-elapsed time, glyph, and state word. Running motion freezes for stale state.
+elapsed time, glyph, and state word. Running motion freezes for stale state. Long runs retain a bounded number of ticks.
 
 ### Detail snapshots follow current head
 
-The client ignores details for an older head, retains matching details, and
-clears them with the matching run state.
+The client ignores details for an older head and drops obsolete workflow IDs on a same-SHA replacement, including late replies. A matching clear removes all jobs.
 
 ### Detail interest carries open state
 
-The ordered IPC sink emits root, head, and the exact open/closed boolean.
+The ordered IPC sink emits root, head, and the exact open/closed boolean. Shared regions send one open and a final close. A reconnect restores demand after replay and a failed panel can be retried.
 
 ### Detail harness parses both interest values
 
@@ -7134,6 +7155,8 @@ open, and stops gaining them after close.
 
 Visual Docker opens the collapsed band with a pointer, injects three timed job
 states, captures the expanded trace, then closes it with one Space.
+
+The first job passes after one minute on a four-minute axis. A sample beyond its label must show the green bar across that interval. This catches rows that shrink to their labels despite a full-width axis.
 
 After a short settling interval, the wire oracle requires exactly one new
 close interest, no new open interest, and no terminal Space byte.

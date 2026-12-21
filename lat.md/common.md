@@ -187,7 +187,7 @@ When a session leaves every configured root, the server clears its workspace nam
 
 [[crates/scribe-common/src/config.rs#GithubCiConfig]] holds the global GitHub Actions tracking opt-in.
 
-`github_ci.enabled` defaults to `false`. Existing config files therefore keep GitHub integration disabled until the user explicitly enables it.
+`github_ci.enabled` defaults to `false`. Settings exposes it under Terminal > Status bar. The server uses its own `gh` login. A workspace receives updates only when its project root matches the Git worktree root. See [[server#Server#Sessions#GitHub Actions Tracking]].
 
 ### Update
 

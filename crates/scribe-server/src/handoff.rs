@@ -743,7 +743,7 @@ pub async fn serialize_state(
         workspaces,
         workspace_tree,
         windows,
-        ci_windows: github_ci_tracker.handoff_windows(),
+        ci_windows: github_ci_tracker.handoff_windows().await,
         transfer_ledger: transfers.entries(),
     };
 

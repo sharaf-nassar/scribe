@@ -306,6 +306,7 @@ impl ShareChrome {
     /// inventory follows.
     pub fn set_self_id(&mut self, participant_id: Option<u64>) {
         self.self_id = participant_id;
+        self.state = None;
         self.devices.clear();
         self.session_holders.clear();
         self.session_hint = None;
@@ -396,7 +397,14 @@ impl ShareChrome {
     /// Mirror a fresh `ShareRoster`. A roster that drains back to a single
     /// participant tears the roster surfaces down.
     pub fn apply_roster(&mut self, state: ShareState) {
-        self.state = state.is_multi().then_some(state);
+        self.state = (state.mode == SharingMode::FreeForAll).then_some(state);
+    }
+
+    /// Even a solo participant on a sharing host reports a viewport rather
+    /// than setting the PTY size directly.
+    #[must_use]
+    pub fn shared_grid(&self) -> bool {
+        self.state.is_some()
     }
 
     /// Tear the roster down on `ShareEnded` and leave a transient notice
@@ -410,20 +418,20 @@ impl ShareChrome {
     /// The status bar's presence badge inputs, or `None` outside a live share.
     #[must_use]
     pub fn presence(&self) -> Option<SharePresenceData> {
-        let state = self.state.as_ref()?;
+        let state = self.state.as_ref().filter(|state| state.is_multi())?;
         Some(SharePresenceData {
             participant_count: state.participant_count(),
             roster: state.roster_rows().iter().map(RosterRow::text).collect(),
         })
     }
 
-    /// Whether this client is a guest in a window another machine owns. A
-    /// guest types like anyone, but opening, closing and arranging sessions
-    /// stay the owning machine's, so those actions are offered to it.
+    /// Destructive actions belong to the host, or the oldest desktop if
+    /// the window has only remote participants.
     #[must_use]
     pub fn is_guest(&self) -> bool {
         let Some((state, id)) = self.state.as_ref().zip(self.self_id) else { return false };
         state.participants.iter().any(|seat| seat.participant_id == id && !seat.is_local)
+            && state.participants.iter().any(|seat| seat.is_local || seat.participant_id < id)
     }
 
     /// Whether a grant/deny prompt is currently modal.
@@ -501,7 +509,11 @@ impl From<&ChromeColors> for ShareOverlayColors {
 /// request is pending — the dimmed grant/deny modal.
 #[must_use]
 pub fn share_overlay(chrome: &ShareChrome, colors: &ShareOverlayColors) -> Option<AnyElement> {
-    let roster = chrome.state.as_ref().map(|state| roster_panel(state, colors));
+    let roster = chrome
+        .state
+        .as_ref()
+        .filter(|state| state.is_multi())
+        .map(|state| roster_panel(state, colors));
     let hint = chrome
         .hint
         .as_ref()

@@ -1165,6 +1165,17 @@ impl WorkspaceManager {
         ordered
     }
 
+    /// Fresh and unassigned workspaces are valid launch targets. Existing
+    /// sessions and empty leaves must not belong to another window.
+    pub(crate) fn accepts_remote_session(&self, window: WindowId, workspace: WorkspaceId) -> bool {
+        self.workspaces
+            .get(&workspace)
+            .is_none_or(|ws| self.sessions_owned_by_window(&ws.sessions, window))
+            && !self.window_trees.iter().any(|(&owner, tree)| {
+                owner != window && Self::workspace_leaf_session_ids(tree, workspace).is_some()
+            })
+    }
+
     /// Whether `workspace_id` owns a session visible in `window_id`.
     #[must_use]
     pub fn window_contains_workspace(
@@ -1791,6 +1802,9 @@ mod tests {
 
         assert!(mgr.window_contains_workspace(window, ours));
         assert!(!mgr.window_contains_workspace(window, theirs));
+        assert!(mgr.accepts_remote_session(window, WorkspaceId::new()));
+        assert!(mgr.accepts_remote_session(window, ours));
+        assert!(!mgr.accepts_remote_session(WindowId::new(), ours));
     }
 
     // @lat: [[server#Workspaces#Destructive close refusal]]

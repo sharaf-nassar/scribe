@@ -1,16 +1,24 @@
-//! Headless tests for the LAN dial preamble.
-//!
-//! The TCP + mutual-TLS half needs a real peer and is covered by the scripted
-//! E2E; what is testable without a display server or a second machine is the
-//! framed preamble itself, so these drive [`handshake`] over an in-memory duplex
-//! exactly as the ported tailnet handshake test does.
+//! Headless tests for the LAN dial identity check and preamble.
 
 use scribe_common::framing::{read_message, write_message};
 use scribe_common::protocol::{ClientMessage, LanRefusal, REMOTE_PROTOCOL_VERSION, ServerMessage};
 use tokio::io::duplex;
 
-use super::handshake;
+use super::{DeviceId, check_peer_identity, handshake};
 use crate::remote::LanConnectOutcome;
+
+#[test]
+fn check_peer_identity_rejects_a_changed_expected_device() {
+    let address = "peer:1234";
+    let original: DeviceId = [1; 32];
+    let replacement: DeviceId = [2; 32];
+
+    assert!(check_peer_identity(address, None, original).is_ok());
+    assert!(check_peer_identity(address, Some(original), original).is_ok());
+    let error = check_peer_identity(address, Some(original), replacement)
+        .expect_err("a changed server identity must be rejected");
+    assert!(error.peer_changed());
+}
 
 /// Read the client's preamble off the peer end and assert it is the `LanHello`
 /// the owning side gates on, returning the advertised device name.

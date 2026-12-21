@@ -3,8 +3,10 @@
 [ "${SCRIBE_E2E_SANDBOX:-0}" = "1" ] || { echo "FATAL: Docker E2E only" >&2; exit 99; }
 set -euo pipefail
 
-TITLEBAR_H=34
+TITLEBAR_H=36
 BAR_H=40
+# The active tab joins the pane border before the bar appears. Compare inside it.
+GRID_TOP=$(( TITLEBAR_H + 6 + 1 ))
 GRID_PROBE_W=760
 STATE_W=110
 STATE_CHANGE_MIN=20
@@ -235,9 +237,9 @@ assert_state_cues running /output/ci-bar-01-running-mask.png
 # the first 760px are unobscured terminal cells in the default 1008px window.
 [ "$WIN_W" -gt "$GRID_PROBE_W" ] || fail "window is too narrow for terminal frame probe"
 convert /output/ci-bar-00-baseline.png \
-    -crop "${GRID_PROBE_W}x160+0+${TITLEBAR_H}" +repage /tmp/ci-grid-before.png
+    -crop "${GRID_PROBE_W}x160+0+${GRID_TOP}" +repage /tmp/ci-grid-before.png
 convert /output/ci-bar-01-running.png \
-    -crop "${GRID_PROBE_W}x160+0+$(( TITLEBAR_H + BAR_H ))" +repage /tmp/ci-grid-after.png
+    -crop "${GRID_PROBE_W}x160+0+$(( GRID_TOP + BAR_H ))" +repage /tmp/ci-grid-after.png
 GRID_SHIFT_DIFF=$(pixel_diff /tmp/ci-grid-before.png /tmp/ci-grid-after.png)
 [ "$GRID_SHIFT_DIFF" -eq 0 ] \
     || fail "terminal pixels changed after ${BAR_H}px reflow ($GRID_SHIFT_DIFF px)"
@@ -254,8 +256,9 @@ for sample in "$BAND_R:16" "$BAND_G:16" "$BAND_B:19"; do
     [ "$actual" -ge "$(( expected - 4 ))" ] && [ "$actual" -le "$(( expected + 4 ))" ] \
         || fail "band background ($BAND_R,$BAND_G,$BAND_B) drifted from mockup #101013"
 done
-UNDERLINE_DELTA=$(convert /output/ci-bar-01-running.png -format \
-    '%[fx:round(255*(abs(p{500,72}.r-p{500,73}.r)+abs(p{500,72}.g-p{500,73}.g)+abs(p{500,72}.b-p{500,73}.b)))]' info:)
+UNDERLINE_DELTA=$(convert /output/ci-bar-01-running.png \
+    -crop "1x2+500+$(( TITLEBAR_H + BAR_H - 2 ))" +repage -format \
+    '%[fx:round(255*(abs(p{0,0}.r-p{0,1}.r)+abs(p{0,0}.g-p{0,1}.g)+abs(p{0,0}.b-p{0,1}.b)))]' info:)
 [ "$UNDERLINE_DELTA" -ge 3 ] || fail "40px bar has no one-pixel ownership underline"
 
 wait_requests 2

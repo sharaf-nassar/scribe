@@ -545,6 +545,34 @@ impl AttachedPhone {
 }
 
 #[tokio::test]
+async fn silent_tcp_peer_cannot_hold_a_tls_handshake_slot() {
+    use rustls::pki_types::{CertificateDer, PrivatePkcs8KeyDer};
+    let fixture = transfer_fixture([None, None]).await;
+    let host = scribe_remote_core::client::generate_credential().unwrap();
+    let control = RemoteControl::new();
+    let accept = RemoteAccept {
+        transport: Transport::Lan,
+        server: fixture.server.clone(),
+        control: Arc::clone(&control),
+        networks: Arc::clone(&control.trusted_networks),
+        lan_tls: Arc::new(LanTls::new(
+            vec![CertificateDer::from(host.certificate)],
+            PrivatePkcs8KeyDer::from(host.private_key).into(),
+            Arc::new(FixturePhones),
+        )),
+    };
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let _silent = TcpStream::connect(listener.local_addr().unwrap()).await.unwrap();
+    let (socket, addr) = listener.accept().await.unwrap();
+    tokio::time::pause();
+    let started = tokio::time::Instant::now();
+    tokio::time::timeout(REMOTE_HANDSHAKE_TIMEOUT * 2, handle_remote_client(socket, addr, accept))
+        .await
+        .expect("a silent TLS client must time out");
+    assert!(started.elapsed() >= REMOTE_HANDSHAKE_TIMEOUT);
+}
+
+#[tokio::test]
 async fn authenticated_lan_observer_uses_real_client_and_honors_sever() {
     let phone = attached_phone(Transport::Lan).await;
     assert_eq!(phone.control.sever_all_connections(Transport::Lan).await, 1);

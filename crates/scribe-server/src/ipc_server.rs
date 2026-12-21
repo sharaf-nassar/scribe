@@ -1,3 +1,4 @@
+mod ci_replay;
 mod mobile_control;
 mod session_access;
 mod session_layout;
@@ -259,6 +260,8 @@ struct AttachedSink {
     /// Lock-free enqueue handle into that connection's output queue.
     queue: OutputSink,
     state: SinkState,
+    /// A committed trim can reach fan-out after the replay that included it.
+    replayed_through: u64,
     /// Set while this sink's image scene is not known to match the session's:
     /// it just attached, or its queued output was shed. Live image records are
     /// suppressed until a combined replay lands, exactly as `PtyOutput` is
@@ -276,6 +279,8 @@ struct AttachedSink {
 #[derive(Default)]
 pub struct AttachedSinks {
     sinks: Vec<AttachedSink>,
+    // Only full replacements serialize. The PTY reader never takes this lock.
+    pub(crate) replay_order: Arc<Mutex<()>>,
 }
 
 impl AttachedSinks {
@@ -295,6 +300,7 @@ impl AttachedSinks {
             writer,
             queue,
             state: SinkState::Live,
+            replayed_through: 0,
             owes_image_replay: false,
         });
     }
@@ -315,6 +321,7 @@ impl AttachedSinks {
             writer: Arc::clone(writer),
             queue,
             state: SinkState::Buffering(BufferedFrames::default()),
+            replayed_through: 0,
             // An attaching sink knows nothing about this session's image scene
             // until the combined replay hands it one.
             owes_image_replay: true,
@@ -341,9 +348,10 @@ impl AttachedSinks {
         else {
             return;
         };
+        sink.replayed_through = sink.replayed_through.max(snapshot_commit);
         if buffered.overflowed {
+            sink.owes_image_replay = true;
             sink.queue.mark_dirty(session_id);
-            return;
         }
         for frame in buffered.frames {
             if frame.commit.is_some_and(|commit| commit <= snapshot_commit) {
@@ -472,11 +480,18 @@ fn buffer_image_replay(buffered: &mut BufferedFrames, records: &[ServerMessage])
 /// connection's queue when live, into the pending buffer while it still awaits
 /// its replay.
 fn deliver_frame(sink: &mut AttachedSink, commit: Option<u64>, msg: &ServerMessage) {
+    if commit.is_some_and(|cursor| cursor <= sink.replayed_through) {
+        return;
+    }
     match &mut sink.state {
         SinkState::Live => {
             sink.queue.enqueue(msg);
         }
-        SinkState::Buffering(buffered) => buffered.push(commit, msg),
+        SinkState::Buffering(buffered) => {
+            if !buffered.push(commit, msg) {
+                sink.queue.shutdown();
+            }
+        }
     }
 }
 
@@ -503,26 +518,35 @@ fn deliver_session_frame(
 }
 
 impl BufferedFrames {
-    /// Append one frame, shedding the whole backlog if it would outgrow the
-    /// per-connection output budget. Shedding is safe because the flush turns it
-    /// into a fresh full replay; keeping an unbounded buffer would not be.
-    fn push(&mut self, commit: Option<u64>, msg: &ServerMessage) {
-        if self.overflowed {
-            return;
-        }
+    /// A replay can replace text and images, but never an exit or a title.
+    /// Return false only when the non-replaceable controls alone exceed budget.
+    fn push(&mut self, commit: Option<u64>, msg: &ServerMessage) -> bool {
+        let replaceable = |cursor: Option<u64>, frame: &ServerMessage| {
+            cursor.is_some()
+                || matches!(
+                    frame,
+                    ServerMessage::TerminalImageLive { .. }
+                        | ServerMessage::TerminalImageReplay { .. }
+                )
+        };
         let bytes = out_frame_bytes(msg);
-        if self.bytes.saturating_add(bytes) > OUTPUT_QUEUE_PTY_BYTES {
-            warn!(
-                queued_bytes = self.bytes,
-                "attach buffer overflowed while awaiting replay; resyncing the sink instead"
-            );
-            self.frames.clear();
-            self.bytes = 0;
+        if !self.overflowed
+            && (self.bytes.saturating_add(bytes) > OUTPUT_QUEUE_PTY_BYTES
+                || self.frames.len() >= OUTPUT_QUEUE_MAX_FRAMES)
+        {
+            self.frames.retain(|frame| !replaceable(frame.commit, &frame.msg));
+            self.bytes = self.frames.iter().map(|frame| out_frame_bytes(&frame.msg)).sum();
             self.overflowed = true;
-            return;
+        }
+        if self.overflowed && replaceable(commit, msg) {
+            return true;
+        }
+        if !batch_can_ever_fit(self.bytes.saturating_add(bytes), self.frames.len() + 1) {
+            return false;
         }
         self.bytes += bytes;
         self.frames.push_back(BufferedFrame { commit, msg: msg.clone() });
+        true
     }
 }
 
@@ -645,10 +669,10 @@ pub struct CiViews {
     /// Dismissed heads, newest first. A root can display several concurrent
     /// heads, so dismissing one must not un-dismiss another; entries leave on
     /// the head's `Cleared` delta and are bounded by the tracked-head cap.
-    dismissed: HashMap<PathBuf, Vec<String>>,
+    pub(crate) dismissed: HashMap<PathBuf, Vec<String>>,
     /// The heads on show, newest first, kept by the rule every window
     /// applies to what it is sent.
-    shown: HashMap<PathBuf, Vec<scribe_common::protocol::CiRunState>>,
+    pub(crate) shown: HashMap<PathBuf, Vec<scribe_common::protocol::CiRunState>>,
 }
 
 impl CiViews {
@@ -854,8 +878,8 @@ pub struct Participant {
     /// Per-participant OSC 52 clipboard-gating capability (spec 010 C7), moved off
     /// the retired per-window `window_clipboard_gating` map (D7).
     pub clipboard_gating: bool,
-    /// Whether this participant can decode CI run-state server frames.
-    pub ci_run_bar: bool,
+    /// Installed after Welcome only for a client advertising `ci_run_bar`.
+    ci: Option<ci_replay::CiSubscription>,
     /// Whether this participant can decode agent activity and prompt frames.
     agent_api: AgentApiCapability,
     /// Whether this connection advertised the spec-029 workspace-transfer
@@ -890,7 +914,7 @@ impl Participant {
             transport,
             viewports: HashMap::new(),
             clipboard_gating,
-            ci_run_bar: false,
+            ci: None,
             session_controls: SessionControlSupport::Unsupported,
             agent_api,
             workspace_transfer: WorkspaceTransferCapability::Unsupported,
@@ -925,7 +949,6 @@ impl Participant {
             claim.clipboard_gating,
             claim.agent_api,
         );
-        participant.ci_run_bar = claim.ci_run_bar;
         participant.workspace_transfer = claim.workspace_transfer;
         participant.workspace_move = claim.workspace_move;
         participant.tab_transfer = claim.tab_transfer;
@@ -945,55 +968,32 @@ pub enum ControlState {
     FreeForAll,
 }
 
-/// One debounce timer per window, one independent grid per reported session.
+/// Coalesce reports from one layout pass without waiting for a drag to stop.
+#[derive(Default)]
 pub struct AuthoritativeGrid {
     pending: HashSet<SessionId>,
-    pub debounce: std::time::Duration,
-    /// Monotonic id of the newest accepted viewport report. The armed timer
-    /// compares it across its sleep to tell "the reports stopped" from "another
-    /// report landed while I slept".
-    report_generation: u64,
-    /// Whether a trailing-apply timer is already counting down for this window.
-    /// Reports that land while one is armed ride it instead of arming their own.
-    apply_armed: bool,
-}
-
-impl Default for AuthoritativeGrid {
-    fn default() -> Self {
-        Self {
-            pending: HashSet::new(),
-            debounce: std::time::Duration::from_millis(250),
-            report_generation: 0,
-            apply_armed: false,
-        }
-    }
+    scheduled: Option<tokio::time::Instant>,
+    next_allowed: Option<tokio::time::Instant>,
 }
 
 impl AuthoritativeGrid {
-    /// Record one accepted viewport report and decide whether it has to arm the
-    /// trailing-apply timer. Returns the debounce window plus the generation the
-    /// armed timer must observe, or `None` when a timer is already counting down —
-    /// that timer re-reads the settled viewports, so a burst of reports drives one
-    /// apply instead of one per report (#24).
-    fn arm_trailing_apply(&mut self) -> Option<(std::time::Duration, u64)> {
-        self.report_generation = self.report_generation.wrapping_add(1);
-        if self.apply_armed {
+    fn arm_trailing_apply(&mut self) -> Option<tokio::time::Instant> {
+        if self.scheduled.is_some() || self.pending.is_empty() {
             return None;
         }
-        self.apply_armed = true;
-        Some((self.debounce, self.report_generation))
+        let first = tokio::time::Instant::now() + std::time::Duration::from_millis(50);
+        self.scheduled = Some(self.next_allowed.map_or(first, |next| next.max(first)));
+        self.scheduled
     }
 
-    /// Resolve one elapsed debounce window for the armed timer. `None` means the
-    /// reports settled — the timer disarms and applies once. `Some(generation)`
-    /// means a newer report landed during the sleep, so the timer stays armed and
-    /// waits out another window observing that generation.
-    fn settle_trailing_apply(&mut self, observed: u64) -> Option<u64> {
-        if self.report_generation == observed {
-            self.apply_armed = false;
+    // Keep the timer armed through every pane's replay so an older batch
+    // cannot overtake a new one while its first pane is still compressing.
+    fn finish_batch(&mut self, deadline: tokio::time::Instant) -> Option<tokio::time::Instant> {
+        if self.scheduled != Some(deadline) {
             return None;
         }
-        Some(self.report_generation)
+        self.scheduled = None;
+        self.arm_trailing_apply()
     }
 }
 
@@ -1093,15 +1093,6 @@ impl WindowShare {
         self.participants.values().map(|p| Arc::clone(&p.writer)).collect()
     }
 
-    /// Writers that advertised support for CI run-state frames in `Hello`.
-    fn ci_run_writers(&self) -> Vec<SharedWriter> {
-        self.participants
-            .values()
-            .filter(|participant| participant.ci_run_bar)
-            .map(|participant| Arc::clone(&participant.writer))
-            .collect()
-    }
-
     /// Writers that advertised support for agent activity and prompt frames.
     fn agent_api_writers(&self) -> Vec<SharedWriter> {
         self.participants
@@ -1135,17 +1126,15 @@ impl WindowShare {
 
     /// The participant treated as the window's controller for listing / routing:
     /// the `LegacyExclusive` writer's participant, or in a free-for-all the
-    /// local owner, else any participant.
+    /// local owner, else the earliest remaining remote participant.
     fn controller_participant(&self) -> Option<&Participant> {
         match &self.control {
             ControlState::LegacyExclusive { writer } => {
                 self.participants.values().find(|p| Arc::ptr_eq(&p.writer, writer))
             }
-            ControlState::FreeForAll => self
-                .participants
-                .values()
-                .find(|p| matches!(p.identity, ControllerIdentity::Local))
-                .or_else(|| self.participants.values().next()),
+            ControlState::FreeForAll => {
+                self.local_participant().or_else(|| self.participants.values().min_by_key(|p| p.id))
+            }
         }
     }
 
@@ -1191,7 +1180,11 @@ impl WindowShare {
 
     /// The local owning-machine participant, if present.
     fn local_participant(&self) -> Option<&Participant> {
-        self.participants.values().find(|p| matches!(p.identity, ControllerIdentity::Local))
+        // Explicit joins can also be local. The original owner's ID comes first.
+        self.participants
+            .values()
+            .filter(|p| matches!(p.identity, ControllerIdentity::Local))
+            .min_by_key(|p| p.id)
     }
 
     /// Whether `writer`'s departure ends the whole share: the `LegacyExclusive`
@@ -2140,9 +2133,8 @@ const OUTPUT_QUEUE_MAX_FRAMES: usize = 8192;
 /// flat nominal keeps accounting cheap while the frame ceiling backstops floods.
 const OUTPUT_FRAME_NOMINAL_BYTES: usize = 256;
 
-/// Upper bound on how long a freshly accepted remote connection may take to send
-/// its `LanHello` preamble before it is dropped, so a silent peer cannot
-/// hold an accept slot open indefinitely.
+/// Separate deadlines for TLS and the following `LanHello` preamble keep a
+/// silent peer from holding a pending connection slot indefinitely.
 const REMOTE_HANDSHAKE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
 
 /// Idle-read timeout for an ESTABLISHED remote connection: if no frame arrives
@@ -4098,10 +4090,15 @@ async fn handle_remote_client(stream: TcpStream, peer_addr: SocketAddr, accept: 
     let prefix = transport.audit();
     // 1. Mutual-TLS handshake. A failure (reset, unparseable cert, bad handshake
     //    signature) has no secure channel to answer on — close bare, no audit.
-    let (tls_stream, peer) = match accept.lan_tls.accept(stream).await {
-        Ok(accepted) => accepted,
-        Err(error) => {
+    let handshake = tokio::time::timeout(REMOTE_HANDSHAKE_TIMEOUT, accept.lan_tls.accept(stream));
+    let (tls_stream, peer) = match handshake.await {
+        Ok(Ok(accepted)) => accepted,
+        Ok(Err(error)) => {
             debug!(%peer_addr, ?transport, %error, "remote TLS handshake failed; closing");
+            return;
+        }
+        Err(_) => {
+            debug!(%peer_addr, ?transport, "remote TLS handshake timed out; closing");
             return;
         }
     };
@@ -4974,15 +4971,15 @@ async fn claim_hello_window(
         tab_transfer: tab_transfer.into(),
         attached_ids: conn.attached_ids,
     };
+    // A concurrent workspace move also emits SessionList. Keep it behind
+    // the initial CI replay, the same as this connection's own ListSessions.
+    let gate = if ci_run_bar { Some(conn.server.workspace_transfers.lock().await) } else { None };
     let assigned = handle_client_hello(claim, conn.server, conn.writer).await;
-    let registered = conn
-        .server
-        .window_shares
-        .read()
-        .await
-        .get(&assigned)
-        .is_some_and(|share| share.participant_for_writer(conn.writer).is_some());
-    if registered {
+    drop(gate);
+    // A shared join must not invalidate the other desktops' input epochs.
+    let exclusive = connection_may_attach(&conn.server.window_shares, assigned, conn.writer).await
+        == Some(scribe_config::SharingMode::SingleController);
+    if exclusive {
         mobile_control::desktop_attached(conn.server, assigned).await;
     }
     Some(assigned)
@@ -5759,6 +5756,9 @@ async fn handle_client_hello(
                 claim.agent_api == AgentApiCapability::Supported,
             );
             send_message(writer, &welcome).await;
+            if claim.ci_run_bar {
+                ci_replay::attach(server, window_id, writer).await;
+            }
             info!(
                 %window_id,
                 client_clipboard_gating = claim.clipboard_gating,
@@ -5804,7 +5804,7 @@ async fn announce_share_join(
     controller: &ControllerIdentity,
     was_takeover: bool,
 ) {
-    broadcast_share_roster(server, window_id).await;
+    broadcast_share_roster(server, window_id, false).await;
     if !was_takeover && matches!(controller, ControllerIdentity::Remote { .. }) {
         audit_membership_event(window_id, "join", controller);
     }
@@ -6273,10 +6273,8 @@ fn requires_window_control(msg: &ClientMessage) -> bool {
 /// - `SingleController` → the legacy `Arc::ptr_eq` check against the sole holder,
 ///   including `Resize` (the legacy controller-gated grid-set); byte-identical to
 ///   feature 013.
-/// - `FreeForAll` → `KeyInput`, `PasteInput` and `Resize` are admitted from any
-///   attached participant; the lifecycle / focus / search actions have no control
-///   holder to follow and fall to the owning machine (the always-present
-///   `ControllerIdentity::Local` participant), per spec Assumptions.
+/// - `FreeForAll` admits typing, viewport reports and fresh sessions from
+///   members. The host or, in its absence, the first desktop manages them.
 async fn connection_may_type(
     window_shares: &WindowShares,
     window_id: WindowId,
@@ -6305,7 +6303,17 @@ fn share_connection_may_type(
                 ClientMessage::KeyInput { .. }
                 | ClientMessage::PasteInput { .. }
                 | ClientMessage::Resize { .. } => true,
-                // Lifecycle / focus / search: owner (`Local`) only in this mode.
+                ClientMessage::CreateSession { env_envelope_id, .. } => {
+                    env_envelope_id.is_none()
+                        || matches!(participant.identity, ControllerIdentity::Local)
+                }
+                ClientMessage::CloseSession { .. }
+                | ClientMessage::FocusChanged { .. }
+                | ClientMessage::SearchRequest { .. }
+                | ClientMessage::SearchClosed { .. } => {
+                    matches!(participant.identity, ControllerIdentity::Local)
+                        || share.is_controlled_by(writer)
+                }
                 _ => matches!(participant.identity, ControllerIdentity::Local),
             }
         }
@@ -6452,6 +6460,11 @@ fn resolve_window_detach(
             .get_mut(&window_id)
             .and_then(|share| share.remove_participant_by_writer(writer))
             .is_some();
+        // A window created from the picker can lose its last remote without
+        // ever having had a local owner. Leave its sessions available to claim.
+        if shares.get(&window_id).is_some_and(|share| share.participants.is_empty()) {
+            shares.remove(&window_id);
+        }
         WindowDetach {
             released_controller: None,
             left_identity,
@@ -6525,8 +6538,16 @@ async fn detach_client_window(
     // regrows the min-of-viewports grid and re-broadcasts the roster to the
     // remaining participants.
     if detach.viewer_left {
-        apply_authoritative_grid(server, window_id).await;
-        broadcast_share_roster(server, window_id).await;
+        let deadline = server
+            .window_shares
+            .write()
+            .await
+            .get_mut(&window_id)
+            .and_then(|share| share.grid.arm_trailing_apply());
+        if let Some(deadline) = deadline {
+            schedule_viewport_batch(server.clone(), window_id, deadline);
+        }
+        broadcast_share_roster(server, window_id, false).await;
     }
     let still_owned = detach.released_controller.is_some();
     let last_client_disconnected = detach.registry_empty;
@@ -6703,7 +6724,14 @@ async fn dispatch_session_control_message(
 }
 
 /// Dispatch a single `ClientMessage` to the appropriate handler.
-async fn dispatch_message(msg: ClientMessage, context: &mut ClientDispatchContext<'_>) {
+async fn dispatch_message(mut msg: ClientMessage, context: &mut ClientDispatchContext<'_>) {
+    // Desktop clients always supply a launch ID. A peer may start a fresh
+    // shell but must never select a local environment or recovered history.
+    if context.is_remote
+        && let ClientMessage::CreateSession { env_envelope_id, .. } = &mut msg
+    {
+        *env_envelope_id = None;
+    }
     // Feature 013 takeover authorization: a connection displaced by a takeover
     // keeps its stale, never-revoked `attached_ids`, so the per-session
     // `attached_contains` gate alone would still let it mutate the window it lost
@@ -7012,6 +7040,7 @@ async fn dispatch_session_message(msg: ClientMessage, context: &mut ClientDispat
             )
             .await;
             session_access::notify_desktop_window(context.server, context.window_id).await;
+            ci_replay::refresh_window(context.server, context.window_id).await;
         }
         ClientMessage::PasteInput { session_id, text, generation } => {
             handle_paste_input(session_id, &text, generation, context).await;
@@ -7091,10 +7120,12 @@ async fn dispatch_workspace_message(msg: ClientMessage, context: &mut ClientDisp
                 .move_session(session_id, target_workspace);
             // The live-session record is what `SessionList` and handoff
             // serialize, so it must follow the membership move.
-            if moved
-                && let Some(live) = context.server.live_sessions.write().await.get_mut(&session_id)
-            {
-                live.workspace_id = target_workspace;
+            if moved {
+                if let Some(live) = context.server.live_sessions.write().await.get_mut(&session_id)
+                {
+                    live.workspace_id = target_workspace;
+                }
+                ci_replay::refresh_window(context.server, context.window_id).await;
             }
         }
         ClientMessage::CloseWorkspace { workspace_id } => {
@@ -7133,14 +7164,17 @@ async fn handle_subscribe_message(session_ids: &[SessionId], context: &ClientDis
     let cap = session_ids.len().min(MAX_SUBSCRIBE_IDS);
     let ids = session_ids.get(..cap).unwrap_or(session_ids);
     let owned = owned_session_ids(context, ids).await;
-    handle_subscribe(
+    if handle_subscribe(
         &owned,
         &context.server.workspace_manager,
         context.writer,
         &context.server.live_sessions,
         context.attached_ids,
     )
-    .await;
+    .await
+    {
+        ci_replay::refresh_window(context.server, context.window_id).await;
+    }
 }
 
 async fn handle_request_snapshot_message(
@@ -7981,6 +8015,7 @@ async fn finalize_workspace_transfer(
         }
     }
 
+    ci_replay::refresh_window(server, source_window).await;
     // Refresh every remaining source connection over existing frames so
     // mixed-version viewers degrade gracefully: the moved sessions leave
     // their session list and the collapsed source tree replaces the old one.
@@ -8695,6 +8730,7 @@ async fn finalize_workspace_move(
             }
         }
     } else {
+        ci_replay::refresh_window(server, source_window).await;
         for (writer, is_remote, _) in &source_viewers {
             handle_list_sessions(
                 &server.live_sessions,
@@ -8707,6 +8743,7 @@ async fn finalize_workspace_move(
         }
     }
     if !same_window {
+        ci_replay::refresh_window(server, target_window_id).await;
         for (writer, is_remote, _) in &target_viewers {
             handle_list_sessions(
                 &server.live_sessions,
@@ -8720,10 +8757,10 @@ async fn finalize_workspace_move(
     }
 
     if !source_closed {
-        broadcast_share_roster(server, source_window).await;
+        broadcast_share_roster(server, source_window, false).await;
     }
     if !same_window {
-        broadcast_share_roster(server, target_window_id).await;
+        broadcast_share_roster(server, target_window_id, false).await;
     }
     server.agent_api.activity().rebroadcast_active(&moved);
     // The commit revoked mobile control on every moved session; hand back
@@ -8797,11 +8834,44 @@ async fn handle_list_releases_msg(context: &mut ClientDispatchContext<'_>) {
     send_message(context.writer, &ServerMessage::ReleaseList { state }).await;
 }
 
+async fn announce_created_session(
+    context: &ClientDispatchContext<'_>,
+    session_id: SessionId,
+    workspace_id: WorkspaceId,
+    session: &crate::session_manager::ManagedSession,
+) {
+    let created = ServerMessage::SessionCreated {
+        session_id,
+        workspace_id,
+        shell_name: session.shell_name.clone(),
+        ai_launch_origin: session.ai_launch_origin,
+    };
+    send_message(context.writer, &created).await;
+    let info = context.server.workspace_manager.read().await.workspace_info(workspace_id);
+    if let Some((name, accent_color, split_direction, project_root)) = info {
+        let message = ServerMessage::WorkspaceInfo {
+            workspace_id,
+            name,
+            accent_color,
+            split_direction,
+            project_root,
+        };
+        send_message(context.writer, &message).await;
+    }
+}
+
 /// Create a new PTY session, register it, start the reader task.
 async fn handle_create_session(
     request: CreateSessionRequest,
     context: &mut ClientDispatchContext<'_>,
 ) {
+    let valid_target = |wm: &WorkspaceManager| {
+        !context.is_remote || wm.accepts_remote_session(context.window_id, request.workspace_id)
+    };
+    if context.is_remote && !valid_target(&*context.server.workspace_manager.read().await) {
+        send_error(context.writer, "cannot create a session in another window").await;
+        return;
+    }
     let session_id = match context
         .server
         .session_manager
@@ -8828,6 +8898,13 @@ async fn handle_create_session(
     // `Some` the workspace is auto-created (client just split the window).
     {
         let mut wm = context.server.workspace_manager.write().await;
+        // A workspace transfer may have committed while the PTY was starting.
+        if !valid_target(&wm) {
+            drop(wm);
+            drop(context.server.session_manager.take_session(session_id).await);
+            send_error(context.writer, "workspace moved during session creation").await;
+            return;
+        }
         wm.add_session(request.workspace_id, session_id, request.split_direction);
         wm.assign_session_to_window(context.window_id, session_id);
     }
@@ -8839,31 +8916,7 @@ async fn handle_create_session(
 
     let seeded_recovery = seed_recovered_scrollback(&mut session, context).await;
 
-    // Notify client of session creation.
-    let creation_msg = ServerMessage::SessionCreated {
-        session_id,
-        workspace_id: request.workspace_id,
-        shell_name: session.shell_name.clone(),
-        ai_launch_origin: session.ai_launch_origin,
-    };
-    send_message(context.writer, &creation_msg).await;
-
-    // Send workspace info so the client knows the accent color and name.
-    {
-        let wm = context.server.workspace_manager.read().await;
-        if let Some((name, accent_color, ws_split_dir, project_root)) =
-            wm.workspace_info(request.workspace_id)
-        {
-            let info_msg = ServerMessage::WorkspaceInfo {
-                workspace_id: request.workspace_id,
-                name,
-                accent_color,
-                split_direction: ws_split_dir,
-                project_root,
-            };
-            send_message(context.writer, &info_msg).await;
-        }
-    }
+    announce_created_session(context, session_id, request.workspace_id, &session).await;
 
     // Heap-allocated rather than inlined: `start_session` assembles the whole
     // `LiveSession` on its frame, and this call sits inside the long
@@ -9794,12 +9847,17 @@ async fn handle_close_session(
     if let Some(pty) = pty {
         pty.teardown();
     }
-    {
+    let window = {
         // Second guard of the documented pair, taken only after the first is
         // gone and released before the join below.
         let mut wm = workspace_manager.write().await;
+        let window = wm.window_for_session(session_id);
         wm.remove_session(session_id);
         wm.remove_session_from_window(session_id);
+        window
+    };
+    if let Some(window) = window {
+        ci_replay::refresh(workspace_manager, window_shares, window).await;
     }
     attached_remove(attached_ids, session_id).await;
     if let Some(handles) = &exit_handles {
@@ -10025,21 +10083,26 @@ async fn store_participant_viewport(
     if !size.has_grid() {
         return;
     }
-    let Some((debounce, generation)) =
+    let Some(deadline) =
         record_viewport_report(&server.window_shares, window_id, writer, session_id, size).await
     else {
         return;
     };
-    // Coalesce reports over the debounce window before applying (D3). The min is a
-    // pure function of the current viewports, so concurrent reports converge to the
-    // same settled grid, and only the report that armed this timer spawns one — a
-    // drag's worth of reports settles to a single trailing apply (#24).
-    let server = server.clone();
+    schedule_viewport_batch(server.clone(), window_id, deadline);
+}
+
+fn schedule_viewport_batch(
+    server: IpcServerState,
+    window_id: WindowId,
+    mut deadline: tokio::time::Instant,
+) {
     tokio::spawn(async move {
-        if await_settled_viewport_reports(&server.window_shares, window_id, debounce, generation)
-            .await
-        {
+        while await_viewport_batch(&server.window_shares, window_id, deadline).await {
             apply_authoritative_grid(&server, window_id).await;
+            let mut shares = server.window_shares.write().await;
+            let Some(share) = shares.get_mut(&window_id) else { break };
+            let Some(next) = share.grid.finish_batch(deadline) else { break };
+            deadline = next;
         }
     });
 }
@@ -10053,37 +10116,34 @@ async fn record_viewport_report(
     writer: &SharedWriter,
     session_id: SessionId,
     size: TerminalSize,
-) -> Option<(std::time::Duration, u64)> {
+) -> Option<tokio::time::Instant> {
     let mut shares = window_shares.write().await;
     let share = shares.get_mut(&window_id)?;
+    if share.mode != scribe_config::SharingMode::FreeForAll {
+        return None;
+    }
     let participant = share.participant_for_writer_mut(writer)?;
-    participant.viewports.insert(session_id, size);
+    if participant.viewports.insert(session_id, size) == Some(size) {
+        return None;
+    }
     share.grid.pending.insert(session_id);
     share.grid.arm_trailing_apply()
 }
 
-/// Wait out the debounce window, restarting it for every report that lands while
-/// the timer sleeps, and report whether the window still exists once the reports
-/// settle. `false` means the share went away mid-wait and there is nothing to
-/// apply; its arming state died with it.
-async fn await_settled_viewport_reports(
+/// Later reports replace the pending dimensions without moving the deadline.
+async fn await_viewport_batch(
     window_shares: &WindowShares,
     window_id: WindowId,
-    debounce: std::time::Duration,
-    armed_generation: u64,
+    deadline: tokio::time::Instant,
 ) -> bool {
-    let mut observed = armed_generation;
-    loop {
-        tokio::time::sleep(debounce).await;
-        let mut shares = window_shares.write().await;
-        let Some(share) = shares.get_mut(&window_id) else {
-            return false;
-        };
-        match share.grid.settle_trailing_apply(observed) {
-            Some(newer) => observed = newer,
-            None => return true,
-        }
+    tokio::time::sleep_until(deadline).await;
+    let mut shares = window_shares.write().await;
+    let Some(share) = shares.get_mut(&window_id) else { return false };
+    if share.grid.scheduled != Some(deadline) {
+        return false;
     }
+    share.grid.next_allowed = Some(tokio::time::Instant::now() + RESIZE_APPLY_INTERVAL);
+    true
 }
 
 /// Only participants displaying the same session compete for its PTY size.
@@ -10294,44 +10354,69 @@ async fn broadcast_post_resize_snapshot(
     session_id: SessionId,
     live_sessions: &LiveSessionRegistry,
 ) {
-    let handles = {
-        let sessions = live_sessions.read().await;
-        sessions.get(&session_id).map(|session| {
-            (
-                Arc::clone(&session.term),
-                Arc::clone(&session.term_commit),
-                Arc::clone(&session.client_writer),
-            )
-        })
-    };
-    let Some((term, term_commit, client_writer)) = handles else { return };
-    if lock_sinks(&client_writer).is_empty() {
-        return;
+    if let Err(error) = repair_session(session_id, live_sessions, None).await {
+        warn!(%session_id, %error, "post-resize replay build failed");
     }
+}
 
-    // The same compressed, self-resetting replay used for attach is the bounded
-    // repair frame here. A per-cell ScreenSnapshot can exceed MAX_MESSAGE_SIZE
-    // with the configured 10,000-row scrollback and never reach the pane.
-    let (replay, commit) = match crate::attach_flow::take_session_replay(
-        session_id,
-        &term,
-        &term_commit,
-        live_sessions,
-    )
-    .await
-    {
-        Ok(replay) => replay,
-        Err(error) => {
-            warn!(%session_id, %error, "post-resize replay build failed");
-            return;
+/// Buffer output before capture, as for initial attach. A failed or cancelled
+/// build must also release the queued bytes, without discarding any of them.
+struct RepairBuffer<'a> {
+    sinks: &'a ClientWriter,
+    session_id: SessionId,
+    writers: Vec<SharedWriter>,
+    commit: u64,
+}
+
+impl Drop for RepairBuffer<'_> {
+    fn drop(&mut self) {
+        let mut sinks = lock_sinks(self.sinks);
+        for writer in &self.writers {
+            sinks.finish_attach(writer, self.commit, self.session_id);
         }
+    }
+}
+
+async fn repair_session(
+    session_id: SessionId,
+    live_sessions: &LiveSessionRegistry,
+    recipient: Option<&SharedWriter>,
+) -> std::io::Result<()> {
+    let (term, cursor, sinks) = {
+        let sessions = live_sessions.read().await;
+        let session = sessions
+            .get(&session_id)
+            .ok_or_else(|| std::io::Error::new(std::io::ErrorKind::NotFound, "unknown session"))?;
+        (
+            Arc::clone(&session.term),
+            Arc::clone(&session.term_commit),
+            Arc::clone(&session.client_writer),
+        )
     };
-    debug!(%session_id, cols = replay.cols, rows = replay.rows, "pushed post-resize replay");
-    send_to_client(
-        &client_writer,
-        Some(commit),
-        &ServerMessage::SessionReplay { session_id, replay },
-    );
+    let order = Arc::clone(&lock_sinks(&sinks).replay_order);
+    let _order = order.lock().await;
+    let mut buffer = RepairBuffer { sinks: &sinks, session_id, writers: Vec::new(), commit: 0 };
+    for sink in &mut lock_sinks(&sinks).sinks {
+        if matches!(sink.state, SinkState::Live)
+            && recipient.is_none_or(|w| Arc::ptr_eq(w, &sink.writer))
+        {
+            sink.state = SinkState::Buffering(BufferedFrames::default());
+            buffer.writers.push(Arc::clone(&sink.writer));
+        }
+    }
+    if buffer.writers.is_empty() {
+        return Ok(());
+    }
+    let (replay, commit) =
+        crate::attach_flow::take_session_replay(session_id, &term, &cursor, live_sessions).await?;
+    let message = ServerMessage::SessionReplay { session_id, replay };
+    for sink in &lock_sinks(&sinks).sinks {
+        if buffer.writers.iter().any(|writer| Arc::ptr_eq(writer, &sink.writer)) {
+            sink.queue.enqueue(&message);
+        }
+    }
+    buffer.commit = commit;
+    Ok(())
 }
 
 async fn handle_search_request(
@@ -10559,7 +10644,8 @@ async fn handle_subscribe(
     writer: &SharedWriter,
     live_sessions: &LiveSessionRegistry,
     attached_ids: &AttachedSessionIds,
-) {
+) -> bool {
+    let mut changed = false;
     let sessions = live_sessions.read().await;
     for &session_id in session_ids {
         if !attached_contains(attached_ids, session_id).await {
@@ -10578,8 +10664,10 @@ async fn handle_subscribe(
 
         if let Some(named_msg) = msg {
             send_message(writer, &named_msg).await;
+            changed = true;
         }
     }
+    changed
 }
 
 /// Handle `RequestSnapshot` with the bounded whole-pane replay clients already
@@ -10596,33 +10684,10 @@ async fn handle_request_snapshot(
         return;
     }
 
-    let handles = {
-        let sessions = live_sessions.read().await;
-        sessions
-            .get(&session_id)
-            .map(|session| (Arc::clone(&session.term), Arc::clone(&session.term_commit)))
-    };
-    let Some((term, term_commit)) = handles else {
-        send_error(writer, &format!("RequestSnapshot for unknown session {session_id}")).await;
-        return;
-    };
-
-    let replay = match crate::attach_flow::take_session_replay(
-        session_id,
-        &term,
-        &term_commit,
-        live_sessions,
-    )
-    .await
-    {
-        Ok((replay, _)) => replay,
-        Err(error) => {
-            send_error(writer, &format!("RequestSnapshot repair failed for {session_id}: {error}"))
-                .await;
-            return;
-        }
-    };
-    send_message(writer, &ServerMessage::SessionReplay { session_id, replay }).await;
+    if let Err(error) = repair_session(session_id, live_sessions, Some(writer)).await {
+        send_error(writer, &format!("RequestSnapshot repair failed for {session_id}: {error}"))
+            .await;
+    }
 }
 
 /// Handle `CreateWorkspace` — create a new workspace and send info to the client.
@@ -10786,7 +10851,7 @@ async fn connected_local_window_writers(window_shares: &WindowShares) -> Vec<Sha
 }
 
 /// Publish one tracker delta to capable participants whose window contains the repo.
-/// A dismissed head stays hidden; publishing a different head clears its dismissal.
+/// A dismissed head stays hidden until the tracker clears that same head.
 /// News of a head whose time on show is already up shows nothing, and takes
 /// off show whatever older news of that head was there.
 pub async fn publish_ci_run_delta(
@@ -10796,45 +10861,59 @@ pub async fn publish_ci_run_delta(
     repo_root: &Path,
     delta: CiRunDelta,
 ) {
-    let told = {
-        let mut views = views.write().await;
-        match delta {
-            CiRunDelta::Set(state)
-                if views
-                    .dismissed
-                    .get(repo_root)
-                    .is_some_and(|heads| heads.contains(&state.head_sha)) =>
-            {
+    let mut views = views.write().await;
+    let told = match delta {
+        CiRunDelta::Set(state)
+            if views
+                .dismissed
+                .get(repo_root)
+                .is_some_and(|heads| heads.contains(&state.head_sha)) =>
+        {
+            return;
+        }
+        // A run the server lost track of a day ago, say: the copy shown
+        // from before that would otherwise read "running" for good.
+        CiRunDelta::Set(state) if ci_time_is_up(&state, epoch_secs()) => {
+            if !views.hide(repo_root, &state.head_sha) {
                 return;
             }
-            // A run the server lost track of a day ago, say: the copy shown
-            // from before that would otherwise read "running" for good.
-            CiRunDelta::Set(state) if ci_time_is_up(&state, epoch_secs()) => {
-                if !views.hide(repo_root, &state.head_sha) {
-                    return;
-                }
-                CiRunDelta::Cleared { head_sha: state.head_sha }
+            CiRunDelta::Cleared { head_sha: state.head_sha }
+        }
+        CiRunDelta::Set(state) => {
+            let heads = views.shown.entry(repo_root.to_path_buf()).or_default();
+            scribe_common::protocol::show_ci_head(heads, state.clone());
+            CiRunDelta::Set(state)
+        }
+        // The head is gone, so its dismissal has nothing left to suppress.
+        CiRunDelta::Cleared { head_sha } => {
+            views.hide(repo_root, &head_sha);
+            let empty = views.dismissed.get_mut(repo_root).is_some_and(|heads| {
+                heads.retain(|head| *head != head_sha);
+                heads.is_empty()
+            });
+            if empty {
+                views.dismissed.remove(repo_root);
             }
-            CiRunDelta::Set(state) => {
-                let heads = views.shown.entry(repo_root.to_path_buf()).or_default();
-                scribe_common::protocol::show_ci_head(heads, state.clone());
-                CiRunDelta::Set(state)
-            }
-            // The head is gone, so its dismissal has nothing left to suppress.
-            CiRunDelta::Cleared { head_sha } => {
-                views.hide(repo_root, &head_sha);
-                let empty = views.dismissed.get_mut(repo_root).is_some_and(|heads| {
-                    heads.retain(|head| *head != head_sha);
-                    heads.is_empty()
-                });
-                if empty {
-                    views.dismissed.remove(repo_root);
-                }
-                CiRunDelta::Cleared { head_sha }
-            }
+            CiRunDelta::Cleared { head_sha }
         }
     };
-    send_ci_run_delta(workspace_manager, window_shares, repo_root, told).await;
+    ci_replay::publish(workspace_manager, window_shares, &views, repo_root, told).await;
+}
+
+/// Disable drops both displayed heads and the memory suppressing dismissed ones.
+pub(crate) async fn clear_ci_views(
+    workspace_manager: &Arc<RwLock<WorkspaceManager>>,
+    window_shares: &WindowShares,
+    views: &SharedCiViews,
+) {
+    let mut views = views.write().await;
+    views.dismissed.clear();
+    for (root, heads) in std::mem::take(&mut views.shown) {
+        for state in heads {
+            let delta = CiRunDelta::Cleared { head_sha: state.head_sha };
+            ci_replay::publish(workspace_manager, window_shares, &views, &root, delta).await;
+        }
+    }
 }
 
 /// Retire the finished heads whose time on show is up, telling every window
@@ -10846,10 +10925,11 @@ pub(crate) async fn retire_ci_heads(
     views: &SharedCiViews,
     now_epoch_secs: u64,
 ) {
-    let retired = views.write().await.retire(now_epoch_secs);
+    let mut views = views.write().await;
+    let retired = views.retire(now_epoch_secs);
     for (repo_root, head_sha) in retired {
         let delta = CiRunDelta::Cleared { head_sha };
-        send_ci_run_delta(workspace_manager, window_shares, &repo_root, delta).await;
+        ci_replay::publish(workspace_manager, window_shares, &views, &repo_root, delta).await;
     }
 }
 
@@ -10858,36 +10938,29 @@ pub fn spawn_ci_view_sweeper(
     workspace_manager: Arc<RwLock<WorkspaceManager>>,
     window_shares: WindowShares,
     views: SharedCiViews,
+    live_sessions: LiveSessionRegistry,
+    watcher: Arc<GitRefWatcherControl>,
 ) {
     tokio::spawn(async move {
         let mut tick = tokio::time::interval(std::time::Duration::from_secs(30));
         loop {
             tick.tick().await;
             retire_ci_heads(&workspace_manager, &window_shares, &views, epoch_secs()).await;
+            if crate::github_ci::github_ci_enabled() {
+                let cwds: Vec<_> = live_sessions
+                    .read()
+                    .await
+                    .values()
+                    .filter_map(|session| session.cwd.clone())
+                    .collect();
+                let watcher = Arc::clone(&watcher);
+                tokio::task::spawn_blocking(move || watcher.retain_cwds(&cwds));
+            }
         }
     });
 }
 
-async fn send_ci_run_delta(
-    workspace_manager: &Arc<RwLock<WorkspaceManager>>,
-    window_shares: &WindowShares,
-    repo_root: &Path,
-    delta: CiRunDelta,
-) {
-    let windows = workspace_manager.read().await.windows_for_project_root(repo_root);
-    let writers = {
-        let shares = window_shares.read().await;
-        windows
-            .iter()
-            .filter_map(|window_id| shares.get(window_id))
-            .flat_map(WindowShare::ci_run_writers)
-            .collect::<Vec<_>>()
-    };
-    let message = ServerMessage::CiRunState { repo_root: repo_root.to_path_buf(), delta };
-    for writer in &writers {
-        send_message(writer, &message).await;
-    }
-}
+pub(crate) use ci_replay::deliver_ci_details;
 
 struct CiDismissRequest<'a> {
     window_id: WindowId,
@@ -10954,12 +11027,11 @@ async fn ci_detail_interest_allowed(
     window_shares: &WindowShares,
     request: CiDetailInterestRequest<'_>,
 ) -> bool {
-    let capable = window_shares
-        .read()
-        .await
+    let shares = window_shares.read().await;
+    let capable = shares
         .get(&request.window_id)
         .and_then(|share| share.participant_for_writer(request.writer))
-        .is_some_and(|participant| participant.ci_run_bar);
+        .is_some_and(|participant| participant.ci.is_some());
     capable
         && (!request.interested
             || workspace_manager
@@ -10979,48 +11051,49 @@ async fn apply_ci_dismissal(
         debug!(window_id = %request.window_id, "ignoring CI dismissal from a remote viewer");
         return;
     }
-    let capable = window_shares
-        .read()
-        .await
-        .get(&request.window_id)
-        .and_then(|share| share.participant_for_writer(request.writer))
-        .is_some_and(|participant| participant.ci_run_bar);
-    if !capable
-        || !workspace_manager
-            .read()
-            .await
-            .window_contains_project_root(request.window_id, &request.repo_root)
-    {
+    let mut views = views.write().await;
+    let authorized = {
+        let shares = window_shares.read().await;
+        let owner = shares.get(&request.window_id).is_some_and(|share| {
+            share.is_owner_connection(request.writer)
+                && share.participant_for_writer(request.writer).is_some_and(|p| p.ci.is_some())
+        });
+        owner
+            && workspace_manager
+                .read()
+                .await
+                .window_contains_project_root(request.window_id, &request.repo_root)
+    };
+    if !authorized {
         debug!(window_id = %request.window_id, repo_root = ?request.repo_root, "ignoring unauthorized CI dismissal");
         return;
     }
-
-    let delta = CiRunDelta::Cleared { head_sha: request.head_sha.clone() };
-    {
-        let mut views = views.write().await;
-        views.hide(&request.repo_root, &request.head_sha);
-        let heads = views.dismissed.entry(request.repo_root.clone()).or_default();
-        heads.retain(|head| head != &request.head_sha);
-        heads.insert(0, request.head_sha);
-        heads.truncate(MAX_CI_TRACKED_HEADS);
+    if !views.shown.get(&request.repo_root).is_some_and(|heads| {
+        heads
+            .iter()
+            .any(|state| state.head_sha == request.head_sha && !ci_time_is_up(state, epoch_secs()))
+    }) {
+        return;
     }
-    send_ci_run_delta(workspace_manager, window_shares, &request.repo_root, delta).await;
+    views.hide(&request.repo_root, &request.head_sha);
+    let delta = CiRunDelta::Cleared { head_sha: request.head_sha.clone() };
+    let heads = views.dismissed.entry(request.repo_root.clone()).or_default();
+    heads.retain(|head| head != &request.head_sha);
+    heads.insert(0, request.head_sha);
+    heads.truncate(MAX_CI_TRACKED_HEADS);
+    ci_replay::publish(workspace_manager, window_shares, &views, &request.repo_root, delta).await;
 }
 
-/// Feature 015 (T022, D8): broadcast the full-state `ShareRoster` to every
-/// participant of a shared window on each membership / control change. A no-op in
-/// `SingleController` mode — that mode never emits v3 roster frames, preserving
-/// parity — and when the window has no share. The roster and the target writers are
-/// snapshotted under the read lock, then sent with NO lock held (D5 — a send never
-/// awaits a socket under the share lock).
-async fn broadcast_share_roster(server: &IpcServerState, window_id: WindowId) {
+/// A switch back to exclusive control needs one final roster so the remaining
+/// desktop resumes requesting its own resize repairs.
+async fn broadcast_share_roster(server: &IpcServerState, window_id: WindowId, mode_changed: bool) {
     session_access::notify_desktop_window(server, window_id).await;
     let snapshot = {
         let shares = server.window_shares.read().await;
         let Some(share) = shares.get(&window_id) else {
             return;
         };
-        if matches!(share.mode, scribe_config::SharingMode::SingleController) {
+        if !mode_changed && share.mode == scribe_config::SharingMode::SingleController {
             return;
         }
         let msg = ServerMessage::ShareRoster {
@@ -11057,9 +11130,6 @@ struct ModeChangeAction {
     /// `WindowTakenOver` + `ShareEnded { ModeChangedToSingleController }` and its
     /// sink is removed from the window's sessions.
     detached: Vec<SharedWriter>,
-    /// Whether to re-broadcast the roster (the transition that leaves the
-    /// share shared).
-    broadcast: bool,
 }
 
 /// Feature 015 (T032, FR-017): reconcile every ACTIVE share to `snapshot.mode`
@@ -11068,12 +11138,14 @@ struct ModeChangeAction {
 async fn reconcile_shares_for_mode_change(server: &IpcServerState, snapshot: SharingSnapshot) {
     let actions = {
         let mut shares = server.window_shares.write().await;
-        shares
+        let actions = shares
             .iter_mut()
             .filter_map(|(window_id, share)| {
                 apply_mode_change_to_share(*window_id, share, snapshot)
             })
-            .collect::<Vec<_>>()
+            .collect::<Vec<_>>();
+        shares.retain(|_, share| !share.participants.is_empty());
+        actions
     };
     for action in actions {
         let window_id = action.window_id;
@@ -11090,9 +11162,7 @@ async fn reconcile_shares_for_mode_change(server: &IpcServerState, snapshot: Sha
             .await;
             detach_writer_from_window_sessions(server, window_id, writer).await;
         }
-        if action.broadcast {
-            broadcast_share_roster(server, window_id).await;
-        }
+        broadcast_share_roster(server, window_id, true).await;
         audit_membership_event(window_id, "mode-change", &ControllerIdentity::Local);
     }
 }
@@ -11111,16 +11181,15 @@ fn apply_mode_change_to_share(
     if share.mode == snapshot.mode {
         return None; // already in the target mode; nothing to reconcile
     }
-    let mut action = ModeChangeAction { window_id, detached: Vec::new(), broadcast: false };
+    let mut action = ModeChangeAction { window_id, detached: Vec::new() };
     share.mode = snapshot.mode;
-    share.grid.pending.clear();
+    share.grid = AuthoritativeGrid::default();
     for participant in share.participants.values_mut() {
         participant.viewports.clear();
     }
     match snapshot.mode {
         scribe_config::SharingMode::FreeForAll => {
             share.control = ControlState::FreeForAll;
-            action.broadcast = true;
         }
         scribe_config::SharingMode::SingleController => {
             // Detach every remote participant; the owner retains sole control.
@@ -11138,8 +11207,7 @@ fn apply_mode_change_to_share(
             if let Some(owner) = share.local_participant() {
                 share.control = ControlState::LegacyExclusive { writer: Arc::clone(&owner.writer) };
             }
-            // No roster broadcast — `SingleController` emits no v3 roster; the
-            // detached remotes get `ShareEnded` instead.
+            // Detached remotes get ShareEnded instead of the final roster.
         }
     }
     Some(action)
@@ -11203,7 +11271,22 @@ async fn handle_attach_sessions(
         },
     )
     .await;
+    if additive {
+        for (&id, &size) in session_ids.iter().zip(&dimensions) {
+            if attached.contains(&id) {
+                store_participant_viewport(
+                    context.server,
+                    context.window_id,
+                    context.writer,
+                    id,
+                    size,
+                )
+                .await;
+            }
+        }
+    }
     attached_extend(context.attached_ids, attached).await;
+    ci_replay::refresh_window(context.server, context.window_id).await;
     session_access::notify_desktop_window(context.server, context.window_id).await;
 }
 
@@ -11338,6 +11421,7 @@ async fn handle_config_reloaded(server: &IpcServerState) {
     let term_config = build_term_config(new_scrollback);
     let sessions = live_sessions.read().await;
     let mut workspace_messages = Vec::new();
+    let mut changed_windows = HashSet::new();
     {
         let mut wm = workspace_manager.write().await;
         wm.set_roots(cfg.workspace_roots.clone());
@@ -11349,6 +11433,7 @@ async fn handle_config_reloaded(server: &IpcServerState) {
             };
             if let Some(msg) = named_msg {
                 workspace_messages.push((Arc::clone(&session.client_writer), msg));
+                changed_windows.extend(wm.window_for_session(session_id));
             }
         }
     }
@@ -11370,6 +11455,9 @@ async fn handle_config_reloaded(server: &IpcServerState) {
 
     for (client_writer, msg) in workspace_messages {
         send_to_client(&client_writer, None, &msg);
+    }
+    for window in changed_windows {
+        ci_replay::refresh_window(server, window).await;
     }
     info!(
         scrollback_lines = new_scrollback,
@@ -13216,8 +13304,13 @@ async fn finalize_session_exit(
     }
     drop(removed);
     let mut workspace_manager = ctx.workspace_manager.write().await;
+    let window = workspace_manager.window_for_session(ctx.session_id);
     workspace_manager.remove_session(ctx.session_id);
     workspace_manager.remove_session_from_window(ctx.session_id);
+    drop(workspace_manager);
+    if let Some(window) = window {
+        ci_replay::refresh(ctx.workspace_manager, ctx.window_shares, window).await;
+    }
     crate::state_dump::mark_dirty();
     info!(session_id = %ctx.session_id, ?exit, "session exit finalized");
 }
@@ -14767,10 +14860,13 @@ pub async fn send_metadata_event(
         // Always update workspace naming, even when detached.
         let named_msg = {
             let mut wm = workspace_manager.write().await;
-            wm.on_cwd_changed(session_id, &cwd)
+            wm.on_cwd_changed(session_id, &cwd).map(|msg| (msg, wm.window_for_session(session_id)))
         };
-        if let Some(msg) = named_msg {
+        if let Some((msg, window)) = named_msg {
             send_to_client(client_writer, None, &msg);
+            if let Some(window) = window {
+                ci_replay::refresh(workspace_manager, window_shares, window).await;
+            }
         }
     }
 }
@@ -15333,6 +15429,7 @@ fn resolve_window_assignment<V>(
 #[cfg(test)]
 mod tests {
     mod agent_compat;
+    mod ci_delivery;
     mod session_graphics;
     mod session_input;
     mod session_observer;
@@ -15418,8 +15515,10 @@ mod tests {
                 writer: test_writer(),
                 queue: queue.clone(),
                 state: SinkState::Live,
+                replayed_through: 0,
                 owes_image_replay: true,
             }],
+            ..Default::default()
         }));
         (queue, client_writer)
     }
@@ -15894,7 +15993,7 @@ mod tests {
 
     // @lat: [[protocol#Server Messages#Launch identity is local-only]]
     #[tokio::test]
-    async fn create_session_requires_the_current_window_owner() {
+    async fn shared_session_creation_requires_membership_and_isolates_restore_identity() {
         let local = test_writer();
         let remote = test_writer();
         let lost_control = test_writer();
@@ -15928,6 +16027,88 @@ mod tests {
         assert!(connection_may_type(&shares, window_id, &local, &create).await);
         assert!(!connection_may_type(&shares, window_id, &remote, &create).await);
         assert!(!connection_may_type(&shares, window_id, &lost_control, &create).await);
+
+        let mut fresh = create.clone();
+        if let ClientMessage::CreateSession { env_envelope_id, .. } = &mut fresh {
+            *env_envelope_id = None;
+        }
+        assert!(connection_may_type(&shares, window_id, &remote, &fresh).await);
+        assert!(!connection_may_type(&shares, window_id, &lost_control, &fresh).await);
+        let close = ClientMessage::CloseSession { session_id: SessionId::new() };
+        assert!(!connection_may_type(&shares, window_id, &remote, &close).await);
+
+        // A new remote window has no local participant, even on a sharing host.
+        let mut registry = shares.write().await;
+        registry.get_mut(&window_id).unwrap().remove_participant_by_writer(&local);
+        let solo = &registry[&window_id];
+        assert!(share_connection_may_type(solo, &remote, &fresh));
+        assert!(share_connection_may_type(solo, &remote, &close));
+        assert!(!share_connection_may_type(solo, &remote, &create));
+        resolve_window_detach(&mut registry, window_id, &remote);
+        assert!(!registry.contains_key(&window_id));
+    }
+
+    #[tokio::test]
+    async fn a_fresh_remote_window_can_create_its_first_terminal_then_tabs_and_panes() {
+        let (socket, _reader) = unix_stream_pair();
+        let writer = test_shared_writer(socket);
+        let window_id = WindowId::new();
+        let workspace_id = WorkspaceId::new();
+        let participant = Participant::new(
+            &writer,
+            ControllerIdentity::Remote { device_name: "laptop".into() },
+            ParticipantTransport::Remote,
+            false,
+            AgentApiCapability::Unsupported,
+        );
+        let attached_ids = Arc::clone(&participant.attached_ids);
+        let shares = new_window_shares();
+        shares.write().await.insert(
+            window_id,
+            WindowShare::new(
+                participant,
+                scribe_config::SharingMode::FreeForAll,
+                scribe_config::ControlAcquisition::FreeClaim,
+                None,
+            ),
+        );
+        let server = transfer_server_state(
+            Arc::new(RwLock::new(WorkspaceManager::new(Vec::new()))),
+            new_live_session_registry(),
+            shares,
+        );
+        let mut ctx = ClientDispatchContext {
+            server: &server,
+            writer: &writer,
+            attached_ids: &attached_ids,
+            window_id,
+            is_remote: true,
+        };
+        for index in 1..=3 {
+            // Tabs and splits use the same wire request, including a client launch ID.
+            dispatch_message(
+                ClientMessage::CreateSession {
+                    workspace_id,
+                    split_direction: None,
+                    cwd: None,
+                    size: Some(viewport(80, 24)),
+                    command: Some(vec!["/bin/cat".into()]),
+                    ai_launch: None,
+                    shell_tool: None,
+                    env_envelope_id: Some(format!("client-launch-{index}")),
+                },
+                &mut ctx,
+            )
+            .await;
+            assert_eq!(attached_ids.lock().await.len(), index);
+        }
+        let ids = server.workspace_manager.read().await.sessions_for_window(window_id);
+        assert_eq!(ids.len(), 3);
+        for session_id in ids {
+            assert!(server.live_sessions.read().await[&session_id].env_envelope_id.is_none());
+            dispatch_message(ClientMessage::CloseSession { session_id }, &mut ctx).await;
+        }
+        assert!(attached_ids.lock().await.is_empty());
     }
 
     #[tokio::test]
@@ -16090,22 +16271,14 @@ mod tests {
     }
 
     fn ci_share(writer: &SharedWriter, capable: bool) -> WindowShare {
-        let controller = ControllerIdentity::Local;
-        let attached_ids: AttachedSessionIds = Arc::new(Mutex::new(HashSet::new()));
-        let claim = HelloClaim {
-            requested_window_id: None,
-            clipboard_gating: false,
-            intent: ClaimIntent::Plain,
-            terminal_images: TerminalImageCapabilities::default(),
-            ci_run_bar: capable,
-            agent_api: AgentApiCapability::Unsupported,
-            workspace_transfer: WorkspaceTransferCapability::Unsupported,
-            workspace_move: WorkspaceMoveCapability::Unsupported,
-            tab_transfer: TabTransferCapability::Unsupported,
-            attached_ids: &attached_ids,
-            controller: &controller,
-        };
-        WindowShare::new_single_controller(Participant::from_claim(&claim, writer))
+        let mut participant = Participant::local(writer, false);
+        if capable {
+            participant.ci = Some(ci_replay::CiSubscription::new(
+                SharedCiViews::default(),
+                writer.try_lock().unwrap().queue(),
+            ));
+        }
+        WindowShare::new_single_controller(participant)
     }
 
     fn agent_share(writer: &SharedWriter, capable: bool) -> WindowShare {
@@ -16206,6 +16379,8 @@ mod tests {
             branch: "main".into(),
             workflows: Vec::new(),
             rollup: CiRunStatus::Queued,
+            observed_at_epoch_secs: None,
+            replay: false,
             stale: false,
         }
     }
@@ -16892,37 +17067,49 @@ mod tests {
 
         let (sender_writer, mut sender_client) = ci_test_writer();
         let (peer_writer, mut peer_client) = ci_test_writer();
+        let (viewer, _viewer_client) = ci_test_writer();
         let shares = new_window_shares();
         {
             let mut shares = shares.write().await;
-            shares.insert(sender_window, ci_share(&sender_writer, true));
+            let mut share = ci_share(&sender_writer, true);
+            share.control = ControlState::FreeForAll;
+            share.add_participant(
+                ci_share(&viewer, true).participants.into_values().next().unwrap(),
+            );
+            shares.insert(sender_window, share);
             shares.insert(peer_window, ci_share(&peer_writer, true));
         }
         let dismissals = SharedCiViews::default();
 
+        let dismissal = || CiDismissRequest {
+            window_id: sender_window,
+            writer: &sender_writer,
+            is_remote: false,
+            repo_root: repo.clone(),
+            head_sha: "head-a".into(),
+        };
+        apply_ci_dismissal(&manager, &shares, &dismissals, dismissal()).await;
+        assert!(dismissals.read().await.dismissed.is_empty(), "cannot pre-dismiss a future head");
+        publish_ci_run_delta(
+            &manager,
+            &shares,
+            &dismissals,
+            &repo,
+            CiRunDelta::Set(ci_state("head-a")),
+        )
+        .await;
         apply_ci_dismissal(
             &manager,
             &shares,
             &dismissals,
-            CiDismissRequest {
-                window_id: sender_window,
-                writer: &sender_writer,
-                is_remote: false,
-                repo_root: repo.clone(),
-                head_sha: "head-a".into(),
-            },
+            CiDismissRequest { writer: &viewer, ..dismissal() },
         )
         .await;
+        assert!(dismissals.read().await.dismissed.is_empty(), "local viewer cannot dismiss");
+        apply_ci_dismissal(&manager, &shares, &dismissals, dismissal()).await;
 
         for client in [&mut sender_client, &mut peer_client] {
-            let message: ServerMessage = read_message(client).await.unwrap();
-            assert!(matches!(
-                message,
-                ServerMessage::CiRunState {
-                    ref repo_root,
-                    delta: CiRunDelta::Cleared { ref head_sha }
-                } if repo_root == &repo && head_sha == "head-a"
-            ));
+            assert_ci_shown_then_cleared(client, &repo, "head-a").await;
         }
         assert_eq!(dismissals.read().await.dismissed.get(&repo), Some(&vec!["head-a".to_owned()]));
 
@@ -16934,11 +17121,9 @@ mod tests {
             CiRunDelta::Set(ci_state("head-b")),
         )
         .await;
-        let message: ServerMessage = read_message(&mut peer_client).await.unwrap();
         assert!(matches!(
-            message,
-            ServerMessage::CiRunState { delta: CiRunDelta::Set(state), .. }
-                if state.head_sha == "head-b"
+            next_frame(&mut peer_client, "concurrent head").await,
+            ServerMessage::CiRunState { delta: CiRunDelta::Set(state), .. } if state.head_sha == "head-b"
         ));
         assert_eq!(
             dismissals.read().await.dismissed.get(&repo),
@@ -16954,6 +17139,23 @@ mod tests {
             &mut peer_client,
         )
         .await;
+    }
+
+    async fn assert_ci_shown_then_cleared(
+        client: &mut (impl tokio::io::AsyncRead + Unpin),
+        repo: &Path,
+        head: &str,
+    ) {
+        assert!(matches!(
+            next_frame(client, "shown before dismissal").await,
+            ServerMessage::CiRunState { repo_root, delta: CiRunDelta::Set(state) }
+                if repo_root == repo && state.head_sha == head
+        ));
+        assert!(matches!(
+            next_frame(client, "cleared by owner").await,
+            ServerMessage::CiRunState { repo_root, delta: CiRunDelta::Cleared { head_sha } }
+                if repo_root == repo && head_sha == head
+        ));
     }
 
     /// A dismissed band must stay gone while another head at the same root keeps
@@ -17062,6 +17264,29 @@ mod tests {
         );
     }
 
+    #[tokio::test]
+    async fn resize_repair_cannot_overwrite_a_later_echo() {
+        let (server, mut client) = unix_stream_pair();
+        let writer = test_shared_writer(server);
+        let (id, sessions, _slaves) = live_session_with_sink(80, 24, &writer).await;
+        let (term, sinks) = {
+            let registry = sessions.read().await;
+            (Arc::clone(&registry[&id].term), Arc::clone(&registry[&id].client_writer))
+        };
+        // Hold capture while the reader publishes a chunk ahead of feeding it.
+        let guard = term.lock().await;
+        let repair = broadcast_post_resize_snapshot(id, &sessions);
+        tokio::pin!(repair);
+        assert!(futures_util::poll!(&mut repair).is_pending());
+        send_to_client(&sinks, Some(1), &pty_frame(id, "echo"));
+        drop(guard);
+        repair.await;
+        let first = read_message::<ServerMessage, _>(&mut client).await.unwrap();
+        assert!(matches!(first, ServerMessage::SessionReplay { .. }));
+        let second = read_message::<ServerMessage, _>(&mut client).await.unwrap();
+        assert!(matches!(second, ServerMessage::PtyOutput { data, .. } if data == b"echo"));
+    }
+
     /// A pre-replay buffer that outgrows its budget must not hand the client a
     /// truncated backlog: it sheds everything and leans on the resync replay.
     #[tokio::test]
@@ -17072,8 +17297,11 @@ mod tests {
             (Some(10), pty_frame(session_id, &huge)),
             (Some(20), pty_frame(session_id, &huge)),
             (Some(30), pty_frame(session_id, "shed-too")),
+            (None, ServerMessage::SessionExited { session_id, exit_code: Some(0), signal: None }),
         ];
         let (mut sinks, _writer, mut client_read) = buffered_attach_frames(&emitted, 0).await;
+        let exit = read_message::<ServerMessage, _>(&mut client_read).await.unwrap();
+        assert!(matches!(exit, ServerMessage::SessionExited { .. }));
 
         sinks.fan_out(Some(40), &pty_frame(session_id, "live"));
         let first = read_message::<ServerMessage, _>(&mut client_read).await.unwrap();
@@ -17666,6 +17894,72 @@ mod tests {
         };
         let guard = term.lock().await;
         (guard.grid().columns(), guard.grid().screen_lines())
+    }
+
+    #[tokio::test]
+    async fn shared_attach_preserves_the_grid_and_in_flight_desktop_input() {
+        use tokio::io::AsyncReadExt as _;
+        let mut fixture = transfer_fixture([None, None]).await;
+        let id = fixture.left_session;
+        let window_id = fixture.source_window;
+        let server = &fixture.server;
+        let (socket, mut viewer_read) = unix_stream_pair();
+        let viewer = test_shared_writer(socket);
+        let mut share = WindowShare::new(
+            Participant::local(&fixture.writer, false),
+            scribe_config::SharingMode::FreeForAll,
+            scribe_config::ControlAcquisition::FreeClaim,
+            None,
+        );
+        share.add_participant(Participant::new(
+            &viewer,
+            ControllerIdentity::Remote { device_name: "peer".to_owned() },
+            ParticipantTransport::Remote,
+            false,
+            AgentApiCapability::Unsupported,
+        ));
+        server.window_shares.write().await.insert(window_id, share);
+        let authority = Arc::clone(&server.live_sessions.read().await[&id].input_authority);
+        let generation = authority.lock().unwrap().generation();
+        let attached = Arc::new(Mutex::new(HashSet::new()));
+        let mut remote = ClientDispatchContext {
+            server,
+            writer: &viewer,
+            window_id,
+            attached_ids: &attached,
+            is_remote: true,
+        };
+        store_participant_viewport(server, window_id, &fixture.writer, id, viewport(80, 24)).await;
+        handle_attach_sessions(&[id], &[viewport(140, 50)], &mut remote).await;
+        assert_eq!(await_screen_repair(&mut viewer_read).await, Some((80, 24)));
+        assert_eq!(live_term_grid(&server.live_sessions, id).await, (80, 24));
+        let fd = fixture.slaves[0].try_clone().unwrap();
+        let mut slave = scribe_pty::async_fd::AsyncPtyFd::new(fd).unwrap();
+        for i in 0..10 {
+            dispatch_message(
+                ClientMessage::Resize { session_id: id, size: viewport(79 - i, 20) },
+                &mut remote,
+            )
+            .await;
+            dispatch_message(
+                ClientMessage::KeyInput {
+                    session_id: id,
+                    data: format!("{i}\n").into_bytes(),
+                    dismisses_attention: false,
+                    generation: Some(generation),
+                },
+                &mut remote,
+            )
+            .await;
+        }
+        let mut input = [0; 20];
+        tokio::time::timeout(std::time::Duration::from_secs(2), slave.read_exact(&mut input))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(&input, b"0\n1\n2\n3\n4\n5\n6\n7\n8\n9\n");
+        assert_eq!(await_screen_repair(&mut fixture.client_read).await, Some((70, 20)));
+        assert_eq!(await_screen_repair(&mut viewer_read).await, Some((70, 20)));
     }
 
     /// A trailing apply used to be gated on registry presence alone, so a drag
@@ -18850,10 +19144,7 @@ mod tests {
         assert_eq!(share.smallest_viewport(a), Some((47, 80)));
     }
 
-    /// Finding #24: a drag's worth of viewport reports used to arm one uncancelled
-    /// 250 ms timer each, so every report drove its own apply. The burst must now
-    /// arm exactly one timer, and reports landing while it sleeps must restart the
-    /// window rather than schedule a second apply.
+    /// Repeated reports must neither spawn more timers nor postpone the first apply.
     #[tokio::test(start_paused = true)]
     async fn repeated_viewport_reports_settle_to_one_trailing_apply() {
         let writer = test_writer();
@@ -18869,15 +19160,15 @@ mod tests {
         }
 
         assert_eq!(armed.len(), 1, "a report burst arms exactly one trailing timer");
-        let (debounce, generation) = armed[0];
-        assert!(
-            await_settled_viewport_reports(&window_shares, window_id, debounce, generation).await,
-            "the armed timer waits out the burst and applies once"
-        );
-
-        let grid = &window_shares.read().await[&window_id].grid;
-        assert!(!grid.apply_armed, "the settled timer disarms so a later burst can rearm");
-        assert_eq!(grid.report_generation, 12, "every report is accounted for by the one timer");
+        let start = tokio::time::Instant::now();
+        assert!(await_viewport_batch(&window_shares, window_id, armed[0]).await);
+        assert!(start.elapsed() <= std::time::Duration::from_millis(51));
+        let mut shares = window_shares.write().await;
+        let share = shares.get_mut(&window_id).unwrap();
+        assert_eq!(share.smallest_viewport(session), Some((40, 109)));
+        share.grid.pending.clear();
+        assert!(share.grid.finish_batch(armed[0]).is_none());
+        assert!(share.grid.scheduled.is_none());
     }
 
     /// A report that arrives after the previous burst settled must arm a fresh
@@ -18888,20 +19179,25 @@ mod tests {
         let (window_shares, window_id) = shared_window_with_participant(&writer).await;
 
         let session = SessionId::new();
-        let (debounce, generation) =
+        let first =
             record_viewport_report(&window_shares, window_id, &writer, session, viewport(100, 30))
                 .await
                 .expect("the first report arms a timer");
-        assert!(
-            await_settled_viewport_reports(&window_shares, window_id, debounce, generation).await
-        );
-
-        assert!(
+        assert!(await_viewport_batch(&window_shares, window_id, first).await);
+        window_shares.write().await.get_mut(&window_id).unwrap().grid.pending.clear();
+        let during_apply =
             record_viewport_report(&window_shares, window_id, &writer, session, viewport(90, 30))
-                .await
-                .is_some(),
-            "a later report arms its own trailing apply"
-        );
+                .await;
+        assert!(during_apply.is_none(), "no overlapping apply during a slow replay");
+        let second = window_shares
+            .write()
+            .await
+            .get_mut(&window_id)
+            .unwrap()
+            .grid
+            .finish_batch(first)
+            .expect("a later report arms its own trailing apply");
+        assert_eq!(second - tokio::time::Instant::now(), RESIZE_APPLY_INTERVAL);
     }
 
     /// A window closing mid-debounce must not drive a resize into a share that no
@@ -18911,7 +19207,7 @@ mod tests {
         let writer = test_writer();
         let (window_shares, window_id) = shared_window_with_participant(&writer).await;
 
-        let (debounce, generation) = record_viewport_report(
+        let deadline = record_viewport_report(
             &window_shares,
             window_id,
             &writer,
@@ -18923,7 +19219,7 @@ mod tests {
         window_shares.write().await.remove(&window_id);
 
         assert!(
-            !await_settled_viewport_reports(&window_shares, window_id, debounce, generation).await,
+            !await_viewport_batch(&window_shares, window_id, deadline).await,
             "a departed window has no grid to apply"
         );
     }
