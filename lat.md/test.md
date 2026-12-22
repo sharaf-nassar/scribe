@@ -2410,6 +2410,9 @@ A second load of the extension registers no handlers, and the first load's
 `session_start` clears the task label before it announces `idle_prompt` — the
 order that leaves a reattached pane without a stale label.
 
+The first load also sets an unset `PI_CLIPBOARD_OSC52` to `1`
+([[server#Server#Hook Channel#Pi Extension Adapter#Clipboard over a remote attach]]).
+
 ### Input sources and order
 
 Interactive and RPC input each emit processing, prompt, and task label in that

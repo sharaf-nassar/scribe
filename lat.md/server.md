@@ -1510,6 +1510,24 @@ and a failure becomes a Pi warning notice. Every other link keeps Pi's opener,
 and shutdown restores it. Regular mode has no `openUrl` and is left alone;
 Ctrl+click works there as in any pane.
 
+#### Clipboard over a remote attach
+
+A copy made inside Pi reaches the machine a window is attached from, not only
+the host's own clipboard.
+
+Pi writes the clipboard with the host's `xclip` or `wl-copy` and adds an OSC 52
+write only when it sees an SSH or mosh marker. A pane's shell is spawned by the
+local server with the host's `DISPLAY`, so a window attached through
+[[server#Remote Control]] carries no such marker and the copy would stop at the
+host. [[dist/pi-extension.ts#scribePiExtension]] therefore sets
+`PI_CLIPBOARD_OSC52=1` in Pi's own process when the variable is unset, which
+makes Pi send OSC 52 after the host write; an explicit value is kept. The write
+then follows [[server#Sessions#Clipboard Gating]] like any other OSC 52, so the
+configured `write_mode` applies and a shared window still delivers it to the one
+controller [[server#Remote Control#Sharing]] selects. The variable lives in the
+adapter rather than the session environment because it names another tool's
+setting and only Pi reads it.
+
 ### Pi Extension Installation
 
 Scribe installs Pi integration once at user scope and repairs only extension content it owns.
