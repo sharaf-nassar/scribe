@@ -27,6 +27,13 @@ pub type Span = (f32, f32);
 struct Boxes {
     tabs: HashMap<SessionId, Span>,
     gaps: HashMap<GapSlot, Span>,
+    strips: HashMap<SessionId, StripScroll>,
+}
+
+#[derive(Default)]
+struct StripScroll {
+    handle: gpui::ScrollHandle,
+    revealed: Option<(SessionId, usize, usize, u32)>,
 }
 
 /// One window's painted tab boxes, shared by every bar that paints tabs.
@@ -82,6 +89,30 @@ impl PaintedTabs {
         let mut boxes = self.0.borrow_mut();
         boxes.tabs.retain(|session_id, _| live(*session_id));
         boxes.gaps.clear();
+        boxes.strips.retain(|id, _| live(*id));
+    }
+
+    /// Follow selection and geometry changes, but never fight manual scrolling
+    /// on output frames. Indices include headers because they are flex siblings.
+    #[must_use]
+    pub fn strip_scroll(
+        &self,
+        first: SessionId,
+        active: Option<(SessionId, usize)>,
+        count: usize,
+        width: f32,
+    ) -> gpui::ScrollHandle {
+        let mut boxes = self.0.borrow_mut();
+        let strip = boxes.strips.entry(first).or_default();
+        let reveal = active.map(|(id, index)| (id, index, count, width.to_bits()));
+        if strip.revealed != reveal
+            && let Some((id, index)) = active
+        {
+            // Home should reveal the leading label too when both fit.
+            strip.handle.scroll_to_item(if id == first && width >= 300.0 { 0 } else { index });
+        }
+        strip.revealed = reveal;
+        strip.handle.clone()
     }
 
     /// The painted width of one tab in a bar, `0.0` when none has painted.

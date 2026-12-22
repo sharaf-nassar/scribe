@@ -547,10 +547,17 @@ impl PaneShell {
     /// `workspaces.roots` entry — the server clears it as soon as the pane
     /// leaves, so this doubles as "is the focus currently in a workspace".
     pub fn focused_workspace_project_root(&self, cx: &App) -> Option<std::path::PathBuf> {
-        let workspace = self.workspace.read(cx);
-        workspace
-            .find_workspace(workspace.focused_workspace_id())
-            .and_then(|slot| slot.project_root.clone())
+        self.region_project_root(self.focused_workspace_id(cx), cx)
+            .map(std::path::Path::to_path_buf)
+    }
+
+    /// The server's current project, used to fence region-scoped controls.
+    pub fn region_project_root<'a>(
+        &self,
+        region: WorkspaceId,
+        cx: &'a App,
+    ) -> Option<&'a std::path::Path> {
+        self.workspace.read(cx).find_workspace(region)?.project_root.as_deref()
     }
 
     /// Every visible region whose server-derived project root is known.
@@ -1616,7 +1623,15 @@ impl PaneShell {
         if tab_trees.trees.is_empty() {
             return Vec::new();
         }
+        // Keep each surviving region's previous project until its inventory
+        // arrives, so a move cannot bypass old board and editor invalidation.
+        let previous = self.region_project_roots(cx);
         self.workspace = cx.new(|_| WorkspaceTree::from_tree(&pruned));
+        self.workspace.update(cx, |regions, ctx| {
+            for (id, root) in previous {
+                regions.update_slot(id, |slot| slot.project_root = Some(root), ctx);
+            }
+        });
         self.install_tab_trees(tab_trees);
         self.pending_regions.clear();
         self.pending_tab_roots.clear();

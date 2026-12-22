@@ -7095,30 +7095,7 @@ async fn dispatch_workspace_message(msg: ClientMessage, context: &mut ClientDisp
             handle_create_workspace(&context.server.workspace_manager, context.writer).await;
         }
         ClientMessage::MoveSession { session_id, target_workspace } => {
-            if !session_owned_by_window(
-                &context.server.workspace_manager,
-                session_id,
-                context.window_id,
-            )
-            .await
-            {
-                return;
-            }
-            let moved = context
-                .server
-                .workspace_manager
-                .write()
-                .await
-                .move_session(session_id, target_workspace);
-            // The live-session record is what `SessionList` and handoff
-            // serialize, so it must follow the membership move.
-            if moved {
-                if let Some(live) = context.server.live_sessions.write().await.get_mut(&session_id)
-                {
-                    live.workspace_id = target_workspace;
-                }
-                ci_replay::refresh_window(context.server, context.window_id).await;
-            }
+            handle_move_session(session_id, target_workspace, context).await;
         }
         ClientMessage::CloseWorkspace { workspace_id } => {
             context.server.workspace_manager.write().await.close_workspace(workspace_id);
@@ -7142,14 +7119,56 @@ async fn dispatch_workspace_message(msg: ClientMessage, context: &mut ClientDisp
         ClientMessage::RequestBeadsEpicGraph { workspace_id, epic_id } => {
             handle_request_beads_epic_graph(workspace_id, epic_id, context).await;
         }
-        ClientMessage::BeadsIssueWrite { workspace_id, issue_id, verb, guards } => {
-            handle_beads_issue_write(workspace_id, issue_id, verb, guards, context).await;
+        ClientMessage::BeadsIssueWrite {
+            workspace_id,
+            issue_id,
+            verb,
+            guards,
+            expected_project_root,
+        } => {
+            handle_beads_issue_write(
+                (workspace_id, expected_project_root),
+                issue_id,
+                verb,
+                guards,
+                context,
+            )
+            .await;
         }
         ClientMessage::ReportWorkspaceTree { tree } => {
             handle_report_workspace_tree(tree, context).await;
         }
         other => debug!(?other, "ignored non-workspace client message in workspace dispatcher"),
     }
+}
+
+async fn handle_move_session(
+    session_id: SessionId,
+    target_workspace: WorkspaceId,
+    context: &ClientDispatchContext<'_>,
+) {
+    let server = context.server;
+    if !session_owned_by_window(&server.workspace_manager, session_id, context.window_id).await {
+        return;
+    }
+    // SessionList and handoff must see the same membership as the region tree.
+    let messages = {
+        let mut sessions = server.live_sessions.write().await;
+        let mut wm = server.workspace_manager.write().await;
+        let Some(messages) = wm.move_session(session_id, target_workspace) else { return };
+        if let Some(live) = sessions.get_mut(&session_id) {
+            live.workspace_id = target_workspace;
+        }
+        messages
+    };
+    publish_workspace_names(
+        &server.window_shares,
+        &server.workspace_manager,
+        context.window_id,
+        messages,
+    )
+    .await;
+    ci_replay::refresh_window(server, context.window_id).await;
 }
 
 async fn handle_subscribe_message(session_ids: &[SessionId], context: &ClientDispatchContext<'_>) {
@@ -7201,7 +7220,43 @@ async fn handle_report_workspace_tree(
     }
     apply_tab_order_from_tree(&mut workspaces, &tree);
     workspaces.set_workspace_tree(tree.clone());
-    workspaces.set_window_tree(context.window_id, tree);
+    let messages = workspaces.set_window_tree(context.window_id, tree);
+    drop(workspaces);
+    if !messages.is_empty() {
+        publish_workspace_names(
+            &context.server.window_shares,
+            &context.server.workspace_manager,
+            context.window_id,
+            messages,
+        )
+        .await;
+        ci_replay::refresh_window(context.server, context.window_id).await;
+    }
+}
+
+/// Topology changes can rename a region without any new PTY output. The name
+/// may change again while acquiring a writer, so check it at enqueue time.
+async fn publish_workspace_names(
+    shares: &WindowShares,
+    workspace_manager: &Arc<RwLock<WorkspaceManager>>,
+    window: WindowId,
+    messages: Vec<ServerMessage>,
+) {
+    let writers =
+        shares.read().await.get(&window).map(WindowShare::all_writers).unwrap_or_default();
+    for writer in writers {
+        let queue = writer.lock().await.queue();
+        let workspaces = workspace_manager.read().await;
+        for message in &messages {
+            if let ServerMessage::WorkspaceNamed { workspace_id, project_root, .. } = message
+                && workspaces.window_contains_workspace(window, *workspace_id)
+                && workspaces.window_workspace_root(window, *workspace_id)
+                    == project_root.as_deref()
+            {
+                queue.enqueue(message);
+            }
+        }
+    }
 }
 
 // @lat: [[client#Client#Beads Board CLI Data Source]]
@@ -7225,14 +7280,13 @@ async fn handle_request_beads_board(
         return;
     }
 
-    let project_root = {
-        let workspaces = context.server.workspace_manager.read().await;
-        workspaces
-            .window_contains_workspace(context.window_id, workspace_id)
-            .then(|| workspaces.workspace_info(workspace_id))
-            .flatten()
-            .and_then(|(_, _, _, root)| root)
-    };
+    let project_root = context
+        .server
+        .workspace_manager
+        .read()
+        .await
+        .window_workspace_root(context.window_id, workspace_id)
+        .map(Path::to_path_buf);
     let Some(project_root) = project_root else {
         send_message(
             context.writer,
@@ -7247,14 +7301,17 @@ async fn handle_request_beads_board(
     };
 
     let lookup = context.server.beads_boards.lookup(&project_root).await;
-    send_message(
+    send_project_read(
+        &context.server.workspace_manager,
+        (context.window_id, workspace_id),
+        &project_root,
         context.writer,
         &ServerMessage::BeadsBoard { workspace_id, protocol_version, state: lookup.state },
     )
     .await;
 
     if lookup.refresh {
-        let asker = (workspace_id, Arc::clone(context.writer));
+        let asker = (context.window_id, workspace_id, Arc::clone(context.writer));
         spawn_beads_board_refresh(context.server, project_root, lookup.key, Some(asker));
     }
 }
@@ -7268,7 +7325,7 @@ fn spawn_beads_board_refresh(
     server: &IpcServerState,
     project_root: PathBuf,
     key: PathBuf,
-    asker: Option<(WorkspaceId, SharedWriter)>,
+    asker: Option<(WindowId, WorkspaceId, SharedWriter)>,
 ) {
     let cache = server.beads_boards.clone();
     let workspace_manager = Arc::clone(&server.workspace_manager);
@@ -7305,31 +7362,26 @@ async fn handle_request_beads_issue_detail(
         return;
     };
 
-    match load_issue_detail(&project_root, &issue_id).await {
+    let reply = match load_issue_detail(&project_root, &issue_id).await {
         Ok(DetailLoadResult::Found(detail)) => {
-            send_message(
-                context.writer,
-                &ServerMessage::BeadsIssueDetail { workspace_id, issue_id, detail: Some(detail) },
-            )
-            .await;
+            ServerMessage::BeadsIssueDetail { workspace_id, issue_id, detail: Some(detail) }
         }
         Ok(DetailLoadResult::NotFound) => {
-            send_message(
-                context.writer,
-                &ServerMessage::BeadsIssueDetail { workspace_id, issue_id, detail: None },
-            )
-            .await;
+            ServerMessage::BeadsIssueDetail { workspace_id, issue_id, detail: None }
         }
         Err(error) => {
-            tracing::warn!(
-                root = %project_root.display(),
-                %issue_id,
-                %error,
-                "Beads issue-detail query failed"
-            );
-            send_error(context.writer, &error).await;
+            tracing::warn!(root = %project_root.display(), %issue_id, %error, "Beads issue-detail query failed");
+            ServerMessage::Error { message: error }
         }
-    }
+    };
+    send_project_read(
+        &context.server.workspace_manager,
+        (context.window_id, workspace_id),
+        &project_root,
+        context.writer,
+        &reply,
+    )
+    .await;
 }
 
 async fn handle_request_beads_epic_graph(
@@ -7377,12 +7429,18 @@ async fn handle_request_beads_epic_graph(
         }
         BeadsEpicGraphOutcome::Graph(_) => {}
     }
-    send_message(context.writer, &ServerMessage::BeadsEpicGraph { workspace_id, epic_id, outcome })
-        .await;
+    send_project_read(
+        &context.server.workspace_manager,
+        (context.window_id, workspace_id),
+        &project_root,
+        context.writer,
+        &ServerMessage::BeadsEpicGraph { workspace_id, epic_id, outcome },
+    )
+    .await;
 }
 
 async fn handle_beads_issue_write(
-    workspace_id: WorkspaceId,
+    (workspace_id, expected_project_root): (WorkspaceId, Option<PathBuf>),
     issue_id: String,
     verb: BeadsIssueWrite,
     guards: BeadsIssueWriteGuards,
@@ -7408,6 +7466,10 @@ async fn handle_beads_issue_write(
         return;
     };
 
+    if expected_project_root.as_ref().is_some_and(|expected| expected != &project_root) {
+        debug!(%workspace_id, "discarding Beads write for a project no longer shown");
+        return;
+    }
     let outcome = if BeadsBoardCache::write_available() {
         context.server.beads_boards.write_issue(&project_root, &issue_id, &verb, &guards).await
     } else {
@@ -7419,7 +7481,10 @@ async fn handle_beads_issue_write(
         }
     };
     let result = outcome.result.clone();
-    send_message(
+    send_project_read(
+        &context.server.workspace_manager,
+        (context.window_id, workspace_id),
+        &project_root,
         context.writer,
         &ServerMessage::BeadsIssueWriteResult {
             workspace_id,
@@ -7446,6 +7511,22 @@ async fn handle_beads_issue_write(
     });
 }
 
+/// Beads frames name only the physical region. Recheck its project after the
+/// asynchronous read, holding the guard through the non-blocking enqueue.
+async fn send_project_read(
+    workspace_manager: &Arc<RwLock<WorkspaceManager>>,
+    (window, workspace): (WindowId, WorkspaceId),
+    root: &Path,
+    writer: &SharedWriter,
+    message: &ServerMessage,
+) {
+    let queue = writer.lock().await.queue();
+    let wm = workspace_manager.read().await;
+    if wm.window_workspace_root(window, workspace) == Some(root) {
+        queue.enqueue(message);
+    }
+}
+
 /// Send a board to every local window on `project_root`, and to `also`, a
 /// connection that asked for it, unless it is already one of those.
 async fn push_beads_board_for_root(
@@ -7453,7 +7534,7 @@ async fn push_beads_board_for_root(
     window_shares: &WindowShares,
     project_root: &Path,
     state: BeadsBoardState,
-    also: Option<(WorkspaceId, SharedWriter)>,
+    also: Option<(WindowId, WorkspaceId, SharedWriter)>,
 ) {
     let placements =
         workspace_manager.read().await.window_workspaces_for_project_root(project_root);
@@ -7465,19 +7546,22 @@ async fn push_beads_board_for_root(
                 let share = shares.get(&window_id)?;
                 let local = share.local_participant()?;
                 beads_detail_connection_available(Some(share), &local.writer, false)
-                    .then(|| (workspace_id, Arc::clone(&local.writer)))
+                    .then(|| (window_id, workspace_id, Arc::clone(&local.writer)))
             })
             .collect::<Vec<_>>()
     };
     if let Some(asker) = also
         && !recipients
             .iter()
-            .any(|(workspace, writer)| *workspace == asker.0 && Arc::ptr_eq(writer, &asker.1))
+            .any(|(_, workspace, writer)| *workspace == asker.1 && Arc::ptr_eq(writer, &asker.2))
     {
         recipients.push(asker);
     }
-    for (workspace_id, writer) in recipients {
-        send_message(
+    for (window_id, workspace_id, writer) in recipients {
+        send_project_read(
+            workspace_manager,
+            (window_id, workspace_id),
+            project_root,
             &writer,
             &ServerMessage::BeadsBoard {
                 workspace_id,
@@ -7573,11 +7657,7 @@ async fn beads_detail_request_root(
     }
 
     let workspaces = workspace_manager.read().await;
-    workspaces
-        .window_contains_workspace(request.window_id, request.workspace_id)
-        .then(|| workspaces.workspace_info(request.workspace_id))
-        .flatten()
-        .and_then(|(_, _, _, root)| root)
+    workspaces.window_workspace_root(request.window_id, request.workspace_id).map(Path::to_path_buf)
 }
 
 /// Requests that act on this machine's app rather than on a window: quitting
@@ -8853,7 +8933,13 @@ async fn announce_created_session(
         ai_launch_origin: session.ai_launch_origin,
     };
     send_message(context.writer, &created).await;
-    let info = context.server.workspace_manager.read().await.workspace_info(workspace_id);
+    let info = {
+        let mut wm = context.server.workspace_manager.write().await;
+        if let Some(cwd) = &session.cwd {
+            wm.on_cwd_changed(session_id, cwd);
+        }
+        wm.workspace_info(workspace_id)
+    };
     if let Some((name, accent_color, split_direction, project_root)) = info {
         let message = ServerMessage::WorkspaceInfo {
             workspace_id,
@@ -8863,6 +8949,11 @@ async fn announce_created_session(
             project_root,
         };
         send_message(context.writer, &message).await;
+    }
+    if let Some(cwd) = &session.cwd {
+        send_message(context.writer, &ServerMessage::CwdChanged { session_id, cwd: cwd.clone() })
+            .await;
+        ci_replay::refresh_window(context.server, context.window_id).await;
     }
 }
 
@@ -9853,16 +9944,19 @@ async fn handle_close_session(
     if let Some(pty) = pty {
         pty.teardown();
     }
-    let window = {
+    let (window, renamed) = {
         // Second guard of the documented pair, taken only after the first is
         // gone and released before the join below.
         let mut wm = workspace_manager.write().await;
         let window = wm.window_for_session(session_id);
-        wm.remove_session(session_id);
+        let renamed = wm.remove_session(session_id);
         wm.remove_session_from_window(session_id);
-        window
+        (window, renamed)
     };
     if let Some(window) = window {
+        if let Some(message) = renamed {
+            publish_workspace_names(window_shares, workspace_manager, window, vec![message]).await;
+        }
         ci_replay::refresh(workspace_manager, window_shares, window).await;
     }
     attached_remove(attached_ids, session_id).await;
@@ -10643,7 +10737,8 @@ pub fn set_pty_winsize(fd: impl AsFd, size: TerminalSize) -> Result<(), ScribeEr
     rustix::termios::tcsetwinsize(fd, ws).map_err(std::io::Error::from).map_err(ScribeError::from)
 }
 
-/// Handle `Subscribe` — trigger CWD fallback check for visible sessions.
+/// Replay the current CWD to a subscriber that may have missed it before attach.
+/// Hold the live guard through enqueue so a concurrent shell report always wins.
 async fn handle_subscribe(
     session_ids: &[SessionId],
     workspace_manager: &Arc<RwLock<WorkspaceManager>>,
@@ -10652,25 +10747,41 @@ async fn handle_subscribe(
     attached_ids: &AttachedSessionIds,
 ) -> bool {
     let mut changed = false;
-    let sessions = live_sessions.read().await;
+    let mut seen = HashSet::new();
     for &session_id in session_ids {
+        if !seen.insert(session_id) {
+            continue;
+        }
         if !attached_contains(attached_ids, session_id).await {
             warn!(%session_id, "Subscribe denied for unattached session");
             continue;
         }
-
-        let Some(session) = sessions.get(&session_id) else {
-            continue;
-        };
-
-        let msg = {
+        let mut sessions = live_sessions.write().await;
+        let Some(session) = sessions.get_mut(&session_id) else { continue };
+        if session.last_cwd_report.is_none()
+            && let Some(cwd) = process_cwd(session.child_pid)
+            && session.cwd.as_ref() != Some(&cwd)
+        {
+            session.cwd = Some(cwd.clone());
             let mut wm = workspace_manager.write().await;
-            wm.check_cwd_fallback(session_id, session.child_pid)
-        };
-
-        if let Some(named_msg) = msg {
-            send_message(writer, &named_msg).await;
-            changed = true;
+            let named = wm.on_cwd_changed(session_id, &cwd);
+            send_to_client(
+                &session.client_writer,
+                None,
+                &ServerMessage::CwdChanged { session_id, cwd },
+            );
+            if let Some(msg) = named {
+                send_to_client(&session.client_writer, None, &msg);
+                changed = true;
+            }
+        } else if let Some(cwd) = session.last_cwd_report.as_ref().or(session.cwd.as_ref())
+            && let Some(sink) = lock_sinks(&session.client_writer)
+                .sinks
+                .iter_mut()
+                .find(|sink| Arc::ptr_eq(&sink.writer, writer))
+        {
+            // A cached reply is for this sink alone, including during attach buffering.
+            deliver_frame(sink, None, &ServerMessage::CwdChanged { session_id, cwd: cwd.clone() });
         }
     }
     changed
@@ -10728,6 +10839,19 @@ fn list_session_launch_id(
     launch_id.filter(|_| !is_remote && requested_window == envelope_window).map(str::to_owned)
 }
 
+fn listed_session_ids(
+    sessions: &HashMap<SessionId, LiveSession>,
+    wm: &WorkspaceManager,
+    window_id: WindowId,
+) -> Vec<SessionId> {
+    let mut ids = wm.sessions_for_window(window_id);
+    if ids.is_empty() {
+        // Legacy or first-time connection: include only unowned sessions.
+        ids.extend(sessions.keys().copied().filter(|&id| wm.window_for_session(id).is_none()));
+    }
+    ids
+}
+
 async fn handle_list_sessions(
     live_sessions: &LiveSessionRegistry,
     workspace_manager: &Arc<RwLock<WorkspaceManager>>,
@@ -10735,20 +10859,30 @@ async fn handle_list_sessions(
     window_id: WindowId,
     is_remote: bool,
 ) {
-    let sessions = live_sessions.read().await;
-    let wm = workspace_manager.read().await;
-
-    // Filter sessions to those belonging to this window.
-    let window_session_ids = wm.sessions_for_window(window_id);
-    let has_window_sessions = !window_session_ids.is_empty();
-
-    // Branch resolution is split around the guards: probing the per-session
-    // memo is a path compare and a clone, cheap enough to do here, while a
-    // miss costs a `.git/HEAD` walk and must not run under the registry and
-    // workspace-manager read guards. Misses are collected and resolved once
-    // both guards are released.
-    let mut pending_branches: Vec<(SessionId, std::path::PathBuf)> = Vec::new();
-    let mut build_info = |sid: SessionId, s: &LiveSession| SessionInfo {
+    let queue = writer.lock().await.queue();
+    let mut sessions = live_sessions.read().await;
+    let mut wm = workspace_manager.read().await;
+    let mut ids = listed_session_ids(&sessions, &wm, window_id);
+    let pending: Vec<_> = ids
+        .iter()
+        .filter_map(|&id| {
+            let session = sessions.get(&id)?;
+            let cwd = session.cwd.as_ref()?;
+            matches!(session.git_branch_cache.fresh(cwd), BranchLookup::Miss)
+                .then(|| (id, cwd.clone()))
+        })
+        .collect();
+    if !pending.is_empty() {
+        drop(wm);
+        drop(sessions);
+        resolve_pending_git_branches(&pending, live_sessions).await;
+        // Membership, selection and CWD may all have changed during the walk.
+        // Take one fresh snapshot and use only branches keyed to its CWDs.
+        sessions = live_sessions.read().await;
+        wm = workspace_manager.read().await;
+        ids = listed_session_ids(&sessions, &wm, window_id);
+    }
+    let build_info = |sid: SessionId, s: &LiveSession| SessionInfo {
         session_id: sid,
         workspace_id: s.workspace_id,
         launch_id: list_session_launch_id(
@@ -10766,10 +10900,7 @@ async fn handle_list_sessions(
         cwd: s.cwd.clone(),
         git_branch: s.cwd.as_deref().and_then(|cwd| match s.git_branch_cache.fresh(cwd) {
             BranchLookup::Hit(branch) => branch,
-            BranchLookup::Miss => {
-                pending_branches.push((sid, cwd.to_path_buf()));
-                None
-            }
+            BranchLookup::Miss => None,
         }),
         ai_state: s.ai_state.clone(),
         ai_provider_hint: s.ai_state.as_ref().map(|state| state.provider).or(s.ai_provider_hint),
@@ -10778,21 +10909,10 @@ async fn handle_list_sessions(
         prompt_state: s.prompt_state.clone(),
     };
 
-    let mut infos: Vec<SessionInfo> = if has_window_sessions {
-        // Return only this window's sessions.
-        window_session_ids
-            .iter()
-            .filter_map(|&sid| sessions.get(&sid).map(|s| build_info(sid, s)))
-            .collect()
-    } else {
-        // No window-specific sessions — return all unowned sessions (legacy
-        // fallback or first-time connect with existing sessions).
-        sessions
-            .iter()
-            .filter(|&(&sid, _)| wm.window_for_session(sid).is_none())
-            .map(|(&id, s)| build_info(id, s))
-            .collect()
-    };
+    let infos: Vec<_> = ids
+        .into_iter()
+        .filter_map(|id| sessions.get(&id).map(|session| build_info(id, session)))
+        .collect();
 
     // Batch per-workspace metadata into the SessionList so clients do not need
     // a separate per-session WorkspaceInfo fan-out during reattach.
@@ -10815,20 +10935,8 @@ async fn handle_list_sessions(
         }
     }
     let workspace_tree = wm.window_tree(window_id).cloned();
-    drop(wm);
-    drop(sessions);
-
-    if !pending_branches.is_empty() {
-        let resolved = resolve_pending_git_branches(&pending_branches, live_sessions).await;
-        for info in &mut infos {
-            if let Some(branch) = resolved.get(&info.session_id) {
-                info.git_branch.clone_from(branch);
-            }
-        }
-    }
-
-    let list_msg = ServerMessage::SessionList { sessions: infos, workspace_tree, workspaces };
-    send_message(writer, &list_msg).await;
+    // Keep both read guards through enqueue so a newer update cannot overtake the list.
+    queue.enqueue(&ServerMessage::SessionList { sessions: infos, workspace_tree, workspaces });
 }
 
 /// Snapshot the controller writer of every connected window's share — the fan-out
@@ -11428,19 +11536,16 @@ async fn handle_config_reloaded(server: &IpcServerState) {
 
     let term_config = build_term_config(new_scrollback);
     let sessions = live_sessions.read().await;
-    let mut workspace_messages = Vec::new();
     let mut changed_windows = HashSet::new();
     {
         let mut wm = workspace_manager.write().await;
         wm.set_roots(cfg.workspace_roots.clone());
         for (&session_id, session) in sessions.iter() {
-            let named_msg = if let Some(cwd) = session.cwd.as_deref() {
-                wm.on_cwd_changed(session_id, cwd)
-            } else {
-                wm.check_cwd_fallback(session_id, session.child_pid)
-            };
+            let fallback = session.cwd.is_none().then(|| process_cwd(session.child_pid)).flatten();
+            let named_msg =
+                wm.seed_session_project(session_id, session.cwd.as_deref().or(fallback.as_deref()));
             if let Some(msg) = named_msg {
-                workspace_messages.push((Arc::clone(&session.client_writer), msg));
+                send_to_client(&session.client_writer, None, &msg);
                 changed_windows.extend(wm.window_for_session(session_id));
             }
         }
@@ -11461,9 +11566,6 @@ async fn handle_config_reloaded(server: &IpcServerState) {
         observe_git_repository(&server.git_ref_watcher, &cwd);
     }
 
-    for (client_writer, msg) in workspace_messages {
-        send_to_client(&client_writer, None, &msg);
-    }
     for window in changed_windows {
         ci_replay::refresh_window(server, window).await;
     }
@@ -13313,10 +13415,19 @@ async fn finalize_session_exit(
     drop(removed);
     let mut workspace_manager = ctx.workspace_manager.write().await;
     let window = workspace_manager.window_for_session(ctx.session_id);
-    workspace_manager.remove_session(ctx.session_id);
+    let renamed = workspace_manager.remove_session(ctx.session_id);
     workspace_manager.remove_session_from_window(ctx.session_id);
     drop(workspace_manager);
     if let Some(window) = window {
+        if let Some(message) = renamed {
+            publish_workspace_names(
+                ctx.window_shares,
+                ctx.workspace_manager,
+                window,
+                vec![message],
+            )
+            .await;
+        }
         ci_replay::refresh(ctx.workspace_manager, ctx.window_shares, window).await;
     }
     crate::state_dump::mark_dirty();
@@ -14344,16 +14455,27 @@ fn classify_event(
     }
 }
 
-/// Read `/proc/{pid}/cwd` and synthesise a `CwdChanged` event when the CWD
-/// has changed since the last check.  Called when the shell emits a title
-/// change (OSC 0) but no OSC 7, so workspace naming still works for shells
-/// that only set the window title in PS1.
-#[cfg(target_os = "linux")]
+fn process_cwd(child_pid: u32) -> Option<PathBuf> {
+    if child_pid == 0 {
+        return None;
+    }
+    #[cfg(target_os = "linux")]
+    {
+        std::fs::read_link(format!("/proc/{child_pid}/cwd")).ok()
+    }
+    #[cfg(target_os = "macos")]
+    {
+        crate::macos_proc::macos_proc_cwd(child_pid)
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    {
+        None
+    }
+}
+
+/// A shell that changes its title but emits no OSC 7 can still report a cd.
 async fn check_proc_cwd(state: &mut PtyReaderState) {
-    let proc_cwd = std::path::PathBuf::from(format!("/proc/{}/cwd", state.child_pid));
-    let Ok(cwd) = std::fs::read_link(&proc_cwd) else {
-        return;
-    };
+    let Some(cwd) = process_cwd(state.child_pid) else { return };
     if state.last_proc_cwd.as_ref() == Some(&cwd) {
         return;
     }
@@ -14372,37 +14494,6 @@ async fn check_proc_cwd(state: &mut PtyReaderState) {
     )
     .await;
 }
-
-/// macOS fallback: use `proc_pidinfo` with `PROC_PIDVNODEPATHINFO` to read
-/// the child process CWD, then synthesise a `CwdChanged` event when it differs
-/// from the last known value.
-#[cfg(target_os = "macos")]
-async fn check_proc_cwd(state: &mut PtyReaderState) {
-    let Some(cwd) = crate::macos_proc::macos_proc_cwd(state.child_pid) else {
-        return;
-    };
-    if state.last_proc_cwd.as_ref() == Some(&cwd) {
-        return;
-    }
-    state.last_proc_cwd = Some(cwd.clone());
-    let event = MetadataEvent::CwdChanged(cwd);
-    send_metadata_event(
-        event,
-        state.session_id,
-        &state.client_writer,
-        MetadataRuntime {
-            workspace_manager: &state.workspace_manager,
-            live_sessions: &state.live_sessions,
-            window_shares: &state.window_shares,
-            git_ref_watcher: &state.git_ref_watcher,
-        },
-    )
-    .await;
-}
-
-/// Stub for platforms other than Linux and macOS — no CWD fallback available.
-#[cfg(not(any(target_os = "linux", target_os = "macos")))]
-async fn check_proc_cwd(_state: &mut PtyReaderState) {}
 
 /// Maximum number of parent directories to traverse when searching for a
 /// `.git/HEAD` file. Prevents unbounded walks on deep or unusual directory
@@ -14841,19 +14932,21 @@ pub async fn send_metadata_event(
     let clears_focused_issue = matches!(&server_msg, ServerMessage::AiStateCleared { .. });
     persist_session_metadata(&server_msg, session_id, live_sessions).await;
 
-    send_to_client(client_writer, None, &server_msg);
-    if clears_focused_issue {
-        set_focused_issue(session_id, None, live_sessions, window_shares).await;
-    }
-
-    if synthesize_ai_cleared {
-        let clear_msg = ServerMessage::AiStateCleared { session_id };
-        persist_session_metadata(&clear_msg, session_id, live_sessions).await;
-        send_to_client(client_writer, None, &clear_msg);
-        set_focused_issue(session_id, None, live_sessions, window_shares).await;
-    }
-
     if let Some(cwd) = cwd_for_workspace {
+        // Update the project before the asynchronous git walk. A tab switch
+        // may be reported immediately after the client receives CwdChanged.
+        let changed_window = {
+            let mut wm = workspace_manager.write().await;
+            let named = wm.on_cwd_changed(session_id, &cwd);
+            send_to_client(client_writer, None, &server_msg);
+            named.and_then(|msg| {
+                send_to_client(client_writer, None, &msg);
+                wm.window_for_session(session_id)
+            })
+        };
+        if let Some(window) = changed_window {
+            ci_replay::refresh(workspace_manager, window_shares, window).await;
+        }
         observe_git_repository(git_ref_watcher, &cwd);
         // Send git branch information for the new CWD. A detached session has
         // no sink to render the branch, so the walk is pure waste — the
@@ -14864,18 +14957,19 @@ pub async fn send_metadata_event(
             let git_msg = ServerMessage::GitBranch { session_id, branch };
             send_to_client(client_writer, None, &git_msg);
         }
+        return;
+    }
 
-        // Always update workspace naming, even when detached.
-        let named_msg = {
-            let mut wm = workspace_manager.write().await;
-            wm.on_cwd_changed(session_id, &cwd).map(|msg| (msg, wm.window_for_session(session_id)))
-        };
-        if let Some((msg, window)) = named_msg {
-            send_to_client(client_writer, None, &msg);
-            if let Some(window) = window {
-                ci_replay::refresh(workspace_manager, window_shares, window).await;
-            }
-        }
+    send_to_client(client_writer, None, &server_msg);
+    if clears_focused_issue {
+        set_focused_issue(session_id, None, live_sessions, window_shares).await;
+    }
+
+    if synthesize_ai_cleared {
+        let clear_msg = ServerMessage::AiStateCleared { session_id };
+        persist_session_metadata(&clear_msg, session_id, live_sessions).await;
+        send_to_client(client_writer, None, &clear_msg);
+        set_focused_issue(session_id, None, live_sessions, window_shares).await;
     }
 }
 
@@ -15112,11 +15206,11 @@ pub async fn activate_pending_sessions(
             // `env_window_id` on the session remains authoritative for env
             // cleanup; this value is the backward-compatible fallback for
             // payloads that predate those handoff fields.
-            let window_id = workspace_manager
-                .read()
-                .await
-                .window_for_session(session_id)
-                .unwrap_or_else(WindowId::new);
+            let window_id = {
+                let mut wm = workspace_manager.write().await;
+                wm.seed_session_project(session_id, session.cwd.as_deref());
+                wm.window_for_session(session_id).unwrap_or_else(WindowId::new)
+            };
             // Boxed for the same future-size budget as `handle_create_session`'s
             // call: `start_session` assembles the whole `LiveSession` on its
             // frame, and this loop's future rides inside every startup path.
@@ -16345,7 +16439,7 @@ mod tests {
         let mut manager = WorkspaceManager::new(vec![base.to_path_buf()]);
         let first_workspace = add_ci_workspace(&mut manager, first_window, &repo.join("src"));
         let second_workspace = add_ci_workspace(&mut manager, second_window, &repo.join("tests"));
-        add_ci_workspace(&mut manager, other_window, &other_repo.join("src"));
+        let other_workspace = add_ci_workspace(&mut manager, other_window, &other_repo.join("src"));
         let manager = Arc::new(RwLock::new(manager));
 
         let (first_writer, mut first_client) = ci_test_writer();
@@ -16364,7 +16458,8 @@ mod tests {
             &shares,
             &repo,
             BeadsBoardState::Unavailable { message: "refreshed".into() },
-            None,
+            // The original requester has since switched to a different project.
+            Some((other_window, other_workspace, Arc::clone(&other_writer))),
         )
         .await;
 
@@ -19546,6 +19641,82 @@ mod tests {
         }
     }
 
+    // @lat: [[server#Workspaces#CWD Fallback Detection]]
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[tokio::test]
+    async fn subscribe_probes_launch_cwd_and_replays_shell_reports_once_per_session() {
+        let mut fixture = transfer_fixture([None, None]).await;
+        let server = &fixture.server;
+        let id = fixture.left_session;
+        let expected = std::env::current_dir().unwrap();
+        let reported = PathBuf::from("/work/reported");
+        {
+            let mut sessions = server.live_sessions.write().await;
+            sessions.get_mut(&id).unwrap().cwd = Some(PathBuf::from("/work/launch"));
+            let right = sessions.get_mut(&fixture.right_session).unwrap();
+            right.cwd = Some(reported.clone());
+            right.last_cwd_report = Some(reported.clone());
+        }
+        for _ in 0..2 {
+            handle_subscribe(
+                &[id, id, fixture.right_session],
+                &server.workspace_manager,
+                &fixture.writer,
+                &server.live_sessions,
+                &fixture.attached_ids,
+            )
+            .await;
+            assert!(matches!(next_frame(&mut fixture.client_read, "fallback CWD").await,
+                ServerMessage::CwdChanged { session_id, cwd } if session_id == id && cwd == expected));
+            assert!(matches!(next_frame(&mut fixture.client_read, "reported CWD").await,
+                ServerMessage::CwdChanged { session_id, cwd } if session_id == fixture.right_session && cwd == reported));
+        }
+        let sessions = server.live_sessions.read().await;
+        assert_eq!(sessions[&id].cwd.as_ref(), Some(&expected));
+        assert_eq!(sessions[&fixture.right_session].cwd.as_ref(), Some(&reported));
+    }
+
+    // @lat: [[server#Sessions#Git Branch Detection#Branch Resolution in ListSessions]]
+    #[tokio::test]
+    async fn session_list_rechecks_cwd_and_project_after_a_branch_miss() {
+        let mut fixture = transfer_fixture([None, None]).await;
+        let server = &fixture.server;
+        let id = fixture.left_session;
+        let old = PathBuf::from("/work/old");
+        let new = PathBuf::from("/work/new/src");
+        server.live_sessions.write().await.get_mut(&id).unwrap().cwd = Some(old.clone());
+        let mut wm = server.workspace_manager.write().await;
+        wm.set_roots(vec![PathBuf::from("/work")]);
+        wm.on_cwd_changed(id, &old);
+
+        // Stall the first snapshot at the workspace guard. Queue a live writer
+        // behind its read guard so the change lands during branch resolution.
+        let list = handle_list_sessions(
+            &server.live_sessions,
+            &server.workspace_manager,
+            &fixture.writer,
+            fixture.source_window,
+            false,
+        );
+        let change = async {
+            let mut sessions = server.live_sessions.write().await;
+            sessions.get_mut(&id).unwrap().cwd = Some(new.clone());
+            server.workspace_manager.write().await.on_cwd_changed(id, &new);
+        };
+        tokio::join!(biased; list, change, async { drop(wm) });
+
+        let ServerMessage::SessionList { sessions, workspaces, .. } =
+            next_frame(&mut fixture.client_read, "refreshed session list").await
+        else {
+            panic!("expected session list");
+        };
+        let session = sessions.iter().find(|s| s.session_id == id).unwrap();
+        let region =
+            workspaces.iter().find(|ws| ws.workspace_id == fixture.left_workspace).unwrap();
+        assert_eq!(session.cwd.as_ref(), Some(&new));
+        assert_eq!(region.project_root.as_deref(), Some(Path::new("/work/new")));
+    }
+
     async fn wait_for_live_sessions(live_sessions: &LiveSessionRegistry, expected: usize) {
         for _ in 0..100 {
             if live_sessions.read().await.len() == expected {
@@ -20130,7 +20301,7 @@ mod tests {
             }),
         };
         let mut manager = fixture.server.workspace_manager.write().await;
-        assert!(manager.move_session(fixture.sessions[1], fixture.workspaces[0]));
+        assert!(manager.move_session(fixture.sessions[1], fixture.workspaces[0]).is_some());
         manager.set_window_tree(
             fixture.source_window,
             WorkspaceTreeNode::Split {

@@ -210,6 +210,8 @@ pub struct ClientConfig {
     pub chrome: ChromeColors,
     /// Parsed keybindings.
     pub bindings: Bindings,
+    /// Expanded once, never during tab strip layout.
+    pub workspace_roots: Vec<std::path::PathBuf>,
 }
 
 impl ClientConfig {
@@ -219,7 +221,8 @@ impl ClientConfig {
         let theme = resolve_theme(&config);
         let chrome = theme.chrome;
         let bindings = Bindings::parse(&config.keybindings);
-        Self { config, theme, chrome, bindings }
+        let workspace_roots = config.workspaces.expanded_roots();
+        Self { config, theme, chrome, bindings, workspace_roots }
     }
 
     /// Load the active config from disk and resolve it into a snapshot.

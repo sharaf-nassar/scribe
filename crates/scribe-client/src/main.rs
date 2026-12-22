@@ -4,6 +4,7 @@ mod ipc_bridge;
 mod mirror_size;
 mod mirror_window;
 mod pane_shell;
+mod project_tabs;
 mod remote_connection;
 mod session_lifecycle;
 mod sync_frames;
@@ -167,17 +168,17 @@ use scribe_client::{
     smart_selection::CompiledSmartSelection,
     tab_bar::{
         GroupBadge, TabBarColors, TabData, TabShown, accent_tab_tone, context_suffix, flash_blend,
-        pill_fill, reorder_target_index, workspace_pill_label,
+        px_units, reorder_target_index, workspace_pill_label,
     },
     tab_drop_motion::{GapSlot, TabDropMotion, TabDropTarget},
     tab_session::{TabAddress, TabEntry, TabSessions, WorkspaceTabs},
     titlebar::{
-        GHOST_LIFT, StandaloneBadge, TAB_CARD_TOP_GAP, TAB_DRAG_ANIMATION_MS, TAB_MAX_WIDTH,
-        TAB_MIN_WIDTH, TAB_RUN_INSET, TAB_WIDTH, TabActivationSource, TabDrag, TabDragGhost,
-        TitlebarDropPreview, TitlebarEvent, TitlebarView, TitlebarWorkspaceDragSource,
-        agent_active_glyph, beads_graph_icon, drag_placeholder, drop_gap, focus_mark,
-        magnifier_icon, narrowed_slot, new_window_chip, open_tab_edge, tab_card, tab_device_glyph,
-        workspace_pill_dot,
+        GHOST_LIFT, StandaloneBadge, TAB_DRAG_ANIMATION_MS, TAB_MAX_WIDTH, TAB_MIN_WIDTH,
+        TAB_RUN_INSET, TAB_WIDTH, TabActivationSource, TabDrag, TabDragGhost, TitlebarDropPreview,
+        TitlebarEvent, TitlebarView, TitlebarWorkspaceDragSource, agent_active_glyph,
+        beads_graph_icon, drag_placeholder, drop_gap, focus_mark, magnifier_icon, narrowed_slot,
+        new_window_chip, open_tab_edge, project_header, project_range, tab_device_glyph,
+        tab_foreground, tab_min_width, tab_surface, workspace_pill_dot,
     },
 };
 use scribe_common::agent::{
@@ -2340,6 +2341,10 @@ struct TerminalView {
     /// Last tab strip pushed into the titlebar, so a redraw only re-renders the
     /// tab row when the shared model actually changed.
     rendered_tabs: TabSessions,
+    tab_projects: HashMap<SessionId, PathBuf>,
+    project_revision: Option<u64>,
+    project_badges: HashMap<PathBuf, GroupBadge>,
+    project_selections: HashSet<SessionId>,
     /// For each titlebar tab position, the strip index it renders. The titlebar
     /// hosts only top-row regions' tabs — lower regions carry their own bars —
     /// so its Select/Close/Reorder events arrive in titlebar positions and are
@@ -2812,8 +2817,6 @@ const DROP_FOCUS_WINDOW: Duration = Duration::from_secs(5);
 struct RegionBarData {
     /// The region this bar belongs to, keyed by its (server) workspace.
     workspace_id: WorkspaceId,
-    /// Region accent, tinting the bar's hairline.
-    accent: [f32; 4],
     /// Named or neutral fallback pill for this multi-region workspace.
     badge: Option<GroupBadge>,
     /// The bar's tabs in strip order, each naming the session it selects.
@@ -3420,6 +3423,10 @@ impl TerminalView {
             // `SessionList`; `sync_tabs` pushes it into the titlebar on the
             // next redraw so the tab row always mirrors live server state.
             rendered_tabs: TabSessions::new(),
+            tab_projects: HashMap::new(),
+            project_revision: None,
+            project_badges: HashMap::new(),
+            project_selections: HashSet::new(),
             titlebar_slots: Vec::new(),
             region_chrome: RegionChrome::default(),
             painted_tabs,
@@ -3837,6 +3844,8 @@ impl TerminalView {
     /// read them fresh on each keystroke, so a saved shortcut edit is live
     /// immediately.
     fn apply_config_reload(&mut self, plan: ConfigReloadPlan, cx: &mut Context<Self>) {
+        self.project_revision = None;
+        self.project_badges.clear();
         // Republished unconditionally: the renderer reads this flag per frame,
         // and it is one atomic store, so it needs no change signal of its own.
         crate::terminal_element::set_retained_gpu_bases(
@@ -4032,6 +4041,10 @@ impl TerminalView {
     /// and CI bar matching the pill — and following it when entering a
     /// Beads project names the workspace.
     fn region_accent(&self, workspace_id: WorkspaceId, cx: &App) -> [f32; 4] {
+        if let Some(project) = self.shown_project(workspace_id) {
+            let color = project.accent;
+            return [color.r, color.g, color.b, color.a];
+        }
         let name = self.workspace_name(workspace_id);
         let Some(name) = name.as_deref().map(str::trim).filter(|name| !name.is_empty()) else {
             return self.muted_workspace_accent();
@@ -4068,47 +4081,14 @@ impl TerminalView {
     }
 
     fn workspace_name(&self, workspace_id: WorkspaceId) -> Option<String> {
+        if self.groups_enabled() {
+            return self.shown_project(workspace_id).map(|badge| badge.label.clone());
+        }
         self.shared
             .chrome_metadata
             .lock()
             .ok()
             .and_then(|store| store.workspace_name(workspace_id).map(ToOwned::to_owned))
-    }
-
-    /// Mark each titlebar run with its region edge and accent, adding a named
-    /// pill or the neutral multi-region fallback.
-    ///
-    /// `slots` names, for each titlebar position, the tab it renders — the
-    /// titlebar hosts only top-row regions' tabs, whose left edges are distinct
-    /// by construction, so the aligned layout always engages in a multi-region
-    /// window.
-    fn apply_group_badges(&self, data: &mut [TabData], slots: &[TabAddress], cx: &App) {
-        let single_region = self.shell.region_count(cx) <= 1;
-        let region_x = self.shell.region_left_edges(self.pane_viewport(), cx);
-        let mut previous = None;
-        for (tab, slot) in data.iter_mut().zip(slots) {
-            let accent = self.region_accent(slot.workspace_id, cx);
-            tab.group_accent = Some(opaque_slot(accent));
-            if previous != Some(slot.workspace_id) {
-                tab.group_region_x = (!single_region)
-                    .then(|| region_x.get(&slot.workspace_id).copied().unwrap_or(0.0));
-                let workspace_name = self.workspace_name(slot.workspace_id);
-                let beads = self
-                    .shared
-                    .beads_boards
-                    .lock()
-                    .is_ok_and(|boards| boards.detected(slot.workspace_id));
-                tab.badge = Self::workspace_group_badge(
-                    workspace_name.as_deref(),
-                    &self.config.config().config.workspaces.badge_colors,
-                    accent,
-                    opaque_slot(self.muted_workspace_accent()),
-                    !single_region,
-                )
-                .map(|badge| GroupBadge { beads, ..badge });
-            }
-            previous = Some(slot.workspace_id);
-        }
     }
 
     /// Build pills for top-row regions that have no tab to carry one.
@@ -4171,7 +4151,6 @@ impl TerminalView {
                 let accent = self.region_accent(workspace_id, cx);
                 RegionBarData {
                     workspace_id,
-                    accent,
                     badge: Self::workspace_group_badge(
                         self.workspace_name(workspace_id).as_deref(),
                         badge_palette,
@@ -4211,7 +4190,6 @@ impl TerminalView {
                 titlebar_slots.push(slot);
                 continue;
             };
-            tab.group_accent = Some(opaque_slot(bar.accent));
             bar.tabs.push((slot.session_id, tab));
         }
         // Logged on shape changes only: this is the scripted oracle for the
@@ -4232,6 +4210,9 @@ impl TerminalView {
     }
 
     fn sync_tabs(&mut self, cx: &mut Context<Self>) {
+        if self.sync_projects(cx) {
+            self.report_workspace_tree(cx);
+        }
         let Ok(tabs) = self.shared.tabs.lock() else { return };
         self.rendered_tabs = tabs.clone();
         drop(tabs);
@@ -4258,8 +4239,8 @@ impl TerminalView {
                     tab_context_suffix_for(&ai.tracker, slot.session_id, &self.context_thresholds);
             }
         }
-        let (mut titlebar_data, titlebar_slots) = self.partition_tab_strip(data, cx);
-        self.apply_group_badges(&mut titlebar_data, &titlebar_slots, cx);
+        self.decorate_projects(&mut data, cx);
+        let (titlebar_data, titlebar_slots) = self.partition_tab_strip(data, cx);
         let standalone_badges = self.titlebar_standalone_badges(&titlebar_slots, cx);
         self.titlebar_slots = titlebar_slots;
         self.titlebar.update(cx, |bar, ctx| {
@@ -4713,6 +4694,8 @@ impl TerminalView {
             PaletteAction::Automation(automation) => {
                 self.execute_automation_action(automation, ActionOrigin::Local, None, cx);
             }
+            PaletteAction::OpenWorkspaceFolder => self.open_workspace_folder(cx),
+            PaletteAction::SwitchToTab(session_id) => self.select_session_tab(session_id, cx),
             PaletteAction::OpenRemoteConnect => self.open_remote_connect(cx),
             PaletteAction::DisconnectRemote => {
                 self.request_window_close(cx);
@@ -4738,6 +4721,54 @@ impl TerminalView {
             PaletteAction::MoveTabToWindow { target_window, target_workspace } => {
                 self.move_tab_to_window(target_window, target_workspace, cx);
             }
+        }
+    }
+
+    fn open_workspace_folder(&self, cx: &mut Context<Self>) {
+        if self.shared.remote_target.is_some() {
+            return;
+        }
+        let Some(region) = self.creating_workspace(cx) else { return };
+        let paths = cx.prompt_for_paths(gpui::PathPromptOptions {
+            files: false,
+            directories: true,
+            multiple: false,
+            prompt: Some("Open".into()),
+        });
+        cx.spawn(async move |view, app| {
+            let selection = match paths.await {
+                Ok(Ok(None)) => return,
+                Ok(Ok(Some(paths))) => match paths.as_slice() {
+                    [path] => Ok(path.clone()),
+                    _ => Err("Choose one folder to open in a new tab.".to_owned()),
+                },
+                Ok(Err(error)) => Err(format!("Could not open the folder chooser: {error}")),
+                Err(error) => Err(format!("Folder chooser closed unexpectedly: {error}")),
+            };
+            view.update(app, |view, ctx| match selection {
+                Ok(cwd) => view.open_project_tab(region, cwd, ctx),
+                Err(message) => view.push_toast(message, ctx),
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    fn open_project_tab(&mut self, region: WorkspaceId, cwd: PathBuf, cx: &mut Context<Self>) {
+        if !self.shell.has_region(region, cx) {
+            self.push_toast("The selected region closed before the folder opened.".into(), cx);
+            return;
+        }
+        let grouped =
+            scribe_common::config::workspace_project(&cwd, &self.config.config().workspace_roots)
+                .is_some();
+        if self.create_tab(Some(region), SessionLaunchValues::default(), Some(cwd), None)
+            && !grouped
+        {
+            self.push_toast(
+                "To group tabs for this folder, add its parent in Settings → Workspaces.".into(),
+                cx,
+            );
         }
     }
 
@@ -6529,6 +6560,24 @@ impl TerminalView {
     /// The label a notification names a pane by: the server's workspace name
     /// when it has one, and the app name otherwise.
     fn notification_workspace_label(&self, session_id: SessionId) -> String {
+        if self.groups_enabled() {
+            return self
+                .shared
+                .chrome_metadata
+                .lock()
+                .ok()
+                .and_then(|metadata| {
+                    let cwd = metadata.session(session_id)?.cwd.as_deref()?;
+                    let (name, root) = scribe_common::config::workspace_project(
+                        cwd,
+                        &self.config.config().workspace_roots,
+                    )?;
+                    Some(self.project_badges.get(&root).map_or(name, |badge| badge.label.clone()))
+                })
+                .unwrap_or_else(|| {
+                    scribe_common::app::current_identity().display_name().to_owned()
+                });
+        }
         let workspace_id =
             self.shared.tabs.lock().ok().and_then(|tabs| tabs.workspace_of(session_id));
         workspace_id
@@ -7517,14 +7566,8 @@ impl TerminalView {
 
     /// Ask for an AI tab using structured intent.
     ///
-    /// An AI tab always starts at the focused region's project root when there
-    /// is one. An AI session is scoped to a project rather than to wherever a
-    /// shell happens to have wandered, so a `cd` deep into a subtree should not
-    /// change where the assistant is rooted. The server only reports a project
-    /// root while the region's CWD is under a configured `workspaces.roots`
-    /// entry and clears it on the way out, so "in a workspace" needs no
-    /// separate test — outside one, the tab falls back to the focused pane's
-    /// CWD exactly like a plain new tab.
+    /// An AI tab starts at the focused pane's project root. Outside a
+    /// configured root it inherits the pane CWD like a plain tab.
     ///
     /// A missing pane CWD too (no focused session, an automation action without
     /// visible focus, or a shell that never emitted OSC 7) stays `None` and
@@ -7533,8 +7576,7 @@ impl TerminalView {
     /// the persisted `LaunchRecord.cwd` passed by
     /// [`Self::dispatch_replay_launch`].
     fn create_ai_tab(&mut self, provider: AiProvider, resume_mode: AiResumeMode, cx: &App) {
-        let cwd =
-            self.shell.focused_workspace_project_root(cx).or_else(|| self.focused_session_cwd());
+        let cwd = self.ai_tab_cwd(cx);
         self.create_ai_tab_request(self.creating_workspace(cx), (provider, resume_mode), cwd, None);
     }
 
@@ -7566,8 +7608,7 @@ impl TerminalView {
     fn create_pi_tab(&mut self, cx: &App) {
         let (ai_launch, shell_tool) =
             pi_launch_metadata(self.shared.pi_provider.load(Ordering::Acquire));
-        let cwd =
-            self.shell.focused_workspace_project_root(cx).or_else(|| self.focused_session_cwd());
+        let cwd = self.ai_tab_cwd(cx);
         if let Some(tool) = shell_tool {
             self.create_shell_tool_tab(tool, cwd, cx);
         } else {
@@ -8767,6 +8808,11 @@ impl TerminalView {
         let mut changed = false;
         for info in parked {
             let workspace_id = info.workspace_id;
+            if let Some(previous) = self.shell.region_project_root(workspace_id, cx)
+                && Some(previous) != info.project_root.as_deref()
+            {
+                self.retire_project_board(&info, cx);
+            }
             match self.shell.apply_workspace_info(&info, cx) {
                 WorkspaceInfoOutcome::Adopted => {
                     tracing::info!(%workspace_id, "a workspace region adopted a server workspace");
@@ -8782,6 +8828,22 @@ impl TerminalView {
             }
         }
         changed
+    }
+
+    /// A new board might already have arrived behind the name. Retire the
+    /// old issue IDs and queued edits before requesting an unambiguous copy.
+    fn retire_project_board(&self, info: &WorkspaceInfo, cx: &App) {
+        let mut remaining = self.shell.region_workspaces(cx);
+        remaining.remove(&info.workspace_id);
+        if let Ok(mut panels) = self.shared.beads_panels.lock() {
+            panels.retain_regions(&remaining);
+        }
+        if let Ok(mut boards) = self.shared.beads_boards.lock() {
+            boards.update(info.workspace_id, scribe_common::protocol::BeadsBoardState::NotDetected);
+        }
+        if info.project_root.is_some() {
+            request_beads_board_or_log(&self.sink, info.workspace_id, "project changed");
+        }
     }
 
     /// Show `session_id` in `pane`, streaming it from now on.
@@ -11282,15 +11344,19 @@ impl TerminalView {
         else {
             return;
         };
-        let count = bar.tabs.len();
-        let Some((left, width)) = bar.tabs.first().and_then(|tab| self.painted_tabs.tab(tab.0))
+        let (start, end) = project_range(bar.tabs.iter().map(|(_, tab)| tab), drag.current);
+        let count = end - start;
+        let Some((left, width)) = bar.tabs.get(start).and_then(|tab| self.painted_tabs.tab(tab.0))
         else {
             return;
         };
         // The titlebar's centre test against this bar's painted run: the
         // dragged tab's centre, not the raw cursor, picks the slot.
         let center = cursor_x - drag.grab_offset + width / 2.0;
-        let target = reorder_target_index(center, left, width, count, drag.current);
+        if !(left..=left + px_units(count) * width).contains(&cursor_x) {
+            return;
+        }
+        let target = start + reorder_target_index(center, left, width, count, drag.current - start);
         if target == drag.current {
             return;
         }
@@ -11326,19 +11392,17 @@ impl TerminalView {
         cx: &mut Context<Self>,
     ) -> gpui::AnyElement {
         let bar = self.region_chrome.bars.iter().find(|bar| bar.workspace_id == workspace_id);
-        // No hairline closes the bar off: like the titlebar strip, it is the
-        // bare window ground, and region identity lives in the pill dot.
         let mut row = div()
+            .id(ElementId::from(format!("region-strip-{workspace_id}")))
             .absolute()
-            .left(px(rect.x))
+            .left(px(rect.x + TAB_RUN_INSET))
             .top(px(rect.y))
-            .w(px(rect.width))
+            .w(px((rect.width - 2.0 * TAB_RUN_INSET).max(0.0)))
             .h(px(rect.height))
             .flex()
             .flex_row()
             .items_center()
-            .px(px(TAB_RUN_INSET))
-            .overflow_hidden()
+            .overflow_x_scroll()
             .bg(colors.bg)
             // Every move while a region tab drag is active, so the drag keeps
             // tracking the cursor after it leaves this bar's band.
@@ -11372,14 +11436,16 @@ impl TerminalView {
             // reserved strip never flashes terminal background.
             return row.into_any_element();
         };
-        // The workspace pill opening this bar selects its first tab, or focuses
-        // the region itself while its seed session is still in flight.
-        let first_session = bar.tabs.first().map(|(session_id, _)| *session_id);
-        if let Some(badge) = bar.badge.as_ref() {
+        let header = |badge: &GroupBadge,
+                      first_session: Option<SessionId>,
+                      index: usize,
+                      header_cx: &mut Context<Self>| {
             let label = div()
-                .id(ElementId::from(format!("region-badge-{workspace_id}")))
+                .id(ElementId::from(format!("region-badge-{workspace_id}-{index}")))
                 .role(gpui::Role::Button)
-                .aria_label(format!("{} workspace; drag to rearrange", badge.label))
+                .aria_label(format!("Switch to {}; drag to move the entire region", badge.label))
+                .min_w(px(0.0))
+                .truncate()
                 .flex()
                 .items_center()
                 .px_2()
@@ -11389,15 +11455,15 @@ impl TerminalView {
                 .cursor_grab()
                 .on_mouse_down(
                     MouseButton::Left,
-                    cx.listener(move |view, _: &MouseDownEvent, _win, ctx| {
+                    header_cx.listener(move |view, _: &MouseDownEvent, _win, ctx| {
                         // GPUI records this press after the custom listener to
                         // arm `on_drag`; stopping propagation here prevents the
                         // native threshold from ever engaging.
                         view.arm_workspace_drag(workspace_id, ctx);
                     }),
                 )
-                .on_drag(WorkspaceDragMarker, |_, _, _, cx| cx.new(|_| EmptyWorkspaceDragGhost))
-                .on_click(cx.listener(move |view, _, _window, ctx| {
+                .on_drag(WorkspaceDragMarker, |_, _, _, app| app.new(|_| EmptyWorkspaceDragGhost))
+                .on_click(header_cx.listener(move |view, _, _window, ctx| {
                     if let Some(session_id) = first_session {
                         view.select_session_tab(session_id, ctx);
                     } else {
@@ -11405,21 +11471,8 @@ impl TerminalView {
                     }
                 }))
                 .hover(|style| style.rounded(px(4.0)).bg(colors.gradient_top))
-                .child(badge.label.clone());
-            // Same neutral chip + identity dot treatment and tab-card rhythm
-            // as the titlebar badges, so upper and lower workspace pills read
-            // as one component; the accent tab-tone stays on the bar hairline
-            // only.
-            let mut pill = div()
-                .flex()
-                .flex_none()
-                .items_center()
-                .mt(px(TAB_CARD_TOP_GAP))
-                .h(px((rect.height - TAB_CARD_TOP_GAP).max(0.0)))
-                .px(px(6.0))
-                .rounded(px(6.0))
-                .overflow_hidden()
-                .bg(pill_fill(colors));
+                .child(div().truncate().child(badge.label.clone()));
+            let mut pill = project_header(badge.accent, index != 0);
             if badge.beads {
                 pill = pill.child(
                     div()
@@ -11433,7 +11486,7 @@ impl TerminalView {
                         .h_full()
                         .cursor_pointer()
                         .hover(|style| style.bg(colors.gradient_top))
-                        .on_hover(cx.listener(move |view, hovered: &bool, _window, ctx| {
+                        .on_hover(header_cx.listener(move |view, hovered: &bool, _window, ctx| {
                             let refresh =
                                 view.shared.beads_boards.lock().is_ok_and(|mut boards| {
                                     boards.hover(workspace_id, HoverSource::Bead, *hovered);
@@ -11451,7 +11504,7 @@ impl TerminalView {
                         .on_mouse_down(MouseButton::Left, |_, _window, ctx| {
                             ctx.stop_propagation();
                         })
-                        .on_click(cx.listener(move |view, _, _window, ctx| {
+                        .on_click(header_cx.listener(move |view, _, _window, ctx| {
                             let refresh =
                                 view.shared.beads_boards.lock().is_ok_and(|mut boards| {
                                     boards.toggle_pin(workspace_id);
@@ -11473,8 +11526,12 @@ impl TerminalView {
             } else {
                 pill = pill.child(workspace_pill_dot(badge.accent));
             }
-            let pill = pill.child(label);
-            row = row.child(pill);
+            pill.child(label).into_any_element()
+        };
+        if bar.tabs.is_empty()
+            && let Some(badge) = &bar.badge
+        {
+            row = row.child(header(badge, None, 0, cx));
         }
         // A tab's ghost is the tab at the width it painted, so it sits where
         // it was grabbed, and a gap is one painted tab wide.
@@ -11489,9 +11546,15 @@ impl TerminalView {
             (open > 0.0).then(|| drop_gap(full_gap * open, colors, painted, slot))
         };
         let mut cells: Vec<gpui::AnyElement> = Vec::new();
-        for index in 0..bar.tabs.len() {
-            let Some(&(session_id, _)) = bar.tabs.get(index) else { continue };
+        let mut active = None;
+        for (index, &(session_id, ref tab)) in bar.tabs.iter().enumerate() {
+            if let Some(badge) = &tab.badge {
+                cells.push(header(badge, tab.group_target, index, cx));
+            }
             cells.extend(gap(GapSlot::Before(session_id)));
+            if tab.is_active() {
+                active = Some((session_id, cells.len()));
+            }
             let slot = RegionTabSlot { workspace_id, index };
             let ghost = TabDragGhost {
                 title: String::new(),
@@ -11513,10 +11576,12 @@ impl TerminalView {
             .tabs
             .last()
             .map_or(GapSlot::Empty(workspace_id), |&(last, _)| GapSlot::After(last))));
+        if let Some(&first) = sessions.first() {
+            row = row.track_scroll(&painted.strip_scroll(first, active, cells.len(), rect.width));
+        }
         row.children(cells).into_any_element()
     }
 
-    /// One tab in a lower region's bar: the titlebar tab's look (flash blend,
     /// Press, drag and click wiring for one region bar tab.
     ///
     /// Split out of the render so the element builder stays readable: this is
@@ -11621,10 +11686,10 @@ impl TerminalView {
         }
         ghost.title.clone_from(&tab.title);
         let colors = &ghost.colors;
-        let separator = slot.index + 1 < tabs.len();
+        let separator = !tab.group_end && slot.index + 1 < tabs.len();
         let base_bg = if tab.is_active() { colors.active_bg } else { colors.bg };
         let bg = flash_blend(base_bg, colors.accent, tab.tab_flash);
-        let fg = if tab.is_focused() { colors.active_text } else { colors.text };
+        let fg = tab_foreground(tab, colors);
         let mark = tab.is_focused().then(|| focus_mark(tab.group_accent.unwrap_or(colors.accent)));
         let hover_bg = gpui::Rgba {
             r: (colors.bg.r + 0.04).min(1.0),
@@ -11650,13 +11715,16 @@ impl TerminalView {
         let element = div()
             .id(ElementId::from(format!("region-tab-{session_id}")))
             .group(hover_group)
+            .role(gpui::Role::Tab)
+            .aria_label(scribe_client::titlebar::tab_accessible_label(tab))
+            .aria_selected(tab.is_active())
             .relative()
             .flex()
             .items_center()
             .flex_grow(1.0)
             .flex_shrink_1()
             .flex_basis(px(TAB_WIDTH))
-            .min_w(px(TAB_MIN_WIDTH))
+            .min_w(px(tab_min_width(tab)))
             .max_w(px(TAB_MAX_WIDTH))
             .overflow_hidden()
             .h_full()
@@ -11668,10 +11736,8 @@ impl TerminalView {
             .when(!tab.is_active(), |this| this.hover(move |s| s.bg(hover_bg)))
             // The same raised card the titlebar's open tab wears, edged like
             // the pane card it bridges into; flash rides the same card.
-            .children(
-                (dragged != Some(session_id) && (tab.is_active() || tab.tab_flash.is_some()))
-                    .then(|| tab_card(bg, open_tab_edge(tab, colors))),
-            )
+            .children(tab_surface(tab, colors,
+                (!in_hand && (tab.is_active() || tab.tab_flash.is_some())).then_some(bg)))
             // The ghost in hand is the tab; its slot stays as an empty recess.
             .children(in_hand.then(|| drag_placeholder(colors)))
             .child(painted.tab_probe(session_id))
@@ -12404,7 +12470,13 @@ impl TerminalView {
                 format!("Disconnect remote window: {}…", target.label),
                 PaletteAction::DisconnectRemote,
             ));
+        } else {
+            entries.push(CommandPaletteEntry::new(
+                "Open workspace folder in new tab…",
+                PaletteAction::OpenWorkspaceFolder,
+            ));
         }
+        self.append_tab_switch_entries(&mut entries);
         for entry in &mut entries {
             entry.set_shortcut(&self.config.config().config.keybindings);
         }
@@ -12423,6 +12495,31 @@ impl TerminalView {
         .detach();
         self.command_palette = Some(palette);
         cx.notify();
+    }
+
+    fn append_tab_switch_entries(&self, entries: &mut Vec<CommandPaletteEntry>) {
+        let metadata = self.shared.chrome_metadata.lock().ok();
+        for (index, slot) in self.rendered_tabs.entries().enumerate() {
+            let project = self.tab_projects.get(&slot.session_id);
+            let workspace = project
+                .and_then(|root| self.project_badges.get(root))
+                .map_or("Ungrouped", |badge| badge.label.as_str());
+            let mut row = CommandPaletteEntry::new(
+                format!("Switch to {workspace}: {}", slot.display_title()),
+                PaletteAction::SwitchToTab(slot.session_id),
+            );
+            let path = metadata
+                .as_ref()
+                .and_then(|data| data.session(slot.session_id))
+                .and_then(|session| session.cwd.as_ref())
+                .or(project);
+            let number = index + 1;
+            row.detail = Some(path.map_or_else(
+                || format!("Tab {number}"),
+                |path| format!("Tab {number} · {}", path.display()),
+            ));
+            entries.push(row);
+        }
     }
 
     /// Open the find-in-scrollback overlay and subscribe to its query edits.
@@ -14334,6 +14431,7 @@ impl TerminalView {
         // build the full segment model from the live data available so far.
         // The sampler measures this device, never the remote machine.
         let target = self.shared.remote_target.as_deref();
+        let workspace_name = workspace_id.and_then(|id| self.workspace_name(id));
         let sys_stats = target.is_none().then(|| self.stats.maybe_refresh());
         let metadata = self.shared.chrome_metadata.lock().ok();
         let metadata = metadata.as_deref();
@@ -14353,9 +14451,7 @@ impl TerminalView {
         status_bar::build_model(
             &StatusBarData {
                 connected,
-                workspace_name: workspace_id
-                    .zip(metadata)
-                    .and_then(|(id, store)| store.workspace_name(id)),
+                workspace_name: workspace_name.as_deref(),
                 cwd: session.and_then(|chrome| chrome.cwd.as_deref()),
                 git_branch: session.and_then(|chrome| chrome.git_branch.as_deref()),
                 last_command_status: None,
@@ -14769,7 +14865,8 @@ impl TerminalView {
     /// Publish the strip each pinned board takes out of its own region, before
     /// the geometry passes that turn region rects into published PTY sizes.
     fn sync_beads_board_strips(&mut self, cx: &App) {
-        let live = self.shell.region_workspaces(cx);
+        let mut live = self.shell.region_workspaces(cx);
+        live.retain(|id| self.project_matches(*id, cx));
         let mut copied = None;
         let mut panel_copy = None;
         let mut detail_requests = Vec::new();
@@ -14835,7 +14932,7 @@ impl TerminalView {
             }
         }
         for write in issue_writes {
-            self.send_beads_issue_write(write);
+            self.send_beads_issue_write(write, cx);
         }
         self.shell.set_pinned_boards(strips);
     }
@@ -14982,11 +15079,16 @@ impl TerminalView {
         boards.scroll_flow_node_into_view(workspace_id, issue_id, rect.width);
     }
 
-    fn send_beads_issue_write(&self, write: PanelWriteIntent) {
+    fn send_beads_issue_write(&self, write: PanelWriteIntent, cx: &App) {
         let workspace_id = write.workspace_id;
+        let Some(root) = self.shell.region_project_root(workspace_id, cx) else { return };
         let issue_id = write.issue_id;
-        let result =
-            self.sink.write_beads_issue(workspace_id, issue_id.clone(), write.verb, write.guards);
+        let result = self.sink.write_beads_issue(
+            (workspace_id, root.to_path_buf()),
+            issue_id.clone(),
+            write.verb,
+            write.guards,
+        );
         let Err(error) = result else { return };
         // The toast says the connection dropped; the error itself stays here.
         tracing::warn!(%error, %workspace_id, %issue_id, "Beads issue write dropped");
@@ -15011,7 +15113,8 @@ impl TerminalView {
 
     /// Match repository-keyed CI snapshots to the regions that own them.
     fn sync_ci_run_strips(&mut self, window: &Window, cx: &mut Context<Self>) {
-        let roots = self.shell.region_project_roots(cx);
+        let mut roots = self.shell.region_project_roots(cx);
+        roots.retain(|(id, _)| self.project_matches(*id, cx));
         let now =
             scribe_common::protocol::epoch_secs(std::time::SystemTime::now()).unwrap_or_default();
         let (runs, expanded) = self.ci_snapshot(now);
@@ -15859,10 +15962,10 @@ impl Render for TerminalView {
         self.apply_saved_desktop(window);
         self.apply_pending_minimize(window);
         self.capture_geometry(window, cx);
-        self.sync_tabs(cx);
         self.sync_find_results(cx);
         self.sync_remote_connect();
         self.reconcile_panes(cx);
+        self.sync_tabs(cx);
         self.apply_pending_drop_focus(window, cx);
         self.sync_tab_drop_motion(window, cx);
         if self.tab_subtree_drag.is_none() && !self.workspace_drag.is_active() {
@@ -24511,6 +24614,65 @@ mod tests {
         assert!(TerminalView::workspace_group_badge(None, &[], fallback, muted, false).is_none());
     }
 
+    // @lat: [[client#Client#GPUI Client Spike#Project groups in one region]]
+    #[gpui::test]
+    fn project_groups_follow_cwd_without_switching_or_splitting(cx: &mut gpui::TestAppContext) {
+        let backend = suspend_test_backend();
+        let shared = backend.shared.clone();
+        let window = suspend_test_window(cx, &backend);
+        let region = WorkspaceId::new();
+        let [a, b, c, home] = std::array::from_fn(|_| SessionId::new());
+        let set_cwd =
+            |id, cwd: &str| shared.chrome_metadata.lock().unwrap().set_cwd(id, cwd.into());
+        for (id, cwd) in [(a, "/work/api/src"), (b, "/fork/api"), (c, "/work/api"), (home, "/home")]
+        {
+            shared.tabs.lock().unwrap().insert_active(TabEntry::new(id, region, "bash".into()));
+            set_cwd(id, cwd);
+        }
+        shared.tabs.lock().unwrap().show(c);
+        *shared.active_session.lock().unwrap() = Some(c);
+        window
+            .update(cx, |probe, _, cx| {
+                probe.0.update(cx, |view, cx| {
+                    let mut config = scribe_common::config::ScribeConfig::default();
+                    config.workspaces.roots = vec!["/work".into(), "/fork".into()];
+                    view.config = ConfigRuntime::detached(
+                        scribe_client::config::ClientConfig::from_config(config),
+                    );
+                    let tree = topology_leaf(region, vec![a, b, c, home]);
+                    view.shell.adopt_server_tree(&tree, &[a, b, c, home].into_iter().collect(), cx);
+                    view.shell.show_tab(region, c, cx);
+                    view.sync_tabs(cx);
+                    let order = |terminal: &TerminalView| {
+                        terminal.titlebar_slots.iter().map(|s| s.session_id).collect::<Vec<_>>()
+                    };
+                    assert_eq!(order(view), [a, c, b, home]);
+                    let strip = view.titlebar.read(cx).tabs();
+                    let labels = strip
+                        .iter()
+                        .filter_map(|t| t.badge.as_ref().map(|badge| badge.label.as_str()))
+                        .collect::<Vec<_>>();
+                    assert_eq!(labels, ["work/api", "fork/api", "Ungrouped"]);
+                    assert_eq!(strip[0].group_target, Some(c));
+                    assert_eq!(strip[0].group_accent, strip[1].group_accent);
+                    assert_ne!(strip[0].group_accent, strip[2].group_accent);
+                    set_cwd(c, "/fork/api/tests");
+                    view.sync_tabs(cx);
+                    assert_eq!(order(view), [a, b, c, home]);
+                    assert_eq!(view.ai_tab_cwd(cx), Some("/fork/api".into()));
+                    assert_eq!(shared.tabs.lock().unwrap().active_session_in(region), Some(c));
+                    assert_eq!(view.shell.region_count(cx), 1);
+                    assert_eq!(view.shell.region_shown_session(region), Some(c));
+                    set_cwd(c, "/tmp");
+                    view.sync_tabs(cx);
+                    assert_eq!(order(view), [a, b, home, c]);
+                    assert_eq!(view.ai_tab_cwd(cx), Some("/tmp".into()));
+                    assert_eq!(shared.tabs.lock().unwrap().live_session_ids(), [a, b, c, home]);
+                });
+            })
+            .unwrap();
+    }
+
     #[test]
     fn zero_tab_lower_region_keeps_badge_data() {
         let workspace_id = WorkspaceId::new();
@@ -24519,12 +24681,7 @@ mod tests {
             accent: gpui::Rgba { r: 0.4, g: 0.4, b: 0.4, a: 1.0 },
             beads: false,
         };
-        let bar = RegionBarData {
-            workspace_id,
-            accent: [0.25, 0.5, 0.75, 1.0],
-            badge: Some(badge),
-            tabs: Vec::new(),
-        };
+        let bar = RegionBarData { workspace_id, badge: Some(badge), tabs: Vec::new() };
 
         assert!(bar.tabs.is_empty());
         assert_eq!(bar.badge.as_ref().map(|pill| pill.label.as_str()), Some("workspace"));

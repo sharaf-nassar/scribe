@@ -78,6 +78,8 @@ impl SessionChrome {
 #[derive(Debug, Clone, Default)]
 pub struct ChromeMetadata {
     sessions: HashMap<SessionId, SessionChrome>,
+    /// Invalidates path grouping without scanning paths on every redraw.
+    pub cwd_revision: u64,
     workspaces: HashMap<WorkspaceId, String>,
 }
 
@@ -103,6 +105,7 @@ impl ChromeMetadata {
     /// Record a pane's new working directory (`CwdChanged`).
     pub fn set_cwd(&mut self, session_id: SessionId, cwd: PathBuf) {
         self.sessions.entry(session_id).or_default().cwd = Some(cwd);
+        self.cwd_revision = self.cwd_revision.wrapping_add(1);
     }
 
     /// Record a pane's git branch (`GitBranch`).
@@ -162,6 +165,7 @@ impl ChromeMetadata {
         sessions: &[SessionInfo],
         workspaces: &[WorkspaceListEntry],
     ) {
+        self.cwd_revision = self.cwd_revision.wrapping_add(1);
         self.sessions.retain(|id, _| sessions.iter().any(|info| info.session_id == *id));
         for info in sessions {
             let entry = self.sessions.entry(info.session_id).or_default();

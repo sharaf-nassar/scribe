@@ -95,6 +95,91 @@ pub fn tab_card(bg: Rgba, edge: Option<Rgba>) -> AnyElement {
         .into_any_element()
 }
 
+/// A continuous frame across a header and its flexing tabs. Keeping these
+/// siblings gives every tab equal width and its own scroll/drag target.
+fn project_frame(accent: Rgba, tint: f32) -> gpui::Div {
+    div()
+        .absolute()
+        .left_0()
+        .right_0()
+        .top(px(2.0))
+        .bottom(px(1.0))
+        .border_t_1()
+        .border_b_1()
+        .border_color(Rgba { a: 0.72, ..accent })
+        .bg(Rgba { a: tint, ..accent })
+}
+
+/// Share the group's top edge and join the selected cell to its pane without
+/// drawing a second outline inside the frame.
+#[must_use]
+pub fn tab_surface(tab: &TabData, colors: &TabBarColors, card: Option<Rgba>) -> Option<AnyElement> {
+    if tab.group_name.is_none() {
+        return card.map(|bg| tab_card(bg, open_tab_edge(tab, colors)));
+    }
+    let accent = tab.group_accent.unwrap_or(colors.accent);
+    if let Some(bg) = card
+        && tab.is_active()
+    {
+        return Some(
+            div()
+                .absolute()
+                .left_0()
+                .right_0()
+                .top(px(2.0))
+                .bottom_0()
+                .border_l_1()
+                .border_r_1()
+                .border_t_1()
+                .border_color(accent)
+                .bg(bg)
+                .when(tab.group_end, |frame| frame.rounded_tr(px(5.0)))
+                .into_any_element(),
+        );
+    }
+    Some(
+        project_frame(accent, 0.045)
+            .when(tab.group_end, |frame| frame.border_r_1().rounded_r(px(5.0)))
+            .when_some(card, gpui::Styled::bg)
+            .into_any_element(),
+    )
+}
+
+/// Leave space for the focused mark, mirror, close and a readable title.
+#[must_use]
+pub fn tab_min_width(tab: &TabData) -> f32 {
+    if tab.group_name.is_some() { 112.0 } else { TAB_MIN_WIDTH }
+}
+
+/// Lift resting labels over the tinted ground while retaining selection contrast.
+#[must_use]
+pub fn tab_foreground(tab: &TabData, colors: &TabBarColors) -> Rgba {
+    if tab.is_focused() {
+        colors.active_text
+    } else if tab.group_name.is_some() {
+        Rgba { a: colors.text.a.max(0.72), ..colors.text }
+    } else {
+        colors.text
+    }
+}
+
+/// Header layout shared by the titlebar and every lower strip.
+#[must_use]
+pub fn project_header(accent: Rgba, separated: bool) -> gpui::Div {
+    div()
+        .relative()
+        .flex()
+        .flex_none()
+        .items_center()
+        .h_full()
+        .when(separated, |header| header.ml(px(TAB_RUN_INSET)))
+        .pl(px(9.0))
+        .pr(px(3.0))
+        .max_w(px(164.0))
+        .overflow_hidden()
+        .child(project_frame(accent, 0.16).border_l_1().rounded_l(px(5.0)))
+}
+
 /// The keyboard mark on the window-focused region's open tab: a short accent
 /// bar leading the title, in the workspace's effective accent.
 #[must_use]
@@ -582,10 +667,7 @@ impl TitlebarView {
     /// region's tabs, and crossing into another region's run is a tab-subtree
     /// move the shell commits on release, not a reorder.
     fn group_of(&self, index: usize) -> (usize, usize) {
-        workspace_group_ranges(&self.tabs)
-            .into_iter()
-            .find(|&(start, end)| (start..end).contains(&index))
-            .unwrap_or((0, self.tabs.len()))
+        project_range(self.tabs.iter(), index)
     }
 
     /// Release the titlebar's workspace-pill press ownership after Escape,
@@ -822,8 +904,23 @@ impl TitlebarView {
         if from >= self.tabs.len() || to >= self.tabs.len() || from == to {
             return;
         }
+        // Headers and frame edges are slot decorations, not tab identity.
+        let (start, end) = self.group_of(from);
+        let header = self
+            .tabs
+            .get_mut(start)
+            .map(|tab| (tab.badge.take(), tab.group_region_x.take(), tab.group_target.take()));
+        if let Some(last) = self.tabs.get_mut(end.saturating_sub(1)) {
+            last.group_end = false;
+        }
         let tab = self.tabs.remove(from);
         self.tabs.insert(to, tab);
+        if let (Some(first), Some(header)) = (self.tabs.get_mut(start), header) {
+            (first.badge, first.group_region_x, first.group_target) = header;
+        }
+        if let Some(last) = self.tabs.get_mut(end.saturating_sub(1)) {
+            last.group_end = true;
+        }
         let focus = self.tab_focus_handles.remove(from);
         self.tab_focus_handles.insert(to, focus);
         let mirror_focus = self.tab_mirror_focus_handles.remove(from);
@@ -1033,6 +1130,9 @@ pub fn tab_device_glyph(device: &TabDevice, accent: Rgba, quiet: Rgba) -> AnyEle
 #[must_use]
 pub fn tab_accessible_label(tab: &TabData) -> String {
     let mut parts = vec![tab.title.clone()];
+    if let Some(name) = &tab.group_name {
+        parts.push(name.to_string());
+    }
     if tab.agent_active {
         parts.push("agent active".to_owned());
     }
@@ -1041,6 +1141,23 @@ pub fn tab_accessible_label(tab: &TabData) -> String {
         parts.push(format!("{relation} {}", device.name));
     }
     parts.join(", ")
+}
+
+/// Reordering stops at both path headers and physical region boundaries.
+#[must_use]
+pub fn project_range<'a>(tabs: impl Iterator<Item = &'a TabData>, index: usize) -> (usize, usize) {
+    let mut start = 0;
+    let mut end = 0;
+    for (position, tab) in tabs.enumerate() {
+        if tab.badge.is_some() || tab.group_region_x.is_some() {
+            if position > index {
+                break;
+            }
+            start = position;
+        }
+        end = position + 1;
+    }
+    (start, end)
 }
 
 /// Half-open tab ranges split at workspace-region boundaries.
@@ -1084,7 +1201,7 @@ impl TitlebarView {
         if index == 0 || tab.is_active() || self.hovered_tab == Some(index) {
             return false;
         }
-        if tab.group_region_x.is_some() {
+        if tab.group_region_x.is_some() || tab.badge.is_some() {
             return false;
         }
         let Some(prev) = self.tabs.get(index - 1) else { return false };
@@ -1304,7 +1421,7 @@ impl TitlebarView {
         let is_hovered = self.hovered_tab == Some(index);
         let base_bg = self.tab_base_bg(tab, is_hovered);
         let bg = flash_blend(base_bg, self.colors.accent, tab.tab_flash);
-        let fg = if tab.is_focused() { self.colors.active_text } else { self.colors.text };
+        let fg = tab_foreground(tab, &self.colors);
         let tab_id = ElementId::from(tab.accessibility_id.clone());
         let Some(tab_focus) = self.tab_focus_handles.get(index).cloned() else {
             return div().into_any_element();
@@ -1343,7 +1460,7 @@ impl TitlebarView {
             .flex_grow(1.0)
             .flex_shrink_1()
             .flex_basis(px(TAB_WIDTH))
-            .min_w(px(TAB_MIN_WIDTH))
+            .min_w(px(tab_min_width(tab)))
             .max_w(px(TAB_MAX_WIDTH))
             .overflow_hidden()
             .h_full()
@@ -1352,7 +1469,7 @@ impl TitlebarView {
             .text_xs();
         let show_card = !dragging && (tab.is_active() || is_hovered || tab.tab_flash.is_some());
         tab_el = tab_el
-            .children(show_card.then(|| tab_card(bg, open_tab_edge(tab, &self.colors))))
+            .children(tab_surface(tab, &self.colors, show_card.then_some(bg)))
             .children(dragging.then(|| drag_placeholder(&self.colors)))
             .children(self.tab_boundary_mark(index, tab));
         tab_el = tab_el.children(focused.then(|| self.keyboard_focus_ring()));
@@ -1488,29 +1605,45 @@ impl TitlebarView {
             .iter()
             .enumerate()
             .map(|(group, &(start, end))| {
-                // No hairline closes the group off: the strip is the bare
-                // window ground, and region identity lives in the pill dot,
-                // the focused tab's tick, and the pane focus ring below.
-                let mut row = div().flex().flex_row().items_center().h_full().px(px(TAB_RUN_INSET));
-                if let Some(badge) = tabs.get(start).and_then(|tab| tab.badge.as_ref()) {
-                    row = row.child(self.render_group_badge(start, badge, cx));
+                let left = edges.get(group).copied().flatten().unwrap_or(0.0);
+                let right = sorted_edges
+                    .iter()
+                    .find(|edge| **edge > left)
+                    .copied()
+                    .unwrap_or_else(|| f32::from(window.viewport_size().width));
+                let mut row = div()
+                    .id(("tab-strip", group))
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .h_full()
+                    .overflow_x_scroll();
+                let (cells, active) = self.render_group_cells((start, end), &tabs, window, cx);
+                if let Some(first) = tabs.get(start).and_then(|tab| tab.session_id) {
+                    row = row.track_scroll(&self.painted.strip_scroll(
+                        first,
+                        active,
+                        cells.len(),
+                        right - left,
+                    ));
                 }
-                let row = row.children(self.render_group_cells((start, end), &tabs, window, cx));
+                let row = row.children(cells);
                 if !aligned {
                     // The group bar takes the strip so its tabs have something
                     // to grow into. Without this the row sizes to its content
                     // and every tab stays at its basis, leaving the band empty
                     // to the right no matter how wide the window is.
-                    return row.flex_1().min_w(px(0.0)).overflow_hidden().into_any_element();
+                    return row.mx(px(TAB_RUN_INSET)).flex_1().min_w(px(0.0)).into_any_element();
                 }
-                let left = edges.get(group).copied().flatten().unwrap_or(0.0);
-                let row = row.absolute().top_0().left(px(left)).overflow_hidden();
+                let row = row.absolute().top_0().left(px(left + TAB_RUN_INSET));
                 // The bar fills its region: clip at the next region's edge,
                 // whichever group owns it, and the rightmost bar runs to the
                 // window edge.
                 match sorted_edges.iter().find(|edge| **edge > left) {
-                    Some(next) => row.w(px((next - left).max(0.0))).into_any_element(),
-                    None => row.right_0().into_any_element(),
+                    Some(next) => {
+                        row.w(px((next - left - 2.0 * TAB_RUN_INSET).max(0.0))).into_any_element()
+                    }
+                    None => row.right(px(TAB_RUN_INSET)).into_any_element(),
                 }
             })
             .collect()
@@ -1524,7 +1657,7 @@ impl TitlebarView {
         tabs: &[TabData],
         window: &Window,
         cx: &mut Context<Self>,
-    ) -> Vec<AnyElement> {
+    ) -> (Vec<AnyElement>, Option<(SessionId, usize)>) {
         let now = std::time::Instant::now();
         // One tab's width of this group, so a gap is the slot a tab fills.
         let full =
@@ -1535,33 +1668,42 @@ impl TitlebarView {
             (open > 0.0).then(|| drop_gap(full * open, &self.colors, &self.painted, slot))
         };
         let mut cells = Vec::new();
+        let mut active = None;
         for index in start..end {
             let Some(tab) = tabs.get(index) else { continue };
+            if let Some(badge) = &tab.badge {
+                cells.push(self.render_group_badge(index, badge, index != start, cx));
+            }
             cells.extend(gap(tab.session_id.map(GapSlot::Before)));
+            if (tab.is_active() && active.is_none())
+                || self.tab_focus_handles.get(index).is_some_and(|focus| focus.is_focused(window))
+                || !matches!(self.tab_control_focus(index, window), TabControlFocus::None)
+            {
+                active = tab.session_id.map(|id| (id, cells.len()));
+            }
             cells.push(self.render_tab(index, tab, window, cx));
         }
         let last =
             end.checked_sub(1).and_then(|last| tabs.get(last)).and_then(|tab| tab.session_id);
         cells.extend(gap(last.map(GapSlot::After)));
-        cells
+        (cells, active)
     }
 
-    /// The workspace pill opening `index`'s group. Clicking it selects the
-    /// group's first tab, which focuses that workspace's region.
+    /// Return to the last tab shown in this project.
     fn render_group_badge(
         &self,
         index: usize,
         badge: &GroupBadge,
+        separated: bool,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        // The mock's uniform quiet chip: every pill shares one neutral fill,
-        // and the workspace color lives in the leading square dot — or the
-        // Beads icon standing in its place when a board is detected.
-        let chip_bg = pill_fill(&self.colors);
+        let target = self.tabs.get(index).and_then(|tab| tab.group_target);
         let label = div()
             .id(ElementId::from(format!("workspace-badge-{index}")))
             .role(Role::Button)
-            .aria_label(format!("{} workspace; drag to rearrange", badge.label))
+            .aria_label(format!("Switch to {}; drag to move the entire region", badge.label))
+            .min_w(px(0.0))
+            .truncate()
             .flex()
             .items_center()
             .px_2()
@@ -1582,24 +1724,14 @@ impl TitlebarView {
             )
             .on_drag(WorkspaceDragMarker, |_, _, _, cx| cx.new(|_| EmptyWorkspaceDragGhost))
             .on_click(cx.listener(move |this, _, _window, ctx| {
-                this.select(index, TabActivationSource::Pointer, ctx);
+                let target = target
+                    .and_then(|id| this.tabs.iter().position(|tab| tab.session_id == Some(id)))
+                    .unwrap_or(index);
+                this.select(target, TabActivationSource::Pointer, ctx);
             }))
             .hover(|style| style.rounded(px(4.0)).bg(self.colors.gradient_top))
-            .child(badge.label.clone());
-        // The pill shares the tab card's vertical rhythm — the same top gap,
-        // flush to the band's bottom — so pills and tab cards sit on one
-        // line. The horizontal padding keeps the dot, Beads icon, and label
-        // off the pill's rounded edges.
-        let mut row = div()
-            .flex()
-            .flex_none()
-            .items_center()
-            .mt(px(TAB_CARD_TOP_GAP))
-            .h(px(self.height - TAB_CARD_TOP_GAP))
-            .px(px(6.0))
-            .rounded(px(6.0))
-            .overflow_hidden()
-            .bg(chip_bg);
+            .child(div().truncate().child(badge.label.clone()));
+        let mut row = project_header(badge.accent, separated);
         if badge.beads {
             let focus = self
                 .beads_focus_handles

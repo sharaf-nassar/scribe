@@ -4071,8 +4071,8 @@ impl SettingsWindow {
             rows.push(self.render_control(&control, first_in_section, window, cx));
             if control.key == "github_ci.enabled" {
                 let setup = "Run `gh auth login` on the Scribe server. In Workspaces → Workspace roots, \
-                    add the Git repository’s parent folder. The first session’s current directory sets \
-                    the workspace project. The Git root must be that project, a direct child of the \
+                    add the Git repository’s parent folder. CI follows the selected tab’s project. \
+                    The Git root must be that project, a direct child of the \
                     configured root; Git roots nested inside it don’t match. Only local pushes to \
                     github.com trigger tracking. Scribe doesn’t probe authentication at startup or \
                     when you enable this.";
@@ -5542,6 +5542,13 @@ impl SettingsWindow {
         };
         let mut sections = vec![
             self.control_section_heading("Workspace roots"),
+            div()
+                .id("workspace-roots-help")
+                .role(Role::Note)
+                .text_sm()
+                .text_color(self.colors.dim_text)
+                .child("Add the parent folder of your projects. Tabs group by project as you change directories. For example, add ~/work to group ~/work/api and ~/work/web separately.")
+                .into_any_element(),
             div()
                 .id("workspace-roots-list")
                 .role(Role::List)

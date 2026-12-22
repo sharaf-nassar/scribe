@@ -330,7 +330,11 @@ Built on wgpu with backends for Vulkan, Metal, and OpenGL ES. Text is shaped by 
 
 ### Workspaces
 
-Workspaces split the window into independent regions, each with its own tab bar and pane layout. They are always visible side by side — never tabbed or hidden. Auto-naming matches session working directories against configured `workspace_roots` to name workspaces from the project directory. Workspace badges (colored dots) appear in the tab bar when multiple workspaces are open.
+In **Settings → Workspaces**, add the folder that contains your projects. For example, with `~/work` in `workspaces.roots`, tabs in `~/work/api` and `~/work/api/tests` share one colored outline. A tab in `~/work/web` gets its own group in the same strip. Change directories to move a tab between groups. Tabs outside configured roots stay together under **Ungrouped**.
+
+Click a group name to return to its last selected tab. Scroll the strip or search the command palette by project, path, or tab title. **Open workspace folder in new tab…** opens a local directory without splitting the window. Drag tabs to reorder within a group. For a split tab, the original shell sets the group; changing focus between panes does not move the tab.
+
+Use workspace splits to keep projects visible side by side. Each region has its own groups and selected tab. Dragging a workspace label moves the entire region, including all its groups.
 
 ### Panes
 

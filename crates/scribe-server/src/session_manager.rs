@@ -190,7 +190,7 @@ pub struct ManagedSession {
     pub icon_title: Option<String>,
     /// Provider task label from handoff. `None` when unset for the session.
     pub task_label: Option<String>,
-    /// CWD from handoff, used to restore working directory. `None` for fresh sessions.
+    /// Effective PTY launch directory or the CWD restored from handoff.
     pub cwd: Option<std::path::PathBuf>,
     /// Remote/tmux context from handoff. `None` for fresh sessions.
     pub context: Option<SessionContext>,
@@ -425,7 +425,7 @@ impl PreparedSessionLaunch {
             title: None,
             icon_title: None,
             task_label: None,
-            cwd: None,
+            cwd: self.pty_options.working_directory.filter(|path| path.is_absolute()),
             context: None,
             ai_state: None,
             ai_provider_hint: self.ai_provider_hint,

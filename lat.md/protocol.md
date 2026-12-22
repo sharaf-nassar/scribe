@@ -324,6 +324,14 @@ claim, close, undo, and comment addition.
 [[crates/scribe-common/src/protocol.rs#BeadsIssueWriteGuards]] carries optional
 fresh-read status and assignee preconditions separately from the verb.
 
+The desktop also sends `expected_project_root`, the project shown by the
+region at dispatch. This is a precondition, never a path to open. After
+resolving the authorized root, the server drops a request for a different
+project and suppresses responses if that region has since switched projects.
+The client retires old panels and pending writes when the project changes.
+Older named MessagePack peers omit or ignore this additive field; the
+cross-project guard requires both peers to support it.
+
 The correlated
 [[crates/scribe-common/src/protocol.rs#BeadsIssueWriteResult]] returns
 `Applied` with a generation, `PreconditionFailed`, or `Failed` with a
@@ -335,8 +343,8 @@ construction and authoritative repaint.
 #### Named MessagePack round trip
 
 The protocol test linked to this section proves named MessagePack preserves all
-14 verb payloads, both optional guards, request correlation, and every result
-state.
+14 verb payloads, both optional guards, present and omitted project paths,
+request correlation, and every result state.
 
 ### Configuration
 

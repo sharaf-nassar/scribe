@@ -23,6 +23,9 @@
 //! returns the session that should now be attached (or `None` when nothing
 //! changed) rather than reaching for the IPC sink itself.
 
+use std::collections::HashMap;
+use std::path::PathBuf;
+
 use scribe_common::ids::{SessionId, WorkspaceId};
 use scribe_common::protocol::active_tab_index_after_departure;
 
@@ -492,6 +495,38 @@ impl TabSessions {
         region.tabs.insert(to, moved);
         region.keep_showing(showing);
         true
+    }
+
+    /// Keep each project's tabs together without changing the shown session,
+    /// physical region or the launch FIFO. Arrivals follow existing members.
+    pub fn group_projects(
+        &mut self,
+        previous: &HashMap<SessionId, PathBuf>,
+        projects: &HashMap<SessionId, PathBuf>,
+    ) -> bool {
+        let mut changed = false;
+        for region in &mut self.regions {
+            let mut groups = HashMap::new();
+            let moved = |tab: &TabEntry| {
+                !previous.is_empty()
+                    && previous.get(&tab.session_id) != projects.get(&tab.session_id)
+            };
+            // Surviving groups keep their places even when the first tab
+            // changes directory. Only a genuinely new group goes to the end.
+            for tab in region.tabs.iter().filter(|tab| !moved(tab)).chain(&region.tabs) {
+                let rank = groups.len();
+                groups.entry(projects.get(&tab.session_id)).or_insert(rank);
+            }
+            let key =
+                |tab: &TabEntry| (groups.get(&projects.get(&tab.session_id)).copied(), moved(tab));
+            if !region.tabs.is_sorted_by_key(key) {
+                let shown = region.active_session();
+                region.tabs.sort_by_key(key);
+                region.keep_showing(shown);
+                changed = true;
+            }
+        }
+        changed
     }
 
     /// Order regions, and the tabs inside each, to match `order`.

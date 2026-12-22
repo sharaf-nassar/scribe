@@ -1597,12 +1597,18 @@ impl IpcSink {
     /// Send one typed, guarded Beads issue mutation.
     pub fn write_beads_issue(
         &self,
-        workspace_id: WorkspaceId,
+        (workspace_id, project_root): (WorkspaceId, std::path::PathBuf),
         issue_id: String,
         verb: BeadsIssueWrite,
         guards: BeadsIssueWriteGuards,
     ) -> Result<(), SinkError> {
-        self.enqueue(ClientMessage::BeadsIssueWrite { workspace_id, issue_id, verb, guards })
+        self.enqueue(ClientMessage::BeadsIssueWrite {
+            workspace_id,
+            issue_id,
+            verb,
+            guards,
+            expected_project_root: Some(project_root),
+        })
     }
 
     /// Asks the server to terminate `session_id`, backing the `close_tab`
@@ -2686,7 +2692,7 @@ mod tests {
         let sink = IpcSink::new(out_tx);
 
         sink.write_beads_issue(
-            workspace_id,
+            (workspace_id, "/work/scribe".into()),
             "scribe-5wh1.16".into(),
             scribe_common::protocol::BeadsIssueWrite::Claim,
             scribe_common::protocol::BeadsIssueWriteGuards {
@@ -2700,6 +2706,7 @@ mod tests {
             out_rx.recv().await.unwrap(),
             ClientMessage::BeadsIssueWrite {
                 workspace_id: sent_workspace,
+                expected_project_root: Some(root),
                 issue_id,
                 verb: scribe_common::protocol::BeadsIssueWrite::Claim,
                 guards: scribe_common::protocol::BeadsIssueWriteGuards {
@@ -2708,6 +2715,7 @@ mod tests {
                 },
             } if sent_workspace == workspace_id
                 && issue_id == "scribe-5wh1.16"
+                && root == std::path::Path::new("/work/scribe")
                 && status == "open"
                 && assignee.is_empty()
         ));

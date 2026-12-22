@@ -1025,6 +1025,9 @@ pub enum ClientMessage {
         issue_id: String,
         verb: BeadsIssueWrite,
         guards: BeadsIssueWriteGuards,
+        /// Compare only. The server always resolves its own authorized root.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        expected_project_root: Option<PathBuf>,
     },
     /// Move a session to a different workspace. The workspace-split flow seeds
     /// its session through the old workspace (the new one does not exist yet)
@@ -4272,6 +4275,7 @@ mod tests {
                 let message = ClientMessage::BeadsIssueWrite {
                     workspace_id,
                     issue_id: "scribe-5wh1.11".into(),
+                    expected_project_root: guards.if_status.as_ref().map(|_| "/work/scribe".into()),
                     verb: expected.clone(),
                     guards: guards.clone(),
                 };
@@ -4285,7 +4289,9 @@ mod tests {
                         issue_id,
                         verb,
                         guards: decoded_guards,
+                        expected_project_root,
                     } if decoded_id == workspace_id
+                        && expected_project_root == guards.if_status.as_ref().map(|_| "/work/scribe".into())
                         && issue_id == "scribe-5wh1.11"
                         && verb == expected
                         && decoded_guards == *guards

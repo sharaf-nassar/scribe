@@ -1,4 +1,5 @@
 use std::borrow::Cow;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, PoisonError, RwLock};
 
 use serde::{Deserialize, Serialize};
@@ -1854,6 +1855,41 @@ pub struct WorkspacesConfig {
     pub roots: Vec<String>,
     #[serde(default = "default_badge_colors")]
     pub badge_colors: Vec<String>,
+}
+
+impl WorkspacesConfig {
+    /// Resolve once per config snapshot, preserving the user's match order.
+    #[must_use]
+    pub fn expanded_roots(&self) -> Vec<PathBuf> {
+        self.roots
+            .iter()
+            .filter_map(|raw| {
+                let root = raw
+                    .strip_prefix("~/")
+                    .and_then(|rest| dirs::home_dir().map(|home| home.join(rest)))
+                    .unwrap_or_else(|| PathBuf::from(raw));
+                if !root.is_absolute() {
+                    tracing::warn!(?root, "ignoring non-absolute workspace root");
+                    return None;
+                }
+                Some(root)
+            })
+            .collect()
+    }
+}
+
+/// A workspace is the first directory below a configured root. Match paths
+/// lexically: an OSC 7 report must never trigger filesystem traversal.
+#[must_use]
+pub fn workspace_project(cwd: &Path, roots: &[PathBuf]) -> Option<(String, PathBuf)> {
+    roots.iter().find_map(|root| {
+        let mut suffix = cwd.strip_prefix(root).ok()?.components();
+        let std::path::Component::Normal(name) = suffix.next()? else { return None };
+        if suffix.any(|component| component == std::path::Component::ParentDir) {
+            return None;
+        }
+        Some((name.to_string_lossy().into_owned(), root.join(name)))
+    })
 }
 
 impl Default for WorkspacesConfig {

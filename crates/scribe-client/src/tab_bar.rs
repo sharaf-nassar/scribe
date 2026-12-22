@@ -242,6 +242,12 @@ pub struct TabData {
     /// Workspace pill rendered before a multi-workspace group's first tab
     /// when the server provides a real workspace name.
     pub badge: Option<GroupBadge>,
+    /// Last shown member, recorded at the group's first slot.
+    pub group_target: Option<SessionId>,
+    /// Name announced on every framed tab, even when its header is offscreen.
+    pub group_name: Option<gpui::SharedString>,
+    /// Close the frame after this cell.
+    pub group_end: bool,
     /// Window-relative left edge of a workspace group's region. Set only on
     /// the group's first tab, independently of whether the workspace is named
     /// and therefore has a badge.
@@ -295,6 +301,9 @@ impl TabData {
             context_suffix: None,
             tab_flash: None,
             badge: None,
+            group_target: None,
+            group_name: None,
+            group_end: false,
             group_region_x: None,
             group_accent: None,
         }

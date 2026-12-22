@@ -334,6 +334,8 @@ Probing the memo is a path compare and a clone, so it stays under the guards; a 
 
 Misses are keyed on the directory rather than the session for the second half of the same problem. Panes are independent sessions with independent memos, so a split window sitting in one repository misses once per pane; keying the walk on the directory collapses those into one `.git/HEAD` walk that every pane in that directory shares. Each pending session is then handed the answer and stores it in its own memo, so per-session invalidation semantics are unchanged.
 
+After a miss, [[crates/scribe-server/src/ipc_server.rs#handle_list_sessions]] reacquires the live-session and then workspace-manager read guards. It rebuilds membership, CWDs, the tree and active projects from that snapshot and uses only branches cached for the current directories. It holds both guards through nonblocking enqueue so an older list cannot overtake a live update.
+
 ### Git Push Detection
 
 The server detects local pushes from Git's ref state and never treats PTY text as evidence of network activity.
@@ -446,7 +448,7 @@ The X11 primary-selection branch and the FR-019 focus-gate-for-writes opt-in lan
 
 ## Workspaces
 
-Managed by , workspaces group sessions and track per-window split layouts.
+A `WorkspaceId` identifies a physical region in a window. Path-based tab groups share that identity, session membership, and accent.
 
 ### Session Membership
 
@@ -462,17 +464,21 @@ The failure this guards against is real: a leftover pre-update client redialing 
 
 ### Auto-Naming
 
-When a session's CWD changes (via OSC 7 or /proc fallback), the server matches it against configured workspace roots and derives the workspace name and project root.
+[[crates/scribe-common/src/config.rs#workspace_project]] matches the session's CWD against the configured roots in order. The first directory below the matching root supplies both the name and the project path (`root / name`).
 
-The first path component after the matching root becomes the workspace name; the full `root / name` path becomes the project root. Moving to a different project under the same root updates both. When the CWD moves outside all configured roots, the name and project root are cleared (an empty-string name is sent to the client). The project root is sent to the client so AI tabs can open at the workspace root directory instead of inheriting the current tab's CWD.
+Project matching is lexical. It does no filesystem I/O and rejects `..` in the relative path.
 
-Only the first session in a workspace's stored order controls its shared name and project root. Other sessions' CWD reports do nothing. Reordering the session list transfers authority to the new first session on its next report.
+[[crates/scribe-server/src/workspace_manager.rs#WorkspaceManager#active_tab]] reads `session_ids[active_tab_index]` from the owning window's leaf. Only that tab's root session controls the region's name, Beads project and CI visibility. A focused split pane or inactive tab cannot rename the region. Before a leaf is reported the seed session supplies the default. An invalid selection, a session outside the region or window, or an unknown or unmatched CWD clears the project. `WorkspaceNamed` signals a clear with an empty name and no root.
 
-On `ConfigReloaded`, the server replaces live workspace roots and re-evaluates each session's stored CWD or `/proc` fallback so newly added roots name already-open panes without requiring a server restart or another `cd`.
+The server retains each session's derived project. A selection change therefore updates `WorkspaceNamed` and reconciles CI immediately without waiting for another `cd`. Moves recompute both affected regions before their `SessionList` refresh. [[crates/scribe-server/src/workspace_manager.rs#WorkspaceManager#workspace_names_for_window]] includes distinct inactive tab projects in strip order for window discovery, without granting access to their boards or CI details.
+
+Handoff activation rebuilds projects from admitted sessions' stored CWDs and the restored tree, not the predecessor's cached names. `ConfigReloaded` re-evaluates live CWDs or their process fallback against the new roots, including inactive tabs.
 
 ### CWD Fallback Detection
 
-If a title change is detected without an accompanying OSC 7 event, the server falls back to reading `/proc/{pid}/cwd` on Linux or calling `proc_pidinfo` on macOS to detect CWD changes.
+Fresh sessions seed `CwdChanged` from the effective absolute PTY launch directory.
+
+[[crates/scribe-server/src/ipc_server.rs#handle_subscribe]] replays the current CWD once per distinct attached session in each request. A subscriber can miss a CWD sent before attach, so even a cached report goes to that subscriber. Until a report arrives, the server probes `/proc/{pid}/cwd` on Linux or `proc_pidinfo` on macOS to correct a stale launch directory. A changed result is stored and sent once to all attached viewers instead of also replaying it to the subscriber. A concurrent shell report wins. A title change without OSC 7 still probes the process for later changes.
 
 ### Accent Colors
 
@@ -482,7 +488,7 @@ Workspaces cycle through an 8-color palette (indigo, cyan, emerald, rose, amber,
 
 Each connected window can report its workspace split layout via `ReportWorkspaceTree`. The server persists these trees for handoff and reconnection. A legacy global tree is supported for backward compatibility.
 
-The reported tree's leaves carry per-tab `session_ids`, per-tab pane split trees, and the per-workspace `active_tab_index` — the server stores the tree opaquely and ships it back unchanged on the next `SessionList`, so adding new per-leaf fields requires no server-logic changes. Clients are responsible for reporting the tree after every layout-mutating action (split, close, tab switch, divider drag), which guarantees the server's stored tree is fresh enough that the next handoff or reconnect round-trips the user's focused tab.
+The reported tree's leaves carry per-tab `session_ids`, per-tab pane split trees, and the per-workspace `active_tab_index` — the server uses the selection to resolve the region's active project and ships the tree back unchanged on the next `SessionList`. Clients are responsible for reporting the tree after every layout-mutating action (split, close, tab switch, divider drag), which guarantees the server's stored tree is fresh enough that the next handoff or reconnect round-trips the user's focused tab.
 
 #### Session order follows the reported tree
 
@@ -800,7 +806,10 @@ Write capability combines connection ownership with an installed `bd` executable
 admits only the local owner of a `SingleController` window. The workspace must
 belong to that window and supply its project root. Remote, shared, displaced,
 and foreign-workspace writers never reach `bd`; the server silently ignores
-their frames.
+their frames. A supplied `expected_project_root` must match the authorized
+project before execution. [[crates/scribe-server/src/ipc_server.rs#send_project_read]]
+rechecks the window, region and root after asynchronous work, before queuing
+board, detail, graph or write replies.
 
 [[crates/scribe-server/src/beads_board.rs#BeadsBoardCache#write_available]]
 advertises writes when executable discovery finds `bd` on PATH or a standard
@@ -856,6 +865,8 @@ board read path uses the same reader for its unavailable message.
 ### Generation fence and fan-out
 
 Only a committed generation may replace the board cache or reach another authorized workspace on its project root.
+
+Desktop board, issue detail and graph replies carry a region id but no project id. [[crates/scribe-server/src/ipc_server.rs#send_project_read]] checks that the window and region still show the requested root at enqueue time, including for the connection that started a refresh. An admitted write remains pinned to its original project and still returns its correlated result.
 
 An applied write increments the process-local generation for that canonical
 root while the write lock is held; the counter is not a Beads revision. The
@@ -1189,9 +1200,9 @@ Background refreshes scheduled by the Stale branch run on the existing tokio run
 
 ## Configuration
 
-Server config in  holds workspace roots and scrollback lines. Roots are validated as absolute paths with tilde expansion. Scrollback is clamped to a maximum of 100,000 lines.
+[[crates/scribe-common/src/config.rs#WorkspacesConfig#expanded_roots]] expands `~/` and filters out non-absolute workspace roots for the server and client. Scrollback is clamped to a maximum of 100,000 lines.
 
-Live `ConfigReloaded` handling in  reapplies workspace roots to , then recomputes workspace names for live sessions.
+Live `ConfigReloaded` handling reapplies workspace roots and recomputes the active project in each region — see [[server#Workspaces#Auto-Naming]].
 
 The config also carries the feature-013 `[remote]` table; the same reload handler pokes the remote-control supervisor so the listener starts, stops, or rebinds live without a restart — see .
 
@@ -1790,8 +1801,8 @@ already names it is sent no issues.
 A refresh has one ending whoever started it:
 [[crates/scribe-server/src/ipc_server.rs#spawn_beads_board_refresh]] sends
 what was read to every local window on the root and to the connection that
-asked, if one did. The cache lets one read run at a time, so a window that
-asked while another's was under way, a phone's or a second window's, was
+asked, if its region still shows that root. The cache lets one read run at a
+time, so a window that asked while another's was under way, a phone's or a second window's, was
 answered with the old board and no read of its own. Until this was one
 function a window's own refresh answered only that window.
 

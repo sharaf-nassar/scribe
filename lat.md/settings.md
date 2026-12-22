@@ -148,8 +148,8 @@ Status bar stat toggles remain on the Terminal page under the Status Bar section
 
 `github_ci.enabled` appears there as "GitHub CI run status" with setup
 instructions. Run `gh auth login` on the Scribe server and add the repository's
-parent under Workspaces → Workspace roots. The first session's current
-directory sets the workspace project (see [[server#Workspaces#Auto-Naming]]).
+parent under Workspaces → Workspace roots. The selected tab's root session
+sets the region's project (see [[server#Workspaces#Auto-Naming]]).
 The Git root must match that project exactly, so a Git root nested inside it
 does not match. The server infers pushes from local Git ref changes for
 `github.com`. A touched tag matching exactly one remote's tracked tip can
@@ -213,7 +213,7 @@ Desktop notification settings cover enablement, focus suppression, and Linux-onl
 
 ### Workspace Keys
 
-Workspace roots and indexed badge colours can be edited in place and applied without restarting Scribe.
+Workspace roots and indexed badge colours can be edited in place. Changes apply to [[client#Client#GPUI Client Spike#Project groups in one region]] without restarting Scribe or changing directories.
 
 The GPUI Workspaces page renders the current root list, a path input with Add and Browse actions, a Remove action for each row, and the existing badge-colour reset. Browse opens the platform directory chooser and adds its selection; cancellation is a no-op. Paths must be absolute or start with `~/`. Rejected text stays in the input with an inline error so it can be corrected instead of retyped.
 

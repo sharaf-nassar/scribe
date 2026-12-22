@@ -143,6 +143,56 @@ async fn ci_root_change_forgets_old_heads_skips_expired_ones_and_disable_clears_
     assert!(!deliver_ci_details(wm, shares, &writer, other, None).await);
 }
 
+// @lat: [[server#Workspaces#Auto-Naming]]
+#[tokio::test]
+async fn tab_selection_replaces_the_region_project_and_replays_its_ci() {
+    let window = WindowId::new();
+    let root = Path::new("/work/scribe");
+    let other = Path::new("/work/other");
+    let mut wm = WorkspaceManager::new(vec![PathBuf::from("/work")]);
+    let workspace = add_ci_workspace(&mut wm, window, root);
+    let first = wm.sessions_for_window(window)[0];
+    let second = SessionId::new();
+    wm.add_session(workspace, second, None);
+    wm.assign_session_to_window(window, second);
+    wm.on_cwd_changed(second, other);
+    let server = transfer_server_state(
+        Arc::new(RwLock::new(wm)),
+        new_live_session_registry(),
+        new_window_shares(),
+    );
+    let (writer, mut client) = ci_test_writer();
+    server.window_shares.write().await.insert(window, ci_share(&writer, false));
+    server.ci_views.write().await.shown.insert(other.to_owned(), vec![ci_state("new")]);
+    ci_replay::attach(&server, window, &writer).await;
+    let attached_ids = Arc::default();
+    let context = ClientDispatchContext {
+        server: &server,
+        writer: &writer,
+        attached_ids: &attached_ids,
+        window_id: window,
+        is_remote: false,
+    };
+    handle_report_workspace_tree(
+        WorkspaceTreeNode::Leaf {
+            workspace_id: workspace,
+            session_ids: vec![first, second],
+            pane_trees: vec![],
+            active_tab_index: 1,
+        },
+        &context,
+    )
+    .await;
+    assert!(matches!(next_frame(&mut client, "selected project").await,
+        ServerMessage::WorkspaceNamed { workspace_id, name, project_root }
+            if workspace_id == workspace && name == "other" && project_root.as_deref() == Some(other)));
+    assert_eq!(next_ci_set(&mut client, other).await.head_sha, "new");
+    assert!(
+        !deliver_ci_details(&server.workspace_manager, &server.window_shares, &writer, root, None)
+            .await
+    );
+}
+
 #[tokio::test]
 async fn ci_workspace_move_transfers_visible_heads_and_detail_authority() {
     let mut fixture = move_fixture(2, [None; 4]).await;

@@ -16,7 +16,7 @@ use gpui::{
     relative,
 };
 use scribe_common::config::KeybindingsConfig;
-use scribe_common::ids::{WindowId, WorkspaceId};
+use scribe_common::ids::{SessionId, WindowId, WorkspaceId};
 use scribe_common::protocol::{AutomationAction, WorkspaceMoveOperation, WorkspaceTreeEdge};
 use scribe_common::theme::ChromeColors;
 
@@ -37,6 +37,10 @@ use crate::{
 pub enum PaletteAction {
     /// Dispatch a shared automation action (the common case).
     Automation(AutomationAction),
+    /// Pick a local directory as the working directory of a new tab.
+    OpenWorkspaceFolder,
+    /// Focus the tab that still owns this session when the row is confirmed.
+    SwitchToTab(SessionId),
     /// Open the feature-013 remote-connect picker (client-local, off-wire).
     OpenRemoteConnect,
     /// Confirm leaving only this remote window.
@@ -69,7 +73,9 @@ pub enum PaletteAction {
 impl PartialEq for PaletteAction {
     fn eq(&self, other: &Self) -> bool {
         match (self, other) {
-            (Self::OpenRemoteConnect, Self::OpenRemoteConnect)
+            (Self::SwitchToTab(a), Self::SwitchToTab(b)) => a == b,
+            (Self::OpenWorkspaceFolder, Self::OpenWorkspaceFolder)
+            | (Self::OpenRemoteConnect, Self::OpenRemoteConnect)
             | (Self::DisconnectRemote, Self::DisconnectRemote)
             | (Self::MoveWorkspaceToNewWindow, Self::MoveWorkspaceToNewWindow)
             | (Self::MoveTabToNewWindow, Self::MoveTabToNewWindow) => true,
@@ -342,8 +348,11 @@ pub fn filter_entries(entries: &[CommandPaletteEntry], query: &str) -> Vec<Comma
         let label = entry.label.to_lowercase();
         if label.contains(&needle) {
             direct.push(entry.clone());
-        } else if words.len() > 1 && words.iter().all(|word| label.contains(word)) {
-            partial.push(entry.clone());
+        } else {
+            let detail = entry.detail.as_deref().unwrap_or_default().to_lowercase();
+            if words.iter().all(|word| label.contains(word) || detail.contains(word)) {
+                partial.push(entry.clone());
+            }
         }
     }
     direct.extend(partial);
@@ -640,7 +649,7 @@ impl CommandPaletteView {
     fn search_bar(&self, cx: &Context<Self>) -> gpui::AnyElement {
         let colors = self.colors;
         let empty = self.query().is_empty();
-        let placeholder = "Search commands and profiles";
+        let placeholder = "Search commands, tabs, and profiles";
         let visual = find_editor_visual(&self.editor, colors.border);
         let text = StyledText::new(if empty { placeholder } else { self.query() }.to_owned())
             .with_highlights(visual.highlights);

@@ -762,7 +762,9 @@ are rejected, while close remains accepted after the root moves.
 
 A capable attachment gets `Welcome`, unexpired heads oldest first, then `SessionList`. Reconnecting restores the same three-head stack, including finished siblings, without duplicating snapshots or revealing hidden roots.
 
-A CWD change clears the old root and replays the new one. Disabling clears all retained heads and dismissals. In a single-controller move the source gets a clear, the target gets a replay, and each gets its updated `SessionList`. A subsequent job snapshot reaches only the target. A local participant joining an owner's window cannot dismiss the owner's head.
+A CWD change clears the old root and replays the new one. Switching tabs in the same region also changes the project without a new CWD report. The server must send `WorkspaceNamed` for the selected tab before replaying its CI head and refuse CI details for the previous project when no other region shows it.
+
+Disabling clears all retained heads and dismissals. In a single-controller move the source gets a clear, the target gets a replay, and each gets its updated `SessionList`. A subsequent job snapshot reaches only the target. A local participant joining an owner's window cannot dismiss the owner's head.
 
 ### Shown heads and their lifetime
 
@@ -5972,6 +5974,8 @@ Checks that flattening a reported tree yields every region's tabs left to right,
 
 This is the order a reconnect restores the strip to. Collecting only the sessions currently in panes — which the adoption used to do — left every background tab wherever the server's `SessionList` happened to put it. The pane assertion covers the multi-region walk: `wire_tree_pane_sessions` reads the lowered leaves `wire_leaf_display_tabs` produces rather than recursing itself, so tabs and panes can never disagree about which sessions a region's tab already owns.
 
+The [[client#Client#GPUI Client Spike#Project groups in one region|grouping regression]] starts with interleaved tabs under `/work/api` and `/fork/api`. The labels must distinguish the two paths. Moving the selected tab into the other project and then outside both roots must update strip order and the AI launch directory while preserving the selected session, one physical region and the original launch order.
+
 ### Pane split-tree logic
 
 The pure  split-tree drives the "Pane layout" keybinding actions (`close_pane`, `cycle_pane`, `focus_left`/`right`/`up`/`down`) beneath the  entity wrapper, so its navigation and mutation logic is asserted directly without a GPUI context.
@@ -6090,9 +6094,11 @@ A context with `remote: false` yields no host label — a local pane must keep t
 
 ### GPUI workspace naming and reseed
 
-Covers  and , the two paths that repopulate the chrome after a reattach instead of waiting for the next shell prompt.
+`SessionList` seeds the strip, including inactive tabs. `Subscribe` replays the current working directory for attached sessions without waiting for the next shell prompt.
 
 Seeding from an authoritative `SessionList` adopts the listed CWD and context, leaves a live branch the list omits untouched (the list is a snapshot, not a transition), prunes any session missing from it, and takes each workspace name from the batched `workspaces` entries. A rename to whitespace clears the workspace segment rather than rendering an empty one.
+
+Server tests verify that a launch directory can be corrected by probing the process, a shell report takes precedence, and duplicate IDs in one subscription produce only one reply per session. If the directory changes during a Git lookup, the list must reflect the new CWD and project rather than undoing the live update.
 
 ### Config load with removed keys
 

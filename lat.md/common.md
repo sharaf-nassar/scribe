@@ -179,9 +179,9 @@ Both the server and client terminal cores inherit width from alacritty_terminal'
 
 ### Workspaces
 
- holds a list of root directory paths scanned for projects and a badge color palette used to visually distinguish workspaces.
+`workspaces.roots` lists parent directories in match order. Scribe groups tabs by their reported working directories without scanning for projects. `workspaces.badge_colors` supplies the colors for group labels and outlines.
 
-When a session leaves every configured root, the server clears its workspace name and the client removes the badge, leaving only terminal tabs. A nonempty published name selects its badge colour from the configured palette; region accents still style borders and active underlines.
+[[crates/scribe-common/src/config.rs#WorkspacesConfig#expanded_roots]] expands home-relative entries and skips relative paths. [[crates/scribe-common/src/config.rs#workspace_project]] takes the first matching root with a child directory, in configuration order. The full child path is identity; the basename is its default label. Matching is lexical, without filesystem access. See [[client#Client#GPUI Client Spike#Project groups in one region]] and [[server#Workspaces#Auto-Naming]].
 
 ### GitHub CI
 

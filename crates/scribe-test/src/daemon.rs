@@ -1401,8 +1401,13 @@ async fn handle_beads_issue_write(
         daemon.beads_write = None;
         daemon.beads_board = None;
     }
-    let message =
-        ClientMessage::BeadsIssueWrite { workspace_id, issue_id: issue_id.clone(), verb, guards };
+    let message = ClientMessage::BeadsIssueWrite {
+        workspace_id,
+        issue_id: issue_id.clone(),
+        verb,
+        guards,
+        expected_project_root: None,
+    };
     if let Err(error) = send_to_server(server_writer, &message).await {
         return DaemonResponse::Error { message: format!("failed to write Beads issue: {error}") };
     }

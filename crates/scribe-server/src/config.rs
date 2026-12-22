@@ -78,20 +78,7 @@ pub fn load_config() -> Result<ScribeConfig, ScribeError> {
 /// `load_config` is called at startup and on every `ConfigReloaded`, so this
 /// projection keeps the agent policy and limits live without a restart.
 fn project_config(full: scribe_common::config::ScribeConfig) -> ScribeConfig {
-    let workspace_roots: Vec<PathBuf> = full
-        .workspaces
-        .roots
-        .iter()
-        .map(|s| expand_tilde(s))
-        .filter(|p| {
-            if p.is_absolute() {
-                true
-            } else {
-                warn!(?p, "ignoring non-absolute workspace root");
-                false
-            }
-        })
-        .collect();
+    let workspace_roots = full.workspaces.expanded_roots();
 
     let raw_scrollback = full.terminal.scrollback_lines;
     if raw_scrollback > MAX_SCROLLBACK_LINES {
@@ -143,13 +130,6 @@ fn project_config(full: scribe_common::config::ScribeConfig) -> ScribeConfig {
     );
 
     config
-}
-
-fn expand_tilde(path: &str) -> PathBuf {
-    path.strip_prefix("~/").map_or_else(
-        || PathBuf::from(path),
-        |rest| dirs::home_dir().map_or_else(|| PathBuf::from(path), |home| home.join(rest)),
-    )
 }
 
 #[cfg(test)]

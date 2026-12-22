@@ -3,6 +3,7 @@ use std::path::{Path, PathBuf};
 
 use tracing::{debug, info, warn};
 
+use scribe_common::config::workspace_project;
 use scribe_common::ids::{SessionId, WindowId, WorkspaceId};
 use scribe_common::protocol::{
     LayoutDirection, PaneTreeNode, ServerMessage, WorkspaceMoveOperation, WorkspaceMoveRefusal,
@@ -76,6 +77,8 @@ pub struct WorkspaceManager {
     roots: Vec<PathBuf>,
     workspaces: HashMap<WorkspaceId, Workspace>,
     session_to_workspace: HashMap<SessionId, WorkspaceId>,
+    /// Derived from live CWDs, including inactive tabs; never supplied by a tree.
+    session_projects: HashMap<SessionId, (String, PathBuf)>,
     color_index: usize,
     /// Legacy single workspace tree — used as fallback when no per-window
     /// trees exist (backwards compatibility with pre-multi-window handoffs).
@@ -108,6 +111,7 @@ impl WorkspaceManager {
             roots,
             workspaces: HashMap::new(),
             session_to_workspace: HashMap::new(),
+            session_projects: HashMap::new(),
             color_index: 0,
             workspace_tree: None,
             window_trees: HashMap::new(),
@@ -115,9 +119,10 @@ impl WorkspaceManager {
         }
     }
 
-    /// Replace workspace roots after a config reload.
+    /// Replace roots before re-projecting every live CWD under this same write guard.
     pub fn set_roots(&mut self, roots: Vec<PathBuf>) {
         self.roots = roots;
+        self.session_projects.clear();
     }
 
     /// Create a new workspace and assign it the next accent color from the
@@ -195,13 +200,18 @@ impl WorkspaceManager {
     /// `SessionList`, CWD auto-naming, and handoff persistence all read — must
     /// follow. The client only names workspaces the server minted; an unknown
     /// target is dropped rather than auto-created.
-    pub fn move_session(&mut self, session_id: SessionId, target: WorkspaceId) -> bool {
+    pub fn move_session(
+        &mut self,
+        session_id: SessionId,
+        target: WorkspaceId,
+    ) -> Option<Vec<ServerMessage>> {
         if !self.workspaces.contains_key(&target) {
             warn!(%session_id, %target, "session move ignored: unknown target workspace");
-            return false;
+            return None;
         }
         crate::state_dump::mark_dirty();
-        if let Some(previous) = self.session_to_workspace.insert(session_id, target)
+        let previous = self.session_to_workspace.insert(session_id, target);
+        if let Some(previous) = previous
             && let Some(ws) = self.workspaces.get_mut(&previous)
         {
             ws.sessions.retain(|&s| s != session_id);
@@ -212,7 +222,13 @@ impl WorkspaceManager {
             ws.sessions.push(session_id);
         }
         info!(%session_id, %target, "moved session to workspace");
-        true
+        Some(
+            previous
+                .into_iter()
+                .chain([target])
+                .filter_map(|id| self.refresh_workspace(id))
+                .collect(),
+        )
     }
 
     /// Drop a workspace whose last region closed (`ClientMessage::CloseWorkspace`).
@@ -243,113 +259,72 @@ impl WorkspaceManager {
     }
 
     /// Remove a session from its workspace.
-    pub fn remove_session(&mut self, session_id: SessionId) {
-        if let Some(workspace_id) = self.session_to_workspace.remove(&session_id)
-            && let Some(ws) = self.workspaces.get_mut(&workspace_id)
-        {
-            ws.sessions.retain(|&s| s != session_id);
-            crate::state_dump::mark_dirty();
-            debug!(%session_id, %workspace_id, "removed session from workspace");
-        }
-    }
-
-    /// Called when the CWD of a session changes.
-    ///
-    /// Matches the CWD against configured roots. When a match is found the
-    /// first path component after the root prefix becomes the workspace name.
-    /// Only the first session in workspace order may update or clear the shared
-    /// name and project root.
-    ///
-    /// Returns `Some(ServerMessage::WorkspaceNamed { … })` when the name
-    /// changes, `None` otherwise.
-    pub fn on_cwd_changed(&mut self, session_id: SessionId, cwd: &Path) -> Option<ServerMessage> {
-        let workspace_id = *self.session_to_workspace.get(&session_id)?;
-        if self.workspaces.get(&workspace_id)?.sessions.first() != Some(&session_id) {
-            return None;
-        }
-
-        // Extract name and project root from roots. Clone to avoid borrowing
-        // self while the mutable borrow of workspaces is needed below.
-        let roots = self.roots.clone();
-        let info = Self::extract_workspace_info_with_roots(cwd, &roots);
-
+    pub fn remove_session(&mut self, session_id: SessionId) -> Option<ServerMessage> {
+        self.session_projects.remove(&session_id);
+        let workspace_id = self.session_to_workspace.remove(&session_id)?;
         let ws = self.workspaces.get_mut(&workspace_id)?;
+        ws.sessions.retain(|&s| s != session_id);
+        crate::state_dump::mark_dirty();
+        debug!(%session_id, %workspace_id, "removed session from workspace");
+        self.refresh_workspace(workspace_id)
+    }
 
-        if let Some((name, project_root)) = info {
-            // Only send a message when the name or project root actually changes.
-            if ws.name.as_ref() == Some(&name) && ws.project_root.as_ref() == Some(&project_root) {
-                return None;
-            }
-            ws.name = Some(name.clone());
-            ws.project_root = Some(project_root.clone());
-            info!(%workspace_id, %name, "workspace auto-named from CWD");
-            Some(ServerMessage::WorkspaceNamed {
-                workspace_id,
-                name,
-                project_root: Some(project_root),
-            })
+    /// Keep inactive tabs discoverable without giving them (or split panes)
+    /// authority over the region's project.
+    pub fn on_cwd_changed(&mut self, session_id: SessionId, cwd: &Path) -> Option<ServerMessage> {
+        self.seed_session_project(session_id, Some(cwd))
+    }
+
+    /// An unknown CWD must not inherit a project cached by an older server.
+    pub fn seed_session_project(
+        &mut self,
+        session_id: SessionId,
+        cwd: Option<&Path>,
+    ) -> Option<ServerMessage> {
+        let workspace_id = *self.session_to_workspace.get(&session_id)?;
+        if let Some(project) = cwd.and_then(|path| workspace_project(path, &self.roots)) {
+            self.session_projects.insert(session_id, project);
         } else {
-            // CWD is outside all workspace roots — clear name if previously set.
-            if ws.name.is_none() && ws.project_root.is_none() {
-                return None;
-            }
-            ws.name = None;
-            ws.project_root = None;
-            info!(%workspace_id, "workspace name cleared (CWD outside roots)");
-            Some(ServerMessage::WorkspaceNamed {
-                workspace_id,
-                name: String::new(),
-                project_root: None,
-            })
+            self.session_projects.remove(&session_id);
         }
-    }
-
-    /// Linux-only fallback: read the CWD of `child_pid` from `/proc/{pid}/cwd`
-    /// and delegate to `on_cwd_changed`.
-    #[cfg(target_os = "linux")]
-    pub fn check_cwd_fallback(
-        &mut self,
-        session_id: SessionId,
-        child_pid: u32,
-    ) -> Option<ServerMessage> {
-        if child_pid == 0 {
-            debug!(%session_id, "skipping /proc CWD check: child_pid is 0");
+        if self.active_tab(workspace_id) != Some(session_id) {
             return None;
         }
-        let proc_cwd = PathBuf::from(format!("/proc/{child_pid}/cwd"));
-        let cwd = std::fs::read_link(&proc_cwd)
-            .map_err(|e| {
-                debug!(%session_id, pid = child_pid, "could not read /proc/pid/cwd: {e}");
-                e
-            })
-            .ok()?;
-        self.on_cwd_changed(session_id, &cwd)
+        self.refresh_workspace(workspace_id)
     }
 
-    /// macOS fallback: use `proc_pidinfo` to read the child process CWD,
-    /// then delegate to `on_cwd_changed`.
-    #[cfg(target_os = "macos")]
-    pub fn check_cwd_fallback(
-        &mut self,
-        session_id: SessionId,
-        child_pid: u32,
-    ) -> Option<ServerMessage> {
-        if child_pid == 0 {
-            debug!(%session_id, "skipping proc CWD check: child_pid is 0");
+    fn active_tab(&self, workspace_id: WorkspaceId) -> Option<SessionId> {
+        let first = *self.workspaces.get(&workspace_id)?.sessions.first()?;
+        let window = self.window_for_session(first);
+        let tree = match window {
+            Some(id) => self.window_tree(id),
+            None if self.window_trees.is_empty() => self.workspace_tree.as_ref(),
+            None => None,
+        };
+        let selected = match tree.and_then(|tree| Self::workspace_leaf_tabs(tree, workspace_id)) {
+            Some((tabs, active)) => *tabs.get(active)?,
+            // Before the first layout report only the seed session is known.
+            None => first,
+        };
+        (self.session_to_workspace.get(&selected) == Some(&workspace_id)
+            && self.window_for_session(selected) == window)
+            .then_some(selected)
+    }
+
+    fn refresh_workspace(&mut self, workspace_id: WorkspaceId) -> Option<ServerMessage> {
+        let project = self.active_tab(workspace_id).and_then(|id| self.session_projects.get(&id));
+        let ws = self.workspaces.get_mut(&workspace_id)?;
+        if ws.name.as_ref() == project.map(|p| &p.0)
+            && ws.project_root.as_ref() == project.map(|p| &p.1)
+        {
             return None;
         }
-        let cwd = crate::macos_proc::macos_proc_cwd(child_pid)?;
-        self.on_cwd_changed(session_id, &cwd)
-    }
-
-    /// Stub for platforms other than Linux and macOS — always returns `None`.
-    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
-    pub fn check_cwd_fallback(
-        &mut self,
-        _session_id: SessionId,
-        _child_pid: u32,
-    ) -> Option<ServerMessage> {
-        None
+        (ws.name, ws.project_root) = project.cloned().unzip();
+        Some(ServerMessage::WorkspaceNamed {
+            workspace_id,
+            name: ws.name.clone().unwrap_or_default(),
+            project_root: ws.project_root.clone(),
+        })
     }
 
     /// Return the name, accent color, split direction, and project root of a
@@ -384,9 +359,20 @@ impl WorkspaceManager {
     }
 
     /// Store a per-window workspace tree reported by a client.
-    pub fn set_window_tree(&mut self, window_id: WindowId, tree: WorkspaceTreeNode) {
+    pub fn set_window_tree(
+        &mut self,
+        window_id: WindowId,
+        tree: WorkspaceTreeNode,
+    ) -> Vec<ServerMessage> {
         crate::state_dump::mark_dirty();
         self.window_trees.insert(window_id, tree);
+        let regions: HashSet<_> = self
+            .session_to_window
+            .iter()
+            .filter(|&(_, &owner)| owner == window_id)
+            .filter_map(|(session, _)| self.session_to_workspace.get(session).copied())
+            .collect();
+        regions.into_iter().filter_map(|id| self.refresh_workspace(id)).collect()
     }
 
     // ── Workspace transfer (spec 029) ────────────────────────────────
@@ -530,17 +516,6 @@ impl WorkspaceManager {
 
         crate::state_dump::mark_dirty();
         let new_workspace = self.create_workspace();
-        let info = root_cwd.and_then(|cwd| {
-            let roots = self.roots.clone();
-            Self::extract_workspace_info_with_roots(cwd, &roots)
-        });
-        if let Some((name, project_root)) = info
-            && let Some(ws) = self.workspaces.get_mut(&new_workspace)
-        {
-            info!(%new_workspace, %name, "transferred tab workspace named from CWD");
-            ws.name = Some(name);
-            ws.project_root = Some(project_root);
-        }
         let target_tree = WorkspaceTreeNode::Leaf {
             workspace_id: new_workspace,
             session_ids: vec![tab_session_id],
@@ -549,9 +524,12 @@ impl WorkspaceManager {
         };
         self.window_trees.insert(source_window, source_tree);
         self.window_trees.insert(target_window, target_tree);
-        self.move_tab_membership(&moved_sessions, workspace_id, new_workspace);
         for &session_id in &moved_sessions {
             self.session_to_window.insert(session_id, target_window);
+        }
+        self.move_tab_membership(&moved_sessions, workspace_id, new_workspace);
+        if let Some(cwd) = root_cwd {
+            self.on_cwd_changed(tab_session_id, cwd);
         }
         info!(
             %workspace_id,
@@ -586,7 +564,7 @@ impl WorkspaceManager {
             .window_trees
             .get(&source_window)
             .ok_or(WorkspaceTransferRefusal::NotWorkspaceOwner)?;
-        let tabs = Self::workspace_leaf_session_ids(tree, workspace_id)
+        let (tabs, _) = Self::workspace_leaf_tabs(tree, workspace_id)
             .ok_or(WorkspaceTransferRefusal::NotWorkspaceOwner)?;
         if !tabs.contains(&tab_session_id) {
             return Err(WorkspaceTransferRefusal::NotWorkspaceOwner);
@@ -612,22 +590,23 @@ impl WorkspaceManager {
         Ok(TabTransferPlan { moved: moved.sessions, whole_workspace: false })
     }
 
-    /// The tab ordering (`session_ids`) of the leaf naming `workspace_id`, or
+    /// The tab order and selection of the leaf naming `workspace_id`, or
     /// `None` when no leaf does. First-match like `workspace_tree_leaf`.
-    fn workspace_leaf_session_ids(
+    fn workspace_leaf_tabs(
         node: &WorkspaceTreeNode,
         workspace_id: WorkspaceId,
-    ) -> Option<&[SessionId]> {
+    ) -> Option<(&[SessionId], usize)> {
         match node {
-            WorkspaceTreeNode::Leaf { workspace_id: leaf_id, session_ids, .. }
-                if *leaf_id == workspace_id =>
-            {
-                Some(session_ids)
-            }
+            WorkspaceTreeNode::Leaf {
+                workspace_id: leaf_id,
+                session_ids,
+                active_tab_index,
+                ..
+            } if *leaf_id == workspace_id => Some((session_ids, *active_tab_index)),
             WorkspaceTreeNode::Leaf { .. } => None,
             WorkspaceTreeNode::Split { first, second, .. } => {
-                Self::workspace_leaf_session_ids(first, workspace_id)
-                    .or_else(|| Self::workspace_leaf_session_ids(second, workspace_id))
+                Self::workspace_leaf_tabs(first, workspace_id)
+                    .or_else(|| Self::workspace_leaf_tabs(second, workspace_id))
             }
         }
     }
@@ -1013,6 +992,8 @@ impl WorkspaceManager {
         if self.workspaces.get(&source).is_some_and(|workspace| workspace.sessions.is_empty()) {
             self.workspaces.remove(&source);
         }
+        self.refresh_workspace(source);
+        self.refresh_workspace(target);
     }
 
     fn sessions_owned_by_window(&self, sessions: &[SessionId], window: WindowId) -> bool {
@@ -1172,7 +1153,7 @@ impl WorkspaceManager {
             .get(&workspace)
             .is_none_or(|ws| self.sessions_owned_by_window(&ws.sessions, window))
             && !self.window_trees.iter().any(|(&owner, tree)| {
-                owner != window && Self::workspace_leaf_session_ids(tree, workspace).is_some()
+                owner != window && Self::workspace_leaf_tabs(tree, workspace).is_some()
             })
     }
 
@@ -1186,6 +1167,20 @@ impl WorkspaceManager {
         self.sessions_for_window(window_id)
             .iter()
             .any(|session_id| self.session_to_workspace.get(session_id) == Some(&workspace_id))
+    }
+
+    /// A project read is scoped to both the owning window and the active tab.
+    pub fn window_workspace_root(
+        &self,
+        window: WindowId,
+        workspace_id: WorkspaceId,
+    ) -> Option<&Path> {
+        let workspace = self.workspaces.get(&workspace_id)?;
+        let active = self.active_tab(workspace_id)?;
+        if self.window_for_session(active) != Some(window) {
+            return None;
+        }
+        workspace.project_root.as_deref()
     }
 
     /// Whether every session named by a reported tree is authoritatively owned
@@ -1220,13 +1215,12 @@ impl WorkspaceManager {
         &self,
         project_root: &Path,
     ) -> HashSet<(WindowId, WorkspaceId)> {
-        self.session_to_window
-            .iter()
-            .filter_map(|(session_id, window_id)| {
-                let workspace_id = self.session_to_workspace.get(session_id)?;
-                let workspace = self.workspaces.get(workspace_id)?;
-                (workspace.project_root.as_deref() == Some(project_root))
-                    .then_some((*window_id, *workspace_id))
+        self.workspaces
+            .values()
+            .filter(|workspace| workspace.project_root.as_deref() == Some(project_root))
+            .filter_map(|workspace| {
+                let active = self.active_tab(workspace.id)?;
+                Some((self.window_for_session(active)?, workspace.id))
             })
             .collect()
     }
@@ -1237,18 +1231,14 @@ impl WorkspaceManager {
         self.windows_for_project_root(project_root).contains(&window_id)
     }
 
-    /// Distinct display names of the workspaces owning this window's sessions,
-    /// in the window's stored session order. Unnamed workspaces are skipped and
-    /// duplicates removed. Feeds the feature-013 remote connect picker's window
-    /// list (FR-005).
+    /// Distinct projects in tab order, including inactive tabs but not split panes.
     #[must_use]
     pub fn workspace_names_for_window(&self, window_id: WindowId) -> Vec<String> {
-        let mut names: Vec<String> = Vec::new();
+        let mut names = Vec::new();
         for session_id in self.sessions_for_window(window_id) {
-            if let Some(ws_id) = self.session_to_workspace.get(&session_id)
-                && let Some(ws) = self.workspaces.get(ws_id)
-                && let Some(name) = ws.name.as_ref()
-                && !names.iter().any(|existing| existing == name)
+            if let Some((name, _)) = self.session_projects.get(&session_id)
+                && self.tab_for_session(session_id).is_none_or(|tab| tab == session_id)
+                && !names.contains(name)
             {
                 names.push(name.clone());
             }
@@ -1308,22 +1298,6 @@ impl WorkspaceManager {
         }
     }
 
-    /// Extract the workspace name and project root from a CWD path by matching
-    /// against the configured roots and taking the first component after the
-    /// root prefix.
-    fn extract_workspace_info_with_roots(
-        cwd: &Path,
-        roots: &[PathBuf],
-    ) -> Option<(String, PathBuf)> {
-        roots.iter().find_map(|root| {
-            let suffix = cwd.strip_prefix(root).ok()?;
-            let first = suffix.components().next()?;
-            let name = first.as_os_str().to_string_lossy().into_owned();
-            let project_root = root.join(&name);
-            Some((name, project_root))
-        })
-    }
-
     /// Serialise all workspaces for a hot-reload handoff.
     pub fn serialize_for_handoff(
         &self,
@@ -1376,7 +1350,6 @@ impl WorkspaceManager {
     ) -> Self {
         let valid_session_ids: HashSet<SessionId> =
             valid_sessions.iter().map(|(session_id, _)| *session_id).collect();
-        let valid_session_ids = &valid_session_ids;
         let mut ws_map = HashMap::new();
         let mut session_to_workspace = HashMap::new();
         let mut dropped_session_total = 0usize;
@@ -1397,8 +1370,9 @@ impl WorkspaceManager {
                 hw.id,
                 Workspace {
                     id: hw.id,
-                    name: hw.name.clone(),
-                    project_root: hw.project_root.clone(),
+                    // Activation re-projects admitted live CWDs with the current roots.
+                    name: None,
+                    project_root: None,
                     sessions: session_ids.clone(),
                     accent_color: hw.accent_color.clone(),
                     split_direction: hw.split_direction,
@@ -1457,6 +1431,7 @@ impl WorkspaceManager {
             roots,
             workspaces: ws_map,
             session_to_workspace,
+            session_projects: HashMap::new(),
             color_index: workspaces.len(),
             workspace_tree,
             window_trees,
@@ -1614,7 +1589,7 @@ impl WorkspaceManager {
     }
 
     fn extract_workspace_name_pub(&self, cwd: &Path) -> Option<String> {
-        Self::extract_workspace_info_with_roots(cwd, &self.roots).map(|(name, _)| name)
+        workspace_project(cwd, &self.roots).map(|(name, _)| name)
     }
 }
 
@@ -1679,43 +1654,44 @@ mod tests {
 
     // @lat: [[server#Workspaces#Auto-Naming]]
     #[test]
-    fn only_first_session_controls_workspace_name_and_project_root() {
-        let mut mgr = manager_with_roots(vec!["/work"]);
-        let ws_id = mgr.create_workspace();
-        let first = SessionId::new();
-        let second = SessionId::new();
-        mgr.add_session(ws_id, first, None);
-        mgr.add_session(ws_id, second, None);
-
-        assert!(matches!(
-            mgr.on_cwd_changed(first, Path::new("/work/first/src")),
-            Some(ServerMessage::WorkspaceNamed { name, project_root, .. })
-                if name == "first" && project_root == Some(PathBuf::from("/work/first"))
-        ));
+    fn workspace_project_follows_selected_tab_root_without_a_new_cwd_report() {
+        let (mut mgr, window, top, _, [first, pane, second, foreign, _], _) = tab_subtree_fixture();
+        mgr.set_roots(vec![PathBuf::from("/work")]);
+        mgr.on_cwd_changed(first, Path::new("/work/first/src"));
+        assert!(mgr.on_cwd_changed(pane, Path::new("/work/pane")).is_none());
         assert!(mgr.on_cwd_changed(second, Path::new("/work/second/src")).is_none());
-        assert!(mgr.on_cwd_changed(second, Path::new("/tmp")).is_none());
-        let info = mgr.workspace_info(ws_id).expect("workspace info");
-        assert_eq!(info.0.as_deref(), Some("first"));
-        assert_eq!(info.3, Some(PathBuf::from("/work/first")));
+        assert_eq!(mgr.workspace_names_for_window(window), ["first", "second"]);
+        assert_eq!(mgr.window_workspace_root(window, top), Some(Path::new("/work/first")));
 
-        assert!(matches!(
-            mgr.on_cwd_changed(first, Path::new("/work/renamed/src")),
-            Some(ServerMessage::WorkspaceNamed { name, project_root, .. })
-                if name == "renamed" && project_root == Some(PathBuf::from("/work/renamed"))
+        let mut tree = mgr.window_tree(window).unwrap().clone();
+        let WorkspaceTreeNode::Split { first: upper, .. } = &mut tree else { panic!() };
+        let WorkspaceTreeNode::Leaf { active_tab_index, .. } = upper.as_mut() else { panic!() };
+        *active_tab_index = 1;
+        let messages = mgr.set_window_tree(window, tree.clone());
+        assert!(matches!(messages.as_slice(),
+            [ServerMessage::WorkspaceNamed { workspace_id, name, project_root }]
+                if *workspace_id == top && name == "second" && project_root.as_deref() == Some(Path::new("/work/second"))
         ));
-        assert!(matches!(
-            mgr.on_cwd_changed(first, Path::new("/tmp")),
-            Some(ServerMessage::WorkspaceNamed { name, project_root, .. })
-                if name.is_empty() && project_root.is_none()
-        ));
+        assert!(mgr.set_window_tree(window, tree).is_empty());
+        assert!(mgr.on_cwd_changed(first, Path::new("/work/renamed")).is_none());
+        assert!(!mgr.window_contains_project_root(window, Path::new("/work/renamed")));
+        assert!(matches!(mgr.on_cwd_changed(second, Path::new("/tmp")),
+            Some(ServerMessage::WorkspaceNamed { name, project_root: None, .. }) if name.is_empty()));
+        assert_eq!(mgr.workspace_names_for_window(window), ["renamed"]);
+        mgr.set_window_tree(window, leaf(top, vec![first, second]));
+        let invalid = WorkspaceTreeNode::Leaf {
+            workspace_id: top,
+            session_ids: vec![first, second],
+            pane_trees: vec![],
+            active_tab_index: usize::MAX,
+        };
+        assert!(matches!(mgr.set_window_tree(window, invalid).as_slice(),
+            [ServerMessage::WorkspaceNamed { name, project_root: None, .. }] if name.is_empty()));
 
-        mgr.reorder_sessions(ws_id, &[second, first]);
-        assert!(mgr.on_cwd_changed(first, Path::new("/work/ignored")).is_none());
-        assert!(matches!(
-            mgr.on_cwd_changed(second, Path::new("/work/promoted/src")),
-            Some(ServerMessage::WorkspaceNamed { name, project_root, .. })
-                if name == "promoted" && project_root == Some(PathBuf::from("/work/promoted"))
-        ));
+        // Belonging to the same window is insufficient to lend a different region its project.
+        mgr.on_cwd_changed(foreign, Path::new("/work/foreign"));
+        mgr.set_window_tree(window, leaf(top, vec![foreign]));
+        assert_eq!(mgr.workspace_info(top).unwrap().3, None);
     }
 
     #[test]
@@ -1770,21 +1746,24 @@ mod tests {
 
     #[test]
     fn move_session_rekeys_membership() {
-        let mut mgr = manager_with_roots(vec![]);
+        let mut mgr = manager_with_roots(vec!["/work"]);
         let ws_old = mgr.create_workspace();
         let ws_new = mgr.create_workspace();
         let sess = SessionId::new();
         mgr.add_session(ws_old, sess, None);
+        mgr.on_cwd_changed(sess, Path::new("/work/seed"));
 
         // The split flow: session seeded through the old workspace, moved once
         // the new region's pane adopts it.
-        assert!(mgr.move_session(sess, ws_new));
+        assert!(mgr.move_session(sess, ws_new).is_some());
         assert_eq!(mgr.workspace_for_session(sess), Some(ws_new));
         assert_eq!(mgr.sessions_in_workspace(ws_old), Vec::new());
         assert_eq!(mgr.sessions_in_workspace(ws_new), vec![sess]);
+        assert_eq!(mgr.workspace_info(ws_old).unwrap().3, None);
+        assert_eq!(mgr.workspace_info(ws_new).unwrap().0.as_deref(), Some("seed"));
 
         // Unknown target: dropped, membership unchanged.
-        assert!(!mgr.move_session(sess, WorkspaceId::new()));
+        assert!(mgr.move_session(sess, WorkspaceId::new()).is_none());
         assert_eq!(mgr.workspace_for_session(sess), Some(ws_new));
     }
 
@@ -2366,6 +2345,12 @@ mod tests {
     #[test]
     fn pane_tab_moves_between_top_and_lower_regions_in_both_directions() {
         let (mut manager, window, top, lower, sessions, split) = tab_subtree_fixture();
+        manager.set_roots(vec![PathBuf::from("/work")]);
+        for (session, cwd) in
+            sessions.iter().zip(["/work/root", "/work/pane", "/work/stays", "/tmp", "/work/lower"])
+        {
+            manager.on_cwd_changed(*session, Path::new(cwd));
+        }
         let move_tab = |source, target, index| WorkspaceMoveRequest {
             source_window: window,
             workspace_id: source,
@@ -2379,6 +2364,8 @@ mod tests {
 
         let moved = manager.move_workspace(move_tab(top, lower, 1)).expect("top to lower commits");
         assert_eq!(moved.source_sessions, vec![sessions[0], sessions[1]]);
+        assert_eq!(manager.window_workspace_root(window, top), Some(Path::new("/work/stays")));
+        assert_eq!(manager.window_workspace_root(window, lower), Some(Path::new("/work/root")));
         assert_eq!(manager.workspace_for_session(sessions[0]), Some(lower));
         assert_eq!(manager.workspace_for_session(sessions[1]), Some(lower));
         assert_eq!(manager.window_for_session(sessions[1]), Some(window));
@@ -2403,6 +2390,8 @@ mod tests {
         );
 
         manager.move_workspace(move_tab(lower, top, 0)).expect("lower to top commits");
+        assert_eq!(manager.window_workspace_root(window, top), Some(Path::new("/work/root")));
+        assert_eq!(manager.window_workspace_root(window, lower), Some(Path::new("/work/lower")));
         assert_eq!(manager.workspace_for_session(sessions[0]), Some(top));
         assert_eq!(manager.workspace_for_session(sessions[1]), Some(top));
         assert_eq!(
