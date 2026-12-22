@@ -8,9 +8,9 @@ use std::time::{Duration, SystemTime};
 
 use scribe_client::remote::{PickerKey, PickerView, ReconnectAction, ReconnectOverlay};
 use scribe_common::protocol::{LanRefusal, WindowInfo};
-use tokio::io::{AsyncRead, AsyncWrite};
+use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::sync::{Notify, oneshot};
-use tokio::time::{sleep, timeout};
+use tokio::time::{Instant, sleep, timeout, timeout_at};
 
 use super::{
     IpcSink, IpcThread, LanConnectOutcome, RemoteChrome, RemoteTarget, Shared, Transport,
@@ -259,6 +259,33 @@ async fn next_probe_budget() -> Duration {
 pub struct LinkWatch {
     inventory: Notify,
     reply: Notify,
+    last_read: Mutex<Option<Instant>>,
+}
+
+/// A single replay can take longer than a probe budget. Observe bytes without
+/// cancelling a partial frame or treating progress as the ordered reply.
+pub struct ProgressReader<'a, R> {
+    pub inner: R,
+    pub watch: Option<&'a LinkWatch>,
+}
+
+impl<R: AsyncRead + Unpin> AsyncRead for ProgressReader<'_, R> {
+    fn poll_read(
+        self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        let this = self.get_mut();
+        let before = buf.filled().len();
+        let result = std::pin::Pin::new(&mut this.inner).poll_read(cx, buf);
+        if buf.filled().len() > before
+            && let Some(watch) = this.watch
+        {
+            *watch.last_read.lock().unwrap_or_else(std::sync::PoisonError::into_inner) =
+                Some(Instant::now());
+        }
+        result
+    }
 }
 
 impl LinkWatch {
@@ -272,9 +299,18 @@ impl LinkWatch {
 
     async fn probe(&self, sink: &IpcSink, budget: Duration) -> Result<(), String> {
         sink.list_windows().map_err(|error| error.to_string())?;
-        timeout(budget, self.reply.notified())
-            .await
-            .map_err(|_| "remote desktop stopped responding".to_owned())
+        let start = Instant::now();
+        // Continuous unrelated output must not keep a broken input path alive.
+        let limit = start + budget * 4;
+        let mut deadline = start + budget;
+        while timeout_at(deadline, self.reply.notified()).await.is_err() {
+            let last = *self.last_read.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            deadline = (last.unwrap_or(start) + budget).min(limit);
+            if deadline <= Instant::now() {
+                return Err("remote desktop stopped responding".to_owned());
+            }
+        }
+        Ok(())
     }
 
     pub(super) async fn monitor(&self, shared: &Shared, sink: &IpcSink) -> Result<(), String> {

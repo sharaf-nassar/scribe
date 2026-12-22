@@ -53,6 +53,31 @@ async fn a_silent_link_times_out_and_a_previous_reply_cannot_rescue_it() {
     assert!(rx.try_recv().is_none());
 }
 
+#[tokio::test(start_paused = true)]
+async fn a_slow_replay_extends_the_probe_but_only_the_reply_releases_it() {
+    use tokio::io::AsyncReadExt as _;
+    let (tx, _rx) = outbound_channel();
+    let sink = IpcSink::new(tx);
+    let watch = LinkWatch::default();
+    let mut reader = ProgressReader { inner: &[0u8; 8][..], watch: Some(&watch) };
+    for reply in [true, false] {
+        let probe = watch.probe(&sink, REPLY_TIMEOUT);
+        tokio::pin!(probe);
+        for _ in 0..if reply { 2 } else { 5 } {
+            tokio::select! {
+                result = &mut probe => panic!("premature probe completion: {result:?}"),
+                () = sleep(Duration::from_secs(15)) => {}
+            }
+            reader.read_u8().await.unwrap();
+        }
+        if reply {
+            watch.received_reply();
+        }
+        let result = timeout(Duration::from_secs(6), probe).await.unwrap();
+        assert_eq!(result.is_ok(), reply);
+    }
+}
+
 #[tokio::test]
 async fn cancel_during_backoff_prevents_a_late_dial() {
     let mut backend = suspend_test_backend();

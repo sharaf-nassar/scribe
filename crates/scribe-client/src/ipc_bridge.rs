@@ -357,18 +357,25 @@ fn event_session(event: &InboundEvent) -> SessionId {
     }
 }
 
+#[derive(Debug, PartialEq, Eq)]
+enum DrainState {
+    Idle,
+    Applying,
+    Closed,
+}
+
 /// The bounded inbound queue's contents, plus the bookkeeping the overflow
 /// policy runs on.
 #[derive(Debug)]
 struct InboundState {
     events: VecDeque<InboundEvent>,
+    drain: DrainState,
     /// Buffered [`InboundEvent::PaneOutput`] payload, kept in step with
     /// `events` so the byte bound never needs a scan.
     bytes: usize,
     /// Panes whose queued events were dropped since the drain last looked.
     dropped: Vec<SessionId>,
     senders: usize,
-    receiver_alive: bool,
     /// Set when a coalescing pass could not shrink the backlog, so the next push
     /// does not pay for a second full pass that cannot help either. Cleared once
     /// the drain has pulled the queue back down to half its bound.
@@ -414,6 +421,7 @@ impl InboundState {
     /// Pops the oldest event for the drain.
     fn take(&mut self) -> Option<InboundEvent> {
         let event = self.events.pop_front()?;
+        self.drain = DrainState::Applying;
         self.bytes = self.bytes.saturating_sub(payload_bytes(&event));
         if self.events.len() * 2 <= INBOUND_QUEUE_EVENTS {
             self.coalesce_stalled = false;
@@ -427,6 +435,7 @@ impl InboundState {
 struct InboundShared {
     state: Mutex<InboundState>,
     notify: Notify,
+    applied: Notify,
 }
 
 /// Recovers a poisoned inbound lock rather than tearing the pane stream down:
@@ -464,18 +473,72 @@ pub fn inbound_channel() -> (InboundSender, InboundReceiver) {
     let shared = Arc::new(InboundShared {
         state: Mutex::new(InboundState {
             events: VecDeque::new(),
+            drain: DrainState::Idle,
             bytes: 0,
             dropped: Vec::new(),
             senders: 1,
-            receiver_alive: true,
             coalesce_stalled: false,
         }),
         notify: Notify::new(),
+        applied: Notify::new(),
     });
     (InboundSender { shared: Arc::clone(&shared) }, InboundReceiver { shared })
 }
 
 impl InboundSender {
+    fn open(&self) -> Result<MutexGuard<'_, InboundState>, InboundClosed> {
+        let state = lock_inbound(&self.shared);
+        if state.drain == DrainState::Closed {
+            return Err(InboundClosed);
+        }
+        Ok(state)
+    }
+
+    /// The remote reader is the only producer while restoring. Wait for the
+    /// parser, not just an empty FIFO, before accepting keys in the new modes.
+    ///
+    /// # Errors
+    /// Returns [`InboundClosed`] if the drain stopped before publication.
+    pub async fn wait_applied(&self) -> Result<(), InboundClosed> {
+        loop {
+            let idle = {
+                let state = self.open()?;
+                state.events.is_empty() && state.drain == DrainState::Idle
+            };
+            if idle {
+                return Ok(());
+            }
+            self.shared.applied.notified().await;
+        }
+    }
+
+    /// A multi-pane restore can exceed the entire inbound budget. Give the
+    /// drain room instead of evicting earlier panes and requesting them again.
+    ///
+    /// # Errors
+    /// Returns [`InboundClosed`] if the drain stopped.
+    pub async fn send_remote(&self, mut event: InboundEvent) -> Result<(), InboundClosed> {
+        while let Some(deferred) = self.try_send_remote(event)? {
+            event = deferred;
+            self.shared.applied.notified().await;
+        }
+        Ok(())
+    }
+
+    fn try_send_remote(&self, event: InboundEvent) -> Result<Option<InboundEvent>, InboundClosed> {
+        let mut state = self.open()?;
+        if !state.events.is_empty()
+            && (state.events.len() >= INBOUND_QUEUE_EVENTS
+                || state.bytes.saturating_add(payload_bytes(&event)) > INBOUND_QUEUE_BYTES)
+        {
+            return Ok(Some(event));
+        }
+        state.admit(event);
+        drop(state);
+        self.shared.notify.notify_one();
+        Ok(None)
+    }
+
     /// Queues one inbound event, never blocking the reader: a queue at either
     /// bound coalesces and then drops rather than back-pressuring the socket,
     /// because a stalled read would push the backlog onto the server's sink.
@@ -483,13 +546,7 @@ impl InboundSender {
     /// # Errors
     /// Returns [`InboundClosed`] when the drain has dropped its receiver.
     pub fn send(&self, event: InboundEvent) -> Result<(), InboundClosed> {
-        {
-            let mut state = lock_inbound(&self.shared);
-            if !state.receiver_alive {
-                return Err(InboundClosed);
-            }
-            state.admit(event);
-        }
+        self.open()?.admit(event);
         self.shared.notify.notify_one();
         Ok(())
     }
@@ -594,9 +651,10 @@ impl InboundReceiver {
 impl Drop for InboundReceiver {
     fn drop(&mut self) {
         let mut state = lock_inbound(&self.shared);
-        state.receiver_alive = false;
+        state.drain = DrainState::Closed;
         state.events.clear();
         state.bytes = 0;
+        self.shared.applied.notify_one();
     }
 }
 
@@ -648,15 +706,16 @@ impl PendingResync {
 /// `apply` once per batch with the per-pane-collapsed output. Returns when the
 /// queue closes, flushing any final partial batch first.
 ///
-/// `apply` runs synchronously between awaits, so a caller may lock its terminal
-/// entities inside it without ever holding a lock across an await point. After
-/// each batch the drain settles whatever the bounded queue dropped, sending one
+/// Coalescing and `apply` run on the blocking pool, away from the single IPC
+/// thread driving the writer. Await one batch before collecting the next, so
+/// there is no second queue and no later operation can overtake a rebuild.
+/// After each batch the drain settles whatever the bounded queue dropped, sending one
 /// `RequestSnapshot` per affected pane through `sink`; because the request only
 /// goes out once the queue is empty, the repaint it triggers lands on a calm
 /// queue instead of being dropped in turn.
 pub async fn run_drain<F>(mut rx: InboundReceiver, sink: IpcSink, mut apply: F)
 where
-    F: FnMut(CoalescedBatch),
+    F: FnMut(CoalescedBatch) + Send + 'static,
 {
     let mut resync = PendingResync::default();
     loop {
@@ -664,8 +723,21 @@ where
             return;
         };
         let BatchWindow { batch, channel_closed } = collect_batch(first, &mut rx).await;
-        apply(coalesce(batch));
+        apply = match tokio::task::spawn_blocking(move || {
+            apply(coalesce(batch));
+            apply
+        })
+        .await
+        {
+            Ok(next) => next,
+            Err(error) => {
+                tracing::error!(%error, "terminal batch worker stopped; closing the inbound drain");
+                return;
+            }
+        };
         resync.settle(&mut rx, &sink);
+        lock_inbound(&rx.shared).drain = DrainState::Idle;
+        rx.shared.applied.notify_one();
         if channel_closed {
             return;
         }
@@ -2408,6 +2480,31 @@ mod tests {
             vec![b"before".len(), oversize.len(), b"after".len()],
             "an oversize event neither merges with its neighbours nor is rejected"
         );
+    }
+
+    #[tokio::test]
+    async fn remote_restore_waits_for_publication_without_evicting_an_oversized_pane() {
+        let (tx, rx) = inbound_channel();
+        let (sink, mut out) = idle_sink();
+        let first = SessionId::new();
+        let next = SessionId::new();
+        tx.send_remote(InboundEvent::PaneOutput {
+            session_id: first,
+            bytes: vec![b'a'; INBOUND_QUEUE_BYTES + 1],
+        })
+        .await
+        .unwrap();
+        let recorded: RecordedBatches = Arc::default();
+        let collector = Arc::clone(&recorded);
+        let producer = async {
+            tx.send_remote(output(next, b"last")).await.unwrap();
+            tx.wait_applied().await.unwrap();
+            let batches = recorded.lock().unwrap();
+            assert_eq!(batch_bytes(&batches), vec![INBOUND_QUEUE_BYTES + 1, 4]);
+            assert!(out.try_recv().is_none());
+            drop(tx);
+        };
+        tokio::join!(biased; producer, run_drain(rx, sink, move |batch| push_batch(&collector, batch)));
     }
 
     // @lat: [[test#GPUI IPC Bridge#Inbound queue bounds a firehose]]

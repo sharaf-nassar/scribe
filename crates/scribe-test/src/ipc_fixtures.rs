@@ -239,6 +239,7 @@ fn insert_local_fixtures(
             tab_transfer: false,
             ai_background_wait: false,
             lan_approval_dismiss: false,
+            binary_output: false,
         },
     )?;
     insert_named(

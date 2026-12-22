@@ -10,6 +10,8 @@ Messages use length-prefixed MessagePack encoding defined in [[crates/scribe-com
 
 Each frame is a 4-byte big-endian u32 payload length followed by the MessagePack-serialized message body.
 
+[[crates/scribe-common/src/framing.rs#write_message]] flushes each frame before returning. Under backpressure, [tokio-rustls](https://docs.rs/tokio-rustls/0.26.4/tokio_rustls/#why-do-i-need-to-call-poll_flush) can buffer the last record after accepting every byte. Reading a reply cannot flush it. A flush failure ends the stream like any other write error.
+
 The maximum payload size is 64 MiB; reattach payloads ride on the far denser zstd-compressed ANSI `SessionReplay` encoding, so routine attach traffic stays well below the cap.
 
 Once the declared payload has been read in full, a MessagePack decode failure affects only that frame: the server discards it and reads the next prefix. Header/body I/O failures and oversized lengths close the connection because framing synchronization is not guaranteed. Mandatory remote preambles remain fail-closed before authorization. See [[server#Server#Startup#Frame Error Policy]].
@@ -729,9 +731,11 @@ notices. The separate mobile session profile stays at version `1`.
 
 ### Remote Transport
 
-A TCP listener bound strictly to the machine's Tailscale addresses (never `0.0.0.0`) on `remote.port` (default 46061), existing only while `remote.enabled`. Frames are identical to the local socket — [[crates/scribe-common/src/framing.rs#read_message]] and the 64 MiB cap are reused unchanged.
+Tailscale and trusted LAN desktops use mutual TLS and the same [[protocol#Transport#Frame Format]] as local desktop IPC. The host binds only eligible addresses for each enabled route.
 
-The dialer and owner gate compatibility on [[crates/scribe-common/src/protocol.rs#REMOTE_PROTOCOL_VERSION]], a `u32` starting at 1 with an exact-match policy (bump on any change to remote-visible semantics). Up to 8 remote connections are accepted concurrently, separate from the 32 local cap; excess connections are refused `Busy` after the preamble. Everything within an accepted session — `Welcome`, `AttachSessions`, `SessionReplay`, `PtyOutput`, `KeyInput` (4 KiB cap), resize, scroll/search, clipboard, and workspace messages — keeps byte-identical semantics.
+[[server#Remote Control#Accept Path]] enforces an exact desktop [[crates/scribe-common/src/protocol.rs#REMOTE_PROTOCOL_VERSION]] match and a limit of eight established connections per transport, separate from the 32 local slots. The remote preamble has its own smaller size limit. Desktop application frames use the 64 MiB limit after admission.
+
+The desktop advertises `Hello.binary_output`. Only an opted-in connection receives `PtyOutput.data` and `SessionReplay.replay_zstd` as MessagePack binary rather than integer arrays. [[crates/scribe-common/src/framing.rs#write_server_message]] keeps the same message tags, field names and frame bounds. Both representations decode on new desktops. A missing offer means arrays, and old hosts ignore the offer. Version 14 peers therefore interoperate without upgrading together. Input, persisted replays, JSON and the mobile session profile retain their existing encodings.
 
 ### Protocol Compatibility After Feature Removal
 

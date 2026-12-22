@@ -545,6 +545,36 @@ impl AttachedPhone {
 }
 
 #[tokio::test]
+async fn desktop_tls_delivers_the_last_frame_after_backpressure_without_another_write() {
+    use rustls::pki_types::{CertificateDer, PrivatePkcs8KeyDer};
+    let endpoint = || {
+        let identity = scribe_remote_core::client::generate_credential().unwrap();
+        LanTls::new(
+            vec![CertificateDer::from(identity.certificate)],
+            PrivatePkcs8KeyDer::from(identity.private_key).into(),
+            Arc::new(FixturePhones),
+        )
+    };
+    let (host, guest) = (endpoint(), endpoint());
+    let (a, b) = tokio::io::duplex(4096);
+    let (accepted, connected) = tokio::join!(host.accept(a), guest.connect(b));
+    let (mut server, _) = accepted.unwrap();
+    let (mut client, _) = connected.unwrap();
+    let msg = ServerMessage::PtyOutput { session_id: SessionId::new(), data: vec![255; 32768] };
+    let send = write_server_message(&mut server, &msg, true);
+    let recv = read_message::<ServerMessage, _>(&mut client);
+    let (write_result, received) = tokio::time::timeout(std::time::Duration::from_secs(3), async {
+        tokio::join!(biased; send, recv)
+    })
+    .await
+    .expect("the reader must not need another frame to finish this one");
+    write_result.unwrap();
+    assert!(
+        matches!(received.unwrap(), ServerMessage::PtyOutput { data, .. } if data == vec![255; 32768])
+    );
+}
+
+#[tokio::test]
 async fn silent_tcp_peer_cannot_hold_a_tls_handshake_slot() {
     use rustls::pki_types::{CertificateDer, PrivatePkcs8KeyDer};
     let fixture = transfer_fixture([None, None]).await;

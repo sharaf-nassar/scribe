@@ -203,9 +203,11 @@ A single `thiserror`-derived enum covering all error conditions that cross crate
 
 ## Framing
 
-Length-prefixed MessagePack framing over async streams, used for all IPC connections in the .
+Desktop IPC uses the same [[protocol#Transport#Frame Format]] over local Unix sockets and remote TLS streams. The mobile session profile has separate framing limits.
 
-The wire format is a 4-byte big-endian `u32` length followed by an `rmp_serde` payload. The `MAX_MESSAGE_SIZE` constant caps messages at 256 MiB; the cap survives from the legacy per-cell `ScreenSnapshot` era and is now headroom for `RequestSnapshot` tooling — live reattach uses zstd-compressed ANSI replays that are typically orders of magnitude smaller.  and  are generic async functions that work with any `AsyncReadExt`/`AsyncWriteExt` + `Unpin` stream.
+[[crates/scribe-common/src/framing.rs#read_message]] checks a four-byte big-endian length against [[crates/scribe-common/src/framing.rs#MAX_MESSAGE_SIZE]] (64 MiB) before allocating the MessagePack payload. [[crates/scribe-common/src/framing.rs#write_message]] checks the encoded size, writes the whole frame and flushes the stream. Successful flush does not imply that the peer has read or painted the frame.
+
+[[crates/scribe-common/src/framing.rs#write_server_message]] selects binary byte fields only for negotiated `PtyOutput` and `SessionReplay` frames. [[crates/scribe-common/src/framing.rs#deserialize_output_bytes]] accepts both binary and legacy integer arrays because older tagged-message decoders cannot read binary fields as a `Vec<u8>`.
 
 ## Identity Types
 

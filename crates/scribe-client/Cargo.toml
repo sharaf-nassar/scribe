@@ -80,6 +80,8 @@ zbus.workspace = true
 arboard = { version = "3", default-features = false }
 
 [dev-dependencies]
+# Exercise remote probe deadlines without real network delays.
+tokio = { workspace = true, features = ["test-util"] }
 # Pulls in gpui's headless TestAppContext / #[gpui::test] harness for the
 # layout entity suites without affecting the shipped client build.
 gpui = { workspace = true, features = ["test-support"] }

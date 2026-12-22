@@ -430,6 +430,7 @@ pub async fn observe_ci_run(
             tab_transfer: false,
             ai_background_wait: false,
             lan_approval_dismiss: false,
+            binary_output: false,
         },
     )
     .await?;
@@ -611,6 +612,7 @@ pub async fn run() -> Result<(), ScribeError> {
             // The Pi-capable stand-in is a current client in every AI respect.
             ai_background_wait: pi_provider_capability(),
             lan_approval_dismiss: false,
+            binary_output: false,
         },
     )
     .await?;

@@ -1,5 +1,6 @@
 mod ci_replay;
 mod mobile_control;
+mod remote_input;
 mod session_access;
 mod session_layout;
 mod session_project;
@@ -33,7 +34,7 @@ use scribe_common::ai_state::AiProcessState;
 use scribe_common::ai_state::{AiProvider, AiState};
 use scribe_common::config as scribe_config;
 use scribe_common::error::ScribeError;
-use scribe_common::framing::{read_message, write_message};
+use scribe_common::framing::{read_message, write_message, write_server_message};
 use scribe_common::ids::{SessionId, WindowId, WorkspaceId};
 use scribe_common::protocol::{
     AiLaunchSpec, AutomationAction, BEADS_BOARD_PROTOCOL_VERSION, BeadsBoardState,
@@ -489,6 +490,7 @@ fn deliver_frame(sink: &mut AttachedSink, commit: Option<u64>, msg: &ServerMessa
         }
         SinkState::Buffering(buffered) => {
             if !buffered.push(commit, msg) {
+                sink.queue.0.failed.notify_one();
                 sink.queue.shutdown();
             }
         }
@@ -2256,6 +2258,9 @@ struct OutputQueueShared {
     /// Wakes the drain task when frames are enqueued, a session goes replay-dirty,
     /// or the connection is shutting down.
     notify: tokio::sync::Notify,
+    /// A failed writer must also wake the reader to release its participant.
+    failed: tokio::sync::Notify,
+    binary_output: AtomicBool,
     /// This connection's `Hello` image-renderer capability, packed by
     /// [`pack_image_capabilities`]. It lives here rather than behind the
     /// connection's async mutex because the image fan-out runs inside the
@@ -2305,6 +2310,8 @@ struct OutputQueueInner {
     /// suppressed (the pending replay supersedes it), which is what lets the queue
     /// actually drain on a saturated link so the replay can be sent.
     dirty: HashSet<SessionId>,
+    /// A queued image delta can be shed later by a different pane's output.
+    dirty_images: HashSet<SessionId>,
     /// Set at teardown so the drain task flushes what remains and exits.
     closed: bool,
 }
@@ -2488,6 +2495,10 @@ impl OutputSink {
         g.queued_total_bytes += bytes;
         g.frames.push_back(frame);
         enforce_queue_ceiling(&mut g);
+        if g.closed {
+            self.0.failed.notify_one();
+            return false;
+        }
         drop(g);
         self.0.notify.notify_one();
         true
@@ -2527,6 +2538,9 @@ impl OutputSink {
 
         g.queued_total_bytes = g.queued_total_bytes.saturating_add(cost);
         g.frames.extend(frames);
+        if let Some(ServerMessage::TerminalImageReplay { session_id, .. }) = records.first() {
+            g.dirty_images.remove(session_id);
+        }
         enforce_queue_ceiling(&mut g);
         debug_assert!(!g.closed, "a pre-budgeted replay batch must survive the queue ceiling");
         drop(g);
@@ -2622,8 +2636,11 @@ fn drop_pty_backlog(g: &mut OutputQueueInner) {
     let mut kept = VecDeque::with_capacity(g.frames.len());
     for frame in std::mem::take(&mut g.frames) {
         match frame {
-            OutFrame::Session { session_id, .. } => {
+            OutFrame::Session { session_id, msg, .. } => {
                 g.dirty.insert(session_id);
+                if matches!(msg, ServerMessage::TerminalImageLive { .. }) {
+                    g.dirty_images.insert(session_id);
+                }
             }
             keep @ OutFrame::Keep { .. } => kept.push_back(keep),
         }
@@ -2721,9 +2738,12 @@ where
             queued_pty_bytes: 0,
             queued_total_bytes: 0,
             dirty: HashSet::new(),
+            dirty_images: HashSet::new(),
             closed: false,
         }),
         notify: tokio::sync::Notify::new(),
+        failed: tokio::sync::Notify::new(),
+        binary_output: AtomicBool::new(false),
         // Incapable until this connection's `Hello` says otherwise.
         image_capabilities: std::sync::atomic::AtomicU32::new(0),
         pi_provider: AtomicBool::new(false),
@@ -2742,11 +2762,11 @@ where
 /// fails before any byte reaches the socket, so the stream is still intact and
 /// the next frame is fine. Only a genuine I/O error, which can leave a partial
 /// frame on the wire, tears the connection down.
-async fn write_queued_frame<W>(write_half: &mut W, msg: &ServerMessage) -> bool
+async fn write_queued_frame<W>(write_half: &mut W, msg: &ServerMessage, binary_output: bool) -> bool
 where
     W: tokio::io::AsyncWrite + Unpin,
 {
-    match write_message(write_half, msg).await {
+    match write_server_message(write_half, msg, binary_output).await {
         Ok(()) => true,
         Err(ScribeError::Io { source }) => {
             debug!("output queue write failed: {source}");
@@ -2759,10 +2779,8 @@ where
     }
 }
 
-/// The single writer for a connection: flush queued frames to the socket, then
-/// send a fresh full `SessionReplay` for any replay-dirty session, then park
-/// until more work arrives (or the connection closes). This is the ONLY task that
-/// writes the socket, so frame order on the wire is exactly enqueue order.
+/// Drain a finite prefix before each repair. A busy sibling can keep the FIFO
+/// nonempty indefinitely, but must never starve a pane that lost output.
 async fn output_queue_drain<W>(
     shared: Arc<OutputQueueShared>,
     mut write_half: W,
@@ -2770,92 +2788,50 @@ async fn output_queue_drain<W>(
 ) where
     W: tokio::io::AsyncWrite + Unpin,
 {
+    let mut repairs = Vec::new();
     loop {
-        // 1. Flush every queued frame, in order.
-        loop {
-            let Some(msg) = shared.lock().pop_message() else { break };
-            if !write_queued_frame(&mut write_half, &msg).await {
-                shared.lock().closed = true;
-                return;
-            }
-        }
-
-        // 2. Catch-up: send a fresh full replay for each replay-dirty session.
-        let dirty: Vec<SessionId> = {
+        let pending = {
             let g = shared.lock();
-            g.dirty.iter().copied().collect()
-        };
-        for session_id in dirty {
-            if !send_resync_replay(&shared, &mut write_half, &live_sessions, session_id).await {
+            if g.closed && g.frames.is_empty() {
                 return;
-            }
-        }
-
-        // 3. Park until there is more to do, unless we are draining to close. Work
-        //    that arrived during step 2 keeps us looping instead of sleeping.
-        {
-            let g = shared.lock();
-            if !g.frames.is_empty() || !g.dirty.is_empty() {
-                continue;
             }
             if g.closed {
-                break;
+                repairs.clear();
+            } else if repairs.is_empty() {
+                repairs.extend(g.dirty.iter().copied());
+            }
+            g.frames.len()
+        };
+        for _ in 0..pending {
+            let Some(msg) = shared.lock().pop_message() else { break };
+            let binary = shared.binary_output.load(Ordering::Relaxed);
+            if !write_queued_frame(&mut write_half, &msg, binary).await {
+                shared.lock().closed = true;
+                shared.failed.notify_one();
+                return;
             }
         }
-        shared.notify.notified().await;
-    }
-    // `write_half` drops here → the socket's write side closes.
-}
-
-/// Build and send one replay-dirty session's catch-up replay, reusing the same
-/// `take_session_replay` primitive as reattach. The dirty flag clears right after
-/// the snapshot but before the (possibly slow) socket write, so live output
-/// resumes queuing immediately and lands *after* this full-state replay. Returns
-/// `false` only when the socket write failed (the drain task then stops).
-async fn send_resync_replay<W>(
-    shared: &Arc<OutputQueueShared>,
-    write_half: &mut W,
-    live_sessions: &LiveSessionRegistry,
-    session_id: SessionId,
-) -> bool
-where
-    W: tokio::io::AsyncWrite + Unpin,
-{
-    let handles = {
-        let sessions = live_sessions.read().await;
-        sessions.get(&session_id).map(|s| (Arc::clone(&s.term), Arc::clone(&s.term_commit)))
-    };
-    let Some((term, term_commit)) = handles else {
-        // Session ended while dirty; nothing to replay.
-        shared.lock().dirty.remove(&session_id);
-        return true;
-    };
-    let replay = match crate::attach_flow::take_session_replay(
-        session_id,
-        &term,
-        &term_commit,
-        live_sessions,
-    )
-    .await
-    {
-        Ok((replay, _commit)) => replay,
-        Err(e) => {
-            warn!(%session_id, "resync replay build failed: {e}");
-            shared.lock().dirty.remove(&session_id);
-            return true;
+        if let Some(id) = repairs.pop() {
+            // Queue the replacement like any other frame. Its cursor filters
+            // concurrent output, and a second overflow remains a new debt.
+            let with_images = {
+                let mut g = shared.lock();
+                g.dirty.remove(&id);
+                g.dirty_images.remove(&id)
+            };
+            let target = RepairTarget::Overflow { queue: &shared, with_images };
+            if let Err(error) = repair_session(id, &live_sessions, target).await
+                && error.kind() != std::io::ErrorKind::NotFound
+            {
+                warn!(%id, %error, "resync replay build failed");
+                shared.lock().closed = true;
+                shared.failed.notify_one();
+                return;
+            }
+        } else if pending == 0 {
+            shared.notify.notified().await;
         }
-    };
-    // Clear dirty after the snapshot, before the write: live `PtyOutput` resumes
-    // queuing now and follows this replay (catch-up-to-current). The brief
-    // snapshot→clear window drops output like the pre-013 reattach window, and this
-    // full-state replay supersedes it anyway.
-    shared.lock().dirty.remove(&session_id);
-    let msg = ServerMessage::SessionReplay { session_id, replay };
-    if !write_queued_frame(write_half, &msg).await {
-        shared.lock().closed = true;
-        return false;
     }
-    true
 }
 
 /// Stop a connection's drain task at teardown, bounded so a wedged consumer
@@ -4942,6 +4918,7 @@ async fn claim_hello_window(
         tab_transfer,
         ai_background_wait,
         lan_approval_dismiss,
+        binary_output,
         ..
     } = hello
     else {
@@ -4956,6 +4933,7 @@ async fn claim_hello_window(
     record_pi_provider_capability(conn.writer, pi_provider).await;
     {
         let writer = conn.writer.lock().await;
+        writer.queue().0.binary_output.store(binary_output, Ordering::Relaxed);
         writer.queue().set_ai_background_wait_capability(ai_background_wait);
         writer.queue().set_lan_approval_dismiss_capability(lan_approval_dismiss);
     }
@@ -6364,6 +6342,8 @@ where
     // peer's slot is reclaimed; local reads stay untimed (the pre-Hello bound
     // applies only to the first frame).
     let idle_timeout = is_remote.then_some(REMOTE_IDLE_READ_TIMEOUT);
+    let output = conn.writer.lock().await.queue();
+    let mut inputs = remote_input::Pending::default();
     loop {
         // Race each client-message read against the sever signal so a disable
         // (T023) drops a remote connection out of its loop; on sever, fall through
@@ -6372,7 +6352,10 @@ where
         let read = tokio::select! {
             biased;
             () = await_sever(sever_rx.as_mut()) => return LoopExit::Severed,
+            () = output.0.failed.notified() => return LoopExit::Disconnected,
+            // Observe an already closed socket before starting any queued work.
             read = read_client_frame(reader, idle_timeout) => read,
+            () = inputs.drive(), if is_remote => return LoopExit::Disconnected,
         };
         let msg: ClientMessage = match read {
             Some(Ok(msg)) => msg,
@@ -6405,7 +6388,31 @@ where
             window_id,
             is_remote,
         };
-        dispatch_message(msg, &mut context).await;
+        if is_remote && remote_input::is_input(&msg) {
+            // A continuously readable socket must not starve earlier input.
+            if futures_util::poll!(std::pin::pin!(inputs.drive())).is_ready() {
+                return LoopExit::Disconnected;
+            }
+            if inputs.admit(msg, conn, &context).await.is_err() {
+                send_error(conn.writer, "Remote input backlog full; disconnecting").await;
+                return LoopExit::Disconnected;
+            }
+        } else {
+            let dispatch = dispatch_message(msg, &mut context);
+            tokio::pin!(dispatch);
+            let exit = tokio::select! {
+                biased;
+                () = await_sever(sever_rx.as_mut()) => LoopExit::Severed,
+                () = output.0.failed.notified() => LoopExit::Disconnected,
+                () = inputs.drive(), if is_remote => LoopExit::Disconnected,
+                () = &mut dispatch => continue,
+            };
+            // Cancel uncommitted input immediately, but never abandon a
+            // workspace transaction mid-commit.
+            drop(inputs);
+            dispatch.await;
+            return exit;
+        }
     }
 }
 
@@ -9636,9 +9643,29 @@ async fn handle_key_input(
     live_sessions: &LiveSessionRegistry,
     attached_ids: &AttachedSessionIds,
 ) {
+    if let Some(handles) = prepare_key_input(
+        session_id,
+        (data, generation),
+        dismisses_attention,
+        live_sessions,
+        attached_ids,
+    )
+    .await
+    {
+        write_legacy_input(session_id, handles, LegacyInputData::Key(data)).await;
+    }
+}
+
+async fn prepare_key_input(
+    session_id: SessionId,
+    (data, generation): (&[u8], Option<u64>),
+    dismisses_attention: bool,
+    live_sessions: &LiveSessionRegistry,
+    attached_ids: &AttachedSessionIds,
+) -> Option<LegacyInputHandles> {
     if !attached_contains(attached_ids, session_id).await {
         tracing::warn!(%session_id, "client sent KeyInput for unattached session");
-        return;
+        return None;
     }
 
     if data.len() > MAX_KEY_INPUT_BYTES {
@@ -9648,18 +9675,14 @@ async fn handle_key_input(
             max = MAX_KEY_INPUT_BYTES,
             "KeyInput payload too large, dropping"
         );
-        return;
+        return None;
     }
 
-    let Some(handles) =
-        prepare_legacy_input(session_id, dismisses_attention, generation, live_sessions).await
-    else {
-        return;
-    };
-    write_legacy_input(session_id, handles, LegacyInputData::Key(data)).await;
+    prepare_legacy_input(session_id, dismisses_attention, generation, live_sessions).await
 }
 
 struct LegacyInputHandles {
+    exit: Arc<SessionExitGate>,
     generation: u64,
     writer: Arc<Mutex<WriteHalf<scribe_pty::async_fd::AsyncPtyFd>>>,
     authority: crate::session_control::SharedAuthority,
@@ -9693,13 +9716,18 @@ async fn prepare_legacy_input(
     if dismisses_attention {
         dismiss_persisted_attention_state(session);
     }
-    Some(LegacyInputHandles {
-        generation: current,
+    Some(legacy_input_handles(session, current))
+}
+
+fn legacy_input_handles(session: &LiveSession, generation: u64) -> LegacyInputHandles {
+    LegacyInputHandles {
+        exit: Arc::clone(&session.exit_gate),
+        generation,
         writer: Arc::clone(&session.pty_write),
         authority: Arc::clone(&session.input_authority),
         handoff: Arc::clone(&session.input_handoff),
         term: Arc::clone(&session.term),
-    })
+    }
 }
 
 async fn handle_paste_input(
@@ -9708,19 +9736,25 @@ async fn handle_paste_input(
     generation: Option<u64>,
     context: &ClientDispatchContext<'_>,
 ) {
+    if let Some(handles) = prepare_paste_input(session_id, text, generation, context).await {
+        write_legacy_input(session_id, handles, LegacyInputData::Paste(text)).await;
+    }
+}
+
+async fn prepare_paste_input(
+    session_id: SessionId,
+    text: &str,
+    generation: Option<u64>,
+    context: &ClientDispatchContext<'_>,
+) -> Option<LegacyInputHandles> {
     if text.len() > scribe_common::protocol::MAX_ATOMIC_PASTE_BYTES {
         send_error(context.writer, "Paste exceeds the 4 MiB limit; no input was written").await;
-        return;
+        return None;
     }
     if !attached_contains(context.attached_ids, session_id).await {
-        return;
+        return None;
     }
-    let Some(handles) =
-        prepare_legacy_input(session_id, true, generation, &context.server.live_sessions).await
-    else {
-        return;
-    };
-    write_legacy_input(session_id, handles, LegacyInputData::Paste(text)).await;
+    prepare_legacy_input(session_id, true, generation, &context.server.live_sessions).await
 }
 
 async fn write_legacy_input(
@@ -9733,7 +9767,29 @@ async fn write_legacy_input(
     if !crate::session_control::permits_legacy_at(&handles.authority, handles.generation) {
         return;
     }
-    let bytes = match data {
+    let bytes = legacy_input_bytes(&handles, data).await;
+    // Yield the PTY lock between chunks so terminal-query replies keep flowing.
+    // The separate handoff barrier prevents a mobile claim cutting the paste.
+    for chunk in bytes.chunks(MAX_KEY_INPUT_BYTES) {
+        let mut writer = match initial.take() {
+            Some(writer) => writer,
+            None => handles.writer.lock().await,
+        };
+        if !crate::session_control::permits_legacy(&handles.authority) {
+            return;
+        }
+        if let Err(error) = writer.write_all(chunk).await {
+            warn!(%session_id, %error, "failed to write user input to PTY");
+            return;
+        }
+    }
+}
+
+async fn legacy_input_bytes<'a>(
+    handles: &LegacyInputHandles,
+    data: LegacyInputData<'a>,
+) -> Cow<'a, [u8]> {
+    match data {
         LegacyInputData::Key(bytes) => Cow::Borrowed(bytes),
         LegacyInputData::Paste(text) => {
             let bracketed = handles
@@ -9752,21 +9808,6 @@ async fn write_legacy_input(
                 Cow::Borrowed(text.as_bytes())
             }
         }
-    };
-    // Yield the PTY lock between chunks so terminal-query replies keep flowing.
-    // The separate handoff barrier prevents a mobile claim cutting the paste.
-    for chunk in bytes.chunks(MAX_KEY_INPUT_BYTES) {
-        let mut writer = match initial.take() {
-            Some(writer) => writer,
-            None => handles.writer.lock().await,
-        };
-        if !crate::session_control::permits_legacy(&handles.authority) {
-            return;
-        }
-        if let Err(error) = writer.write_all(chunk).await {
-            warn!(%session_id, %error, "failed to write user input to PTY");
-            return;
-        }
     }
 }
 
@@ -9782,53 +9823,55 @@ fn dismiss_persisted_attention_state(session: &mut LiveSession) {
     }
 }
 
-/// Return `true` when the session has `TermMode::FOCUS_IN_OUT` active.
-async fn session_has_focus_mode(session: &LiveSession) -> bool {
-    let term = session.term.lock().await;
-    term.mode().contains(alacritty_terminal::term::TermMode::FOCUS_IN_OUT)
+/// Record focus even with reporting off: the reader needs it on DECSET 1004.
+/// Only cloned handles leave the registry, never a guard across terminal I/O.
+async fn prepare_focus_event(
+    session_id: SessionId,
+    focused: bool,
+    live_sessions: &LiveSessionRegistry,
+    attached_ids: &AttachedSessionIds,
+) -> Option<LegacyInputHandles> {
+    if !attached_contains(attached_ids, session_id).await {
+        return None;
+    }
+    let sessions = live_sessions.read().await;
+    let session = sessions.get(&session_id)?;
+    session.has_focus.store(focused, Ordering::Relaxed);
+    let authority =
+        session.input_authority.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    authority
+        .permits(None, std::time::Instant::now())
+        .then(|| legacy_input_handles(session, authority.generation()))
 }
 
-/// Write a CSI focus byte sequence to a session's PTY if it has opted in.
-async fn send_focus_event(session: &LiveSession, bytes: &[u8]) {
-    if !crate::session_control::permits_legacy(&session.input_authority) {
-        return;
-    }
-    if session_has_focus_mode(session).await {
-        let mut pty_write = session.pty_write.lock().await;
-        if !crate::session_control::permits_legacy(&session.input_authority) {
-            return;
-        }
-        if let Err(e) = pty_write.write_all(bytes).await {
-            debug!("focus event write failed: {e}");
-        }
-    }
+async fn focus_reporting(handles: &LegacyInputHandles) -> bool {
+    handles.term.lock().await.mode().contains(alacritty_terminal::term::TermMode::FOCUS_IN_OUT)
 }
 
 /// Send CSI focus events to PTY sessions that have DECSET 1004 enabled.
-///
-/// When a session has `TermMode::FOCUS_IN_OUT` active, write `\x1b[I`
-/// (focus gained) or `\x1b[O` (focus lost) to the PTY so the
-/// application can respond (e.g. hide cursor, reduce animation).
 async fn handle_focus_changed(
     gained: Option<SessionId>,
     lost: Option<SessionId>,
     live_sessions: &LiveSessionRegistry,
     attached_ids: &AttachedSessionIds,
 ) {
-    let sessions = live_sessions.read().await;
-    if let Some(lost_id) = lost
-        && attached_contains(attached_ids, lost_id).await
-        && let Some(session) = sessions.get(&lost_id)
-    {
-        session.has_focus.store(false, Ordering::Relaxed);
-        send_focus_event(session, FOCUS_LOST).await;
-    }
-    if let Some(gained_id) = gained
-        && attached_contains(attached_ids, gained_id).await
-        && let Some(session) = sessions.get(&gained_id)
-    {
-        session.has_focus.store(true, Ordering::Relaxed);
-        send_focus_event(session, FOCUS_GAINED).await;
+    for (id, focused, bytes) in [(lost, false, FOCUS_LOST), (gained, true, FOCUS_GAINED)] {
+        let Some(id) = id else { continue };
+        let Some(handles) = prepare_focus_event(id, focused, live_sessions, attached_ids).await
+        else {
+            continue;
+        };
+        if focus_reporting(&handles).await {
+            // A shared desktop's focus must not split another participant's paste.
+            let _handoff = handles.handoff.lock().await;
+            let mut writer = handles.writer.lock().await;
+            if !handles.exit.is_cancelled()
+                && crate::session_control::permits_legacy_at(&handles.authority, handles.generation)
+                && let Err(error) = writer.write_all(bytes).await
+            {
+                debug!(%error, "focus event write failed");
+            }
+        }
     }
 }
 
@@ -10496,7 +10539,7 @@ async fn broadcast_post_resize_snapshot(
     session_id: SessionId,
     live_sessions: &LiveSessionRegistry,
 ) {
-    if let Err(error) = repair_session(session_id, live_sessions, None).await {
+    if let Err(error) = repair_session(session_id, live_sessions, RepairTarget::All).await {
         warn!(%session_id, %error, "post-resize replay build failed");
     }
 }
@@ -10519,12 +10562,18 @@ impl Drop for RepairBuffer<'_> {
     }
 }
 
+enum RepairTarget<'a> {
+    All,
+    Request(&'a SharedWriter),
+    Overflow { queue: &'a Arc<OutputQueueShared>, with_images: bool },
+}
+
 async fn repair_session(
     session_id: SessionId,
     live_sessions: &LiveSessionRegistry,
-    recipient: Option<&SharedWriter>,
+    recipient: RepairTarget<'_>,
 ) -> std::io::Result<()> {
-    let (term, cursor, sinks) = {
+    let (term, cursor, sinks, images, sharing) = {
         let sessions = live_sessions.read().await;
         let session = sessions
             .get(&session_id)
@@ -10533,6 +10582,8 @@ async fn repair_session(
             Arc::clone(&session.term),
             Arc::clone(&session.term_commit),
             Arc::clone(&session.client_writer),
+            Arc::clone(&session.terminal_images),
+            Arc::clone(&session.image_sharing),
         )
     };
     let order = Arc::clone(&lock_sinks(&sinks).replay_order);
@@ -10540,7 +10591,11 @@ async fn repair_session(
     let mut buffer = RepairBuffer { sinks: &sinks, session_id, writers: Vec::new(), commit: 0 };
     for sink in &mut lock_sinks(&sinks).sinks {
         if matches!(sink.state, SinkState::Live)
-            && recipient.is_none_or(|w| Arc::ptr_eq(w, &sink.writer))
+            && match recipient {
+                RepairTarget::All => true,
+                RepairTarget::Request(writer) => Arc::ptr_eq(writer, &sink.writer),
+                RepairTarget::Overflow { queue, .. } => Arc::ptr_eq(queue, &sink.queue.0),
+            }
         {
             sink.state = SinkState::Buffering(BufferedFrames::default());
             buffer.writers.push(Arc::clone(&sink.writer));
@@ -10549,15 +10604,24 @@ async fn repair_session(
     if buffer.writers.is_empty() {
         return Ok(());
     }
+    // PTY ingress holds this lock from fan-out through Term commit. Wait out
+    // the last pre-buffer delivery before taking the snapshot, not during encoding.
+    drop(images.lock().await);
     let (replay, commit) =
         crate::attach_flow::take_session_replay(session_id, &term, &cursor, live_sessions).await?;
     let message = ServerMessage::SessionReplay { session_id, replay };
-    for sink in &lock_sinks(&sinks).sinks {
+    for sink in &mut lock_sinks(&sinks).sinks {
         if buffer.writers.iter().any(|writer| Arc::ptr_eq(writer, &sink.writer)) {
             sink.queue.enqueue(&message);
+            sink.owes_image_replay |=
+                matches!(recipient, RepairTarget::Overflow { with_images: true, .. });
         }
     }
     buffer.commit = commit;
+    drop(buffer);
+    if matches!(recipient, RepairTarget::Overflow { .. }) {
+        drain_image_replay_debt(&sinks, session_id, &images, &sharing).await;
+    }
     Ok(())
 }
 
@@ -10843,7 +10907,9 @@ async fn handle_request_snapshot(
         return;
     }
 
-    if let Err(error) = repair_session(session_id, live_sessions, Some(writer)).await {
+    if let Err(error) =
+        repair_session(session_id, live_sessions, RepairTarget::Request(writer)).await
+    {
         send_error(writer, &format!("RequestSnapshot repair failed for {session_id}: {error}"))
             .await;
     }
@@ -15580,6 +15646,7 @@ fn resolve_window_assignment<V>(
 mod tests {
     mod agent_compat;
     mod ci_delivery;
+    mod remote_pty;
     mod session_graphics;
     mod session_input;
     mod session_observer;
@@ -15600,6 +15667,7 @@ mod tests {
             queued_pty_bytes: 0,
             queued_total_bytes: 0,
             dirty: HashSet::new(),
+            dirty_images: HashSet::new(),
             closed: false,
         }
     }
@@ -15608,6 +15676,8 @@ mod tests {
         OutputSink(Arc::new(OutputQueueShared {
             inner: std::sync::Mutex::new(empty_output_queue()),
             notify: tokio::sync::Notify::new(),
+            failed: tokio::sync::Notify::new(),
+            binary_output: AtomicBool::new(false),
             image_capabilities: std::sync::atomic::AtomicU32::new(0),
             pi_provider: AtomicBool::new(false),
             ai_background_wait: AtomicBool::new(false),
@@ -15781,7 +15851,7 @@ mod tests {
         assert!(repair_bytes <= MAX_MESSAGE_SIZE as usize);
 
         let (mut server, mut client) = tokio::io::duplex(1024 * 1024);
-        assert!(write_queued_frame(&mut server, &repair).await);
+        assert!(write_queued_frame(&mut server, &repair, false).await);
         let received: ServerMessage =
             read_message(&mut client).await.expect("repair reached client");
         assert!(
@@ -17496,6 +17566,46 @@ mod tests {
             matches!(&fourth, ServerMessage::PtyOutput { data, .. } if data == b"live"),
             "post-flush output goes straight to the queue, got {fourth:?}"
         );
+    }
+
+    #[tokio::test]
+    async fn overflow_resync_preserves_the_final_echo_only_for_the_stalled_sink() {
+        let queue = bare_output_sink();
+        let writer = Arc::new(Mutex::new(ClientSink::new(queue.clone())));
+        let (id, sessions, _slaves) = live_session_with_sink(80, 24, &writer).await;
+        let (term, sinks) = {
+            let registry = sessions.read().await;
+            (Arc::clone(&registry[&id].term), Arc::clone(&registry[&id].client_writer))
+        };
+        let other = bare_output_sink();
+        let peer = Arc::new(Mutex::new(ClientSink::new(other.clone())));
+        lock_sinks(&sinks).begin_attach(&peer, other.clone(), true);
+        lock_sinks(&sinks).finish_attach(&peer, 0, id);
+        queue.mark_dirty(id);
+        let (server, mut client) = tokio::io::duplex(4096);
+        let guard = term.lock().await;
+        let drain = output_queue_drain(Arc::clone(&queue.0), server, sessions);
+        tokio::pin!(drain);
+        assert!(futures_util::poll!(&mut drain).is_pending());
+        send_to_client(&sinks, Some(1), &pty_frame(id, "last"));
+        drop(guard);
+        let verify = async {
+            let replay: ServerMessage = read_message(&mut client).await.unwrap();
+            assert!(matches!(replay, ServerMessage::SessionReplay { .. }));
+            let echo: ServerMessage = read_message(&mut client).await.unwrap();
+            assert!(matches!(echo, ServerMessage::PtyOutput { data, .. } if data == b"last"));
+            queue.shutdown();
+        };
+        tokio::time::timeout(std::time::Duration::from_secs(3), async {
+            tokio::join!(drain, verify);
+        })
+        .await
+        .unwrap();
+        let mut unaffected = other.0.lock();
+        assert!(
+            matches!(unaffected.pop_message(), Some(ServerMessage::PtyOutput { data, .. }) if data == b"last")
+        );
+        assert!(unaffected.frames.is_empty());
     }
 
     #[tokio::test]

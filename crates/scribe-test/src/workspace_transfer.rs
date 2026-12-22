@@ -110,6 +110,7 @@ impl Peer {
                 tab_transfer: false,
                 ai_background_wait: false,
                 lan_approval_dismiss: false,
+                binary_output: false,
             },
         )
         .await?;

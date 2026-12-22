@@ -108,7 +108,9 @@ The channel the reader feeds is [[crates/scribe-client/src/ipc_bridge.rs#inbound
 
 Both bounds are load-bearing. The event bound is the one the audit named, but events carry variable-size payloads and coalescing trades event count for bytes, so the byte ceiling is what actually flattens RSS under a `yes` firehose; one frame larger than the whole ceiling is still admitted onto an emptied queue, because refusing the newest frame would stall the pane rather than bound it.
 
-[[crates/scribe-client/src/ipc_bridge.rs#InboundState#admit]] never blocks the reader — a stalled socket read would only push the backlog onto the server's sink — so a queue at either bound coalesces first, through the very same [[crates/scribe-client/src/ipc_bridge.rs#coalesce]] the drain applies to a batch, and drops from the front only for what still does not fit. Reusing the drain's own rule is what guarantees the queue can never invent an order the drain would not have produced: a pane's events keep their order and every byte survives, only the event count falls.
+Local admission through [[crates/scribe-client/src/ipc_bridge.rs#InboundState#admit]] coalesces a full event queue first, using [[crates/scribe-client/src/ipc_bridge.rs#coalesce]], then evicts the oldest events only when necessary. Remote admission through [[crates/scribe-client/src/ipc_bridge.rs#InboundSender#send_remote]] waits for room instead. A large replay cannot evict another pane's replay or split an image transaction and trigger more bulk traffic. The writer and watchdog remain independent.
+
+[[crates/scribe-client/src/ipc_bridge.rs#run_drain]] applies one ordered batch at a time on the blocking pool. The next batch waits for publication, so an oversized rebuild never blocks the IPC runtime or races a subsequent update. A prompt mark alone can trigger a scrollbar repaint.
 
 Each dropped event records its pane, and [[crates/scribe-client/src/ipc_bridge.rs#PendingResync#settle]] turns that debt into one `RequestSnapshot` per affected pane. The request waits for the queue to reach empty, so the repaint lands on a calm queue instead of being dropped in turn; a firehose that never lets the queue drain gets the request anyway after [[crates/scribe-client/src/ipc_bridge.rs#RESYNC_MAX_DELAY]]. Nothing new goes on the wire — the client detects its own overflow and repairs only the panes it lost bytes for, which is what makes the policy per-participant in a shared session.
 
@@ -732,7 +734,7 @@ A VTE parse is the longest thing the client does with a lock held, so [[crates/s
 
 Each entry is a [[crates/scribe-client/src/terminal.rs#PaneGrid]] behind an `Arc`: [[crates/scribe-client/src/main.rs#resolve_batch_panes]] resolves a whole batch's panes under one short registry lock and releases it before a single byte is parsed, and [[crates/scribe-client/src/main.rs#live_panes]] does the same for the expiry sweep. Forgetting a session therefore never waits on the batch being parsed into it — the removed handle simply outlives the map entry.
 
-Each pane is split into two independently locked halves. [[crates/scribe-client/src/terminal.rs#PaneStream]] holds the sync-frame queue and the grid it feeds, because a committed frame leaves the queue and enters the parser in the same step; that lock is held for as long as a batch takes to apply. [[crates/scribe-client/src/terminal.rs#PaneFrame]] is the projection the paint pass reads — snapshot, scroll metrics, selection spans, cursor placement, geometry — republished out of the stream by [[crates/scribe-client/src/terminal.rs#PaneGrid#with_stream]] after every mutation. Every grid mutation goes through that one method, which is what lets the projection be republished unconditionally rather than guessing which edits changed something paintable.
+Each pane has two independently locked halves. [[crates/scribe-client/src/terminal.rs#PaneStream]] holds the parser, grid and sync-frame queue. [[crates/scribe-client/src/terminal.rs#PaneFrame]] publishes content, geometry, selection, scroll metrics and input modes together. While parsing runs, keys use the last complete frame. [[crates/scribe-client/src/terminal.rs#PaneGrid#with_stream]] folds pending viewport changes into publication. Typing can clear a selection or request the live bottom without waiting for a long replay or a subsequent echo.
 
 The snapshot itself is shared rather than copied: [[crates/scribe-client/src/terminal.rs#DisplayOnlyTerminal#make_content]] publishes an `Arc<Content>` that the projection, the pane element and every reader hold by reference, so republishing after a parse is a refcount bump instead of a copy of every painted row.
 
@@ -836,7 +838,7 @@ The GPUI rebuild ports the winit  spec-011 gate so a risky paste is parked behin
 
  is the byte-for-byte classifier port: it returns  iff the content has a line break (`\n`/`\r`) or a non-tab control/escape character.  is a `gpui::Entity` whose `request` emits  `Confirm` (and parks a ) only when the `terminal.paste_confirmation` config is on, the focused pane has NOT enabled bracketed paste, and the content classifies as risky; otherwise it emits `Send`. The enabled and bracketed checks short-circuit before classification so the common path adds no work.
 
-On the user's answer, `confirm` re-emits `Send` on the exact parked bytes — bypassing the gate, matching the winit resume path — while `cancel` drops the parked paste without sending anything.
+[[crates/scribe-client/src/main.rs#TerminalView#request_paste_into]] tries to read the target pane's live bracketed-paste mode. While the parser holds the stream lock, the gate treats that mode as off. A stale published bit must not bypass confirmation. Confirm sends the parked bytes and cancel discards them.
 
 ### Bell Routing
 
@@ -4326,7 +4328,17 @@ A transient failure or busy host gets up to eight retries, starting at 500 ms an
 
 A failed first launch and a last terminal exiting while disconnected are different cases. If no terminal was acknowledged and the new inventory is still empty, the initial shell can start. If previously attached sessions are all gone, the window exits as it would after a live last-session exit. A retired stream loses its clipboard jobs, consent prompts and capability state. The next stream must receive `Welcome` before dispatching application work.
 
-[[crates/scribe-client/src/remote_connection.rs#LinkWatch]] waits up to 20 s for the inventory and then up to a minute for a `WindowList` reply ordered behind attachment requests. That round trip releases the reconnect overlay. During normal use the client checks the link every 30 s with a 20 s reply budget. [[crates/scribe-client/src/remote_connection.rs#next_probe_budget]] samples wall time every three seconds because [Rust does not guarantee that `Instant` includes suspend time](https://doc.rust-lang.org/std/time/struct.Instant.html). A gap of at least 12 seconds triggers an early probe with a five-second budget, never a disconnect by itself. A missed deadline retires the stream: [Tokio's framed reads are not safe to cancel and restart mid-frame](https://docs.rs/tokio/latest/tokio/macro.select.html#cancellation-safety).
+[[crates/scribe-client/src/remote_connection.rs#LinkWatch]] gives the initial inventory a fixed 20 seconds. It then queues `ListWindows` behind the attach requests. The reply shares the replay stream. [[crates/scribe-client/src/remote_connection.rs#ProgressReader]] records incoming bytes, including partial frames. Each probe has both a silence budget and a total limit. Traffic can extend the wait, but cannot substitute for `WindowList`.
+
+| Probe | Silence budget | Total limit |
+| --- | ---: | ---: |
+| Initial attach or reconnect | 60 s | 240 s |
+| Normal use, every 30 s | 20 s | 80 s |
+| After a possible wake | 5 s | 20 s |
+
+[[crates/scribe-client/src/remote_connection.rs#next_probe_budget]] samples wall time every three seconds because [Rust does not guarantee that `Instant` includes suspend time](https://doc.rust-lang.org/std/time/struct.Instant.html). A gap of at least 12 seconds triggers the wake probe. A missed deadline retires the stream: [Tokio's framed reads are not safe to cancel and restart mid-frame](https://docs.rs/tokio/latest/tokio/macro.select.html#cancellation-safety).
+
+For a non-displaced desktop, [[crates/scribe-client/src/main.rs#run_reader]] acknowledges the first `WindowList` to the watchdog only after [[crates/scribe-client/src/ipc_bridge.rs#InboundSender#wait_applied]] sees both an empty queue and an idle parser. Time spent waiting for publication counts against the probe deadline, even after the reply arrives. The reader does not wait for a GPU paint. Later probes do not wait for the drain. On a connected remote desktop, [[crates/scribe-client/src/main.rs#TerminalView#stream_session]] refreshes the subscription without requesting another replay when an attached pane keeps its cached size and no window-size restoration is pending.
 
 ### Connect Picker
 

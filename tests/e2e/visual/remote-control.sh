@@ -410,9 +410,8 @@ grep -q "remote peer severed the connection" "$CLIENT_LOG" \
 echo "PHASE 3 PASS: RemoteDisconnect surfaced its typed reason"
 
 # ── Phase 4: the automation round trip ────────────────────────────
-# A guest's window-arranging palette row cannot run locally — in a shared
-# window the server takes a CreateSession only from the machine that owns it —
-# so it goes out as DispatchAction and the server answers ActionDispatched.
+# Guests create sessions directly. Closing a tab still belongs to the owner,
+# so that row must go out as DispatchAction and return as ActionDispatched.
 # Making this client a guest needs a roster seating it as the remote entry,
 # which only a second machine produces. The reclaim above reconnected, so the
 # seat is the one the newest Welcome named.
@@ -429,14 +428,26 @@ JSON
 inject "$(printf '%s' "$roster" | tr -d '\n')"
 sleep 1.0
 DISPATCH_BEFORE=$(count_client DispatchAction)
-ACK_BEFORE=$(count_server ActionDispatched)
+CREATE_BEFORE=$(count_client CreateSession)
+TABS_BEFORE=$(count_log "opened a new tab")
 focus
 send_keys ctrl+shift+p
 type_text "New Tab"
 shot /output/06-viewer-palette.png
 send_keys Return
-wait_for "$RECORD" client "$DISPATCH_BEFORE" 15 DispatchAction \
-    || fail "PHASE 4: a guest's palette row put no DispatchAction on the wire"
+wait_for "$RECORD" client "$CREATE_BEFORE" 15 CreateSession \
+    || fail "PHASE 4: a guest could not create a tab directly"
+wait_for_log_growth "opened a new tab" "$TABS_BEFORE" 15 \
+    || fail "PHASE 4: the guest's new tab was not opened"
+[ "$(count_client DispatchAction)" -eq "$DISPATCH_BEFORE" ] \
+    || fail "PHASE 4: New Tab unexpectedly routed through the owner"
+ACK_BEFORE=$(count_server ActionDispatched)
+CLOSE_BEFORE=$(count_client DispatchAction 'action={"type":"close_tab"}')
+send_keys ctrl+shift+p
+type_text "Close Tab"
+send_keys Return
+wait_for "$RECORD" client "$CLOSE_BEFORE" 15 DispatchAction 'action={"type":"close_tab"}' \
+    || fail "PHASE 4: a guest's Close Tab did not route through the owner"
 wait_for "$RECORD" server "$ACK_BEFORE" 15 ActionDispatched \
     || fail "PHASE 4: the server never acknowledged the dispatch"
 grep -q "automation action routed by the server" "$CLIENT_LOG" \

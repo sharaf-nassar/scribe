@@ -441,17 +441,19 @@ User keystrokes travel from the client through IPC to the server, which writes t
 
 Keyboard-originated input is marked so the server can clear persisted attention states before the next reconnect or handoff snapshot.
 
-Clipboard pastes follow the same path but may exceed the 4 KiB  message limit. The client chunks large pastes into multiple `KeyInput` messages, with bracketed-paste markers on the first and last chunks only.
+With session controls negotiated, [[crates/scribe-client/src/ipc_bridge.rs#IpcSink#atomic_paste]] sends up to 4 MiB in one `PasteInput`. The server checks the generation and owns the bracketed-paste transaction. Older hosts receive `KeyInput` chunks of at most 4 KiB. [[server#Remote Control#Remote input scheduling]] keeps remote keys, pastes and focus reports ordered per session so one blocked PTY does not stop other panes.
 
 ### Read Path
 
-Shell output flows from the PTY master fd through the server's ANSI processor () and metadata parser (), then is serialized as a  and sent to the attached client for GPU rendering.
+[[crates/scribe-server/src/ipc_server.rs#process_pty_chunk]] forwards filtered PTY bytes to each attached sink before committing them to the server's terminal. A commit cursor lets [[server#Remote Control#Flow Control]] reconcile concurrent output with a replacement snapshot.
+
+The [[client#GPUI Client Spike#IPC Bridge#Bounded inbound queue]] feeds one ordered parser batch at a time on the blocking pool. Paint and key encoding use the last complete pane projection while a new batch runs.
 
 OSC 52 clipboard reads and writes branch off this path through alacritty_terminal's `Event::ClipboardStore` / `Event::ClipboardLoad` callbacks and travel through the server-side policy engine plus a client round-trip to the host clipboard bridge. See  for the policy decision and the new  /  IPC pair.
 
 ### Reconnect Path
 
-When a client reconnects, the server sends a full screen snapshot of every subscribed session. The client rebuilds its terminal grid from this snapshot without any visible gap.
+On reconnect the client reconciles the session inventory and reattaches retained panes. The server sends a compressed [[common#Session Replay]] for each successful attach and a separate image scene for capable viewers.
 
 Active AI state is restored from the `SessionList` response before `AttachSessions` so the  tracker is populated immediately. The same response also carries an AI provider hint for sessions whose visible attention state was already dismissed, so reconnect preserves provider-aware behavior without reviving the indicator. The per-session `AiStateChanged` messages from `send_stored_metadata` arrive later as an idempotent overwrite.
 
@@ -471,7 +473,9 @@ The restore pipeline has three layers:  persists per-window snapshots and a glob
 
 Features 013 and 014 run the same pipeline between two machines: a client dials the owner's Tailscale or local-network listener, completes mutual TLS and device approval ([[protocol#Remote Protocol#Preamble Handshake]]), then speaks the ordinary message catalogue.
 
-The PTY still lives only on the owning machine, so `Hello` / `KeyInput` / `PtyOutput` / `SessionReplay` cross unchanged once the owning machine has approved the device and the version gate passes. The differences from the local path are three: the owning side wraps each remote writer in a bounded  queue that drops backlog and resyncs via `SessionReplay` rather than stalling the authoritative Term; single-writer window ownership gains  so a claim can displace the current controller (or land in lost control), a displacement the owner then enforces by barring the lost connection from mutating or re-attaching its old window (); and a dropped link drives the client's  instead of the local server-relaunch recovery. Terminal contents leave the device only inside that mutual TLS, to a device this machine's user approved, and only while a transport is enabled.
+The PTY stays on the host. [[server#Remote Control#Control Authorization]] enforces exclusive control or shared participation. Local and remote desktops have separate bounded output queues per connection. [[protocol#Remote Protocol#Remote Transport]] describes the optional binary encoding for PTY output and replay. The desktop writer flushes every frame, including the last one before it waits for a reply.
+
+The [[client#Remote Control#Reconnect State Machine]] redials the same host and assigned window without repeating uncertain input. A probe reply shares the ordered stream with bulk replay. Reading bytes extends its deadline within a fixed limit, but only the reply can confirm a round trip. A relayed Tailscale route can still add latency outside Scribe.
 
 ### Mobile Session Path
 

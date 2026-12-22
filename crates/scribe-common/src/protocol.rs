@@ -1154,6 +1154,9 @@ pub enum ClientMessage {
         /// by hand.
         #[serde(default)]
         lan_approval_dismiss: bool,
+        /// Accept `MessagePack` binary payloads for PTY output and session replay.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        binary_output: bool,
     },
     /// Close this window and destroy all its sessions.  Sent when the user
     /// chooses "Close this window only" from the close dialog.
@@ -1433,6 +1436,7 @@ pub enum ServerMessage {
     /// Fast path: raw PTY output bytes.
     PtyOutput {
         session_id: SessionId,
+        #[serde(deserialize_with = "crate::framing::deserialize_output_bytes")]
         data: Vec<u8>,
     },
     /// Full per-cell screen state, sent in response to `RequestSnapshot`.
@@ -3070,7 +3074,10 @@ mod tests {
         let hello_bytes = rmp_serde::to_vec_named(&hello).expect("serialize old Hello");
         let decoded_hello: ClientMessage =
             rmp_serde::from_slice(&hello_bytes).expect("deserialize old Hello");
-        assert!(matches!(decoded_hello, ClientMessage::Hello { pi_provider: false, .. }));
+        assert!(matches!(
+            decoded_hello,
+            ClientMessage::Hello { pi_provider: false, binary_output: false, .. }
+        ));
 
         let welcome = WelcomeWithoutPiProvider::Welcome {
             window_id: WindowId::new(),
@@ -3088,7 +3095,7 @@ mod tests {
     }
 
     #[test]
-    fn old_peers_ignore_new_pi_provider_capability_fields() {
+    fn old_peers_ignore_new_pi_provider_and_binary_output_capability_fields() {
         let hello = ClientMessage::Hello {
             window_id: Some(WindowId::new()),
             clipboard_gating: true,
@@ -3103,10 +3110,14 @@ mod tests {
             tab_transfer: false,
             ai_background_wait: true,
             lan_approval_dismiss: true,
+            binary_output: true,
         };
         let hello_bytes = rmp_serde::to_vec_named(&hello).expect("serialize new Hello");
         let _: HelloWithoutPiProvider =
             rmp_serde::from_slice(&hello_bytes).expect("old client schema decodes new Hello");
+        let decoded: ClientMessage =
+            rmp_serde::from_slice(&hello_bytes).expect("current schema decodes new Hello");
+        assert!(matches!(decoded, ClientMessage::Hello { binary_output: true, .. }));
 
         let welcome = ServerMessage::Welcome {
             session_controls: true,
@@ -3222,6 +3233,7 @@ mod tests {
             tab_transfer: false,
             ai_background_wait: true,
             lan_approval_dismiss: true,
+            binary_output: false,
         };
         let new_hello_bytes = rmp_serde::to_vec_named(&new_hello).expect("serialize new Hello");
         let _: HelloWithoutWorkspaceTransfer =
@@ -3301,6 +3313,7 @@ mod tests {
             tab_transfer: false,
             ai_background_wait: true,
             lan_approval_dismiss: true,
+            binary_output: false,
         };
         let new_hello_bytes = rmp_serde::to_vec_named(&new_hello).expect("serialize new Hello");
         let _: HelloWithoutWorkspaceMove =
@@ -3383,6 +3396,7 @@ mod tests {
             tab_transfer: true,
             ai_background_wait: true,
             lan_approval_dismiss: true,
+            binary_output: false,
         };
         let new_hello_bytes = rmp_serde::to_vec_named(&new_hello).expect("serialize new Hello");
         let _: HelloWithoutTabTransfer =

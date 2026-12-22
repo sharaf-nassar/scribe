@@ -26,7 +26,7 @@
 //! pane's firehose never stalls another's.
 
 use std::collections::HashMap;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Instant;
 
 use scribe_common::ids::SessionId;
@@ -1292,13 +1292,6 @@ impl PaneStream {
         flushed || rebuilt
     }
 
-    /// Whether either half of the pipeline is holding a synchronized update
-    /// that needs a timeout flush if its terminator never arrives.
-    #[must_use]
-    pub fn sync_armed(&self) -> bool {
-        self.sync_deadline().is_some()
-    }
-
     /// The nearest raw-frame or parser synchronized-update deadline.
     #[must_use]
     pub fn sync_deadline(&self) -> Option<Instant> {
@@ -1318,6 +1311,10 @@ impl PaneStream {
 /// same grid state in one pass, so a paint can never mix a fresh grid with a
 /// stale cursor or selection.
 pub struct PaneFrame {
+    /// Input routing follows the last complete frame, never a half-parsed replay.
+    pub vi_mode: bool,
+    pub mouse_modes: MouseModes,
+    keyboard_mode: KeyboardMode,
     /// The grid snapshot the pane paints.
     pub content: Arc<Content>,
     /// CPU image scene captured at the same commit as the text projection.
@@ -1345,6 +1342,9 @@ pub struct PaneFrame {
 impl PaneFrame {
     fn capture(terminal: &DisplayOnlyTerminal) -> Self {
         Self {
+            vi_mode: terminal.is_vi_mode(),
+            mouse_modes: terminal.mouse_modes(),
+            keyboard_mode: terminal.keyboard_mode(true),
             history: Arc::clone(&terminal.history),
             history_rows: terminal.history_rows,
             alt_screen: terminal.term.mode().contains(TermMode::ALT_SCREEN),
@@ -1359,6 +1359,57 @@ impl PaneFrame {
     }
 }
 
+/// Local edits are idempotent: input is sent immediately, only its viewport
+/// effects can wait for an in-flight parse. Never store input bytes here.
+#[derive(Default)]
+struct ViewEdits {
+    clear_selection: bool,
+    scroll_bottom: bool,
+    dimensions: Option<(usize, usize)>,
+    split_scroll: Option<SplitScrollEligibility>,
+    history_rows: Option<usize>,
+}
+
+impl ViewEdits {
+    // A render may repeat a request while the new frame is being captured.
+    // An already-satisfied request must not restart that capture indefinitely.
+    fn changes(&self, frame: &PaneFrame, selection_active: bool) -> bool {
+        (self.clear_selection && selection_active)
+            || (self.scroll_bottom && frame.content.display_offset != 0)
+            || self.dimensions.is_some_and(|size| size != frame.dimensions)
+            || self.split_scroll.is_some_and(|gate| gate != frame.split_scroll)
+            || self.history_rows.is_some_and(|rows| rows != frame.history_rows)
+    }
+
+    fn apply(self, terminal: &mut DisplayOnlyTerminal) {
+        if self.clear_selection {
+            terminal.clear_selection();
+        }
+        if let Some((columns, lines)) = self.dimensions
+            && terminal.dimensions() != (columns, lines)
+        {
+            terminal.resize(columns, lines);
+        }
+        if let Some(rows) = self.history_rows {
+            terminal.set_history_rows(rows);
+        }
+        if let Some(eligibility) = self.split_scroll {
+            terminal.set_split_scroll_eligibility(eligibility);
+        }
+        if self.scroll_bottom {
+            terminal.scroll(Scroll::Bottom);
+        }
+    }
+}
+
+struct Publication {
+    frame: Arc<PaneFrame>,
+    sync_deadline: Option<Instant>,
+    frames_queued: bool,
+    selection_active: bool,
+    pending: Option<ViewEdits>,
+}
+
 /// One pane: the parse pipeline plus the render projection published from it.
 ///
 /// Held behind an [`Arc`] so a caller resolves the pane under the [`PaneGrids`]
@@ -1366,7 +1417,7 @@ impl PaneFrame {
 /// VTE parse off the registry and out of every other pane's way.
 pub struct PaneGrid {
     stream: Mutex<PaneStream>,
-    published: Mutex<Arc<PaneFrame>>,
+    published: Mutex<Publication>,
 }
 
 impl PaneGrid {
@@ -1375,77 +1426,155 @@ impl PaneGrid {
         let published = Arc::new(PaneFrame::capture(&terminal));
         Self {
             stream: Mutex::new(PaneStream { queue: SyncFrameQueue::default(), terminal }),
-            published: Mutex::new(published),
+            published: Mutex::new(Publication {
+                frame: published,
+                sync_deadline: None,
+                frames_queued: false,
+                selection_active: false,
+                pending: None,
+            }),
         }
     }
 
     /// Runs `edit` against the pane's parse pipeline and republishes the
     /// projection the paint pass reads.
     ///
-    /// Every mutation of the grid goes through here, which is what lets the
-    /// projection be republished unconditionally rather than guessing which
-    /// edits changed something paintable.
-    ///
     /// `None` when the pane's lock is poisoned, matching how the rest of the
     /// client degrades a poisoned pane to a no-op instead of panicking the
     /// thread that touched it.
-    pub fn with_stream<R>(&self, edit: impl FnOnce(&mut PaneStream) -> R) -> Option<R> {
+    ///
+    /// The second result flags a local edit folded into this publication,
+    /// even when the output itself didn't require a redraw.
+    pub fn with_stream<R>(&self, edit: impl FnOnce(&mut PaneStream) -> R) -> Option<(R, bool)> {
         let Ok(mut stream) = self.stream.lock() else {
             tracing::warn!("pane stream mutex poisoned; dropping a grid update");
             return None;
         };
         let result = edit(&mut stream);
-        let frame = Arc::new(PaneFrame::capture(&stream.terminal));
-        if let Ok(mut published) = self.published.lock() {
-            *published = frame;
+        Some((result, self.publish(stream)))
+    }
+
+    fn publish(&self, mut stream: MutexGuard<'_, PaneStream>) -> bool {
+        let mut edited = false;
+        loop {
+            let frame = Arc::new(PaneFrame::capture(&stream.terminal));
+            let Ok(mut published) = self.published.lock() else { return edited };
+            let selection_active = stream.terminal.selection.range().is_some();
+            if let Some(pending) =
+                published.pending.take().filter(|edits| edits.changes(&frame, selection_active))
+            {
+                drop(published);
+                pending.apply(&mut stream.terminal);
+                edited = true;
+                continue;
+            }
+            published.sync_deadline = stream.sync_deadline();
+            published.frames_queued = stream.queue.has_frames();
+            published.selection_active = selection_active;
+            let previous = std::mem::replace(&mut published.frame, frame);
+            // A contending request must either reach this pass or acquire the
+            // idle stream itself. Release the stream before opening that gate.
+            drop(stream);
+            drop(published);
+            drop(previous);
+            return edited;
         }
-        Some(result)
+    }
+
+    /// Hand off to a busy publisher without waiting for its parse. The only
+    /// reverse lock acquisition is a try-lock under the publication lock.
+    fn edit_view(&self, edit: impl FnOnce(&mut ViewEdits)) {
+        let Ok(mut published) = self.published.lock() else { return };
+        let mut pending = published.pending.take().unwrap_or_default();
+        edit(&mut pending);
+        let Ok(mut stream) = self.stream.try_lock() else {
+            published.pending = Some(pending);
+            return;
+        };
+        drop(published);
+        pending.apply(&mut stream.terminal);
+        self.publish(stream);
     }
 
     /// Runs `edit` against the pane's grid. Shorthand for the common
     /// [`Self::with_stream`] that never touches the frame queue.
     pub fn with_terminal<R>(&self, edit: impl FnOnce(&mut DisplayOnlyTerminal) -> R) -> Option<R> {
-        self.with_stream(|stream| edit(&mut stream.terminal))
+        self.with_stream(|stream| edit(&mut stream.terminal)).map(|(result, _)| result)
+    }
+
+    /// Optional paint-time lookups can wait for the next publication.
+    pub fn try_read<R>(&self, read: impl FnOnce(&mut DisplayOnlyTerminal) -> R) -> Option<R> {
+        let mut stream = self.stream.try_lock().ok()?;
+        let result = read(&mut stream.terminal);
+        let published = self.published.lock().ok()?;
+        if published.pending.is_some() {
+            drop(published);
+            self.publish(stream);
+        } else {
+            drop(stream);
+        }
+        Some(result)
     }
 
     /// The published render projection.
     #[must_use]
     pub fn frame(&self) -> Option<Arc<PaneFrame>> {
-        self.published.lock().ok().map(|published| Arc::clone(&published))
+        self.published.lock().ok().map(|published| Arc::clone(&published.frame))
+    }
+
+    pub fn clear_selection(&self) -> bool {
+        if !self.published.lock().is_ok_and(|published| published.selection_active) {
+            return false;
+        }
+        self.edit_view(|pending| pending.clear_selection = true);
+        true
+    }
+
+    pub fn scroll_bottom_for_input(&self) {
+        self.edit_view(|pending| {
+            pending.split_scroll = Some(SplitScrollEligibility::default());
+            pending.scroll_bottom = true;
+        });
+    }
+
+    pub fn resize(&self, dimensions: (usize, usize)) -> bool {
+        // Even a matching old publication can be mid-reshape to replay geometry.
+        if self.try_read(|terminal| terminal.dimensions()) == Some(dimensions) {
+            return false;
+        }
+        self.edit_view(|pending| pending.dimensions = Some(dimensions));
+        true
+    }
+
+    pub fn set_split_scroll_eligibility(&self, eligibility: SplitScrollEligibility) {
+        self.edit_view(|pending| pending.split_scroll = Some(eligibility));
     }
 
     /// Publish `rows` of scrollback with every frame, or stop with `0`.
     pub fn set_history_rows(&self, rows: usize) {
-        self.with_terminal(|terminal| terminal.set_history_rows(rows));
+        self.edit_view(|pending| pending.history_rows = Some(rows));
     }
 
-    /// Read this pane's negotiated keyboard mode without republishing its
-    /// render projection.
+    /// Opting out of Kitty leaves the published DEC modes intact.
     #[must_use]
     pub fn keyboard_mode(&self, keyboard_protocol_enhanced: bool) -> Option<KeyboardMode> {
-        self.stream
-            .lock()
-            .ok()
-            .map(|stream| stream.terminal.keyboard_mode(keyboard_protocol_enhanced))
+        let mut mode = self.frame()?.keyboard_mode;
+        if !keyboard_protocol_enhanced {
+            mode.kitty = KittyFlags::legacy_set();
+        }
+        Some(mode)
     }
 
     /// The nearest raw-frame or parser synchronized-update deadline.
-    ///
-    /// Read-only, so it deliberately skips the republish [`Self::with_stream`]
-    /// does: the expiry task polls this across every pane.
     #[must_use]
     pub fn sync_deadline(&self) -> Option<Instant> {
-        self.stream.lock().ok().and_then(|stream| stream.sync_deadline())
+        self.published.lock().ok()?.sync_deadline
     }
 
     /// Whether committed bursts remain queued behind the pacer.
-    ///
-    /// Read-only for the same reason [`Self::sync_deadline`] is: the pacer polls
-    /// this across every pane on every frame interval, and a pane with nothing
-    /// queued must not pay for a projection republish to say so.
     #[must_use]
     pub fn has_queued_frames(&self) -> bool {
-        self.stream.lock().is_ok_and(|stream| stream.queue.has_frames())
+        self.published.lock().is_ok_and(|published| published.frames_queued)
     }
 
     /// Presents this pane's next queued burst, returning how many repaints that
@@ -1461,7 +1590,7 @@ impl PaneGrid {
         self.with_stream(|stream| {
             usize::from(present_queued_burst(&mut stream.queue, &mut stream.terminal))
         })
-        .unwrap_or(0)
+        .map_or(0, |(redraws, edited)| redraws.max(usize::from(edited)))
     }
 
     /// Commits every synchronized update on this pane whose deadline has
@@ -1473,6 +1602,9 @@ impl PaneGrid {
     /// other committed burst is, so an expiry cannot jump the queue ahead of the
     /// frames already waiting on it.
     pub fn flush_expired_sync(&self, now: Instant) -> usize {
+        if self.sync_deadline().is_none_or(|deadline| deadline > now) {
+            return 0;
+        }
         self.with_stream(|stream| {
             let mut redraws = usize::from(stream.terminal.flush_parser_sync_timeout(now));
             if stream.queue.flush_raw_timeout(now) {
@@ -1481,7 +1613,7 @@ impl PaneGrid {
             }
             redraws
         })
-        .unwrap_or(0)
+        .map_or(0, |(redraws, edited)| redraws.max(usize::from(edited)))
     }
 }
 
@@ -2103,6 +2235,42 @@ mod tests {
                 after.rows.iter().zip(&terminal.content().rows).all(|(a, b)| Arc::ptr_eq(a, b))
             );
         }
+    }
+
+    #[test]
+    fn contended_view_edits_follow_a_read_and_coalesce_to_the_latest_size() {
+        let pane = PaneGrid::new(20, 3);
+        pane.try_read(|_| {
+            pane.resize((30, 4));
+            pane.resize((40, 5));
+            pane.set_history_rows(2);
+            assert_eq!(pane.frame().unwrap().dimensions, (20, 3));
+        })
+        .unwrap();
+        let frame = pane.frame().unwrap();
+        assert_eq!(frame.dimensions, (40, 5));
+        assert_eq!(frame.history_rows, 2);
+        let ((), edited) = pane.with_stream(|_| pane.set_history_rows(2)).unwrap();
+        assert!(!edited, "an identical render request must not trigger another capture");
+    }
+
+    #[test]
+    fn sync_deadline_and_pacer_remain_readable_during_a_parse() {
+        let pane = PaneGrid::new(20, 3);
+        pane.with_stream(|stream| {
+            assert!(stream.queue.queue_output_frames(b"queued"));
+            assert!(!stream.queue.queue_output_frames(b"\x1b[?2026hrest"));
+        });
+        let deadline = pane.sync_deadline().unwrap();
+        pane.with_stream(|_| {
+            assert!(pane.has_queued_frames());
+            assert_eq!(pane.sync_deadline(), Some(deadline));
+        });
+        assert_eq!(pane.present_next_burst(), 1);
+        assert!(!pane.has_queued_frames());
+        assert_eq!(pane.flush_expired_sync(deadline), 1);
+        assert_eq!(pane.sync_deadline(), None);
+        assert!(pane.frame().unwrap().content.text().starts_with("queuedrest"));
     }
 
     // @lat: [[test#GPUI Terminal Viewport#A parse in flight blocks neither the registry nor a paint]]

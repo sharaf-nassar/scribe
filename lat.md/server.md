@@ -2015,7 +2015,9 @@ Feature 015 fans that per-connection queue out per participant: a session's `cli
 
 `AttachedSinks` sits behind a **std** mutex, not a Tokio one. Every operation on it — buffer append, enqueue, membership edit — is non-blocking, so the compiler now rejects any attempt to hold the per-session set across a sink await. The prior Tokio mutex was held across the inline local write, which is how one stalled client could serialize the whole session's fan-out.
 
-`PtyOutput` frames are coalesced in the queue; on overflow `drop_pty_backlog` drops that connection's queued output and marks the affected sessions replay-dirty, and `send_resync_replay` sends a fresh `SessionReplay` when the consumer drains (catch-up-to-current, mirroring tmux `%pause`). Control frames — the takeover notice, session-exit, workspace updates, the sever `RemoteDisconnect` — ride an `OutFrame::Keep` lane the backlog drop leaves intact, so they are never lost. Clients already treat any `SessionReplay` as full pane-state replacement, so resync needs no new client logic.
+[[crates/scribe-server/src/ipc_server.rs#drop_pty_backlog]] drops that connection's incremental output and marks affected sessions for replacement. Takeover, exit, workspace and disconnect messages remain ordered. [[crates/scribe-server/src/ipc_server.rs#output_queue_drain]] drains a finite prefix before each repair so a busy sibling cannot starve it. A write failure or permanent overflow wakes the read loop to detach the participant.
+
+[[crates/scribe-server/src/ipc_server.rs#repair_session]] serializes replacements with attach and resize. It buffers only the affected sinks and waits for any PTY read already forwarded to reach the Term before snapshotting. After compression it enqueues the replacement, then releases only commits newer than the snapshot and metadata the snapshot cannot reproduce. A second overflow schedules another repair. A shed image delta also requires a fresh canonical scene.
 
 Beyond that per-`PtyOutput` overflow, the queue also bounds its TOTAL footprint so a stalled consumer cannot grow unbounded on the `Keep` (control/replay) frames the `PtyOutput` cap does not govern: `enforce_queue_ceiling` caps total queued bytes (`OUTPUT_QUEUE_TOTAL_BYTES`, 16 MiB) and frame count (`OUTPUT_QUEUE_MAX_FRAMES`) with a shed-then-close policy. It sheds droppable session backlog first and closes only when ordinary control traffic still cannot fit (FR-013); reconnect is not a recovery for a replay that deterministically exceeds the same ceiling.
 
@@ -2024,6 +2026,12 @@ Combined terminal-image replay therefore preflights the whole atomic burst again
 [[crates/scribe-server/src/ipc_server.rs#enable_tcp_keepalive]] starts probing an idle TCP connection after 60 s and repeats every 15 s. The OS decides how many unanswered probes end the connection. Independently, [[crates/scribe-server/src/ipc_server.rs#REMOTE_IDLE_READ_TIMEOUT]] limits each remote frame read to 30 minutes, including before `Hello`. Watching output without sending frames can reach this limit even on a healthy network.
 
 When a sleeping laptop loses its connection, [[crates/scribe-server/src/ipc_server.rs#detach_client_window]] removes its sinks and viewport reports. Remaining participants can regain space. Keepalive releases abandoned connections. The [[client#Remote Control#Reconnect State Machine|remote desktop supervisor]] checks the application connection and handles recovery on wake.
+
+### Remote input scheduling
+
+[[crates/scribe-server/src/ipc_server/remote_input.rs#Pending]] keeps remote keys, paste and focus events ordered per session. A stalled PTY does not block other panes or the window's link probes.
+
+The connection admits at most 1024 input jobs and 8 MiB of paste text, counting active jobs. Overflow closes the stream instead of dropping a command prefix. Before starting a write the server checks attachment and ownership, then rechecks control and generation on each writable attempt. No window registry lock spans a blocked write. Disconnect cancels unstarted jobs. An already started transaction retains its handoff guard through the final byte, including a bracketed paste's end marker, unless the session ends. Input never retries on another connection.
 
 ### Disable and Sever
 

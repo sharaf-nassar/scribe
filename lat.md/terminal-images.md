@@ -944,22 +944,11 @@ scene it can never complete.
 
 ### Replay debt
 
-A sink owes a replay in exactly two situations: it just attached, or its queued
-output was shed.
+A capable sink needs a full scene when it attaches or loses image updates. A text replay alone cannot reconstruct pixels.
 
-Either way what the viewer has seen no longer describes the session.
-[[crates/scribe-server/src/ipc_server.rs#AttachedSinks#fan_out_images]] detects
-the shed case at the moment the queue refuses a frame, which is synchronous and
-race-free, and stops sending deltas to that sink.
+[[crates/scribe-server/src/ipc_server.rs#AttachedSinks#fan_out_images]] stops sending deltas when the queue refuses an image record. A different pane can also trigger overflow after a record was accepted. [[crates/scribe-server/src/ipc_server.rs#drop_pty_backlog]] records those losses by session in `dirty_images` on the affected connection. A replacement scene queued before repair clears that entry.
 
-Each way of accruing debt has a drain that fires when it happens.
-[[crates/scribe-server/src/ipc_server.rs#drain_image_replay_debt]] pays a fresh
-sink at the end of its attach, from canonical state and with no PTY read to ride
-on, because an application that has gone quiet would otherwise leave that viewer
-in front of an imageless pane indefinitely; the committed-read path drains the
-shed case on the session's next commit. An unlatched or disabled session skips
-the drain entirely, so a scene the master switch retired never reaches a viewer
-that joins afterwards.
+[[crates/scribe-server/src/ipc_server.rs#drain_image_replay_debt]] runs after attach and after an overflow repair releases buffered output. This also repairs an idle pane without waiting for another PTY read. The committed-read path can deliver the scene sooner. Sessions without enabled image sharing skip the drain.
 
 [[crates/scribe-server/src/ipc_server.rs#AttachedSinks#fan_out_image_replay]]
 delivers one planned burst to every sink that owes one and clears their debt
@@ -970,9 +959,7 @@ scene is queued whole. An unaffordable scene is replaced whole by the same
 truthful two-record empty-scene `Begin`/`Commit`, with a `quota_exceeded` typed
 rejection on `Begin`; shedding the full burst would loop, while enqueuing it on
 the Keep lane would close the connection and make reconnect repeat the same
-failure. The plan is still built once from canonical state however many sinks
-receive it, so the server never retains a canonical per-sink scene and recovery
-cost does not grow with viewer count.
+failure. The server builds the plan once from canonical state, but each viewer has its own queue budget and transfer cost. A quota warning describes the rejected plan, not the bytes sent.
 
 ## Staged Client Image Replay
 

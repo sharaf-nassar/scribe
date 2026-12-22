@@ -32,6 +32,7 @@ pub struct SessionReplay {
     pub cursor_visible: bool,
     pub alt_screen: bool,
     /// zstd-compressed ANSI replay bytes (output of `snapshot_to_ansi`).
+    #[serde(deserialize_with = "crate::framing::deserialize_output_bytes")]
     pub replay_zstd: Vec<u8>,
 }
 
