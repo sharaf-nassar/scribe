@@ -380,6 +380,7 @@ mod tests {
             task_label: None,
             codex_task_label: None,
             cwd: None,
+            cwd_reported: None,
             context: None,
             ai_state: None,
             ai_provider_hint: None,

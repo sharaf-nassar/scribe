@@ -497,6 +497,36 @@ impl TabSessions {
         true
     }
 
+    /// Move a contiguous group to a boundary in the original strip. A session
+    /// arriving, leaving or changing position during the gesture cancels it.
+    pub fn move_group(
+        &mut self,
+        workspace_id: WorkspaceId,
+        original: &[SessionId],
+        group: std::ops::Range<usize>,
+        boundary: usize,
+    ) -> bool {
+        let Some(region) = self.region_mut(workspace_id) else { return false };
+        if group.is_empty()
+            || group.end > region.len()
+            || region.tabs.iter().map(|tab| tab.session_id).ne(original.iter().copied())
+        {
+            return false;
+        }
+        let showing = region.active_session();
+        if boundary < group.start {
+            let Some(tabs) = region.tabs.get_mut(boundary..group.end) else { return false };
+            tabs.rotate_right(group.len());
+        } else if boundary > group.end {
+            let Some(tabs) = region.tabs.get_mut(group.start..boundary) else { return false };
+            tabs.rotate_left(group.len());
+        } else {
+            return false;
+        }
+        region.keep_showing(showing);
+        true
+    }
+
     /// Keep each project's tabs together without changing the shown session,
     /// physical region or the launch FIFO. Arrivals follow existing members.
     pub fn group_projects(

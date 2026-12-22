@@ -24,7 +24,9 @@ use scribe_common::ids::{SessionId, WorkspaceId};
 /// Where a landing gap opens.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum GapSlot {
-    /// Before this tab.
+    /// Before this tab and its project label.
+    BeforeGroup(SessionId),
+    /// Before this tab, after any project label.
     Before(SessionId),
     /// After this tab, the last of its bar.
     After(SessionId),

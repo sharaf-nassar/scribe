@@ -80,7 +80,7 @@ pub struct ChromeMetadata {
     sessions: HashMap<SessionId, SessionChrome>,
     /// Invalidates path grouping without scanning paths on every redraw.
     pub cwd_revision: u64,
-    workspaces: HashMap<WorkspaceId, String>,
+    workspaces: HashMap<WorkspaceId, (String, Option<PathBuf>)>,
 }
 
 impl ChromeMetadata {
@@ -99,7 +99,13 @@ impl ChromeMetadata {
     /// The display name of a workspace, if the server has named it.
     #[must_use]
     pub fn workspace_name(&self, workspace_id: WorkspaceId) -> Option<&str> {
-        self.workspaces.get(&workspace_id).map(String::as_str)
+        self.workspaces.get(&workspace_id).map(|(name, _)| name.as_str())
+    }
+
+    /// Compare replies with the last project announced on this connection.
+    #[must_use]
+    pub fn workspace_root(&self, workspace_id: WorkspaceId) -> Option<&std::path::Path> {
+        self.workspaces.get(&workspace_id)?.1.as_deref()
     }
 
     /// Record a pane's new working directory (`CwdChanged`).
@@ -141,11 +147,16 @@ impl ChromeMetadata {
     ///
     /// An empty name clears the entry so the status bar drops the segment
     /// rather than rendering a blank one.
-    pub fn name_workspace(&mut self, workspace_id: WorkspaceId, name: String) {
+    pub fn name_workspace(
+        &mut self,
+        workspace_id: WorkspaceId,
+        name: String,
+        root: Option<PathBuf>,
+    ) {
         if name.trim().is_empty() {
             self.workspaces.remove(&workspace_id);
         } else {
-            self.workspaces.insert(workspace_id, name);
+            self.workspaces.insert(workspace_id, (name, root));
         }
     }
 
@@ -195,7 +206,7 @@ impl ChromeMetadata {
         self.workspaces.clear();
         for workspace in workspaces {
             if let Some(name) = workspace.name.clone() {
-                self.name_workspace(workspace.workspace_id, name);
+                self.name_workspace(workspace.workspace_id, name, workspace.project_root.clone());
             }
         }
     }

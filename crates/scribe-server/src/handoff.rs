@@ -286,6 +286,9 @@ pub struct HandoffSession {
     /// Original launch intent, appended to preserve older positional fields.
     #[serde(default)]
     pub ai_launch_origin: Option<bool>,
+    /// Absent on older senders: preserve their known CWD rather than probing the outer shell.
+    #[serde(default)]
+    pub cwd_reported: Option<bool>,
 }
 
 fn default_shell_name() -> String {

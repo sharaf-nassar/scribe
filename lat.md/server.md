@@ -298,7 +298,11 @@ Reuse and the client's 150 ms debounce cover disjoint cases. Against an idle ses
 
 Shells emit OSC 7 from their prompt hook, so the same directory is reported on every command. The server tracks the last CWD it pushed through the metadata pipeline per session and drops a repeat before any further work.
 
-Suppression runs ahead of the registry write, the `CwdChanged` and `GitBranch` frames, the `.git/HEAD` walk and the workspace-manager write lock, so an unchanged directory costs one registry compare per prompt instead of two client frames and a filesystem walk. A report that survives the check is the invalidation signal for anything caching per-CWD state. The tracked value is per server process and is not carried in handoff state, so the first report after a hot reload still reaches clients that only saw the previous process. The `/proc` fallback and the hook channel feed the same pipeline and are deduplicated by the same check.
+Suppression runs ahead of the registry write, the `CwdChanged` and `GitBranch` frames, the `.git/HEAD` walk and the workspace-manager write lock, so an unchanged directory costs one registry compare per prompt instead of two client frames and a filesystem walk. A report that survives the check is the invalidation signal for anything caching per-CWD state. Suppression starts over at handoff, so the first report after a hot reload still reaches clients that only saw the previous process. The `/proc` fallback and the hook channel feed the same pipeline and are deduplicated by the same check.
+
+[[crates/scribe-server/src/ipc_server.rs#publish_cwd_report]] sends the directory to attached sinks and to other participants in the session's owning window, so an inactive tab's project stays current before attach. The server enables this metadata queue only after queuing `Welcome`, or at registration for a legacy connection without `Hello`. It sends `CwdChanged` and any resulting `WorkspaceNamed` without adding a terminal sink. Participants already attached receive the frames through their existing sink, including its replay buffer.
+
+The server records the report and enqueues the frames while holding the live-session, share, workspace and attached-sink guards in that order. This keeps the session directory, selected project and recipients consistent during a move. CI refresh runs after those guards are released.
 
 ### Retained Prompt History
 
@@ -478,7 +482,7 @@ Handoff activation rebuilds projects from admitted sessions' stored CWDs and the
 
 Fresh sessions seed `CwdChanged` from the effective absolute PTY launch directory.
 
-[[crates/scribe-server/src/ipc_server.rs#handle_subscribe]] replays the current CWD once per distinct attached session in each request. A subscriber can miss a CWD sent before attach, so even a cached report goes to that subscriber. Until a report arrives, the server probes `/proc/{pid}/cwd` on Linux or `proc_pidinfo` on macOS to correct a stale launch directory. A changed result is stored and sent once to all attached viewers instead of also replaying it to the subscriber. A concurrent shell report wins. A title change without OSC 7 still probes the process for later changes.
+[[crates/scribe-server/src/ipc_server.rs#handle_subscribe]] replays the current CWD once per distinct attached session in each request. A subscriber can miss a CWD sent before attach, so even a cached report goes to that subscriber. For an unconfirmed launch directory the server probes `/proc/{pid}/cwd` on Linux or `proc_pidinfo` on macOS. A reported CWD remains authoritative across handoff: subscribing to a restored nested shell must not replace its directory with that of the outer process. A changed result is stored and sent once to all attached viewers instead of also replaying it to the subscriber. A concurrent shell report wins. A title change without OSC 7 still probes the process for later changes.
 
 ### Accent Colors
 
@@ -806,10 +810,13 @@ Write capability combines connection ownership with an installed `bd` executable
 admits only the local owner of a `SingleController` window. The workspace must
 belong to that window and supply its project root. Remote, shared, displaced,
 and foreign-workspace writers never reach `bd`; the server silently ignores
-their frames. A supplied `expected_project_root` must match the authorized
-project before execution. [[crates/scribe-server/src/ipc_server.rs#send_project_read]]
-rechecks the window, region and root after asynchronous work, before queuing
-board, detail, graph or write replies.
+their frames. A missing or mismatched `expected_project_root` returns
+`PreconditionFailed` to an authorized caller without invoking `bd`.
+[[crates/scribe-server/src/ipc_server.rs#send_project_read]] rechecks the
+window, region and root before queuing board, detail or graph replies.
+[[crates/scribe-server/src/ipc_server.rs#send_beads_write_result]] instead
+acknowledges an admitted write to its original owner even after a project
+switch. The result echoes the request root, never the replacement project's path.
 
 [[crates/scribe-server/src/beads_board.rs#BeadsBoardCache#write_available]]
 advertises writes when executable discovery finds `bd` on PATH or a standard
@@ -929,6 +936,8 @@ One window survives by construction: bind and ACK are two syscalls, so abrupt re
 The HandoffState contains per-session metadata, per-session replay payload, and workspace layout state for restart handoff.
 
 Per-session payloads include independent optional window and icon titles, shell basename, remote context, provider task label, CWD, AI state (including optional provider conversation IDs used for resume behavior), and a  carrying the zstd-compressed ANSI replay for the session's visible grid plus scrollback. Missing native titles remain `None` across takeover instead of becoming a literal fallback title. File descriptors are transferred one-for-one with the serialized session list.
+
+The optional `cwd_reported` flag distinguishes a reported directory from an unconfirmed launch or subscribe-time probe. When an older sender omits the flag, the successor preserves any known path; a missing path remains eligible for a probe.
 
 Each session also carries an additive `#[serde(default)]` prompt-history payload, so a server upgrade leaves every AI pane's prompt bar standing; see [[server#Server#Sessions#Retained Prompt History]]. A sender that predates the field just means the first prompt after the upgrade rebuilds the history.
 

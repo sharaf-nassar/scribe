@@ -33,7 +33,8 @@ struct Boxes {
 #[derive(Default)]
 struct StripScroll {
     handle: gpui::ScrollHandle,
-    revealed: Option<(SessionId, usize, usize, u32)>,
+    revealed: Option<(SessionId, usize, usize)>,
+    width: Option<u32>,
 }
 
 /// One window's painted tab boxes, shared by every bar that paints tabs.
@@ -62,6 +63,11 @@ impl PaintedTabs {
     /// A zero-ink overlay recording the landing gap it sits in.
     #[must_use]
     pub fn gap_probe(&self, slot: GapSlot) -> AnyElement {
+        // Hit testing needs the actual span at this index, on either side of the label.
+        let slot = match slot {
+            GapSlot::BeforeGroup(id) => GapSlot::Before(id),
+            other => other,
+        };
         let store = self.clone();
         Self::probe(move |span| {
             store.0.borrow_mut().gaps.insert(slot, span);
@@ -99,12 +105,18 @@ impl PaintedTabs {
         &self,
         first: SessionId,
         active: Option<(SessionId, usize)>,
-        count: usize,
-        width: f32,
+        (count, width): (usize, f32),
+        window: &gpui::Window,
     ) -> gpui::ScrollHandle {
         let mut boxes = self.0.borrow_mut();
         let strip = boxes.strips.entry(first).or_default();
-        let reveal = active.map(|(id, index)| (id, index, count, width.to_bits()));
+        let reveal = active.map(|(id, index)| (id, index, count));
+        // GPUI applies scroll_to_item before it records the new viewport and overflow.
+        if strip.width.replace(width.to_bits()) != Some(width.to_bits()) {
+            strip.revealed = None;
+            window.request_animation_frame();
+            return strip.handle.clone();
+        }
         if strip.revealed != reveal
             && let Some((id, index)) = active
         {
@@ -113,6 +125,38 @@ impl PaintedTabs {
         }
         strip.revealed = reveal;
         strip.handle.clone()
+    }
+
+    /// Move the strip under a held drag. Use the actual scroll viewport,
+    /// since the titlebar controls may occupy part of the region's width.
+    pub fn scroll_at_edge(&self, first: SessionId, pointer_x: f32, step: f32) -> bool {
+        let boxes = self.0.borrow();
+        let Some(strip) = boxes.strips.get(&first) else { return false };
+        let handle = &strip.handle;
+        let bounds = handle.bounds();
+        let edge = 28.0_f32.min(f32::from(bounds.size.width) / 3.0);
+        let mut offset = handle.offset();
+        let delta = if pointer_x < f32::from(bounds.left()) + edge {
+            step
+        } else if pointer_x > f32::from(bounds.right()) - edge {
+            -step
+        } else {
+            return false;
+        };
+        let next = (offset.x + gpui::px(delta)).clamp(-handle.max_offset().x, gpui::px(0.0));
+        if next == offset.x {
+            return false;
+        }
+        offset.x = next;
+        handle.set_offset(offset);
+        true
+    }
+
+    /// A cancelled drag may have scrolled the selected tab out of view.
+    pub fn reveal_selection(&self, first: SessionId) {
+        if let Some(strip) = self.0.borrow_mut().strips.get_mut(&first) {
+            strip.revealed = None;
+        }
     }
 
     /// The painted width of one tab in a bar, `0.0` when none has painted.

@@ -1025,7 +1025,7 @@ pub enum ClientMessage {
         issue_id: String,
         verb: BeadsIssueWrite,
         guards: BeadsIssueWriteGuards,
-        /// Compare only. The server always resolves its own authorized root.
+        /// Required for mutation; omitted by older peers. Never used as the execution path.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         expected_project_root: Option<PathBuf>,
     },
@@ -1604,6 +1604,9 @@ pub enum ServerMessage {
         workspace_id: WorkspaceId,
         issue_id: String,
         result: BeadsIssueWriteResult,
+        /// Echoes the request guard, including on refusal. Older servers omit it.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        project_root: Option<PathBuf>,
     },
     /// Correlated outcome of one [`ClientMessage::TransferWorkspace`] request.
     WorkspaceTransferResult {
@@ -4244,7 +4247,7 @@ mod tests {
 
     // @lat: [[protocol#Client Messages#Beads issue writes#Named MessagePack round trip]]
     #[test]
-    fn beads_issue_write_messages_round_trip_every_verb_and_result() {
+    fn beads_issue_write_messages_round_trip_every_verb() {
         let workspace_id = WorkspaceId::new();
         let guard_sets = [
             BeadsIssueWriteGuards {
@@ -4298,17 +4301,33 @@ mod tests {
                 ));
             }
         }
+    }
 
-        let results = vec![
+    // @lat: [[protocol#Client Messages#Beads issue writes#Named MessagePack round trip]]
+    #[test]
+    fn beads_issue_write_result_is_compatible_with_rootless_named_replies() {
+        #[derive(Serialize, Deserialize)]
+        #[serde(tag = "type")]
+        enum LegacyReply {
+            BeadsIssueWriteResult {
+                workspace_id: WorkspaceId,
+                issue_id: String,
+                result: BeadsIssueWriteResult,
+            },
+        }
+        let workspace_id = WorkspaceId::new();
+        let results = [
             BeadsIssueWriteResult::Applied { generation: 42 },
             BeadsIssueWriteResult::PreconditionFailed,
             BeadsIssueWriteResult::Failed { reason: "bd exited 1".into() },
         ];
         for expected in results {
+            let root = Some(PathBuf::from("/work/scribe"));
             let message = ServerMessage::BeadsIssueWriteResult {
                 workspace_id,
                 issue_id: "scribe-5wh1.11".into(),
                 result: expected.clone(),
+                project_root: root.clone(),
             };
             let bytes = rmp_serde::to_vec_named(&message).expect("serialize issue write result");
             let decoded: ServerMessage =
@@ -4319,9 +4338,18 @@ mod tests {
                     workspace_id: decoded_id,
                     issue_id,
                     result,
+                    project_root,
                 } if decoded_id == workspace_id
+                    && project_root == root
                     && issue_id == "scribe-5wh1.11"
                     && result == expected
+            ));
+            let legacy: LegacyReply = rmp_serde::from_slice(&bytes).expect("legacy decoder");
+            let legacy_bytes = rmp_serde::to_vec_named(&legacy).expect("legacy encoder");
+            assert!(matches!(
+                rmp_serde::from_slice::<ServerMessage>(&legacy_bytes).expect("legacy reply"),
+                ServerMessage::BeadsIssueWriteResult { project_root: None, result, .. }
+                    if result == expected
             ));
         }
     }

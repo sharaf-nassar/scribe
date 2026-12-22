@@ -217,7 +217,7 @@ pub enum TabActivationSource {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TitlebarWorkspaceDragSource {
     /// A pill attached to the first tab in a titlebar workspace run.
-    TabIndex(usize),
+    TabIndex(usize, Point<Pixels>),
     /// A standalone pill for a top-row workspace with no tabs.
     Workspace(WorkspaceId),
 }
@@ -703,18 +703,39 @@ impl TitlebarView {
 
     /// Replace the tab strip.
     pub fn set_tabs(&mut self, tabs: Vec<TabData>, cx: &mut Context<Self>) {
+        self.sync_tab_focus(&tabs, cx);
         self.tabs = tabs;
-        while self.tab_focus_handles.len() < self.tabs.len() {
-            self.tab_focus_handles.push(cx.focus_handle().tab_index(0).tab_stop(true));
-            self.tab_mirror_focus_handles.push(cx.focus_handle().tab_index(0).tab_stop(true));
-            self.tab_close_focus_handles.push(cx.focus_handle().tab_index(0).tab_stop(true));
-            self.beads_focus_handles.push(cx.focus_handle().tab_index(0).tab_stop(true));
-        }
-        self.tab_focus_handles.truncate(self.tabs.len());
-        self.tab_mirror_focus_handles.truncate(self.tabs.len());
-        self.tab_close_focus_handles.truncate(self.tabs.len());
-        self.beads_focus_handles.truncate(self.tabs.len());
         cx.notify();
+    }
+
+    /// A background CWD change must not move keyboard focus to another tab's close button.
+    fn sync_tab_focus(&mut self, tabs: &[TabData], cx: &mut Context<Self>) {
+        if self.tabs.iter().map(|t| t.session_id).eq(tabs.iter().map(|t| t.session_id)) {
+            return;
+        }
+        let positions: std::collections::HashMap<_, _> = self
+            .tabs
+            .iter()
+            .enumerate()
+            .filter_map(|(i, tab)| Some((tab.session_id?, i)))
+            .collect();
+        for handles in [
+            &mut self.tab_focus_handles,
+            &mut self.tab_mirror_focus_handles,
+            &mut self.tab_close_focus_handles,
+            &mut self.beads_focus_handles,
+        ] {
+            *handles = tabs
+                .iter()
+                .map(|tab| {
+                    tab.session_id
+                        .and_then(|id| positions.get(&id))
+                        .and_then(|&i| handles.get(i))
+                        .cloned()
+                        .unwrap_or_else(|| cx.focus_handle().tab_index(0).tab_stop(true))
+                })
+                .collect();
+        }
     }
 
     /// Borrow the current tabs.
@@ -997,13 +1018,12 @@ impl TitlebarView {
         }
         let key = event.keystroke.key.as_str();
         let modifiers = event.keystroke.modifiers;
-        if modifiers.control && modifiers.shift && matches!(key, "arrowleft" | "arrowright") {
-            let to = if key == "arrowleft" {
-                index.saturating_sub(1)
-            } else {
-                (index + 1).min(self.tabs.len().saturating_sub(1))
-            };
-            if to != index {
+        let left = matches!(key, "left" | "arrowleft");
+        let arrow = left || matches!(key, "right" | "arrowright");
+        if modifiers.control && modifiers.shift && arrow {
+            let (start, end) = self.group_of(index);
+            let to = if left { index.saturating_sub(1) } else { index + 1 };
+            if to != index && (start..end).contains(&to) {
                 self.move_tab(index, to);
                 cx.emit(TitlebarEvent::ReorderTab { from: index, to });
                 self.focus_tab(to, window, cx);
@@ -1011,12 +1031,8 @@ impl TitlebarView {
             }
             return;
         }
-        if matches!(key, "arrowleft" | "arrowright")
-            && !modifiers.control
-            && !modifiers.alt
-            && !modifiers.platform
-        {
-            let to = if key == "arrowleft" {
+        if arrow && !modifiers.control && !modifiers.alt && !modifiers.platform {
+            let to = if left {
                 index.saturating_sub(1)
             } else {
                 (index + 1).min(self.tabs.len().saturating_sub(1))
@@ -1623,8 +1639,8 @@ impl TitlebarView {
                     row = row.track_scroll(&self.painted.strip_scroll(
                         first,
                         active,
-                        cells.len(),
-                        right - left,
+                        (cells.len(), right - left),
+                        window,
                     ));
                 }
                 let row = row.children(cells);
@@ -1671,6 +1687,7 @@ impl TitlebarView {
         let mut active = None;
         for index in start..end {
             let Some(tab) = tabs.get(index) else { continue };
+            cells.extend(gap(tab.session_id.map(GapSlot::BeforeGroup)));
             if let Some(badge) = &tab.badge {
                 cells.push(self.render_group_badge(index, badge, index != start, cx));
             }
@@ -1698,10 +1715,15 @@ impl TitlebarView {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let target = self.tabs.get(index).and_then(|tab| tab.group_target);
+        let target_index = move |bar: &Self| {
+            target
+                .and_then(|id| bar.tabs.iter().position(|tab| tab.session_id == Some(id)))
+                .unwrap_or(index)
+        };
         let label = div()
             .id(ElementId::from(format!("workspace-badge-{index}")))
             .role(Role::Button)
-            .aria_label(format!("Switch to {}; drag to move the entire region", badge.label))
+            .aria_label(badge.accessible_label())
             .min_w(px(0.0))
             .truncate()
             .flex()
@@ -1713,21 +1735,18 @@ impl TitlebarView {
             .cursor_grab()
             .on_mouse_down(
                 MouseButton::Left,
-                cx.listener(move |this, _: &MouseDownEvent, _win, ctx| {
-                    // Do not stop propagation here: GPUI records the same
-                    // press later in the bubble phase to arm `on_drag`.
+                cx.listener(move |this, event: &MouseDownEvent, _win, ctx| {
+                    // GPUI must also receive the press to arm `on_drag`.
                     this.workspace_drag_armed = true;
+                    let pressed = target_index(this);
                     ctx.emit(TitlebarEvent::ArmWorkspaceDrag(
-                        TitlebarWorkspaceDragSource::TabIndex(index),
+                        TitlebarWorkspaceDragSource::TabIndex(pressed, event.position),
                     ));
                 }),
             )
             .on_drag(WorkspaceDragMarker, |_, _, _, cx| cx.new(|_| EmptyWorkspaceDragGhost))
             .on_click(cx.listener(move |this, _, _window, ctx| {
-                let target = target
-                    .and_then(|id| this.tabs.iter().position(|tab| tab.session_id == Some(id)))
-                    .unwrap_or(index);
-                this.select(target, TabActivationSource::Pointer, ctx);
+                this.select(target_index(this), TabActivationSource::Pointer, ctx);
             }))
             .hover(|style| style.rounded(px(4.0)).bg(self.colors.gradient_top))
             .child(div().truncate().child(badge.label.clone()));
@@ -2360,6 +2379,22 @@ mod tests {
             assert_eq!(bar.tabs()[2].title, "tab-2");
         });
         assert_eq!(log.lock().unwrap().as_slice(), &[TitlebarEvent::ReorderTab { from: 0, to: 1 }]);
+    }
+
+    #[gpui::test]
+    fn regrouping_keeps_close_focus_with_the_session(cx: &mut TestAppContext) {
+        let (bar, _) = titlebar_with_tabs(3, cx);
+        bar.update(cx, |bar, cx| {
+            let mut tabs = bar.tabs.clone();
+            for tab in &mut tabs {
+                tab.session_id = Some(scribe_common::ids::SessionId::new());
+            }
+            bar.set_tabs(tabs.clone(), cx);
+            let closing = bar.tab_close_focus_handles[1].clone();
+            tabs.swap(1, 2);
+            bar.set_tabs(tabs, cx);
+            assert!(bar.tab_close_focus_handles[2] == closing);
+        });
     }
 
     // @lat: [[client#GPUI Titlebar#Release outside the strip commits the reorder]]

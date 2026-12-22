@@ -269,6 +269,23 @@ fn reorder_and_addresses_stay_region_local() {
 }
 
 #[test]
+fn project_drag_moves_the_run_without_changing_selection_or_launch_order() {
+    let (mut tabs, region, ids) = strip(5);
+    tabs.select(region, 1);
+    let launched = tabs.live_session_ids();
+    assert!(!tabs.move_group(region, &ids, 0..2, 2));
+    assert!(tabs.move_group(region, &ids, 0..2, 5));
+    let moved = order(&tabs);
+    assert_eq!(moved, [ids[2], ids[3], ids[4], ids[0], ids[1]]);
+    assert_eq!(tabs.active_session_in(region), Some(ids[1]));
+    assert!(!tabs.move_group(region, &ids, 3..5, 0), "stale drag");
+    assert!(tabs.move_group(region, &moved, 3..5, 0));
+    assert_eq!(order(&tabs), ids);
+    assert_eq!(tabs.active_session_in(region), Some(ids[1]));
+    assert_eq!(tabs.live_session_ids(), launched);
+}
+
+#[test]
 fn session_list_rebuild_preserves_order_and_active_session() {
     let (mut tabs, workspace_id, ids) = strip(3);
     tabs.select(workspace_id, 1);

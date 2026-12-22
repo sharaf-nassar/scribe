@@ -270,6 +270,17 @@ pub struct GroupBadge {
     pub beads: bool,
 }
 
+impl GroupBadge {
+    /// Describe both drop surfaces for the shared workspace label.
+    #[must_use]
+    pub fn accessible_label(&self) -> String {
+        format!(
+            "Switch to {}; drag along the strip to reorder its tabs as a group, or onto another region to move the entire region",
+            self.label
+        )
+    }
+}
+
 impl TabData {
     /// Whether this tab is the one its region is showing (focused or not).
     #[must_use]

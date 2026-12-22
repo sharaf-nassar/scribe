@@ -362,13 +362,17 @@ The surface is verified against the running app by `tests/e2e/visual/share-contr
 
 Local tabs group by the full project path of each tab's root session. A group is a run of tabs within one region, so changing directory neither creates a split nor transfers session ownership.
 
-[[crates/scribe-client/src/project_tabs.rs#TerminalView#sync_projects]] classifies CWD reports, restored inventories and settings changes using [[common#Configuration#Workspaces]]. A split child cannot move the whole tab. [[crates/scribe-client/src/tab_session.rs#TabSessions#group_projects]] preserves surviving group order, appends arrivals after existing members and restores selection by session ID. It leaves the launch FIFO alone. Reclassification waits for replay and tab drags to finish. A changed order goes through the normal deduplicated tree report. Groups need no new tree field or disk format. Remote windows retain the server's region name rather than interpreting remote paths against local roots.
+[[crates/scribe-client/src/project_tabs.rs#TerminalView#sync_projects]] classifies CWD reports, restored inventories and settings changes using [[common#Configuration#Workspaces]]. A split child cannot move the whole tab. [[crates/scribe-client/src/tab_session.rs#TabSessions#group_projects]] preserves surviving group order, appends arrivals after existing members and restores selection by session ID. It leaves the launch FIFO alone. Classification and the rendered inventory use the same strip snapshot. Reclassification waits for replay and tab or group drags to finish. A changed order goes through the normal deduplicated tree report. Groups need no new tree field or disk format. Remote windows retain the server's region name rather than interpreting remote paths against local roots.
 
-[[crates/scribe-client/src/project_tabs.rs#TerminalView#decorate_projects]] gives the titlebar and lower bars the same labels and frames. Equal basenames show distinguishing parent components. Colors start with the configured name hash and use a free palette color on collision. Unmatched tabs share a muted Ungrouped run beside named groups. With no named groups, a single region stays label-free and multiple regions keep their neutral labels. A group label recalls its last shown tab, falling back to its first tab. Dragging the label still moves the entire physical region; tab reordering stops at each project boundary.
+[[crates/scribe-client/src/project_tabs.rs#TerminalView#decorate_projects]] gives the titlebar and lower bars the same labels and frames. Equal basenames show distinguishing parent components. Colors start with the configured name hash and use a free palette color on collision. Unmatched tabs share a muted Ungrouped run beside named groups. With no named groups, a single region stays label-free and multiple regions keep their neutral labels. A group label recalls its last shown tab, falling back to its first tab. Individual tab drags stop at each project boundary.
 
-Framed tabs shrink to 112 pixels, unframed tabs to 56. The strip then scrolls horizontally. Selection reveals its tab without snapping back during manual scrolling. Digit shortcuts, previous/next and the command palette use the grouped order. Local **Open workspace folder in new tab…** opens the directory picker. **Switch to** rows find individual tabs by title, workspace and path, targeting session IDs. Pane accents, CI and Beads follow the selected tab; a pending switch hides stale project controls. AI launches resolve the focused pane's own project.
+Drag a label along its own strip to reorder the group, including Ungrouped. [[crates/scribe-client/src/project_tabs.rs#TerminalView#project_drop]] uses painted tab edges on both top and lower strips. The insertion marker falls before a group to the left or after one to the right. Holding the label at a scrollable edge reveals hidden targets. **Move tab group left** and **Move tab group right** in the command palette swap the focused group with an adjacent one, rechecking both sessions on confirmation. [[crates/scribe-client/src/tab_session.rs#TabSessions#move_group]] preserves the order within each group and the shown session. Escape, a drop on the source, or a change in strip membership or order cancels the move. A successful drop reports the new tab order through the existing tree. Outside the source strip, the label still drags the entire physical region.
 
-A topology rebuild retains the previous acknowledged root of each surviving region until inventory arrives. A root change retires board state, editors and queued writes before the next project can use the same issue IDs. The desktop includes the displayed root in [[protocol#Client Messages#Beads issue writes]] as a precondition.
+Keyboard focus follows session identity across regrouping, including the close button. Within the strip, Ctrl+Shift+Left or Right on a focused tab respects the same project boundary as dragging. A small pointer movement during a label press still recalls the group when GPUI suppresses the click. Escape or focus loss rolls back live tab swaps. Returning to the source bar and releasing keeps the visible order. [[crates/scribe-client/src/project_tabs.rs#TerminalView#project_insertion_index]] places a cross-region drop gap inside the matching run or on a boundary if the project is new. The transfer uses that same index.
+
+Framed tabs shrink to 112 pixels, unframed tabs to 56. The strip then scrolls horizontally. Selection reveals its tab without snapping back during manual scrolling. [[crates/scribe-client/src/painted_tabs.rs#PaintedTabs#strip_scroll]] waits for GPUI to measure a new or resized viewport before revealing the selection. A first-tab change can create a new viewport even when the window size stays fixed. Digit shortcuts, previous/next and the command palette use the grouped order. Local **Open workspace folder in new tab…** opens the directory picker. **Switch to** rows find individual tabs by title, workspace and path, targeting session IDs. Pane accents, CI and Beads follow the selected tab; a pending switch hides stale project controls. AI launches resolve the focused pane's own project.
+
+A topology rebuild retains the previous acknowledged root of each surviving region until inventory arrives. A root change retires board state, editors and queued writes before the next project can use the same issue IDs. The desktop includes the displayed root in [[protocol#Client Messages#Beads issue writes]] as a precondition. A reply naming a retired root reports its outcome in the status bar without completing a different project's editor or card drop.
 
 The GPUI regression covers interleaved same-name projects and unmatched tabs, switching a live tab between projects and out of all roots, tab order, focus, launch directory and FIFO preservation.
 
@@ -382,7 +386,9 @@ The strip stops being derived from the server. [[crates/scribe-client/src/tab_se
 
 Because the order and the active tab are only durable once reported, a tab switch and a drag-reorder now report too, alongside the existing split/close/adopt triggers. The report is deduplicated against the last one, so a switch that changes nothing costs one tree build and no traffic.
 
-A drag may also cross the titlebar/lower-bar boundary. [[crates/scribe-client/src/main.rs#TerminalView#update_tab_subtree_drag]] resolves the other region's bar and insertion slot while the existing titlebar or lower-bar marker remains the native GPUI drag. Same-region swaps keep their existing live behavior; once the pointer enters another region, release first restores any provisional source reorder and sends one capability-gated `MoveWorkspace` with `WorkspaceMoveOperation::MoveTab`. Nothing is re-filed locally. The server's full `SessionList` and tree are authoritative, so cancellation, an unsent request, and every typed refusal leave both regions byte-for-byte as they began.
+A drag may also cross the titlebar/lower-bar boundary. [[crates/scribe-client/src/main.rs#TerminalView#update_tab_subtree_drag]] resolves the other region's bar and insertion slot while the existing titlebar or lower-bar marker remains the native GPUI drag. A release back over the source bar keeps the visible swaps if no other target is active. Escape and window blur undo swaps even if the pointer never left the bar. [[crates/scribe-client/src/main.rs#TerminalView#rollback_tab_subtree_reorder]] finds the session by ID and restores its original slot only if it still belongs to that region.
+
+A release over another region restores the provisional source order before sending one capability-gated `MoveWorkspace` with `WorkspaceMoveOperation::MoveTab`. The client waits for the server's `SessionList` and tree before changing region membership.
 
 [[crates/scribe-server/src/workspace_manager.rs#WorkspaceManager#sessions_for_window]] answers in the same order for the no-tree fallback: the window's own reported tree leads, and anything it does not name follows in workspace-stored order with the workspaces in a stable id order.
 
@@ -610,11 +616,11 @@ There is no conversation to target, so unlike an AI record the replay has nothin
 
 #### Replayed workspace regains its project root
 
-A region rebuilt from a snapshot starts with no project root — [[crates/scribe-client/src/restore_state.rs#WorkspaceSnapshot|WorkspaceSnapshot]] deliberately omits the one [[crates/scribe-client/src/workspace_layout.rs#WorkspaceSlot|WorkspaceSlot]] field the server owns — and takes it back from the server's answer.
+A cold restore starts without a project root. [[crates/scribe-client/src/restore_state.rs#WorkspaceSnapshot]] omits this server-owned field so a change to `workspaces.roots` can take effect on restart.
 
-The root is derived, not authored: [[crates/scribe-server/src/workspace_manager.rs#WorkspaceManager#on_cwd_changed|on_cwd_changed]] sets it whenever a session's CWD falls under a configured `workspaces.roots` entry and clears it on the way out. Persisting it would freeze a value the server recomputes on the next CWD report, so a `workspaces.roots` edit between the snapshot and the restart would replay a root the server immediately contradicts.
+The server tracks every session's directory, but only the shown tab's root session controls the region's project. Switching tabs can therefore change `WorkspaceNamed` without another shell prompt. A hidden tab changing directory updates its group without replacing the visible board or CI runs. See [[server#Server#Workspaces#Auto-Naming]].
 
-Recovery needs no OSC 7. The `Subscribe` from [[crates/scribe-client/src/main.rs#adopt_created_session]] lets the server seed missing session CWDs from child processes. The active tab's project reaches the region through `WorkspaceNamed` and [[crates/scribe-client/src/pane_shell.rs#PaneShell#apply_workspace_info]]. Individual CWDs restore [[client#Client#GPUI Client Spike#Project groups in one region]].
+`SessionList` seeds [[client#Client#GPUI Client Spike#Project groups in one region]] before every tab has attached. `Subscribe` replays attached sessions' directories under [[server#Server#Workspaces#CWD Fallback Detection]]. [[crates/scribe-client/src/pane_shell.rs#PaneShell#apply_workspace_info]] applies the server's region root independently of whichever split pane has keyboard focus.
 
 ### Pane Grid Sizing
 
@@ -1364,6 +1370,12 @@ checks pin typed intents and authoritative repaint.
 #### Results, deadlines, and reconnect
 
 Write results resolve an in-flight fence, preserve last-good detail, and request only the reads needed to converge with the tracker.
+
+For a reply carrying a project root, the reader first compares it with
+[[crates/scribe-client/src/chrome_metadata.rs#ChromeMetadata#workspace_root]].
+A mismatch reports the outcome against the original path in the status bar
+and leaves the current panel and card drop alone. Legacy replies without a
+root retain workspace and issue matching.
 
 [[crates/scribe-client/src/beads_panel.rs#BeadsPanels#finish_write]] removes the
 matching in-flight intent. `Applied` clears an earlier error and requests fresh
@@ -2676,7 +2688,7 @@ destination's preview to its own settle
 
 A titlebar drag that leaves its own group bar is never treated as a jittered click on release (`DragState::left_bar`). That path exists so an engaged-but-unmoved press still selects its tab, but a drag aimed at another section never reorders either, and selecting it switched the source section onto the dragged tab just before the move took it away: the source then showed a neighbour instead of the tab it had been showing, and the selection's own attach and tree report raced the move.
 
-A release anywhere over another workspace's region lands too, not only over its bar: [[crates/scribe-client/src/main.rs#TerminalView#region_body_tab_subtree_target]] resolves a pointer over the region's panes, boards, or bands to that workspace with the tab appended last, after the top-row and lower-bar targets have declined. A drag aimed at a workspace routinely ends a few pixels into its panes, and the bar is only 36px tall, so before this the most natural gesture resolved no target and the release silently did nothing. The workspace's bar opens its gap at the end, which is where such a drop lands.
+After [[crates/scribe-client/src/main.rs#TerminalView#tab_bar_target]] checks both bars, [[crates/scribe-client/src/main.rs#TerminalView#region_body_tab_subtree_target]] accepts drops over another region's panes, boards or bands. The tab appends to its project, or to the end of the strip for a new project. At a shared boundary the gap appears before the next label when finishing the previous group and after that label when starting the next group.
 
 ### Tabs between and out of windows
 
@@ -2809,6 +2821,8 @@ An armed drag holds until the pointer is strictly more than 24px inside, and a b
 ### Accessibility IDs survive tab reordering
 
 Verifies titlebar tabs keep unique session-backed accessibility IDs when drag reordering changes their visual positions.
+
+[[crates/scribe-client/src/titlebar.rs#TitlebarView#sync_tab_focus]] also preserves keyboard focus by session when the strip changes without a pointer gesture. The regrouping regression moves a tab to a new slot and verifies that its close button keeps the same focus handle.
 
 ## GPUI AI Indicator
 

@@ -2345,6 +2345,8 @@ struct TerminalView {
     project_revision: Option<u64>,
     project_badges: HashMap<PathBuf, GroupBadge>,
     project_selections: HashSet<SessionId>,
+    project_drag: Option<project_tabs::ProjectDrag>,
+    label_press: Option<(SessionId, Point<Pixels>)>,
     /// For each titlebar tab position, the strip index it renders. The titlebar
     /// hosts only top-row regions' tabs — lower regions carry their own bars —
     /// so its Select/Close/Reorder events arrive in titlebar positions and are
@@ -2635,6 +2637,7 @@ struct RegionChrome {
 struct TabSubtreeDropTarget {
     workspace_id: WorkspaceId,
     index: usize,
+    gap: GapSlot,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -3427,6 +3430,8 @@ impl TerminalView {
             project_revision: None,
             project_badges: HashMap::new(),
             project_selections: HashSet::new(),
+            project_drag: None,
+            label_press: None,
             titlebar_slots: Vec::new(),
             region_chrome: RegionChrome::default(),
             painted_tabs,
@@ -3774,17 +3779,7 @@ impl TerminalView {
             TitlebarEvent::FocusWorkspace(workspace_id) => {
                 this.focus_workspace_region(*workspace_id, ctx);
             }
-            TitlebarEvent::ArmWorkspaceDrag(source) => {
-                let workspace_id = match source {
-                    TitlebarWorkspaceDragSource::TabIndex(index) => {
-                        this.titlebar_slot(*index).map(|slot| slot.workspace_id)
-                    }
-                    TitlebarWorkspaceDragSource::Workspace(workspace_id) => Some(*workspace_id),
-                };
-                if let Some(workspace_id) = workspace_id {
-                    this.arm_workspace_drag(workspace_id, ctx);
-                }
-            }
+            TitlebarEvent::ArmWorkspaceDrag(source) => this.arm_titlebar_drag(*source, ctx),
             TitlebarEvent::StandaloneBeadsHover { workspace_id, hovered } => {
                 this.hover_beads_board(*workspace_id, *hovered, ctx);
             }
@@ -4210,12 +4205,15 @@ impl TerminalView {
     }
 
     fn sync_tabs(&mut self, cx: &mut Context<Self>) {
-        if self.sync_projects(cx) {
-            self.report_workspace_tree(cx);
-        }
-        let Ok(tabs) = self.shared.tabs.lock() else { return };
+        // Cache only the exact membership classified at this CWD revision.
+        let shared_tabs = Arc::clone(&self.shared.tabs);
+        let Ok(mut tabs) = shared_tabs.lock() else { return };
+        let regrouped = self.sync_projects(&mut tabs, cx);
         self.rendered_tabs = tabs.clone();
         drop(tabs);
+        if regrouped {
+            self.report_workspace_tree(cx);
+        }
         let mut data = self.rendered_tabs.to_tab_data();
         let terminal = &self.config.config().config.terminal;
         let ansi = &self.config.config().theme.ansi_colors;
@@ -4308,7 +4306,7 @@ impl TerminalView {
             LayoutAction::WorkspaceFocusUp => self.focus_workspace(FocusDirection::Up, cx),
             LayoutAction::WorkspaceFocusDown => self.focus_workspace(FocusDirection::Down, cx),
             LayoutAction::NewTab => {
-                let cwd = self.focused_session_cwd();
+                let cwd = self.focused_session_cwd(cx);
                 self.create_tab(
                     self.creating_workspace(cx),
                     SessionLaunchValues::default(),
@@ -4696,6 +4694,9 @@ impl TerminalView {
             }
             PaletteAction::OpenWorkspaceFolder => self.open_workspace_folder(cx),
             PaletteAction::SwitchToTab(session_id) => self.select_session_tab(session_id, cx),
+            PaletteAction::MoveTabGroup { source, neighbor } => {
+                self.move_adjacent_group(source, neighbor, cx);
+            }
             PaletteAction::OpenRemoteConnect => self.open_remote_connect(cx),
             PaletteAction::DisconnectRemote => {
                 self.request_window_close(cx);
@@ -7622,8 +7623,8 @@ impl TerminalView {
     }
 
     /// Read the focused session's last server-reported OSC 7 directory.
-    fn focused_session_cwd(&self) -> Option<PathBuf> {
-        let session_id = self.shared.active_session.lock().ok().and_then(|guard| *guard)?;
+    fn focused_session_cwd(&self, cx: &App) -> Option<PathBuf> {
+        let session_id = self.shell.focused_session(cx).or_else(|| self.focused_session())?;
         self.shared.chrome_metadata.lock().ok()?.session(session_id)?.cwd.clone()
     }
 
@@ -7980,7 +7981,7 @@ impl TerminalView {
         cx: &mut Context<Self>,
     ) -> bool {
         // Capture before the split moves focus onto its unbound pending pane.
-        let cwd = self.focused_session_cwd();
+        let cwd = self.focused_session_cwd(cx);
         if self.shell.split_focused_pane(direction, cx).is_none() {
             tracing::warn!(?direction, "split ignored: the window has no focused pane");
             return false;
@@ -9450,7 +9451,11 @@ impl TerminalView {
         open
     }
 
-    fn render_region_tab_bars(&self, cx: &mut Context<Self>) -> Vec<gpui::AnyElement> {
+    fn render_region_tab_bars(
+        &self,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> Vec<gpui::AnyElement> {
         // Every frame's tab bars start here, the titlebar's included, so this
         // is where the painted-tab records start the frame too.
         self.begin_painted_tabs_frame(cx);
@@ -9459,10 +9464,7 @@ impl TerminalView {
             return Vec::new();
         }
         let colors = TabBarColors::from_chrome(&self.chrome, self.opacity);
-        bar_rects
-            .into_iter()
-            .map(|(workspace_id, rect)| self.render_region_bar(workspace_id, rect, &colors, cx))
-            .collect()
+        bar_rects.into_iter().map(|bar| self.render_region_bar(bar, &colors, window, cx)).collect()
     }
 
     /// Start this frame's painted-tab records: keep the boxes of tabs some bar
@@ -9491,8 +9493,24 @@ impl TerminalView {
         )
     }
 
+    fn arm_titlebar_drag(&mut self, source: TitlebarWorkspaceDragSource, cx: &mut Context<Self>) {
+        match source {
+            TitlebarWorkspaceDragSource::Workspace(id) => self.arm_workspace_drag(id, None, cx),
+            TitlebarWorkspaceDragSource::TabIndex(index, point) => {
+                let Some(slot) = self.titlebar_slot(index) else { return };
+                let press = Some((slot.session_id, point));
+                self.arm_workspace_drag(slot.workspace_id, press, cx);
+            }
+        }
+    }
+
     /// Arm a workspace-pill press without changing focus or selection.
-    fn arm_workspace_drag(&mut self, workspace_id: WorkspaceId, cx: &mut Context<Self>) {
+    fn arm_workspace_drag(
+        &mut self,
+        workspace_id: WorkspaceId,
+        press: Option<(SessionId, Point<Pixels>)>,
+        cx: &mut Context<Self>,
+    ) {
         if !self.shell.has_region(workspace_id, cx) {
             if self.workspace_drag_probe.enabled() {
                 tracing::warn!(
@@ -9503,6 +9521,8 @@ impl TerminalView {
             }
             return;
         }
+        self.label_press = press;
+        self.project_drag = press.and_then(|(id, _)| self.project_drag_for(workspace_id, id, cx));
         self.workspace_drag.arm(workspace_id);
         self.workspace_drag_bounds = None;
         self.workspace_drag_motion.clear();
@@ -9604,6 +9624,10 @@ impl TerminalView {
         if !self.workspace_drag.is_active() {
             return;
         }
+        if self.label_press.is_some_and(|(_, start)| (position - start).magnitude() <= 6.0) {
+            return;
+        }
+        self.label_press = None;
         self.workspace_drag_probe.ingest();
         if self.workspace_drag_probe.enabled() {
             tracing::info!(target: "scribe::drag_probe", "workspace drag pointer ingested");
@@ -9965,8 +9989,23 @@ impl TerminalView {
         if !self.workspace_drag.is_active() {
             return false;
         }
-        let capable = self.shared.workspace_transfer.load(Ordering::Acquire);
+        // GPUI starts dragging after 2 px and suppresses the normal click.
+        if let Some((session, _)) = self.label_press.take()
+            && cx.has_active_drag()
+        {
+            self.workspace_drag.cancel();
+            self.take_project_drag();
+            self.titlebar.update(cx, |bar, _| bar.end_workspace_drag());
+            self.select_session_tab(session, cx);
+            return true;
+        }
         let source = self.workspace_drag.source_workspace_id();
+        if let Some((id, (slot, _))) = source.zip(self.project_drop(cx)) {
+            self.finish_project_drop(id, slot, cx);
+            return true;
+        }
+        self.take_project_drag();
+        let capable = self.shared.workspace_transfer.load(Ordering::Acquire);
         let release_point = self.workspace_drag.pointer();
         let grab_point = self.workspace_drag.grab_point();
         let source_bounds = self.workspace_drag_bounds.take();
@@ -10142,6 +10181,8 @@ impl TerminalView {
         let grab_point = self.workspace_drag.grab_point();
         let source_bounds = self.workspace_drag_bounds.take();
         self.workspace_drag.cancel();
+        self.label_press = None;
+        self.take_project_drag();
         self.clear_external_drop(cx);
         self.titlebar.update(cx, |titlebar, _| titlebar.end_workspace_drag());
         if let Some(workspace_id) = source {
@@ -10255,14 +10296,26 @@ impl TerminalView {
 
     /// The pill ghost itself, unpositioned so the live drag and the post-release
     /// travel paint the same element from one definition.
-    fn workspace_ghost_pill(&self, source_workspace_id: WorkspaceId, cx: &App) -> gpui::Div {
+    fn workspace_ghost_pill(
+        &self,
+        source_workspace_id: WorkspaceId,
+        project: Option<&GroupBadge>,
+        cx: &App,
+    ) -> gpui::Div {
         let (width, height) = GHOST_SIZE;
-        let label = self
-            .workspace_name(source_workspace_id)
-            .filter(|name| !name.trim().is_empty())
-            .unwrap_or_else(|| "workspace".to_owned());
+        let (label, accent) = project.map_or_else(
+            || {
+                let name =
+                    self.workspace_name(source_workspace_id).filter(|name| !name.trim().is_empty());
+                (
+                    name.unwrap_or_else(|| "workspace".to_owned()),
+                    opaque_slot(self.region_accent(source_workspace_id, cx)),
+                )
+            },
+            |badge| (badge.label.clone(), badge.accent),
+        );
+        let tearing = project.is_none() && self.workspace_drag.is_tear_armed();
         let colors = TabBarColors::from_chrome(&self.chrome, self.opacity);
-        let accent = opaque_slot(self.region_accent(source_workspace_id, cx));
         let tone = accent_tab_tone(accent, colors.bg);
         div()
             .absolute()
@@ -10275,23 +10328,24 @@ impl TerminalView {
             .text_xs()
             .text_color(colors.active_text)
             .cursor_grabbing()
-            .when(self.workspace_drag.is_tear_armed(), |this| {
-                this.bg(colors.bg).border_2().border_color(accent)
-            })
-            .when(!self.workspace_drag.is_tear_armed(), |this| this.bg(tone))
+            .when(tearing, |this| this.bg(colors.bg).border_2().border_color(accent))
+            .when(!tearing, |this| this.bg(tone))
             .child(label)
     }
 
     fn workspace_drag_ghost(
         &self,
         source_workspace_id: WorkspaceId,
+        project: Option<&GroupBadge>,
         window: &Window,
         cx: &App,
     ) -> Option<gpui::AnyElement> {
         let pointer = self.workspace_drag.pointer()?;
         let origin = ghost_origin(pointer, rect_from_window_bounds(window.bounds()));
-        let ghost =
-            self.workspace_ghost_pill(source_workspace_id, cx).left(px(origin.x)).top(px(origin.y));
+        let ghost = self
+            .workspace_ghost_pill(source_workspace_id, project, cx)
+            .left(px(origin.x))
+            .top(px(origin.y));
         Some(gpui::deferred(ghost).with_priority(2).into_any_element())
     }
 
@@ -10309,7 +10363,7 @@ impl TerminalView {
             self.workspace_drag_motion.clear();
             return Vec::new();
         }
-        let ghost = self.workspace_ghost_pill(travel.workspace_id, cx).with_animation(
+        let ghost = self.workspace_ghost_pill(travel.workspace_id, None, cx).with_animation(
             ElementId::Name(format!("workspace-ghost-settle-{}", travel.workspace_id).into()),
             animations.transition(GHOST_TRAVEL),
             move |ghost, progress| {
@@ -10364,6 +10418,7 @@ impl TerminalView {
         };
         if !self.shell.has_region(source_workspace_id, cx) {
             self.workspace_drag.cancel();
+            self.take_project_drag();
             self.workspace_drag_bounds = None;
             self.workspace_drag_motion.clear();
             self.clear_external_drop(cx);
@@ -10375,6 +10430,27 @@ impl TerminalView {
         if !self.workspace_drag.is_engaged() {
             return Vec::new();
         }
+        if let Some((_, marker)) = self.project_drop(cx) {
+            self.scroll_project_drag(window);
+            let Some(drag) = &self.project_drag else { return Vec::new() };
+            let accent = drag.badge.accent;
+            let indicator = div()
+                .absolute()
+                .left(px(marker.x))
+                .top(px(marker.y + 2.0))
+                .w(px(marker.width))
+                .h(px(marker.height - 4.0))
+                .bg(accent);
+            return [
+                Some(Self::workspace_drag_shield(cx)),
+                Some(indicator.into_any_element()),
+                self.workspace_drag_ghost(source_workspace_id, Some(&drag.badge), window, cx),
+                sample.map(Self::workspace_drag_probe_layer),
+            ]
+            .into_iter()
+            .flatten()
+            .collect();
+        }
         let preview = self.workspace_drag.preview();
         let fading = self.workspace_drag_motion.track_zone(preview, animations.duration(ZONE_FADE));
         vec![
@@ -10385,7 +10461,7 @@ impl TerminalView {
             preview.and_then(|target| {
                 self.workspace_drag_zone(target, ZoneFade::In, source_workspace_id, cx)
             }),
-            self.workspace_drag_ghost(source_workspace_id, window, cx),
+            self.workspace_drag_ghost(source_workspace_id, None, window, cx),
             sample.map(Self::workspace_drag_probe_layer),
         ]
         .into_iter()
@@ -10424,7 +10500,11 @@ impl TerminalView {
         workspace_id: WorkspaceId,
         cx: &App,
     ) -> bool {
-        let pointer = DragPoint { x: f32::from(point.x), y: f32::from(point.y) };
+        self.workspace_tab_bar_rect(workspace_id, cx)
+            .is_some_and(|bar| bar.contains(f32::from(point.x), f32::from(point.y)))
+    }
+
+    fn workspace_tab_bar_rect(&self, workspace_id: WorkspaceId, cx: &App) -> Option<Rect> {
         let origin = self.workspace_drag_grid_origin();
         let viewport = self.pane_viewport();
         if let Some((_, rect)) = self
@@ -10433,79 +10513,34 @@ impl TerminalView {
             .into_iter()
             .find(|(candidate, _)| *candidate == workspace_id)
         {
-            return pointer.x >= origin.x + rect.x
-                && pointer.x <= origin.x + rect.x + rect.width
-                && pointer.y >= origin.y + rect.y
-                && pointer.y <= origin.y + rect.y + rect.height;
+            return Some(Rect { x: origin.x + rect.x, y: origin.y + rect.y, ..rect });
         }
-        self.shell.workspace_rect(workspace_id, viewport, cx).is_some_and(|rect| {
-            rect.y <= f32::EPSILON
-                && pointer.x >= origin.x + rect.x
-                && pointer.x <= origin.x + rect.x + rect.width
-                && (0.0..=self.tab_bar_height).contains(&pointer.y)
+        let rect = self.shell.workspace_rect(workspace_id, viewport, cx)?;
+        (rect.y <= f32::EPSILON).then_some(Rect {
+            x: origin.x + rect.x,
+            y: 0.0,
+            width: rect.width,
+            height: self.tab_bar_height,
         })
     }
 
-    fn top_tab_subtree_target(
-        &self,
-        pointer: DragPoint,
-        source_workspace: Option<WorkspaceId>,
-        cx: &App,
-    ) -> Option<TabSubtreeDropTarget> {
-        if !(0.0..=self.tab_bar_height).contains(&pointer.y) {
-            return None;
-        }
+    fn tab_bar_target(&self, pointer: DragPoint, cx: &App) -> Option<WorkspaceId> {
         let origin = self.workspace_drag_grid_origin();
-        for (workspace_id, rect) in self.shell.workspace_rects(self.pane_viewport(), cx) {
-            if Some(workspace_id) == source_workspace || rect.y > f32::EPSILON {
-                continue;
-            }
-            let left = origin.x + rect.x;
-            if pointer.x < left || pointer.x > left + rect.width {
-                continue;
-            }
-            let tabs = self.bar_sessions(workspace_id);
-            return Some(TabSubtreeDropTarget {
-                workspace_id,
-                index: self.painted_tabs.insertion_index(pointer.x, workspace_id, &tabs),
-            });
+        let viewport = self.pane_viewport();
+        let x = pointer.x - origin.x;
+        if (0.0..=self.tab_bar_height).contains(&pointer.y) {
+            return self
+                .shell
+                .workspace_rects(viewport, cx)
+                .into_iter()
+                .find(|(_, rect)| rect.y <= f32::EPSILON && rect.contains(x, 0.0))
+                .map(|(id, _)| id);
         }
-        None
-    }
-
-    fn lower_tab_subtree_target(
-        &self,
-        pointer: DragPoint,
-        source_workspace: Option<WorkspaceId>,
-        cx: &App,
-    ) -> Option<TabSubtreeDropTarget> {
-        let origin = self.workspace_drag_grid_origin();
-        for (workspace_id, rect) in
-            self.shell.region_bar_rects(self.pane_viewport(), self.tab_bar_height, cx)
-        {
-            if Some(workspace_id) == source_workspace {
-                continue;
-            }
-            let rect = Rect {
-                x: origin.x + rect.x,
-                y: origin.y + rect.y,
-                width: rect.width,
-                height: rect.height,
-            };
-            if pointer.x < rect.x
-                || pointer.x > rect.x + rect.width
-                || pointer.y < rect.y
-                || pointer.y > rect.y + rect.height
-            {
-                continue;
-            }
-            let tabs = self.bar_sessions(workspace_id);
-            return Some(TabSubtreeDropTarget {
-                workspace_id,
-                index: self.painted_tabs.insertion_index(pointer.x, workspace_id, &tabs),
-            });
-        }
-        None
+        self.shell
+            .region_bar_rects(viewport, self.tab_bar_height, cx)
+            .into_iter()
+            .find(|(_, rect)| rect.contains(x, pointer.y - origin.y))
+            .map(|(id, _)| id)
     }
 
     /// The window-local rect of the slot a drop on `target` fills: the
@@ -10583,14 +10618,7 @@ impl TerminalView {
     /// slot (the dragged tab while it is aimed elsewhere, or a released tab
     /// still on its way).
     fn tab_drop_target(&self) -> TabDropTarget {
-        let gap = self.tab_drop_gap_target().map(|target| {
-            let tabs: Vec<SessionId> = self
-                .rendered_tabs
-                .region(target.workspace_id)
-                .map(|region| region.tabs().iter().map(|tab| tab.session_id).collect())
-                .unwrap_or_default();
-            GapSlot::at(target.workspace_id, &tabs, target.index)
-        });
+        let gap = self.tab_drop_gap_target().map(|target| target.gap);
         let in_hand = self.tab_subtree_drag.map(|drag| drag.source.session_id);
         let closed =
             in_hand.filter(|_| self.tab_source_collapsed()).or_else(|| self.tab_held_out());
@@ -10638,26 +10666,43 @@ impl TerminalView {
         &self,
         point: Point<Pixels>,
         source_workspace: Option<WorkspaceId>,
+        project: Option<&PathBuf>,
         cx: &App,
     ) -> Option<TabSubtreeDropTarget> {
         let pointer = DragPoint { x: f32::from(point.x), y: f32::from(point.y) };
-        self.top_tab_subtree_target(pointer, source_workspace, cx)
-            .or_else(|| self.lower_tab_subtree_target(pointer, source_workspace, cx))
-            .or_else(|| self.region_body_tab_subtree_target(pointer, source_workspace, cx))
+        let bar = self.tab_bar_target(pointer, cx);
+        let workspace_id = bar.or_else(|| self.region_body_tab_subtree_target(pointer, cx))?;
+        if Some(workspace_id) == source_workspace {
+            return None;
+        }
+        let tabs = self.bar_sessions(workspace_id);
+        let raw = if bar.is_some() {
+            self.painted_tabs.insertion_index(pointer.x, workspace_id, &tabs)
+        } else {
+            tabs.len()
+        };
+        let index =
+            self.project_insertion_index(workspace_id, raw, project, source_workspace.is_none());
+        // A slot at the end of Alpha and the start of Beta has one index
+        // but two painted positions, on opposite sides of the Beta label.
+        let gap = match GapSlot::at(workspace_id, &tabs, index) {
+            GapSlot::Before(next)
+                if self.groups_enabled() && self.tab_projects.get(&next) != project =>
+            {
+                GapSlot::BeforeGroup(next)
+            }
+            slot => slot,
+        };
+        Some(TabSubtreeDropTarget { workspace_id, index, gap })
     }
 
     /// A tab released anywhere over another workspace's region (its panes,
-    /// boards, or bands) joins that workspace as its last tab.
+    /// boards, or bands) appends to its project or starts a new run.
     ///
     /// The bars are 36px tall, and a drag aimed at a workspace routinely ends a
     /// few pixels into its panes, or straight onto them: that used to resolve
     /// no target and the release silently did nothing.
-    fn region_body_tab_subtree_target(
-        &self,
-        pointer: DragPoint,
-        source_workspace: Option<WorkspaceId>,
-        cx: &App,
-    ) -> Option<TabSubtreeDropTarget> {
+    fn region_body_tab_subtree_target(&self, pointer: DragPoint, cx: &App) -> Option<WorkspaceId> {
         let local = self.workspace_drag_layout_point(pointer);
         let (workspace_id, _) =
             self.shell.workspace_rects(self.pane_viewport(), cx).into_iter().find(
@@ -10668,10 +10713,7 @@ impl TerminalView {
                         && local.y <= rect.y + rect.height
                 },
             )?;
-        (Some(workspace_id) != source_workspace).then(|| TabSubtreeDropTarget {
-            workspace_id,
-            index: self.rendered_tabs.region(workspace_id).map_or(0, WorkspaceTabs::len),
-        })
+        Some(workspace_id)
     }
 
     /// Advance a tab drag past its own bar: resolve a sibling window or a
@@ -10711,7 +10753,14 @@ impl TerminalView {
                 drag.tear_armed,
             );
         let target = (external.is_none() && !tear_armed)
-            .then(|| self.tab_subtree_target_at(point, Some(source.workspace_id), cx))
+            .then(|| {
+                self.tab_subtree_target_at(
+                    point,
+                    Some(source.workspace_id),
+                    self.tab_projects.get(&source.session_id),
+                    cx,
+                )
+            })
             .flatten();
         if (drag.target, drag.tear_armed, drag.external.map(|e| (e.window_id, e.target)))
             != (target, tear_armed, external.map(|e| (e.window_id, e.target)))
@@ -10870,12 +10919,14 @@ impl TerminalView {
             return None;
         };
         let mut resolved = None;
+        let project =
+            self.tab_subtree_drag.and_then(|drag| self.tab_projects.get(&drag.source.session_id));
         for (handle, sibling) in self.workspace_move_siblings(cx) {
             let probe = (resolved.is_none() && Self::sibling_owns_pointer(handle, top, cx))
                 .then_some(root_pointer);
             let hit = handle
                 .update(cx, |view, guest_window, ctx| {
-                    view.adopt_guest_tab_drop(probe, ghost, guest_window, ctx)
+                    view.adopt_guest_tab_drop(probe, (ghost, project), guest_window, ctx)
                 })
                 .ok()
                 .flatten();
@@ -10912,7 +10963,7 @@ impl TerminalView {
     fn adopt_guest_tab_drop(
         &mut self,
         root_pointer: Option<DragPoint>,
-        ghost: &TabDragGhost,
+        (ghost, project): (&TabDragGhost, Option<&PathBuf>),
         window: &Window,
         cx: &mut Context<Self>,
     ) -> Option<TabSubtreeDropTarget> {
@@ -10928,7 +10979,7 @@ impl TerminalView {
             })
             .and_then(|local| {
                 let at = point(px(local.x), px(local.y));
-                self.tab_subtree_target_at(at, None, cx).map(|target| TabGuestDrop {
+                self.tab_subtree_target_at(at, None, project, cx).map(|target| TabGuestDrop {
                     target,
                     ghost: ghost.clone(),
                     local,
@@ -10959,13 +11010,13 @@ impl TerminalView {
         }
     }
 
-    /// Commit a tab drag that left its own bar: into a sibling window, into a
-    /// new window, or into another region of this one.
+    /// Finish a tab drag that left its own bar, keeping its reorder if it returned.
     fn finish_tab_subtree_drag(&mut self, window: &Window, cx: &mut Context<Self>) -> bool {
         let ghost = self.tab_drag_ghost.take();
         let Some(mut drag) = self.tab_subtree_drag.take() else { return false };
         Self::close_tear_preview(&mut drag, cx);
         if !drag.left_source_bar {
+            // Leave the titlebar's jittered-click fallback to its release listener.
             return false;
         }
         // The bars end their own drags from their mouse-up listeners, but a
@@ -10975,6 +11026,15 @@ impl TerminalView {
         // the dragged slot as the one in hand: a blank recess with no title.
         self.region_chrome.drag = None;
         self.titlebar.update(cx, |titlebar, ctx| titlebar.end_drag(false, ctx));
+        let release = window.mouse_position();
+        if drag.external.is_none()
+            && !drag.tear_armed
+            && drag.target.is_none()
+            && self.point_in_workspace_tab_bar(release, drag.source.workspace_id, cx)
+        {
+            cx.notify();
+            return true;
+        }
         self.rollback_tab_subtree_reorder(drag, cx);
         if let Some(external) = drag.external {
             self.commit_external_tab_drop(drag.source, external, cx);
@@ -11266,9 +11326,6 @@ impl TerminalView {
         self.tab_drag_ghost = None;
         let Some(mut drag) = self.tab_subtree_drag.take() else { return false };
         Self::close_tear_preview(&mut drag, cx);
-        if !drag.left_source_bar {
-            return false;
-        }
         if let Some(external) = drag.external {
             Self::clear_guest_tab_preview(external.handle, cx);
         }
@@ -11386,9 +11443,9 @@ impl TerminalView {
     )]
     fn render_region_bar(
         &self,
-        workspace_id: WorkspaceId,
-        rect: Rect,
+        (workspace_id, rect): (WorkspaceId, Rect),
         colors: &TabBarColors,
+        window: &Window,
         cx: &mut Context<Self>,
     ) -> gpui::AnyElement {
         let bar = self.region_chrome.bars.iter().find(|bar| bar.workspace_id == workspace_id);
@@ -11443,7 +11500,7 @@ impl TerminalView {
             let label = div()
                 .id(ElementId::from(format!("region-badge-{workspace_id}-{index}")))
                 .role(gpui::Role::Button)
-                .aria_label(format!("Switch to {}; drag to move the entire region", badge.label))
+                .aria_label(badge.accessible_label())
                 .min_w(px(0.0))
                 .truncate()
                 .flex()
@@ -11455,11 +11512,13 @@ impl TerminalView {
                 .cursor_grab()
                 .on_mouse_down(
                     MouseButton::Left,
-                    header_cx.listener(move |view, _: &MouseDownEvent, _win, ctx| {
-                        // GPUI records this press after the custom listener to
-                        // arm `on_drag`; stopping propagation here prevents the
-                        // native threshold from ever engaging.
-                        view.arm_workspace_drag(workspace_id, ctx);
+                    header_cx.listener(move |view, event: &MouseDownEvent, _win, ctx| {
+                        // GPUI must also receive the press to arm `on_drag`.
+                        view.arm_workspace_drag(
+                            workspace_id,
+                            first_session.map(|id| (id, event.position)),
+                            ctx,
+                        );
                     }),
                 )
                 .on_drag(WorkspaceDragMarker, |_, _, _, app| app.new(|_| EmptyWorkspaceDragGhost))
@@ -11548,6 +11607,7 @@ impl TerminalView {
         let mut cells: Vec<gpui::AnyElement> = Vec::new();
         let mut active = None;
         for (index, &(session_id, ref tab)) in bar.tabs.iter().enumerate() {
+            cells.extend(gap(GapSlot::BeforeGroup(session_id)));
             if let Some(badge) = &tab.badge {
                 cells.push(header(badge, tab.group_target, index, cx));
             }
@@ -11577,7 +11637,12 @@ impl TerminalView {
             .last()
             .map_or(GapSlot::Empty(workspace_id), |&(last, _)| GapSlot::After(last))));
         if let Some(&first) = sessions.first() {
-            row = row.track_scroll(&painted.strip_scroll(first, active, cells.len(), rect.width));
+            row = row.track_scroll(&painted.strip_scroll(
+                first,
+                active,
+                (cells.len(), rect.width),
+                window,
+            ));
         }
         row.children(cells).into_any_element()
     }
@@ -11628,6 +11693,14 @@ impl TerminalView {
                 drag.0.grab.set((f32::from(grab.x), f32::from(grab.y)));
                 cx.new(|_| drag.0.clone())
             })
+            .on_mouse_up(MouseButton::Left, cx.listener(move |view, _: &MouseUpEvent, _win, ctx| {
+                if ctx.has_active_drag()
+                    && view.region_chrome.drag.is_some_and(|drag| drag.session_id == session_id && !drag.reordered)
+                    && !view.tab_subtree_drag.is_some_and(|drag| drag.left_source_bar)
+                {
+                    view.select_session_tab(session_id, ctx);
+                }
+            }))
             .on_click(cx.listener(move |view, _, _window, ctx| {
                 // A drag that reordered is not a click: selecting here would
                 // fight the reorder the release just committed.
@@ -12476,6 +12549,7 @@ impl TerminalView {
                 PaletteAction::OpenWorkspaceFolder,
             ));
         }
+        self.append_group_moves(&mut entries, cx);
         self.append_tab_switch_entries(&mut entries);
         for entry in &mut entries {
             entry.set_shortcut(&self.config.config().config.keybindings);
@@ -12501,9 +12575,14 @@ impl TerminalView {
         let metadata = self.shared.chrome_metadata.lock().ok();
         for (index, slot) in self.rendered_tabs.entries().enumerate() {
             let project = self.tab_projects.get(&slot.session_id);
-            let workspace = project
-                .and_then(|root| self.project_badges.get(root))
-                .map_or("Ungrouped", |badge| badge.label.as_str());
+            let workspace = if self.groups_enabled() {
+                project
+                    .and_then(|root| self.project_badges.get(root))
+                    .map(|badge| badge.label.as_str())
+            } else {
+                metadata.as_ref().and_then(|store| store.workspace_name(slot.workspace_id))
+            }
+            .unwrap_or("Ungrouped");
             let mut row = CommandPaletteEntry::new(
                 format!("Switch to {workspace}: {}", slot.display_title()),
                 PaletteAction::SwitchToTab(slot.session_id),
@@ -14758,6 +14837,7 @@ impl TerminalView {
         &mut self,
         ime: ImePaint,
         link: Option<LinkUnderlinePaint>,
+        window: &Window,
         cx: &mut Context<Self>,
     ) -> gpui::AnyElement {
         self.link_feedback.visible_messages.clear();
@@ -14769,7 +14849,7 @@ impl TerminalView {
         };
         let panes = self.render_panes(FocusedPanePaint { ime, cursor }, link, cx);
         let dividers = self.render_dividers(cx);
-        let region_bars = self.render_region_tab_bars(cx);
+        let region_bars = self.render_region_tab_bars(window, cx);
         let ci_bars = self.render_ci_run_bars(cx);
         // The board is placed against the same region rects the panes are, so
         // it belongs in the grid band with them rather than in a window-wide
@@ -16005,7 +16085,7 @@ impl Render for TerminalView {
                 style: Some(self.osc8_hover_underline_style()),
             })
         };
-        let grid = self.render_grid(ime, link, cx);
+        let grid = self.render_grid(ime, link, window, cx);
         self.render_frames = None;
         self.render_focused_session = None;
         let status_bar =
@@ -19976,7 +20056,25 @@ async fn dispatch_server_message(
                 ctx.generation.bump();
             }
         }
-        ServerMessage::BeadsIssueWriteResult { workspace_id, issue_id, result } => {
+        ServerMessage::BeadsIssueWriteResult { workspace_id, issue_id, result, project_root } => {
+            // Issue IDs can repeat across forks. A late acknowledgement must
+            // never complete the new project's pending edit or optimistic drop.
+            if let Some(root) = project_root
+                && !ctx.chrome_metadata.lock().is_ok_and(|metadata| {
+                    metadata.workspace_root(workspace_id) == Some(root.as_path())
+                })
+            {
+                let outcome = match result {
+                    scribe_common::protocol::BeadsIssueWriteResult::Applied { .. } => "saved",
+                    _ => "not saved",
+                };
+                set_status(
+                    &ctx.status,
+                    &ctx.generation,
+                    format!("{issue_id} {outcome} in {}", root.display()),
+                );
+                return Ok(());
+            }
             if let Ok(mut boards) = ctx.beads_boards.lock() {
                 boards.finish_card_drop(workspace_id, &issue_id, &result);
             }
@@ -20538,7 +20636,7 @@ fn on_workspace_info(ctx: &ReaderCtx, message: ServerMessage) {
     // An absent name is the server saying the workspace is outside every
     // configured root, which must clear a name the status bar is still showing.
     update_chrome_metadata(ctx, |store| {
-        store.name_workspace(workspace_id, name.clone().unwrap_or_default());
+        store.name_workspace(workspace_id, name.clone().unwrap_or_default(), project_root.clone());
     });
     tracing::info!(%workspace_id, ?name, accent_color, "workspace info received");
     park_workspace_info(ctx, [WorkspaceInfo { workspace_id, name, accent, project_root }]);
@@ -20617,10 +20715,12 @@ fn on_chrome_message(ctx: &ReaderCtx, message: ServerMessage) {
                     workspace_id,
                     name: (!name.is_empty()).then(|| name.clone()),
                     accent: None,
-                    project_root,
+                    project_root: project_root.clone(),
                 }],
             );
-            update_chrome_metadata(ctx, |store| store.name_workspace(workspace_id, name));
+            update_chrome_metadata(ctx, |store| {
+                store.name_workspace(workspace_id, name, project_root);
+            });
         }
         // Unreachable: the caller only routes the chrome family here.
         other => unhandled_server_message(&other),
@@ -24647,6 +24747,11 @@ mod tests {
                         terminal.titlebar_slots.iter().map(|s| s.session_id).collect::<Vec<_>>()
                     };
                     assert_eq!(order(view), [a, c, b, home]);
+                    let project = view.tab_projects.get(&a);
+                    assert_eq!(view.project_insertion_index(region, 3, project, false), 2);
+                    assert_eq!(view.project_insertion_index(region, 1, project, false), 1);
+                    assert_eq!(view.project_insertion_index(region, 1, project, true), 2);
+                    assert_eq!(view.project_insertion_index(region, 1, None, false), 3);
                     let strip = view.titlebar.read(cx).tabs();
                     let labels = strip
                         .iter()
@@ -24659,6 +24764,8 @@ mod tests {
                     set_cwd(c, "/fork/api/tests");
                     view.sync_tabs(cx);
                     assert_eq!(order(view), [a, b, c, home]);
+                    // Replay can acknowledge another pane after restoring focus.
+                    *shared.active_session.lock().unwrap() = Some(a);
                     assert_eq!(view.ai_tab_cwd(cx), Some("/fork/api".into()));
                     assert_eq!(shared.tabs.lock().unwrap().active_session_in(region), Some(c));
                     assert_eq!(view.shell.region_count(cx), 1);
@@ -24667,6 +24774,12 @@ mod tests {
                     view.sync_tabs(cx);
                     assert_eq!(order(view), [a, b, home, c]);
                     assert_eq!(view.ai_tab_cwd(cx), Some("/tmp".into()));
+                    set_cwd(a, "/tmp");
+                    view.sync_tabs(cx);
+                    assert_eq!(order(view), [b, home, c, a]);
+                    set_cwd(b, "/tmp");
+                    view.sync_tabs(cx);
+                    assert_eq!(order(view), [home, c, a, b]);
                     assert_eq!(shared.tabs.lock().unwrap().live_session_ids(), [a, b, c, home]);
                 });
             })

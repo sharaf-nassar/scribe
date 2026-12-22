@@ -41,6 +41,8 @@ pub enum PaletteAction {
     OpenWorkspaceFolder,
     /// Focus the tab that still owns this session when the row is confirmed.
     SwitchToTab(SessionId),
+    /// Swap adjacent groups by member identity, never by a stale strip index.
+    MoveTabGroup { source: SessionId, neighbor: SessionId },
     /// Open the feature-013 remote-connect picker (client-local, off-wire).
     OpenRemoteConnect,
     /// Confirm leaving only this remote window.
@@ -74,6 +76,10 @@ impl PartialEq for PaletteAction {
     fn eq(&self, other: &Self) -> bool {
         match (self, other) {
             (Self::SwitchToTab(a), Self::SwitchToTab(b)) => a == b,
+            (
+                Self::MoveTabGroup { source, neighbor },
+                Self::MoveTabGroup { source: other_source, neighbor: other_neighbor },
+            ) => source == other_source && neighbor == other_neighbor,
             (Self::OpenWorkspaceFolder, Self::OpenWorkspaceFolder)
             | (Self::OpenRemoteConnect, Self::OpenRemoteConnect)
             | (Self::DisconnectRemote, Self::DisconnectRemote)

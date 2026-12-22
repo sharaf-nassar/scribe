@@ -324,13 +324,21 @@ claim, close, undo, and comment addition.
 [[crates/scribe-common/src/protocol.rs#BeadsIssueWriteGuards]] carries optional
 fresh-read status and assignee preconditions separately from the verb.
 
-The desktop also sends `expected_project_root`, the project shown by the
-region at dispatch. This is a precondition, never a path to open. After
-resolving the authorized root, the server drops a request for a different
-project and suppresses responses if that region has since switched projects.
-The client retires old panels and pending writes when the project changes.
-Older named MessagePack peers omit or ignore this additive field; the
-cross-project guard requires both peers to support it.
+A mutation requires `expected_project_root` to match the authorized region's
+selected project at admission. The server compares the path but opens only its
+own resolved root. Missing guards (including legacy requests), mismatches, and
+regions without a selected project return `PreconditionFailed` without running
+`bd`. Foreign workspaces, remote peers and non-owning or shared connections
+receive no write result.
+
+`BeadsIssueWriteResult.project_root` echoes the **requested** root, including
+on refusal; it never reveals a newly selected project. An admitted write still
+returns its outcome to the original local owner after a project switch. The
+server rechecks the writer's ownership at enqueue and never redirects the
+result to a replacement writer. Clients correlate by workspace, issue and
+project; a result for a retired project must not update a new one. Both path
+fields are optional on the named MessagePack wire so older peers can omit or
+ignore them. A result without a root does not establish project correlation.
 
 The correlated
 [[crates/scribe-common/src/protocol.rs#BeadsIssueWriteResult]] returns
@@ -342,9 +350,7 @@ construction and authoritative repaint.
 
 #### Named MessagePack round trip
 
-The protocol test linked to this section proves named MessagePack preserves all
-14 verb payloads, both optional guards, present and omitted project paths,
-request correlation, and every result state.
+Named MessagePack tests cover all 14 verbs, optional status and assignee guards, and present or omitted project paths. For every result state, a legacy decoder must ignore the echoed root and a current decoder must accept a legacy reply with no root.
 
 ### Configuration
 
@@ -394,9 +400,11 @@ A replay's position in the stream is load-bearing: everything the server sent ah
 
 ### Metadata
 
-`AiStateChanged` and `AiStateCleared` report AI process state from OSC 1337. `CwdChanged` reports working directory from OSC 7.
+`AiStateChanged` and `AiStateCleared` report AI process state from OSC 1337. `CwdChanged` identifies one session and its working directory. `WorkspaceNamed` identifies a region and the project selected by its shown tab.
 
-`TitleChanged` reports OSC 0/2 window titles; `IconTitleChanged` reports OSC 0/1 icon titles. Each source resets with an empty payload, and semicolons after the selector remain title text. `SessionContextChanged` reports shell-emitted remote-host and tmux metadata from OSC 1337 `ScribeContext`. `TaskLabelChanged` and `TaskLabelCleared` report provider task-label channels used for tab naming, while legacy Codex task-label messages remain accepted for compatibility. `GitBranch` reports the detected git branch for a session's CWD. `WorkspaceNamed` reports auto-detected workspace names and the project root path. `PromptReceived` carries the session ID, AI provider, and submitted prompt text for display in the prompt bar UI.
+A live directory report reaches each attached viewer once. After `Welcome`, participants in the owning window also receive directory reports for dormant tabs and any resulting region rename, without subscribing to PTY output. A `Subscribe` request still requires an attached session and replays a cached directory only to the requester. See [[server#Server#Sessions#CWD Change Suppression]] and [[server#Server#Workspaces#CWD Fallback Detection]].
+
+`TitleChanged` reports OSC 0/2 window titles; `IconTitleChanged` reports OSC 0/1 icon titles. Each source resets with an empty payload, and semicolons after the selector remain title text. `SessionContextChanged` reports shell-emitted remote-host and tmux metadata from OSC 1337 `ScribeContext`. `TaskLabelChanged` and `TaskLabelCleared` report provider task-label channels used for tab naming, while legacy Codex task-label messages remain accepted for compatibility. `GitBranch` reports the detected git branch for a session's CWD. `PromptReceived` carries the session ID, AI provider, and submitted prompt text for display in the prompt bar UI.
 
 ### Focused Beads issue
 

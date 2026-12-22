@@ -87,6 +87,7 @@ fn make_v5_state(term: &Term<ScribeEventListener>) -> (HandoffState, Vec<OwnedFd
         task_label: None,
         codex_task_label: None,
         cwd: None,
+        cwd_reported: None,
         context: None,
         ai_state: None,
         ai_provider_hint: None,
@@ -166,6 +167,7 @@ fn make_handoff_state(n: usize) -> (HandoffState, Vec<OwnedFd>, Vec<OwnedFd>) {
             task_label: None,
             codex_task_label: None,
             cwd: None,
+            cwd_reported: None,
             context: Some(SessionContext {
                 remote: true,
                 host: Some(String::from("builder")),
@@ -695,6 +697,24 @@ fn prior_version_payload_decodes_with_absent_child_identity() {
     assert_eq!(session.shell_name, "zsh");
     assert_eq!(session.cell_width, 8);
     assert_eq!(session.cwd.as_deref(), Some(std::path::Path::new("/tmp")));
+    assert_eq!(session.cwd_reported, None);
+}
+
+#[tokio::test]
+async fn handoff_restores_cwd_authority_from_current_and_prior_senders() {
+    for reported in [None, Some(false), Some(true)] {
+        let (mut state, masters, _slaves) = make_handoff_state(1);
+        let session = &mut state.sessions[0];
+        session.cwd = Some("/work/nested".into());
+        session.cwd_reported = reported;
+        let id = session.session_id;
+        let bytes = rmp_serde::to_vec_named(&state).unwrap();
+        let decoded: HandoffState = rmp_serde::from_slice(&bytes).unwrap();
+        let manager = SessionManager::restore_from_handoff(&decoded, masters, 100).unwrap();
+        let restored = manager.take_session(id).await.unwrap();
+        assert_eq!(restored.cwd.as_deref(), Some(std::path::Path::new("/work/nested")));
+        assert_eq!(restored.cwd_reported, reported.unwrap_or(true));
+    }
 }
 
 /// A current-version payload round-trips the identity so the successor can

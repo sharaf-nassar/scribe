@@ -878,6 +878,8 @@ pub struct Participant {
     /// Per-participant OSC 52 clipboard-gating capability (spec 010 C7), moved off
     /// the retired per-window `window_clipboard_gating` map (D7).
     pub clipboard_gating: bool,
+    /// Dormant tabs can publish directory metadata once Welcome has been queued.
+    cwd_queue: Option<OutputSink>,
     /// Installed after Welcome only for a client advertising `ci_run_bar`.
     ci: Option<ci_replay::CiSubscription>,
     /// Whether this participant can decode agent activity and prompt frames.
@@ -914,6 +916,7 @@ impl Participant {
             transport,
             viewports: HashMap::new(),
             clipboard_gating,
+            cwd_queue: None,
             ci: None,
             session_controls: SessionControlSupport::Unsupported,
             agent_api,
@@ -1605,6 +1608,14 @@ fn lock_resize_pacer(
     pacer.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
+/// Only a report from this process can suppress the next matching OSC 7.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum CwdSource {
+    Unconfirmed,
+    RestoredReport,
+    Report,
+}
+
 /// A running session in the server-wide registry. Lives independently of
 /// any client connection — the `client_writer` is set/cleared as clients
 /// attach and detach.
@@ -1652,11 +1663,7 @@ pub struct LiveSession {
     task_label: Option<String>,
     /// Last-known working directory (OSC 7), persisted for reconnect.
     cwd: Option<std::path::PathBuf>,
-    /// Last CWD this server process pushed through the metadata pipeline.
-    /// Kept separate from `cwd` (which is restored from a handoff) so the
-    /// first report after a handoff still reaches clients that only ever
-    /// saw the previous process.
-    last_cwd_report: Option<std::path::PathBuf>,
+    cwd_source: CwdSource,
     /// Memoized `.git/HEAD` walk for the directory the session is in, shared
     /// by the metadata pipeline and `ListSessions`.
     git_branch_cache: GitBranchCache,
@@ -5747,7 +5754,17 @@ async fn handle_client_hello(
                 (beads_detail, beads_write, beads_detail),
                 claim.agent_api == AgentApiCapability::Supported,
             );
-            send_message(writer, &welcome).await;
+            let queue = writer.lock().await.queue();
+            queue.enqueue(&welcome);
+            if let Some(participant) = server
+                .window_shares
+                .write()
+                .await
+                .get_mut(&window_id)
+                .and_then(|share| share.participant_for_writer_mut(writer))
+            {
+                participant.cwd_queue = Some(queue);
+            }
             if claim.ci_run_bar {
                 ci_replay::attach(server, window_id, writer).await;
             }
@@ -5816,6 +5833,7 @@ async fn handle_legacy_client(
     // holds a single local participant with gating off — byte-identical to the
     // pre-015 `connected_clients` + `window_controllers` inserts.
     let mut participant = Participant::local(writer, false);
+    participant.cwd_queue = Some(writer.lock().await.queue());
     participant.attached_ids = Arc::clone(attached_ids);
     server
         .window_shares
@@ -7446,30 +7464,33 @@ async fn handle_beads_issue_write(
     guards: BeadsIssueWriteGuards,
     context: &ClientDispatchContext<'_>,
 ) {
-    let Some(project_root) = beads_detail_request_root(
-        &context.server.workspace_manager,
-        &context.server.window_shares,
-        BeadsDetailRequest {
-            window_id: context.window_id,
-            writer: context.writer,
-            is_remote: context.is_remote,
+    let project_root = {
+        let shares = context.server.window_shares.read().await;
+        let workspaces = context.server.workspace_manager.read().await;
+        if !beads_detail_connection_available(
+            shares.get(&context.window_id),
+            context.writer,
+            context.is_remote,
+        ) || !workspaces.window_contains_workspace(context.window_id, workspace_id)
+        {
+            return;
+        }
+        workspaces
+            .window_workspace_root(context.window_id, workspace_id)
+            .filter(|root| Some(*root) == expected_project_root.as_deref())
+            .map(Path::to_path_buf)
+    };
+    let Some(project_root) = project_root else {
+        send_beads_write_result(
+            context,
             workspace_id,
-        },
-    )
-    .await
-    else {
-        debug!(
-            window_id = %context.window_id,
-            %workspace_id,
-            "ignoring unauthorized Beads issue-write request"
-        );
+            issue_id,
+            expected_project_root,
+            BeadsIssueWriteResult::PreconditionFailed,
+        )
+        .await;
         return;
     };
-
-    if expected_project_root.as_ref().is_some_and(|expected| expected != &project_root) {
-        debug!(%workspace_id, "discarding Beads write for a project no longer shown");
-        return;
-    }
     let outcome = if BeadsBoardCache::write_available() {
         context.server.beads_boards.write_issue(&project_root, &issue_id, &verb, &guards).await
     } else {
@@ -7480,21 +7501,16 @@ async fn handle_beads_issue_write(
             lock: None,
         }
     };
-    let result = outcome.result.clone();
-    send_project_read(
-        &context.server.workspace_manager,
-        (context.window_id, workspace_id),
-        &project_root,
-        context.writer,
-        &ServerMessage::BeadsIssueWriteResult {
-            workspace_id,
-            issue_id: issue_id.clone(),
-            result: result.clone(),
-        },
+    send_beads_write_result(
+        context,
+        workspace_id,
+        issue_id,
+        expected_project_root,
+        outcome.result.clone(),
     )
     .await;
 
-    let BeadsIssueWriteResult::Applied { generation } = result else {
+    let BeadsIssueWriteResult::Applied { generation } = outcome.result else {
         return;
     };
     let Some(lock) = outcome.lock else {
@@ -7511,7 +7527,32 @@ async fn handle_beads_issue_write(
     });
 }
 
-/// Beads frames name only the physical region. Recheck its project after the
+/// A write acknowledges the original request even after a project switch. Never
+/// redirect the outcome to a replacement connection or send it after displacement.
+async fn send_beads_write_result(
+    context: &ClientDispatchContext<'_>,
+    workspace_id: WorkspaceId,
+    issue_id: String,
+    project_root: Option<PathBuf>,
+    result: BeadsIssueWriteResult,
+) {
+    let queue = context.writer.lock().await.queue();
+    let shares = context.server.window_shares.read().await;
+    if beads_detail_connection_available(
+        shares.get(&context.window_id),
+        context.writer,
+        context.is_remote,
+    ) {
+        queue.enqueue(&ServerMessage::BeadsIssueWriteResult {
+            workspace_id,
+            issue_id,
+            result,
+            project_root,
+        });
+    }
+}
+
+/// Beads read frames name only the physical region. Recheck its project after the
 /// asynchronous read, holding the guard through the non-blocking enqueue.
 async fn send_project_read(
     workspace_manager: &Arc<RwLock<WorkspaceManager>>,
@@ -9231,7 +9272,7 @@ async fn start_session(
         slot, pty_fd, resize_fd, child_pid, child_pidfd, child_identity, term, ansi_processor,
         osc_parser, event_rx, shell_name, pty, handoff_snapshot, task_label, title, icon_title, cwd,
         context, ai_state, ai_provider_hint, ai_launch_origin, shell_tool, prompt_state, cell_width, cell_height,
-        env_window_id, env_envelope_id, image_state, ..
+        env_window_id, env_envelope_id, image_state, cwd_reported, ..
     } = session;
     let shared = SharedSessionHandles::new(pty_fd, initial_attachment).await;
     let (terminal_images, terminal_grid_observer) =
@@ -9247,7 +9288,8 @@ async fn start_session(
         client_writer: Arc::clone(&shared.client_writer),
         image_sharing: Arc::clone(&shared.image_sharing), attachment: Arc::clone(&shared.attachment),
         workspace_id, shell_name, title, icon_title, task_label, cwd,
-        last_cwd_report: None, git_branch_cache: GitBranchCache::default(),
+        cwd_source: if cwd_reported { CwdSource::RestoredReport } else { CwdSource::Unconfirmed },
+        git_branch_cache: GitBranchCache::default(),
         context, ai_state, ai_state_revision: 0, ai_provider_hint, ai_launch_origin, shell_tool,
         prompt_state, focused_issue: None,
         cell_width, cell_height, resize_pacer: std::sync::Mutex::default(),
@@ -10758,7 +10800,7 @@ async fn handle_subscribe(
         }
         let mut sessions = live_sessions.write().await;
         let Some(session) = sessions.get_mut(&session_id) else { continue };
-        if session.last_cwd_report.is_none()
+        if session.cwd_source == CwdSource::Unconfirmed
             && let Some(cwd) = process_cwd(session.child_pid)
             && session.cwd.as_ref() != Some(&cwd)
         {
@@ -10774,7 +10816,7 @@ async fn handle_subscribe(
                 send_to_client(&session.client_writer, None, &msg);
                 changed = true;
             }
-        } else if let Some(cwd) = session.last_cwd_report.as_ref().or(session.cwd.as_ref())
+        } else if let Some(cwd) = session.cwd.as_ref()
             && let Some(sink) = lock_sinks(&session.client_writer)
                 .sinks
                 .iter_mut()
@@ -14754,12 +14796,6 @@ async fn persist_session_metadata(
             })
             .await;
         }
-        ServerMessage::CwdChanged { cwd, .. } => {
-            update_live_session(session_id, live_sessions, |session| {
-                session.cwd = Some(cwd.clone());
-            })
-            .await;
-        }
         ServerMessage::SessionContextChanged { context, .. } => {
             update_live_session(session_id, live_sessions, |session| {
                 session.context = Some(context.clone());
@@ -14839,22 +14875,55 @@ async fn update_live_session(
 /// `GitBranch` frames, the `.git/HEAD` walk, the workspace-manager write
 /// lock — is waste for such a repeat, and a report that does get through is
 /// the invalidation signal for anything caching per-CWD state.
-///
-/// A session missing from the registry has no previous value to compare
-/// against, so it is reported as changed and the caller behaves as before.
-async fn record_cwd_report(
-    session_id: SessionId,
-    cwd: &Path,
-    live_sessions: &LiveSessionRegistry,
-) -> bool {
-    let mut sessions = live_sessions.write().await;
-    let Some(session) = sessions.get_mut(&session_id) else {
-        return true;
-    };
-    if session.last_cwd_report.as_deref() == Some(cwd) {
+fn record_cwd_report(session: &mut LiveSession, cwd: &Path) -> bool {
+    if session.cwd_source == CwdSource::Report && session.cwd.as_deref() == Some(cwd) {
         return false;
     }
-    session.last_cwd_report = Some(cwd.to_path_buf());
+    session.cwd = Some(cwd.to_path_buf());
+    session.cwd_source = CwdSource::Report;
+    true
+}
+
+/// A dormant tab still belongs to a window. Deliver its directory without installing
+/// a terminal sink; attached participants already get the frame through attach buffering.
+async fn publish_cwd_report(
+    session_id: SessionId,
+    cwd: &Path,
+    client_writer: &ClientWriter,
+    runtime: MetadataRuntime<'_>,
+) -> bool {
+    let changed_window = {
+        let mut sessions = runtime.live_sessions.write().await;
+        if sessions.get_mut(&session_id).is_some_and(|s| !record_cwd_report(s, cwd)) {
+            return false;
+        }
+        let shares = runtime.window_shares.read().await;
+        let mut wm = runtime.workspace_manager.write().await;
+        let named = wm.on_cwd_changed(session_id, cwd);
+        let window = wm.window_for_session(session_id);
+        let message = ServerMessage::CwdChanged { session_id, cwd: cwd.to_owned() };
+        let mut sinks = lock_sinks(client_writer);
+        sinks.fan_out(None, &message);
+        if let Some(name) = &named {
+            sinks.fan_out(None, name);
+        }
+        let participants =
+            window.and_then(|id| shares.get(&id)).into_iter().flat_map(|s| s.participants.values());
+        for participant in participants {
+            let Some(queue) = &participant.cwd_queue else { continue };
+            if sinks.sinks.iter().any(|s| Arc::ptr_eq(&s.writer, &participant.writer)) {
+                continue;
+            }
+            queue.enqueue(&message);
+            if let Some(name) = &named {
+                queue.enqueue(name);
+            }
+        }
+        named.and(window)
+    };
+    if let Some(window) = changed_window {
+        ci_replay::refresh(runtime.workspace_manager, runtime.window_shares, window).await;
+    }
     true
 }
 
@@ -14875,7 +14944,7 @@ fn observe_git_repository(git_ref_watcher: &Arc<GitRefWatcherControl>, cwd: &Pat
 /// Convert a `MetadataEvent` to a `ServerMessage` and send it.
 /// For `CwdChanged`, also notifies the workspace manager and sends git branch.
 /// Workspace naming always runs (even when detached) so names are ready on
-/// reconnect. Client messages are only sent when attached.
+/// reconnect. Directory and workspace-name changes also reach the window's unattached participants.
 ///
 /// A `CwdChanged` repeating the session's last reported directory is dropped
 /// by [`record_cwd_report`] before any of that work happens.
@@ -14887,8 +14956,7 @@ pub async fn send_metadata_event(
     client_writer: &ClientWriter,
     runtime: MetadataRuntime<'_>,
 ) {
-    let MetadataRuntime { workspace_manager, live_sessions, window_shares, git_ref_watcher } =
-        runtime;
+    let MetadataRuntime { live_sessions, window_shares, git_ref_watcher, .. } = runtime;
     // Context-only refreshes patch the existing live state instead of
     // creating a new `AiStateChanged`. They never carry a state value, so
     // they cannot synthesize one — when no live state has been established
@@ -14919,33 +14987,9 @@ pub async fn send_metadata_event(
         return;
     };
 
-    // Drop a per-prompt OSC 7 that names the directory the session is
-    // already in, ahead of every consumer of the report.
-    if let Some(cwd) = cwd_for_workspace.as_deref()
-        && !record_cwd_report(session_id, cwd, live_sessions).await
-    {
-        return;
-    }
-
-    merge_partial_ai_state(&mut server_msg, session_id, live_sessions).await;
-
-    let clears_focused_issue = matches!(&server_msg, ServerMessage::AiStateCleared { .. });
-    persist_session_metadata(&server_msg, session_id, live_sessions).await;
-
     if let Some(cwd) = cwd_for_workspace {
-        // Update the project before the asynchronous git walk. A tab switch
-        // may be reported immediately after the client receives CwdChanged.
-        let changed_window = {
-            let mut wm = workspace_manager.write().await;
-            let named = wm.on_cwd_changed(session_id, &cwd);
-            send_to_client(client_writer, None, &server_msg);
-            named.and_then(|msg| {
-                send_to_client(client_writer, None, &msg);
-                wm.window_for_session(session_id)
-            })
-        };
-        if let Some(window) = changed_window {
-            ci_replay::refresh(workspace_manager, window_shares, window).await;
+        if !publish_cwd_report(session_id, &cwd, client_writer, runtime).await {
+            return;
         }
         observe_git_repository(git_ref_watcher, &cwd);
         // Send git branch information for the new CWD. A detached session has
@@ -14960,6 +15004,9 @@ pub async fn send_metadata_event(
         return;
     }
 
+    merge_partial_ai_state(&mut server_msg, session_id, live_sessions).await;
+    let clears_focused_issue = matches!(&server_msg, ServerMessage::AiStateCleared { .. });
+    persist_session_metadata(&server_msg, session_id, live_sessions).await;
     send_to_client(client_writer, None, &server_msg);
     if clears_focused_issue {
         set_focused_issue(session_id, None, live_sessions, window_shares).await;
@@ -15077,6 +15124,7 @@ impl LiveSession {
             task_label: self.task_label.clone(),
             codex_task_label: self.task_label.clone(),
             cwd: self.cwd.clone(),
+            cwd_reported: Some(self.cwd_source != CwdSource::Unconfirmed),
             context: self.context.clone(),
             ai_state: self.ai_state.clone(),
             ai_provider_hint: self
@@ -16297,6 +16345,77 @@ mod tests {
             .await
             .is_none()
         );
+    }
+
+    // @lat: [[protocol#Client Messages#Beads issue writes]]
+    #[tokio::test]
+    async fn beads_writes_require_the_shown_root_and_acknowledge_only_the_requester() {
+        let window_id = WindowId::new();
+        // A path beneath this executable cannot be a directory or invoke bd.
+        let base = std::env::current_exe().unwrap();
+        let root = base.join("missing");
+        let other = base.join("other");
+        let mut manager = WorkspaceManager::new(vec![base]);
+        let workspace = add_ci_workspace(&mut manager, window_id, &root);
+        let session = manager.sessions_for_window(window_id)[0];
+        let (writer, mut client) = ci_test_writer();
+        let shares = new_window_shares();
+        shares.write().await.insert(window_id, ci_share(&writer, false));
+        let server = transfer_server_state(
+            Arc::new(RwLock::new(manager)),
+            new_live_session_registry(),
+            shares,
+        );
+        let context = ClientDispatchContext {
+            server: &server,
+            writer: &writer,
+            attached_ids: &Arc::default(),
+            window_id,
+            is_remote: false,
+        };
+        let write = |workspace_id, guard| {
+            handle_beads_issue_write(
+                (workspace_id, guard),
+                "issue".into(),
+                BeadsIssueWrite::Claim,
+                BeadsIssueWriteGuards::default(),
+                &context,
+            )
+        };
+
+        // A foreign workspace gets nothing, even for a missing guard.
+        write(WorkspaceId::new(), None).await;
+        for guard in [None, Some(other.clone())] {
+            write(workspace, guard.clone()).await;
+            assert!(matches!(next_frame(&mut client, "guard refusal").await,
+                ServerMessage::BeadsIssueWriteResult { workspace_id, issue_id, project_root,
+                    result: BeadsIssueWriteResult::PreconditionFailed }
+                    if workspace_id == workspace && issue_id == "issue" && project_root == guard));
+        }
+
+        let held = writer.lock().await;
+        let pending = write(workspace, Some(root.clone()));
+        tokio::pin!(pending);
+        assert!(futures_util::poll!(&mut pending).is_pending());
+        server.workspace_manager.write().await.on_cwd_changed(session, &other);
+        drop(held);
+        pending.await;
+        assert!(matches!(next_frame(&mut client, "write outcome after switch").await,
+            ServerMessage::BeadsIssueWriteResult { project_root: Some(path),
+                result: BeadsIssueWriteResult::Failed { .. }, .. } if path == root));
+
+        let displaced = writer.lock().await;
+        let second_write = write(workspace, Some(other));
+        tokio::pin!(second_write);
+        assert!(futures_util::poll!(&mut second_write).is_pending());
+        let (replacement, mut replacement_client) = ci_test_writer();
+        server.window_shares.write().await.insert(window_id, ci_share(&replacement, false));
+        drop(displaced);
+        second_write.await;
+        for (sink, reader) in [(&writer, &mut client), (&replacement, &mut replacement_client)] {
+            send_message(sink, &ServerMessage::QuitRequested).await;
+            assert!(matches!(next_frame(reader, "sentinel").await, ServerMessage::QuitRequested));
+        }
     }
 
     // @lat: [[lat.md/test#Test Harness#Server handoff#Upgrade takeover replaces a live socket]]
@@ -17577,6 +17696,7 @@ mod tests {
                 task_label: None,
                 codex_task_label: None,
                 cwd: None,
+                cwd_reported: None,
                 context: None,
                 ai_state: None,
                 ai_provider_hint: None,
@@ -19525,6 +19645,7 @@ mod tests {
                 task_label: None,
                 codex_task_label: None,
                 cwd: None,
+                cwd_reported: None,
                 context: None,
                 ai_state: None,
                 ai_provider_hint: None,
@@ -19595,6 +19716,13 @@ mod tests {
     }
 
     async fn transfer_fixture(env_envelope_ids: [Option<&str>; 2]) -> TransferFixture {
+        transfer_fixture_with_handoff(env_envelope_ids, |_| {}).await
+    }
+
+    async fn transfer_fixture_with_handoff(
+        env_envelope_ids: [Option<&str>; 2],
+        configure: impl FnOnce(&mut [HandoffSession]),
+    ) -> TransferFixture {
         let (server_stream, client_stream) = unix_stream_pair();
         let (_server_read, server_write) = tokio::io::split(server_stream);
         let (client_read, _client_write) = tokio::io::split(client_stream);
@@ -19602,10 +19730,11 @@ mod tests {
         let source_window = WindowId::new();
         let left = (WorkspaceId::new(), SessionId::new());
         let right = (WorkspaceId::new(), SessionId::new());
-        let handoff = transfer_handoff(&[
+        let mut handoff = transfer_handoff(&[
             (source_window, left.1, left.0, env_envelope_ids[0]),
             (source_window, right.1, right.0, env_envelope_ids[1]),
         ]);
+        configure(&mut handoff.state.sessions);
         let workspace_manager = Arc::new(RwLock::new(transfer_manager(source_window, left, right)));
         let manager =
             SessionManager::restore_from_handoff(&handoff.state, handoff.masters, 100).unwrap();
@@ -19645,18 +19774,17 @@ mod tests {
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     #[tokio::test]
     async fn subscribe_probes_launch_cwd_and_replays_shell_reports_once_per_session() {
-        let mut fixture = transfer_fixture([None, None]).await;
-        let server = &fixture.server;
-        let id = fixture.left_session;
         let expected = std::env::current_dir().unwrap();
         let reported = PathBuf::from("/work/reported");
-        {
-            let mut sessions = server.live_sessions.write().await;
-            sessions.get_mut(&id).unwrap().cwd = Some(PathBuf::from("/work/launch"));
-            let right = sessions.get_mut(&fixture.right_session).unwrap();
-            right.cwd = Some(reported.clone());
-            right.last_cwd_report = Some(reported.clone());
-        }
+        let mut fixture = transfer_fixture_with_handoff([None, None], |sessions| {
+            sessions[0].cwd = Some(PathBuf::from("/work/launch"));
+            sessions[0].cwd_reported = Some(false);
+            sessions[1].cwd = Some(reported.clone());
+            sessions[1].cwd_reported = Some(true);
+        })
+        .await;
+        let server = &fixture.server;
+        let id = fixture.left_session;
         for _ in 0..2 {
             handle_subscribe(
                 &[id, id, fixture.right_session],
@@ -19671,9 +19799,85 @@ mod tests {
             assert!(matches!(next_frame(&mut fixture.client_read, "reported CWD").await,
                 ServerMessage::CwdChanged { session_id, cwd } if session_id == fixture.right_session && cwd == reported));
         }
-        let sessions = server.live_sessions.read().await;
+        let mut sessions = server.live_sessions.write().await;
         assert_eq!(sessions[&id].cwd.as_ref(), Some(&expected));
         assert_eq!(sessions[&fixture.right_session].cwd.as_ref(), Some(&reported));
+        assert_eq!(sessions[&id].stage_for_handoff(id).0.cwd_reported, Some(false));
+        let right = fixture.right_session;
+        assert_eq!(sessions[&right].stage_for_handoff(right).0.cwd_reported, Some(true));
+        let session = sessions.get_mut(&right).unwrap();
+        assert!(record_cwd_report(session, &reported));
+        assert!(!record_cwd_report(session, &reported));
+    }
+
+    // @lat: [[server#Sessions#CWD Change Suppression]]
+    async fn expect_project_report<R: tokio::io::AsyncRead + Unpin>(
+        reader: &mut R,
+        id: SessionId,
+        dir: &str,
+    ) {
+        assert!(matches!(next_frame(reader, "CWD").await,
+            ServerMessage::CwdChanged { session_id, cwd } if session_id == id && cwd == Path::new(dir)));
+        assert!(matches!(next_frame(reader, "workspace").await,
+            ServerMessage::WorkspaceNamed { project_root: Some(path), .. } if path == Path::new(dir)));
+    }
+
+    #[tokio::test]
+    async fn cwd_report_reaches_only_attached_sinks_and_its_windows_dormant_viewers() {
+        let mut fixture = transfer_fixture([None, None]).await;
+        let server = &fixture.server;
+        let id = fixture.left_session;
+        let sinks = Arc::clone(&server.live_sessions.read().await[&id].client_writer);
+        let (viewer, mut dormant) = ci_test_writer();
+        let (other, mut bystander) = ci_test_writer();
+        let (joining, mut before_welcome) = ci_test_writer();
+        let mut viewer_participant = Participant::local(&viewer, false);
+        viewer_participant.cwd_queue = Some(viewer.lock().await.queue());
+        let mut other_participant = Participant::local(&other, false);
+        other_participant.cwd_queue = Some(other.lock().await.queue());
+        let owner_queue = fixture.writer.lock().await.queue();
+        {
+            let mut shares = server.window_shares.write().await;
+            let share = shares.get_mut(&fixture.source_window).unwrap();
+            share.participant_for_writer_mut(&fixture.writer).unwrap().cwd_queue =
+                Some(owner_queue);
+            share.add_participant(viewer_participant);
+            share.add_participant(Participant::local(&joining, false));
+            shares.insert(WindowId::new(), WindowShare::new_single_controller(other_participant));
+        }
+        server.workspace_manager.write().await.set_roots(vec![PathBuf::from("/work")]);
+        let runtime = MetadataRuntime {
+            workspace_manager: &server.workspace_manager,
+            live_sessions: &server.live_sessions,
+            window_shares: &server.window_shares,
+            git_ref_watcher: &server.git_ref_watcher,
+        };
+        let first = "/work/first";
+        send_metadata_event(MetadataEvent::CwdChanged(first.into()), id, &sinks, runtime).await;
+        expect_project_report(&mut fixture.client_read, id, first).await;
+        expect_project_report(&mut dormant, id, first).await;
+        assert!(matches!(next_frame(&mut fixture.client_read, "attached branch").await,
+            ServerMessage::GitBranch { session_id, .. } if session_id == id));
+        assert!(lock_sinks(&sinks).detach(&fixture.writer));
+        let second = "/work/second";
+        send_metadata_event(MetadataEvent::CwdChanged(second.into()), id, &sinks, runtime).await;
+        expect_project_report(&mut fixture.client_read, id, second).await;
+        expect_project_report(&mut dormant, id, second).await;
+        assert!(lock_sinks(&sinks).is_empty());
+        // Queue a marker behind any duplicate or misrouted frames on each connection.
+        for writer in [&fixture.writer, &viewer, &other, &joining] {
+            send_message(writer, &ServerMessage::Bell { session_id: id }).await;
+        }
+        assert!(matches!(
+            next_frame(&mut fixture.client_read, "owner marker").await,
+            ServerMessage::Bell { .. }
+        ));
+        for reader in [&mut dormant, &mut bystander, &mut before_welcome] {
+            assert!(matches!(
+                next_frame(reader, "window marker").await,
+                ServerMessage::Bell { .. }
+            ));
+        }
     }
 
     // @lat: [[server#Sessions#Git Branch Detection#Branch Resolution in ListSessions]]

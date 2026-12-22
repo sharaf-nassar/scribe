@@ -334,7 +334,9 @@ In **Settings → Workspaces**, add the folder that contains your projects. For 
 
 Click a group name to return to its last selected tab. Scroll the strip or search the command palette by project, path, or tab title. **Open workspace folder in new tab…** opens a local directory without splitting the window. Drag tabs to reorder within a group. For a split tab, the original shell sets the group; changing focus between panes does not move the tab.
 
-Use workspace splits to keep projects visible side by side. Each region has its own groups and selected tab. Dragging a workspace label moves the entire region, including all its groups.
+Drag a workspace label onto another group in the same strip to move all its tabs together. Hold it at either edge to scroll, or press Escape to cancel. You can also use **Move tab group left** or **Move tab group right** in the command palette. The tabs keep their order and your selected tab stays active.
+
+Use workspace splits to keep projects visible side by side. Each region has its own groups and selected tab. Drag a label onto another region's pane to rearrange the entire region, including all its groups.
 
 ### Panes
 

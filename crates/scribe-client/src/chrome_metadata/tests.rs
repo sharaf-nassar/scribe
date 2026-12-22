@@ -127,7 +127,10 @@ fn session_list_seeds_and_prunes() {
     listed.cwd = Some(PathBuf::from("/srv/app"));
     listed.context =
         Some(SessionContext { remote: true, host: Some("laptop".to_owned()), tmux_session: None });
-    chrome.seed_from_session_list(&[listed], &[workspace(workspace_id, Some("app"))]);
+    let mut project = workspace(workspace_id, Some("app"));
+    project.project_root = Some("/srv/app".into());
+    chrome.seed_from_session_list(&[listed], &[project]);
+    assert_eq!(chrome.workspace_root(workspace_id), Some(Path::new("/srv/app")));
 
     let entry = chrome.session(live).expect("listed session seeded");
     assert_eq!(entry.cwd.as_deref(), Some(Path::new("/srv/app")));
@@ -140,17 +143,19 @@ fn session_list_seeds_and_prunes() {
     assert_eq!(chrome.workspace_name(workspace_id), Some("app"));
 
     // An empty rename clears the segment instead of blanking it.
-    chrome.name_workspace(workspace_id, "  ".to_owned());
+    chrome.name_workspace(workspace_id, "  ".to_owned(), None);
+    assert_eq!(chrome.workspace_root(workspace_id), None);
     assert_eq!(chrome.workspace_name(workspace_id), None);
 
     // A reconnect snapshot clears a listed unnamed workspace and prunes names
     // for workspaces omitted from the authoritative list.
     let omitted = WorkspaceId::new();
-    chrome.name_workspace(workspace_id, "stale".to_owned());
-    chrome.name_workspace(omitted, "gone".to_owned());
+    chrome.name_workspace(workspace_id, "stale".to_owned(), Some("/srv/stale".into()));
+    chrome.name_workspace(omitted, "gone".to_owned(), None);
     chrome.seed_from_session_list(&[info(live, workspace_id)], &[workspace(workspace_id, None)]);
     assert_eq!(chrome.workspace_name(workspace_id), None);
     assert_eq!(chrome.workspace_name(omitted), None);
+    assert_eq!(chrome.workspace_root(workspace_id), None);
     // Workspace-name replacement does not discard independent session chrome.
     let retained = chrome.session(live).expect("session metadata retained");
     assert_eq!(retained.cwd.as_deref(), Some(Path::new("/srv/app")));

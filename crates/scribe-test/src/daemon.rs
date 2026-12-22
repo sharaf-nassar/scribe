@@ -160,6 +160,8 @@ struct DaemonState {
     sessions: HashMap<SessionId, SessionState>,
     /// Last workspace ID received from a `WorkspaceInfo` message.
     last_workspace_id: Option<WorkspaceId>,
+    /// Project advertised for that workspace by `WorkspaceInfo` or `WorkspaceNamed`.
+    last_workspace_root: Option<PathBuf>,
     /// Last session ID received from a `SessionCreated` message.
     last_session_created: Option<SessionId>,
     /// Window ID the server assigned this daemon in its `Welcome`. Surfaced by
@@ -175,7 +177,7 @@ struct DaemonState {
     /// Most recent terminal Beads-board reply, paired with its workspace.
     beads_board: Option<(WorkspaceId, BeadsBoardState, u64)>,
     /// Most recent typed Beads write reply.
-    beads_write: Option<(WorkspaceId, String, BeadsIssueWriteResult, u64)>,
+    beads_write: Option<(WorkspaceId, String, PathBuf, BeadsIssueWriteResult, u64)>,
     /// Most recent Flow epic-graph reply, paired with the epic it answers.
     beads_epic_graph: Option<(WorkspaceId, String, BeadsEpicGraphOutcome)>,
     /// Arrival order for Beads result and board publication assertions.
@@ -189,6 +191,7 @@ impl DaemonState {
         Self {
             sessions: HashMap::new(),
             last_workspace_id: None,
+            last_workspace_root: None,
             last_session_created: None,
             window_id: None,
             envelope_ids: HashMap::new(),
@@ -769,14 +772,24 @@ async fn dispatch_beads_message(
         ServerMessage::BeadsBoard { workspace_id, state: board, .. } => {
             state_beads_board(workspace_id, board, state, notifiers).await;
         }
-        ServerMessage::BeadsIssueWriteResult { workspace_id, issue_id, result } => {
-            state_beads_write(workspace_id, issue_id, result, state, notifiers).await;
+        ServerMessage::BeadsIssueWriteResult {
+            workspace_id,
+            issue_id,
+            project_root: Some(root),
+            result,
+        } => {
+            let mut state = state.lock().await;
+            state.beads_sequence = state.beads_sequence.wrapping_add(1);
+            let sequence = state.beads_sequence;
+            state.beads_write = Some((workspace_id, issue_id, root, result, sequence));
+            drop(state);
+            notifiers.beads_write.notify_waiters();
         }
         ServerMessage::BeadsEpicGraph { workspace_id, epic_id, outcome } => {
             state.lock().await.beads_epic_graph = Some((workspace_id, epic_id, outcome));
             notifiers.beads_epic_graph.notify_waiters();
         }
-        other => debug!(?other, "ignored non-Beads server message in Beads dispatcher"),
+        other => debug!(?other, "ignored uncorrelated or non-Beads server message"),
     }
 }
 
@@ -795,21 +808,6 @@ async fn state_beads_board(
     state.beads_board = Some((workspace_id, board, sequence));
     drop(state);
     notifiers.beads_board.notify_waiters();
-}
-
-async fn state_beads_write(
-    workspace_id: WorkspaceId,
-    issue_id: String,
-    result: BeadsIssueWriteResult,
-    state: &SharedState,
-    notifiers: &Arc<WaitNotifiers>,
-) {
-    let mut state = state.lock().await;
-    state.beads_sequence = state.beads_sequence.wrapping_add(1);
-    let sequence = state.beads_sequence;
-    state.beads_write = Some((workspace_id, issue_id, result, sequence));
-    drop(state);
-    notifiers.beads_write.notify_waiters();
 }
 
 async fn dispatch_session_message(
@@ -867,11 +865,15 @@ async fn dispatch_window_message(
     notifiers: &Arc<WaitNotifiers>,
 ) {
     match msg {
-        ServerMessage::WorkspaceInfo { workspace_id, .. } => {
-            handle_workspace_info(workspace_id, state, notifiers).await;
+        ServerMessage::WorkspaceInfo { workspace_id, project_root, .. } => {
+            handle_workspace_info(workspace_id, project_root, state, notifiers).await;
         }
-        ServerMessage::WorkspaceNamed { workspace_id, name, .. } => {
+        ServerMessage::WorkspaceNamed { workspace_id, name, project_root } => {
             debug!(%workspace_id, %name, "workspace named");
+            let mut daemon = state.lock().await;
+            if daemon.last_workspace_id == Some(workspace_id) {
+                daemon.last_workspace_root = project_root;
+            }
         }
         ServerMessage::Welcome { window_id, .. } => {
             debug!(%window_id, "welcome; recording the daemon's window id");
@@ -1181,12 +1183,14 @@ async fn handle_session_exited(
 
 async fn handle_workspace_info(
     workspace_id: WorkspaceId,
+    project_root: Option<PathBuf>,
     state: &SharedState,
     notifiers: &Arc<WaitNotifiers>,
 ) {
     info!(%workspace_id, "workspace info received");
     let mut guard = state.lock().await;
     guard.last_workspace_id = Some(workspace_id);
+    guard.last_workspace_root = project_root;
     drop(guard);
     notifiers.workspace_info.notify_waiters();
 }
@@ -1393,20 +1397,24 @@ async fn handle_beads_issue_write(
     server_writer: &Arc<Mutex<OwnedWriteHalf>>,
 ) -> DaemonResponse {
     let (issue_id, verb, guards) = write;
-    let Some(workspace_id) = state.lock().await.last_workspace_id else {
-        return DaemonResponse::Error { message: "no workspace recorded".to_owned() };
-    };
-    {
+    let (workspace_id, root) = {
         let mut daemon = state.lock().await;
+        let Some(workspace_id) = daemon.last_workspace_id else {
+            return DaemonResponse::Error { message: "no workspace recorded".to_owned() };
+        };
+        let Some(root) = daemon.last_workspace_root.clone() else {
+            return DaemonResponse::Error { message: "no workspace project root".to_owned() };
+        };
         daemon.beads_write = None;
         daemon.beads_board = None;
-    }
+        (workspace_id, root)
+    };
     let message = ClientMessage::BeadsIssueWrite {
         workspace_id,
         issue_id: issue_id.clone(),
         verb,
         guards,
-        expected_project_root: None,
+        expected_project_root: Some(root.clone()),
     };
     if let Err(error) = send_to_server(server_writer, &message).await {
         return DaemonResponse::Error { message: format!("failed to write Beads issue: {error}") };
@@ -1414,10 +1422,11 @@ async fn handle_beads_issue_write(
 
     let deadline = tokio::time::Instant::now() + Duration::from_secs(20);
     let (result, result_sequence) = loop {
-        if let Some((reply_workspace, reply_issue, result, sequence)) =
+        if let Some((reply_workspace, reply_issue, reply_root, result, sequence)) =
             state.lock().await.beads_write.clone()
             && reply_workspace == workspace_id
             && reply_issue == issue_id
+            && reply_root == root
         {
             break (result, sequence);
         }

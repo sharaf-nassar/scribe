@@ -192,6 +192,7 @@ pub struct ManagedSession {
     pub task_label: Option<String>,
     /// Effective PTY launch directory or the CWD restored from handoff.
     pub cwd: Option<std::path::PathBuf>,
+    pub cwd_reported: bool,
     /// Remote/tmux context from handoff. `None` for fresh sessions.
     pub context: Option<SessionContext>,
     /// AI state from handoff. `None` for fresh sessions.
@@ -280,6 +281,7 @@ fn restored_managed_session(
             .clone()
             .or_else(|| handoff_session.codex_task_label.clone()),
         cwd: handoff_session.cwd.clone(),
+        cwd_reported: handoff_session.cwd.is_some() && handoff_session.cwd_reported.unwrap_or(true),
         context: handoff_session.context.clone(),
         ai_state: handoff_session.ai_state.clone(),
         ai_provider_hint: handoff_session.ai_provider_hint,
@@ -426,6 +428,7 @@ impl PreparedSessionLaunch {
             icon_title: None,
             task_label: None,
             cwd: self.pty_options.working_directory.filter(|path| path.is_absolute()),
+            cwd_reported: false,
             context: None,
             ai_state: None,
             ai_provider_hint: self.ai_provider_hint,
@@ -1478,6 +1481,7 @@ mod tests_session_cap {
                 task_label: None,
                 codex_task_label: None,
                 cwd: None,
+                cwd_reported: None,
                 context: None,
                 ai_state: None,
                 ai_provider_hint: None,

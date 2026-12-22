@@ -3086,6 +3086,10 @@ flags or build metadata. This is the executable proof for
 
 The server functional path proves typed serialized mutations persist and push an authoritative board refresh.
 
+[[crates/scribe-test/src/daemon.rs#handle_beads_issue_write]] uses the project root from `WorkspaceInfo` or a matching `WorkspaceNamed`. It refuses to send without a root and waits for a result matching workspace, issue ID and root. Identical issue IDs in two forks must not satisfy each other's requests.
+
+The server IPC regression requires `PreconditionFailed` for a missing or stale root and no reply for a foreign workspace. It delays delivery across a project switch to verify that the original owner receives the outcome. Replacing the owner must suppress it for both connections. See [[protocol#Client Messages#Beads issue writes]].
+
 `just e2e-func-beads-issue-write` sends one representative of every write
 family through `scribe-test beads-write`: title, description, acceptance,
 notes, design, spec id, priority, type, labels, status, guarded comment, claim,
@@ -4269,7 +4273,7 @@ Unit tests for the GPUI client's  — the inbound coalescing drain and the outbo
 
 ### Beads issue write reaches the wire
 
-The outbound sink preserves one typed Beads verb and both optimistic-concurrency guards.
+The outbound sink preserves one typed Beads verb, the displayed project root, and the status and assignee guards.
 
 Its explicit empty-assignee fixture proves absence and an expected unassigned
 value remain distinct across client protocol lowering.
@@ -5974,7 +5978,7 @@ Checks that flattening a reported tree yields every region's tabs left to right,
 
 This is the order a reconnect restores the strip to. Collecting only the sessions currently in panes — which the adoption used to do — left every background tab wherever the server's `SessionList` happened to put it. The pane assertion covers the multi-region walk: `wire_tree_pane_sessions` reads the lowered leaves `wire_leaf_display_tabs` produces rather than recursing itself, so tabs and panes can never disagree about which sessions a region's tab already owns.
 
-The [[client#Client#GPUI Client Spike#Project groups in one region|grouping regression]] starts with interleaved tabs under `/work/api` and `/fork/api`. The labels must distinguish the two paths. Moving the selected tab into the other project and then outside both roots must update strip order and the AI launch directory while preserving the selected session, one physical region and the original launch order.
+The [[client#Client#GPUI Client Spike#Project groups in one region|grouping regression]] starts with interleaved tabs under `/work/api` and `/fork/api`. The labels must distinguish the two paths. Moving the selected tab into the other project and then outside both roots must update strip order and the AI launch directory while preserving the selected session, one physical region and the original launch order. A stale replay acknowledgement must not change which pane supplies the launch directory. The final tab leaving a named project appends after existing ungrouped tabs.
 
 ### Pane split-tree logic
 
@@ -6034,7 +6038,9 @@ Four cases lock , the rule that kept `close_tab` and `new_window` unreachable un
 
 ### GPUI tab session strip
 
-Locks the selection rules of , the ordered strip the shell's tab shortcuts and the IPC reader both mutate, so a tab's label and the attached session can never disagree.
+The tab strip must keep each label paired with its session as shortcuts, drags and IPC updates change the order.
+
+Dragging a [[client#Client#GPUI Client Spike#Project groups in one region|project group]] in either direction preserves member order, the selected session and launch order. Dropping in place or acting on a stale strip must leave the order unchanged. Exercise both bars. A 3 px movement on a label or tab must still select it. Scroll to hidden groups during drag and verify that the selected tab remains visible after the move. An isolated client restart must restore the new order without launching new shells. A dormant shell changing directories after restart must be searchable under its new project before selection. When dragging one tab across regions, compare the insertion gap with the final project order. Escape must undo an in-strip swap.
 
 The suite drives the shortcut side —  appends and focuses a new tab, `focus_next`/`focus_prev` wrap in both directions, `select` jumps by index and reports no change for an out-of-range or already-active position — and the server side, where  preserves the focused session across a `SessionList` rebuild (falling back to the first tab when it is gone) and `remove` clamps the cursor as tabs exit. One case guards the attach feedback loop: because the server re-announces `SessionCreated` to acknowledge every `AttachSessions`, `insert_active` must report a known session as "not added" and leave the selection untouched.
 
@@ -6096,9 +6102,13 @@ A context with `remote: false` yields no host label — a local pane must keep t
 
 `SessionList` seeds the strip, including inactive tabs. `Subscribe` replays the current working directory for attached sessions without waiting for the next shell prompt.
 
-Seeding from an authoritative `SessionList` adopts the listed CWD and context, leaves a live branch the list omits untouched (the list is a snapshot, not a transition), prunes any session missing from it, and takes each workspace name from the batched `workspaces` entries. A rename to whitespace clears the workspace segment rather than rendering an empty one.
+Seeding from `SessionList` adopts the listed CWD and context, preserves a live branch omitted from the snapshot, and prunes missing sessions. Workspace names and project roots are replaced together. A blank rename or an unnamed workspace on reconnect clears both, so later write replies cannot match a retired root.
 
 Server tests verify that a launch directory can be corrected by probing the process, a shell report takes precedence, and duplicate IDs in one subscription produce only one reply per session. If the directory changes during a Git lookup, the list must reflect the new CWD and project rather than undoing the live update.
+
+The routing test checks directory and rename frames before and after the owner detaches. An attached viewer gets no duplicate, a dormant viewer in the same window receives both frames, and unrelated or pre-`Welcome` connections receive neither. A trailing marker detects extra frames.
+
+Handoff tests distinguish a reported nested-shell directory from a probeable launch directory. A legacy sender's known path survives. The first matching report after takeover must publish once before repeat suppression resumes.
 
 ### Config load with removed keys
 
