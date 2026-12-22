@@ -33,3 +33,50 @@ fn window_target_and_takeover_flag_grammar() {
     assert!(!flag_is_set("0"));
     assert!(!flag_is_set(""));
 }
+
+// @lat: [[test#GPUI Client Headless Suites#Remote windows reopen after an update]]
+#[test]
+fn reopen_env_keeps_only_a_remote_windows_dial_variables() {
+    let id = "00000000-0000-0000-0000-000000000001";
+    let window = format!("SCRIBE_REMOTE_WINDOW={id}");
+    assert_eq!(
+        super::reopen_env([
+            "PATH=/usr/bin",
+            "SCRIBE_LAN_DIAL=host:46062",
+            window.as_str(),
+            "SCRIBE_REMOTE_TAKEOVER=1",
+            "LD_PRELOAD=/tmp/evil.so",
+        ]),
+        Some(vec![
+            ("SCRIBE_LAN_DIAL".to_owned(), "host:46062".to_owned()),
+            ("SCRIBE_REMOTE_WINDOW".to_owned(), id.to_owned()),
+        ])
+    );
+    // A local client has no dial target, so it is never reopened as remote.
+    assert_eq!(super::reopen_env(["PATH=/usr/bin", window.as_str(), "SCRIBE_REMOTE_ZOOM=2"]), None);
+}
+
+// @lat: [[test#GPUI Client Headless Suites#Remote windows reopen after an update]]
+#[test]
+fn reopen_records_are_claimed_once() {
+    let dir = std::env::temp_dir().join(format!("scribe-remote-reopen-{}", std::process::id()));
+    let windows = vec![
+        vec![("SCRIBE_REMOTE_DIAL".to_owned(), "peer.ts.net".to_owned())],
+        vec![
+            ("SCRIBE_LAN_DIAL".to_owned(), "10.0.0.2:46062".to_owned()),
+            ("SCRIBE_REMOTE_NAME".to_owned(), "desk".to_owned()),
+        ],
+    ];
+    super::save_reopen_records(&dir, &windows).expect("records are written");
+    // The Debian postinst writes the same shape, plus files for local clients.
+    std::fs::write(dir.join("local"), "SCRIBE_REMOTE_ZOOM=1\n").expect("fixture is written");
+
+    let mut claimed = super::take_reopen_records(&dir);
+    claimed.sort();
+    assert_eq!(claimed, {
+        let mut expected = windows;
+        expected.sort();
+        expected
+    });
+    assert!(super::take_reopen_records(&dir).is_empty(), "a second launch reopens nothing");
+}

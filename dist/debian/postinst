@@ -765,8 +765,29 @@ wait_for_pid_exit() {
     return 1
 }
 
+# A remote window keeps no restore state: the environment it was launched with
+# is the only record of where it was connected. Save each client's dial
+# variables so the relaunched client reopens its remote windows
+# (`remote_dial::take_reopen_records`, which ignores records without a dial
+# target). Written as the user, who must be able to remove them.
+save_remote_window_env() {
+    [ -n "${STATE_DIR:-}" ] || return 0
+    run_user_command sh -c '
+        dir="$1/remote-reopen"
+        shift
+        for pid in "$@"; do
+            [ -r "/proc/$pid/environ" ] || continue
+            env=$(tr "\0" "\n" < "/proc/$pid/environ" |
+                grep -E "^SCRIBE_(REMOTE_[A-Z]+|LAN_DIAL)=") || continue
+            mkdir -p "$dir" && printf "%s\n" "$env" > "$dir/$pid"
+        done
+    ' _ "$STATE_DIR" "$@" || true
+}
+
 stop_client_processes() {
     local pid=""
+
+    save_remote_window_env "$@"
 
     for pid in "$@"; do
         [ -n "$pid" ] || continue

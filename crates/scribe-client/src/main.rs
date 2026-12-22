@@ -16962,12 +16962,19 @@ fn run_terminal_app(
 ) {
     let restore_child_runtime = Arc::new(Mutex::new(None));
     let runtime_slot = Arc::clone(&restore_child_runtime);
-    application().run(move |cx: &mut App| {
+    let application = application();
+    if shared.remote_target.is_some() {
+        app_shortcuts::open_local_client_on_reopen(&application);
+    }
+    application.run(move |cx: &mut App| {
         gpui_tokio::init(cx);
         scribe_client::fonts::register_embedded_fonts(cx);
         let animations = load_config().map_or(true, |config| config.appearance.animations);
         AnimationSettings::resolve(animations).apply_to_app(cx);
         app_shortcuts::register(cx);
+        if shared.remote_target.is_some() {
+            app_shortcuts::register_remote_window(cx);
+        }
         let focus_rx = match focus_setup {
             TerminalFocusSetup::Exempt => None,
             TerminalFocusSetup::Owner { broker, focus_rx } => {
@@ -17161,6 +17168,10 @@ fn main() -> std::process::ExitCode {
             return std::process::ExitCode::FAILURE;
         }
     };
+    // Only the singleton owner is the one plain client an update relaunches.
+    if terminal_socket_path.is_some() {
+        reopen_remote_windows();
+    }
     let remote = remote_dial::target_from_env().is_some();
     let join_window = if remote { None } else { scribe_client::share_join::join_window_from_env() };
 
@@ -17205,6 +17216,19 @@ fn main() -> std::process::ExitCode {
         scribe_client::settings::singleton::cleanup_socket(&socket_path);
     }
     std::process::ExitCode::SUCCESS
+}
+
+/// Reopen the remote windows an update closed, each as the separate client
+/// process the connect picker would have spawned for it.
+fn reopen_remote_windows() {
+    let Some(dir) = remote_dial::reopen_dir() else { return };
+    let exe = std::env::current_exe().unwrap_or_else(|_| std::path::PathBuf::from("scribe-client"));
+    for env in remote_dial::take_reopen_records(&dir) {
+        match std::process::Command::new(&exe).envs(env).spawn() {
+            Ok(child) => tracing::info!(pid = child.id(), "reopened a remote window"),
+            Err(error) => tracing::warn!(%error, "failed to reopen a remote window"),
+        }
+    }
 }
 
 /// Request the terminal close after GPUI finishes dispatching the Quit action.
@@ -20689,6 +20713,12 @@ fn on_task_label_message(ctx: &ReaderCtx, message: ServerMessage) {
 /// fields were hardcoded `None`, so the terminal window could neither show an
 /// update nor offer one — that only worked in the `--settings` window.
 fn on_update_message(ctx: &ReaderCtx, message: ServerMessage) {
+    // A host's update state describes the host's install. Shown in a remote
+    // window it reads as this machine's, and its restart prompt would
+    // cold-restart this machine's server. Hosts through 0.3.3 still send it.
+    if ctx.is_remote {
+        return;
+    }
     match message {
         ServerMessage::UpdateAvailable { version, release_url } => {
             tracing::info!(%version, "update available");

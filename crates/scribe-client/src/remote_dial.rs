@@ -14,6 +14,7 @@
 //! A process launched by the raw plumbing hook keeps its own `--window-id` and
 //! never takes over.
 
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use scribe_common::framing::{read_message, write_message};
@@ -112,6 +113,97 @@ pub fn parse_window_target(raw: &str) -> Option<WindowId> {
 #[must_use]
 pub fn remote_dial_takeover_from_env() -> bool {
     std::env::var(REMOTE_TAKEOVER_ENV).is_ok_and(|value| flag_is_set(&value))
+}
+
+/// Whether `key` is one of the variables that make a client a remote window.
+fn is_remote_window_env(key: &str) -> bool {
+    key == LAN_DIAL_ENV || key.starts_with("SCRIBE_REMOTE_")
+}
+
+/// Whether this machine's own terminal client is running. Its singleton
+/// socket accepts connections for exactly as long as it is.
+#[must_use]
+pub fn local_client_is_running() -> bool {
+    std::os::unix::net::UnixStream::connect(scribe_common::socket::client_socket_path()).is_ok()
+}
+
+/// Open this machine's own Scribe from a remote window's process.
+///
+/// A remote window is a second instance of the app, so macOS hands it the
+/// Dock click meant for Scribe. The plain client this starts carries none of
+/// the dial variables, and the terminal singleton decides what it becomes:
+/// the local client, or a focus request to the one already running.
+pub fn open_local_client() {
+    let exe = std::env::current_exe().unwrap_or_else(|_| PathBuf::from("scribe-client"));
+    let mut command = std::process::Command::new(&exe);
+    for (key, _) in std::env::vars_os() {
+        if key.to_str().is_some_and(is_remote_window_env) {
+            command.env_remove(key);
+        }
+    }
+    match command.spawn() {
+        Ok(child) => tracing::info!(pid = child.id(), "opened the local client"),
+        Err(error) => tracing::warn!(%error, "failed to open the local client"),
+    }
+}
+
+/// The environment that reopens one remote window.
+pub type ReopenEnv = Vec<(String, String)>;
+
+/// Where an update leaves the records of the remote windows it closed. It is
+/// the runtime directory so the Debian `postinst` can write there too.
+#[must_use]
+pub fn reopen_dir() -> Option<PathBuf> {
+    scribe_common::socket::client_socket_path().parent().map(|dir| dir.join("remote-reopen"))
+}
+
+/// Pick the dial environment out of `KEY=VALUE` entries, or `None` when they
+/// do not describe a remote window.
+///
+/// A remote window persists nothing, so the environment it was launched with
+/// is the only record of where it was connected. Every other variable is
+/// dropped because the entries come from another process or from a file. The
+/// takeover marker is dropped too: a reopen makes the plain claim an
+/// auto-reconnect makes and never displaces a controller (FR-011).
+pub fn reopen_env<'a>(entries: impl IntoIterator<Item = &'a str>) -> Option<ReopenEnv> {
+    let env: ReopenEnv = entries
+        .into_iter()
+        .filter_map(|entry| entry.split_once('='))
+        .filter(|(key, _)| is_remote_window_env(key) && *key != REMOTE_TAKEOVER_ENV)
+        .map(|(key, value)| (key.to_owned(), value.to_owned()))
+        .collect();
+    env.iter().any(|(key, _)| key == LAN_DIAL_ENV || key == REMOTE_DIAL_ENV).then_some(env)
+}
+
+/// Write one record per remote window for the next plain launch to reopen.
+///
+/// # Errors
+/// Returns the I/O error that stopped a record from being written.
+pub fn save_reopen_records(dir: &Path, windows: &[ReopenEnv]) -> std::io::Result<()> {
+    if windows.is_empty() {
+        return Ok(());
+    }
+    std::fs::create_dir_all(dir)?;
+    for (index, env) in windows.iter().enumerate() {
+        let lines = env.iter().map(|(key, value)| format!("{key}={value}")).collect::<Vec<_>>();
+        std::fs::write(dir.join(index.to_string()), lines.join("\n"))?;
+    }
+    Ok(())
+}
+
+/// Claim every saved record. The directory is removed so each window reopens
+/// once.
+#[must_use]
+pub fn take_reopen_records(dir: &Path) -> Vec<ReopenEnv> {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return Vec::new();
+    };
+    let windows = entries
+        .filter_map(|entry| std::fs::read_to_string(entry.ok()?.path()).ok())
+        .filter_map(|record| reopen_env(record.lines()))
+        .collect();
+    drop(std::fs::remove_dir_all(dir));
+    windows
 }
 
 /// Parse a boolean env flag with the `1` / `true` spelling shared by the

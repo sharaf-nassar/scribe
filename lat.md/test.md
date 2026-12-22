@@ -2253,7 +2253,8 @@ Offline shell harness for Debian `postinst` behavior so packaging regressions ca
 
 `tests/install/postinst-regressions.sh` sources only function definitions from
 `dist/debian/postinst`, then tests fixtures without a live user session. It
-checks zombie client exits and the Vulkan-less upgrade guard: a failed probe
+checks zombie client exits, that stopping a remote window records its dial
+environment while a local client leaves no record, and the Vulkan-less upgrade guard: a failed probe
 restores the preinst stash, leaves a running session alive, emits a warning,
 and disables relaunch. A stubborn predecessor fixture records the real PID,
 start time, and executable hash, then requires the bounded retirement helper to
@@ -4849,7 +4850,7 @@ The local connection error carries a boolean cold-restart requirement separately
 
 ### Deferred restart signals only surviving clients
 
-After the cooperative `QuitAll` grace window, the approved helper targets only tracked client PIDs that are still alive, avoiding needless signals to clients that already flushed and exited.
+The stopper signals only the tracked client PIDs that are still alive, so a client that already flushed and exited, or a zombie, is never signalled.
 
 ### Graceful shutdown waits for every hosted window
 
@@ -4887,9 +4888,15 @@ The `--finish-update-restart` argument selects the detached helper before GPUI o
 
 The one-shot relay parses an optional old-server PID plus start-time-qualified client identities and rejects malformed fields before it can wait, signal, or launch anything.
 
-### Updater quit is a transient local action
+### A peer cannot quit or update the host
 
-The replacement-bundle relay's `QuitAll` frame uses the bounded local transient pool and never registers a fake window, while remote transports still reject non-`Hello` first frames.
+`QuitAll`, `TriggerUpdate` and `DismissUpdate` are app lifecycle requests, which the dispatcher drops on a remote connection.
+
+A window request such as `ListWindows` is not one. `QuitAll` is also no longer a transient first frame, so quitting is reachable only from an established local window ([[server#Server#Updater#Updates stay on the owning machine]]).
+
+### Agent requests are a transient local action
+
+An `AgentRequest` first frame uses the bounded local transient pool and never registers a fake window, while remote transports still reject non-`Hello` first frames.
 
 ### Deferred restart uses the installed bundle
 
@@ -4911,11 +4918,11 @@ Zombie process states count as exited because their tasks are already gone and c
 
 The recovery wrapper invokes the replacement client even when the destructive server restart returns an error, so approval cannot leave every UI process closed with no recovery surface.
 
-### Shutdown frame is held until the server consumes it
+### Stopping clients finds remote windows by environment
 
-The relay's shutdown sender does not return until the peer has read the frame and closed the connection.
+Two stand-in clients run, one launched with `SCRIBE_LAN_DIAL`, and only that one is reported as a remote window with its dial target intact.
 
-Dropping the stream right after the write raced the server's accept-time `peer_cred()` check, which fails with ENOTCONN for an already-gone peer and rejects the `QuitAll` unread — the 0.1.8 macOS update left the old clients running because of exactly that.
+The stand-in is the test binary itself, because macOS hides the environment of Apple's platform binaries such as `sleep`. This is the read that [[server#Server#Updater#macOS Hot-Reload#Remote windows reopen after an update]] depends on, exercised against a live process on both macOS and Linux.
 
 ## Server handoff
 
@@ -6539,6 +6546,12 @@ The suite drives  and  to assert the tailnet/LAN merge: a dual-reachable machine
 Locks the grammar of the dial hooks a remote-control process is launched with, without mutating process env.
 
 [[crates/scribe-client/src/remote_dial.rs#parse_dial_target]] is held to `host`, `host:port`, the bad-port fallback and a bare IPv6 literal, and the `SCRIBE_REMOTE_WINDOW` / takeover-flag parsing to their spellings. The suite once also scripted the plaintext `RemoteHandshake` exchange a Tailscale dial made; that dial is now the mutual-TLS one [[test#GPUI Client Headless Suites#GPUI LAN dial]] covers.
+
+### Remote windows reopen after an update
+
+Covers the record an update leaves for each remote window it closes ([[server#Server#Updater#macOS Hot-Reload#Remote windows reopen after an update]]).
+
+[[crates/scribe-client/src/remote_dial.rs#reopen_env]] keeps a remote window's dial variables, drops unrelated ones such as `LD_PRELOAD` and the takeover marker, and returns nothing for a client with no dial target. Saved records are claimed once: a second claim reopens nothing, and a `postinst`-style record for a local client is ignored.
 
 ### GPUI lost control banner
 

@@ -644,70 +644,6 @@ fn wait_for_replacement_server(
     }
 }
 
-#[cfg(target_os = "macos")]
-fn request_graceful_client_shutdown() -> Result<(), String> {
-    let stream = std::os::unix::net::UnixStream::connect(server_socket_path())
-        .map_err(|error| format!("cannot connect for graceful client shutdown: {error}"))?;
-    let payload = rmp_serde::to_vec_named(&scribe_common::protocol::ClientMessage::QuitAll)
-        .map_err(|error| format!("cannot encode graceful client shutdown: {error}"))?;
-    let length = u32::try_from(payload.len())
-        .map_err(|_| String::from("graceful client shutdown frame is too large"))?;
-    let mut frame = length.to_be_bytes().to_vec();
-    frame.extend_from_slice(&payload);
-    send_frame_and_await_close(stream, &frame)
-        .map_err(|error| format!("cannot send graceful client shutdown: {error}"))
-}
-
-/// Write one frame, then hold the connection open until the peer closes it.
-///
-/// Dropping the stream immediately after the write races the server's
-/// accept-time credential check: `peer_cred()` on a peer that already
-/// disconnected fails with ENOTCONN and the frame is rejected unread (seen
-/// on macOS during the 0.1.8 update — the quit request never reached the
-/// server and the pre-update clients were left running). Waiting for the
-/// peer's EOF proves the frame was accepted, not just buffered.
-#[cfg(any(target_os = "macos", test))]
-fn send_frame_and_await_close(
-    mut stream: std::os::unix::net::UnixStream,
-    frame: &[u8],
-) -> Result<(), std::io::Error> {
-    use std::io::{Read as _, Write as _};
-
-    stream.set_write_timeout(Some(Duration::from_secs(5)))?;
-    stream.write_all(frame)?;
-    stream.set_read_timeout(Some(Duration::from_secs(5)))?;
-    let mut scratch = [0u8; 512];
-    // Ok(0) is the peer's EOF; any error (including the read timeout) ends
-    // the bounded wait without failing the send that already went through.
-    while matches!(stream.read(&mut scratch), Ok(read) if read > 0) {}
-    Ok(())
-}
-
-#[cfg(target_os = "macos")]
-fn request_settings_shutdown() -> Result<(), String> {
-    use std::io::Write as _;
-
-    let path = scribe_common::socket::settings_socket_path();
-    let mut stream = match std::os::unix::net::UnixStream::connect(&path) {
-        Ok(stream) => stream,
-        Err(error)
-            if matches!(
-                error.kind(),
-                std::io::ErrorKind::NotFound | std::io::ErrorKind::ConnectionRefused
-            ) =>
-        {
-            return Ok(());
-        }
-        Err(error) => return Err(format!("cannot connect to settings shutdown socket: {error}")),
-    };
-    stream
-        .set_write_timeout(Some(Duration::from_secs(5)))
-        .map_err(|error| format!("cannot bound settings shutdown write: {error}"))?;
-    stream
-        .write_all(b"{\"cmd\":\"quit\"}\n")
-        .map_err(|error| format!("cannot request settings shutdown: {error}"))
-}
-
 /// Relaunch changed clients only after the replacement server is accepting.
 #[cfg(target_os = "macos")]
 pub fn finish_client_relaunch(
@@ -719,10 +655,14 @@ pub fn finish_client_relaunch(
     if tracked_clients.is_empty() {
         return Ok(());
     }
+    // launchd kills what is left of a job's process group when the job dies.
+    // This relay is a child of the predecessor server, whose job dies within
+    // seconds of the handoff, so it leaves that group before waiting.
+    if let Err(error) = nix::unistd::setsid() {
+        tracing::warn!(%error, "relay could not leave the predecessor's process group");
+    }
     wait_for_replacement_server(old_server_pid, SERVER_REFRESH_TIMEOUT)?;
 
-    let name = current_identity().client_binary_name();
-    let currently_named = listed_process_pids(name)?;
     let sys_pids =
         tracked_clients.iter().map(|client| Pid::from_u32(client.pid)).collect::<Vec<_>>();
     let mut system = System::new();
@@ -731,42 +671,17 @@ pub fn finish_client_relaunch(
         true,
         ProcessRefreshKind::nothing(),
     );
+    // A PID whose start time changed belongs to an unrelated newer process.
     let targets = tracked_clients
         .iter()
-        .copied()
         .filter(|client| {
-            currently_named.contains(&client.pid)
-                && system
-                    .process(Pid::from_u32(client.pid))
-                    .is_some_and(|process| process.start_time() == client.start_time_secs)
+            system
+                .process(Pid::from_u32(client.pid))
+                .is_some_and(|process| process.start_time() == client.start_time_secs)
         })
+        .map(|client| client.pid)
         .collect::<Vec<_>>();
-    request_settings_shutdown()?;
-    request_graceful_client_shutdown()?;
-    let graceful_deadline = std::time::Instant::now() + Duration::from_secs(10);
-    let mut survivors = targets;
-    let mut next_resend = std::time::Instant::now() + Duration::from_secs(1);
-    while !survivors.is_empty() && std::time::Instant::now() < graceful_deadline {
-        std::thread::sleep(SERVER_RETRY_INTERVAL);
-        survivors.retain(|client| process_is_alive(client.pid));
-        // A quit broadcast only reaches windows registered at that instant.
-        // Pre-update clients are still reconnecting to the replacement
-        // server during the first seconds after the handoff, so a single
-        // request can land in an empty room (seen with the 0.1.8 update).
-        // Repeat it until the survivors are gone or the deadline passes.
-        if !survivors.is_empty() && std::time::Instant::now() >= next_resend {
-            drop(request_settings_shutdown());
-            drop(request_graceful_client_shutdown());
-            next_resend = std::time::Instant::now() + Duration::from_secs(1);
-        }
-    }
-
-    if !survivors.is_empty() {
-        let pids = survivors.iter().map(|client| client.pid).collect::<Vec<_>>();
-        return Err(format!(
-            "pre-update clients {pids:?} did not exit after graceful shutdown; refusing destructive termination and duplicate relaunch"
-        ));
-    }
+    stop_tracked_clients(current_identity().client_binary_name(), &targets)?;
 
     spawn_replacement_client(&installed_client_exe()?)
 }
@@ -1008,27 +923,53 @@ fn acquire_restart_helper_guard(
     }
 }
 
+/// Dial environment of every remote window among `pids`.
 #[cfg(any(target_os = "linux", target_os = "macos"))]
-fn wait_for_tracked_clients_to_exit(
-    process_name: &str,
-    client_pids: &[u32],
-    cooperative_timeout: Duration,
-) -> Result<(), String> {
-    let cooperative_deadline = std::time::Instant::now() + cooperative_timeout;
-    let mut survivors = surviving_process_pids(client_pids, process_is_alive);
-    while !survivors.is_empty() && std::time::Instant::now() < cooperative_deadline {
-        std::thread::sleep(SERVER_RETRY_INTERVAL);
-        survivors = surviving_process_pids(&survivors, process_is_alive);
-    }
+fn remote_window_envs(pids: &[u32]) -> Vec<crate::remote_dial::ReopenEnv> {
+    use sysinfo::{Pid, ProcessRefreshKind, ProcessesToUpdate, System, UpdateKind};
 
+    let sys_pids = pids.iter().map(|pid| Pid::from_u32(*pid)).collect::<Vec<_>>();
+    let mut system = System::new();
+    system.refresh_processes_specifics(
+        ProcessesToUpdate::Some(&sys_pids),
+        true,
+        ProcessRefreshKind::nothing().with_environ(UpdateKind::Always),
+    );
+    system
+        .processes()
+        .values()
+        .filter_map(|process| {
+            crate::remote_dial::reopen_env(
+                process.environ().iter().filter_map(|entry| entry.to_str()),
+            )
+        })
+        .collect()
+}
+
+/// Stop every client in `client_pids` so one replacement can restore them.
+///
+/// SIGTERM is the client's graceful-shutdown signal: every hosted window
+/// flushes its restore state before the process exits, and a settings window
+/// has none to flush. It is sent by PID because that is the one channel that
+/// reaches every process an update tracks. The server's `QuitRequested`
+/// broadcast only reaches windows registered with the local server at that
+/// instant, which leaves out a remote window, a settings window, and a client
+/// that is still reconnecting after a handoff.
+///
+/// A remote window leaves no restore state, so its dial environment is read
+/// while it runs and saved once everything has exited. The replacement
+/// client reopens it from that record.
+///
+/// # Errors
+/// Returns an error when a client survives. It is neither killed nor joined
+/// by a second copy.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn stop_tracked_clients(process_name: &str, client_pids: &[u32]) -> Result<(), String> {
     let still_named = listed_process_pids(process_name)?;
+    let mut survivors = surviving_process_pids(client_pids, process_is_alive);
     survivors.retain(|pid| still_named.contains(pid));
+    let remote_windows = remote_window_envs(&survivors);
 
-    // The ordinary path exits through the server's QuitRequested broadcast.
-    // If the server is unreachable, that broadcast cannot arrive; SIGTERM is
-    // the client's explicit graceful-shutdown signal and flushes every hosted
-    // window before exiting. Settings-only processes retain SIGTERM's default
-    // action because they have no terminal restore state to flush.
     for pid in &survivors {
         let status = std::process::Command::new("kill")
             .args(["-TERM", &pid.to_string()])
@@ -1042,12 +983,18 @@ fn wait_for_tracked_clients_to_exit(
     for pid in survivors {
         if !wait_for_process_exit(pid, Duration::from_secs(10)) {
             return Err(format!(
-                "client pid {pid} did not exit after the deferred restart was approved"
+                "client pid {pid} did not exit after SIGTERM; refusing to kill it or relaunch beside it"
             ));
         }
     }
 
-    // Let the old server consume every connection EOF before it is stopped.
+    if let Some(dir) = crate::remote_dial::reopen_dir()
+        && let Err(error) = crate::remote_dial::save_reopen_records(&dir, &remote_windows)
+    {
+        tracing::warn!(%error, "could not save remote windows for the relaunch to reopen");
+    }
+
+    // Let the server consume every connection EOF before a client reconnects.
     std::thread::sleep(Duration::from_millis(500));
     Ok(())
 }
@@ -1113,7 +1060,7 @@ fn restart_then_relaunch(
 /// Complete an update whose warm server handoff failed.
 ///
 /// The UI starts this helper before asking every client window to save and
-/// exit. The helper waits for those clients, cold-restarts the server, then
+/// exit. The helper stops every client, cold-restarts the server, then
 /// launches one fresh client so the normal restore fan-out recreates the rest.
 ///
 /// # Errors
@@ -1129,18 +1076,8 @@ pub fn finish_update_restart() -> Result<(), String> {
     let client_exe = installed_client_exe()?;
     let clients = listed_process_pids(identity.client_binary_name())?;
     let client_pids = other_process_pids(std::process::id(), clients);
-    let cooperative_timeout =
-        if std::os::unix::net::UnixStream::connect(server_socket_path()).is_ok() {
-            Duration::from_secs(10)
-        } else {
-            Duration::ZERO
-        };
 
-    wait_for_tracked_clients_to_exit(
-        identity.client_binary_name(),
-        &client_pids,
-        cooperative_timeout,
-    )?;
+    stop_tracked_clients(identity.client_binary_name(), &client_pids)?;
 
     #[cfg(target_os = "linux")]
     let restart = || perform_linux_cold_restart(&client_exe);
@@ -1562,33 +1499,47 @@ mod tests {
         assert!(!process_state_is_zombie("S (sleeping)"));
     }
 
-    // @lat: [[test#Test Harness#Server lifecycle#Shutdown frame is held until the server consumes it]]
+    /// Stand-in client for the test below. It is this test binary because
+    /// macOS hides the environment of Apple's own binaries such as `sleep`.
     #[test]
-    fn shutdown_frame_is_held_until_the_server_consumes_it() {
-        use std::io::Read as _;
-        use std::sync::Arc;
-        use std::sync::atomic::{AtomicBool, Ordering};
+    #[ignore = "spawned by stopping_clients_finds_remote_windows_by_environment"]
+    fn remote_window_stand_in() {
+        std::thread::sleep(Duration::from_secs(30));
+    }
 
-        let (ours, theirs) = std::os::unix::net::UnixStream::pair().expect("socketpair");
-        let consumed = Arc::new(AtomicBool::new(false));
-        let server_side = Arc::clone(&consumed);
-        let server = std::thread::spawn(move || {
-            let mut theirs = theirs;
-            let mut frame = [0u8; 4];
-            theirs.read_exact(&mut frame).expect("frame arrives");
-            // Linger before closing: a fire-and-forget sender would have
-            // returned long before this flag is set.
-            std::thread::sleep(Duration::from_millis(100));
-            server_side.store(true, Ordering::SeqCst);
-        });
+    // @lat: [[test#Test Harness#Server lifecycle#Stopping clients finds remote windows by environment]]
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn stopping_clients_finds_remote_windows_by_environment() {
+        let spawn = |dial: Option<&str>| {
+            let mut command =
+                std::process::Command::new(std::env::current_exe().expect("test binary path"));
+            command
+                .args(["--ignored", "--exact", "server_lifecycle::tests::remote_window_stand_in"])
+                .stdout(std::process::Stdio::null())
+                .env_remove(crate::remote_dial::LAN_DIAL_ENV)
+                .env_remove(crate::remote_dial::REMOTE_DIAL_ENV);
+            if let Some(dial) = dial {
+                command.env(crate::remote_dial::LAN_DIAL_ENV, dial);
+            }
+            command.spawn().expect("stand-in starts")
+        };
+        let mut remote = spawn(Some("peer:46062"));
+        let mut local = spawn(None);
 
-        send_frame_and_await_close(ours, b"ping").expect("send succeeds");
+        let found = remote_window_envs(&[remote.id(), local.id()]);
 
-        assert!(
-            consumed.load(Ordering::SeqCst),
-            "the sender must not return before the peer consumed the frame and closed"
+        for child in [&mut remote, &mut local] {
+            drop(child.kill());
+            drop(child.wait());
+        }
+        assert_eq!(
+            found
+                .iter()
+                .map(|env| env.iter().find(|(key, _)| key == crate::remote_dial::LAN_DIAL_ENV))
+                .collect::<Vec<_>>(),
+            vec![Some(&(crate::remote_dial::LAN_DIAL_ENV.to_owned(), "peer:46062".to_owned()))]
         );
-        server.join().expect("server thread");
     }
 
     // @lat: [[test#Test Harness#Server lifecycle#Restart failure still relaunches the client]]

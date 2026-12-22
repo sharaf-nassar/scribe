@@ -97,6 +97,29 @@ else
     echo "SKIP: zombie regressions require python3"
 fi
 
+# ── A stopped remote window leaves a record the relaunch can reopen ──────
+reopen_fixture="$(mktemp -d)"
+STATE_DIR="$reopen_fixture"
+SCRIBE_LAN_DIAL=peer:46062 SCRIBE_REMOTE_WINDOW=window-1 sleep 60 &
+remote_pid=$!
+sleep 60 &
+local_pid=$!
+sleep 0.2  # let both children exec, so /proc shows their own environment
+stop_client_processes "$remote_pid" "$local_pid" >/dev/null 2>&1
+wait "$remote_pid" "$local_pid" 2>/dev/null || true
+reopen_record="$(sort "$reopen_fixture/remote-reopen/$remote_pid" 2>/dev/null | tr '\n' ' ')"
+if [ "$reopen_record" != "SCRIBE_LAN_DIAL=peer:46062 SCRIBE_REMOTE_WINDOW=window-1 " ]; then
+    echo "FAIL: stopped remote window left the record '${reopen_record}'"
+    failures=$((failures + 1))
+elif [ -e "$reopen_fixture/remote-reopen/$local_pid" ]; then
+    echo "FAIL: a local client was recorded as a remote window"
+    failures=$((failures + 1))
+else
+    echo "PASS: stop_client_processes records a remote window's dial environment"
+fi
+rm -rf "$reopen_fixture"
+unset STATE_DIR
+
 # ── A handoff-ready successor retires a captured predecessor ─────────────
 sleep 60 &
 retired_pid=$!

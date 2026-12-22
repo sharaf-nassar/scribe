@@ -5149,7 +5149,6 @@ fn is_transient_first_frame(msg: &ClientMessage) -> bool {
     matches!(
         msg,
         ClientMessage::ListWindows
-            | ClientMessage::QuitAll
             | ClientMessage::DispatchAction { .. }
             | ClientMessage::AgentRequest(_)
             | ClientMessage::CheckForUpdates
@@ -5201,13 +5200,6 @@ async fn establish_local_first_frame(
     attached_ids: &AttachedSessionIds,
 ) -> Option<WindowId> {
     match msg {
-        ClientMessage::QuitAll => {
-            let quit = ServerMessage::QuitRequested;
-            for window_writer in connected_local_window_writers(&server.window_shares).await {
-                send_message(&window_writer, &quit).await;
-            }
-            None
-        }
         ClientMessage::ListWindows => {
             handle_list_windows(&server.window_shares, &server.workspace_manager, writer).await;
             None
@@ -7588,7 +7580,21 @@ async fn beads_detail_request_root(
         .and_then(|(_, _, _, root)| root)
 }
 
+/// Requests that act on this machine's app rather than on a window: quitting
+/// every client, or installing and dismissing an update. A peer controls
+/// windows and may send none of them.
+fn is_app_lifecycle_request(msg: &ClientMessage) -> bool {
+    matches!(
+        msg,
+        ClientMessage::QuitAll | ClientMessage::TriggerUpdate | ClientMessage::DismissUpdate
+    )
+}
+
 async fn dispatch_window_message(msg: ClientMessage, context: &mut ClientDispatchContext<'_>) {
+    if context.is_remote && is_app_lifecycle_request(&msg) {
+        debug!(?msg, "ignoring an app lifecycle request from a remote connection");
+        return;
+    }
     match msg {
         ClientMessage::CloseWindow { window_id: target_window } => {
             handle_close_window(target_window, context).await;
@@ -10838,8 +10844,10 @@ pub async fn connected_window_writers(window_shares: &WindowShares) -> Vec<Share
         .collect()
 }
 
-/// Snapshot each owning-machine participant for a local-only lifecycle action.
-async fn connected_local_window_writers(window_shares: &WindowShares) -> Vec<SharedWriter> {
+/// Snapshot each window's owning-machine participant: the audience for
+/// updater notices, which describe this machine's install. A peer controlling
+/// a window would read them as its own and act on the wrong machine.
+pub async fn connected_local_window_writers(window_shares: &WindowShares) -> Vec<SharedWriter> {
     window_shares
         .read()
         .await
@@ -15732,10 +15740,22 @@ mod tests {
         }
     }
 
-    // @lat: [[test#Test Harness#Server lifecycle#Updater quit is a transient local action]]
+    // @lat: [[test#Test Harness#Server lifecycle#A peer cannot quit or update the host]]
     #[test]
-    fn updater_quit_and_agent_requests_are_transient_local_actions() {
-        assert!(is_transient_first_frame(&ClientMessage::QuitAll));
+    fn a_peer_cannot_quit_or_update_the_host() {
+        for request in
+            [ClientMessage::QuitAll, ClientMessage::TriggerUpdate, ClientMessage::DismissUpdate]
+        {
+            assert!(is_app_lifecycle_request(&request), "{request:?} must be refused");
+        }
+        assert!(!is_app_lifecycle_request(&ClientMessage::ListWindows));
+        // Quitting is in-session only: no pre-`Hello` frame reaches it.
+        assert!(!is_transient_first_frame(&ClientMessage::QuitAll));
+    }
+
+    // @lat: [[test#Test Harness#Server lifecycle#Agent requests are a transient local action]]
+    #[test]
+    fn agent_requests_are_transient_local_actions() {
         assert!(is_transient_first_frame(&ClientMessage::AgentRequest(
             scribe_common::agent::AgentRequest::Capabilities {
                 request_id: 1,

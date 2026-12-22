@@ -1036,7 +1036,7 @@ pub async fn announce_upgrade_completion(window_shares: WindowShares) {
     // back must not hold this task open.
     let deadline = std::time::Instant::now() + Duration::from_secs(5);
     while std::time::Instant::now() < deadline
-        && crate::ipc_server::connected_window_writers(&window_shares).await.is_empty()
+        && crate::ipc_server::connected_local_window_writers(&window_shares).await.is_empty()
     {
         tokio::time::sleep(Duration::from_millis(250)).await;
     }
@@ -1052,12 +1052,10 @@ pub async fn announce_upgrade_completion(window_shares: WindowShares) {
 // ── Broadcast helper ──────────────────────────────────────────────
 
 async fn broadcast(msg: &ServerMessage, window_shares: &WindowShares) {
-    // Feature 015 (T006): fan out to every connected window's controller writer
-    // from the consolidated share registry. Route through the shared send path
-    // (`send_message` → `write_to_sink`) so a remote (feature 013) client receives
-    // the broadcast via its bounded output queue instead of a direct, potentially
-    // blocking socket write.
-    for writer in crate::ipc_server::connected_window_writers(window_shares).await {
+    // Update state describes this machine's install, so only this machine's
+    // own windows hear it. A peer shown the notice would offer to update, or
+    // cold-restart, the machine it sits at instead.
+    for writer in crate::ipc_server::connected_local_window_writers(window_shares).await {
         crate::ipc_server::send_message(&writer, msg).await;
     }
 }
