@@ -1249,7 +1249,7 @@ impl ActionCompletion {
     }
 }
 
-/// One `CreateSession` reply the IPC reader can claim from the ordered FIFO.
+/// What one unanswered `CreateSession` becomes when its answer arrives.
 #[derive(Debug, Clone)]
 pub enum PendingCreate {
     /// A new strip tab, optionally completing an agent action.
@@ -1271,8 +1271,9 @@ pub struct IpcSink {
     tx: OutboundSender,
     controlled_sessions: Arc<Mutex<SessionInputState>>,
     /// `CreateSession` frames this window has enqueued and not yet seen
-    /// answered, in writer order. Shared by every clone because the GPUI thread
-    /// mints the request and the IPC reader consumes the answer.
+    /// answered, in writer order, each under the launch id it carried. Shared
+    /// by every clone because the GPUI thread mints the request and the IPC
+    /// reader consumes the answer.
     pending_creates: Arc<Mutex<PendingCreates>>,
 }
 
@@ -1289,9 +1290,33 @@ enum SessionInputState {
 
 #[derive(Debug, Default)]
 struct PendingCreates {
-    // The bool records typed launch intent before the request leaves this client.
-    requests: VecDeque<(PendingCreate, bool)>,
+    requests: VecDeque<PendingRequest>,
+    /// Latched once arrival order can no longer be trusted; only answers that
+    /// name no request are affected.
     origin_uncertain: bool,
+    /// Launch ids of creates the server refused by name, held until the GPUI
+    /// thread retires what it queued for them.
+    refused: Vec<String>,
+}
+
+/// One unanswered `CreateSession`.
+#[derive(Debug)]
+struct PendingRequest {
+    /// The id the request carried as `env_envelope_id`, which a server that
+    /// names its answers echoes back.
+    launch_id: String,
+    create: PendingCreate,
+    /// Typed launch intent, recorded before the request leaves this client.
+    ai_origin: bool,
+}
+
+/// Remove the oldest request that carried `launch_id`.
+fn take_named_request(
+    requests: &mut VecDeque<PendingRequest>,
+    launch_id: &str,
+) -> Option<PendingRequest> {
+    let index = requests.iter().position(|request| request.launch_id == launch_id)?;
+    requests.remove(index)
 }
 
 impl IpcSink {
@@ -1537,10 +1562,11 @@ impl IpcSink {
         pending_create: PendingCreate,
     ) -> Result<(), SinkError> {
         let mut pending = self.pending_creates.lock().unwrap_or_else(PoisonError::into_inner);
-        pending.requests.push_back((
-            pending_create,
-            launch.ai_launch.is_some() || launch.shell_tool == Some(ShellTool::Pi),
-        ));
+        pending.requests.push_back(PendingRequest {
+            launch_id: launch.launch_id.clone(),
+            create: pending_create,
+            ai_origin: launch.ai_launch.is_some() || launch.shell_tool == Some(ShellTool::Pi),
+        });
         let result = self.enqueue(ClientMessage::CreateSession {
             workspace_id: launch.workspace_id,
             split_direction: None,
@@ -1557,12 +1583,15 @@ impl IpcSink {
         result
     }
 
-    /// Claim the oldest unanswered [`Self::create_session`].
+    /// Claim the oldest unanswered [`Self::create_session`], for an answer
+    /// that does not say which request it answers.
     ///
-    /// The server answers a `CreateSession` with a `SessionCreated` carrying no
-    /// echo of the request, so the two are matched by the FIFO order the single
-    /// ordered writer channel guarantees — the same rule the launch bindings
-    /// follow. A claimed answer means the session is *already* attached to this
+    /// An older server's `SessionCreated` carries no echo of the request, and
+    /// neither does any answer on a remote connection, so the two are matched
+    /// by the FIFO order the single ordered writer channel guarantees. That
+    /// order cannot survive a refusal or a lost answer, which is why an answer
+    /// that names its request goes through [`Self::claim_named_create`]
+    /// instead. A claimed answer means the session is *already* attached to this
     /// connection: the server installed this window's sink while starting it and
     /// spawned the PTY at the geometry the request named, so re-attaching would
     /// only re-point a sink that is already correct, pay for a whole replay of a
@@ -1572,17 +1601,51 @@ impl IpcSink {
     /// an `AttachSessions`, which has to keep attaching.
     pub fn claim_pending_create(&self) -> Option<(PendingCreate, Option<bool>)> {
         let mut pending = self.pending_creates.lock().unwrap_or_else(PoisonError::into_inner);
-        pending
-            .requests
-            .pop_front()
-            .map(|(create, origin)| (create, (!pending.origin_uncertain).then_some(origin)))
+        let request = pending.requests.pop_front()?;
+        Some((request.create, (!pending.origin_uncertain).then_some(request.ai_origin)))
+    }
+
+    /// Claim the unanswered create that carried `launch_id`, wherever it sits.
+    ///
+    /// The server echoes the id on the genuine create answer, so an answer
+    /// takes its own request and an older one that was refused or never
+    /// answered stays behind as an inert leftover instead of shifting every
+    /// later pairing. The origin is the request's own, so it is trusted even
+    /// after arrival order stopped being. Ids are minted per launch; should
+    /// two requests share one, they are claimed oldest first.
+    pub fn claim_named_create(&self, launch_id: &str) -> Option<(PendingCreate, Option<bool>)> {
+        let mut pending = self.pending_creates.lock().unwrap_or_else(PoisonError::into_inner);
+        let request = take_named_request(&mut pending.requests, launch_id)?;
+        Some((request.create, Some(request.ai_origin)))
+    }
+
+    /// Retire the unanswered create the server refused by name.
+    ///
+    /// Returns what was waiting on it so the caller can report the failure,
+    /// and remembers the id for [`Self::take_refused_creates`]. `None` when
+    /// nothing is outstanding under that id, which leaves every queue as it
+    /// was.
+    pub fn refuse_named_create(&self, launch_id: &str) -> Option<PendingCreate> {
+        let mut pending = self.pending_creates.lock().unwrap_or_else(PoisonError::into_inner);
+        let request = take_named_request(&mut pending.requests, launch_id)?;
+        pending.refused.push(request.launch_id);
+        Some(request.create)
+    }
+
+    /// Hand the GPUI thread the launch ids refused since it last asked, so it
+    /// can retire the launch binding and the pane it queued for each.
+    pub fn take_refused_creates(&self) -> Vec<String> {
+        let mut pending = self.pending_creates.lock().unwrap_or_else(PoisonError::into_inner);
+        std::mem::take(&mut pending.refused)
     }
 
     /// Retire origin authority, not queued delivery or pane/tab completions.
     ///
-    /// Errors carry no request identity, and a disconnected stream may have lost
-    /// a create acknowledgement. Reconnecting with the old FIFO cannot restore
-    /// alignment. A remote reset drops the old FIFO and its frames together;
+    /// An error that names no request, and a disconnected stream that may have
+    /// lost a create acknowledgement, both leave arrival order unprovable, and
+    /// reconnecting with the old FIFO cannot restore it. Only answers claimed
+    /// by arrival order are affected: one that names its request carries its
+    /// own proof. A remote reset drops the old FIFO and its frames together;
     /// session-keyed retained origin and server metadata remain independent.
     pub fn invalidate_pending_create_origin(&self) {
         self.pending_creates.lock().unwrap_or_else(PoisonError::into_inner).origin_uncertain = true;
@@ -2675,6 +2738,89 @@ mod tests {
             sink.claim_pending_create().is_none(),
             "failed enqueue must roll back only its intent"
         );
+    }
+
+    fn named_launch(launch_id: &str, ai: bool) -> SessionLaunch {
+        SessionLaunch {
+            launch_id: launch_id.to_owned(),
+            shell_tool: ai.then_some(ShellTool::Pi),
+            ..sample_launch()
+        }
+    }
+
+    // @lat: [[test#GPUI IPC Bridge#Named create answers take their own request]]
+    #[test]
+    fn a_named_answer_claims_its_own_request_past_a_stale_one() {
+        let (out_tx, _out_rx) = outbound_channel();
+        let sink = IpcSink::new(out_tx);
+        // The tab create is never answered: lost with its connection, or
+        // dropped by the server without a word.
+        sink.create_session_for_action(named_launch("tab", true), sink.action_completion(7))
+            .unwrap();
+        sink.create_pane_session(named_launch("pane", false)).unwrap();
+        // Once arrival order is unprovable a named claim still carries its own.
+        sink.invalidate_pending_create_origin();
+
+        assert!(matches!(
+            sink.claim_named_create("pane"),
+            Some((PendingCreate::Pane(None), Some(false)))
+        ));
+        assert!(sink.claim_named_create("pane").is_none(), "one answer claims one request");
+        assert!(sink.claim_named_create("never-sent").is_none());
+        // The stale request is still there for its own answer, should it come.
+        assert!(matches!(
+            sink.claim_named_create("tab"),
+            Some((PendingCreate::Tab(Some(completion)), Some(true))) if completion.correlation_id() == 7
+        ));
+        assert!(sink.claim_pending_create().is_none());
+    }
+
+    // @lat: [[test#GPUI IPC Bridge#Named create answers take their own request]]
+    #[test]
+    fn a_named_refusal_retires_only_its_own_request() {
+        let (out_tx, _out_rx) = outbound_channel();
+        let sink = IpcSink::new(out_tx);
+        sink.create_session(named_launch("first", false)).unwrap();
+        sink.create_pane_session_for_action(
+            named_launch("refused", false),
+            sink.action_completion(9),
+        )
+        .unwrap();
+        sink.create_session(named_launch("last", true)).unwrap();
+
+        assert!(sink.refuse_named_create("unknown").is_none());
+        assert!(sink.take_refused_creates().is_empty(), "an unknown id retires nothing");
+        assert!(matches!(
+            sink.refuse_named_create("refused"),
+            Some(PendingCreate::Pane(Some(completion))) if completion.correlation_id() == 9
+        ));
+        assert!(sink.refuse_named_create("refused").is_none(), "a refusal is applied once");
+        // A clone shares the list: the reader records it, the GPUI view drains it.
+        assert_eq!(sink.clone().take_refused_creates(), vec!["refused".to_owned()]);
+        assert!(sink.take_refused_creates().is_empty());
+
+        // Arrival order is intact for a server that names nothing: the refusal
+        // removed exactly the request it named, so no latch is needed.
+        assert!(matches!(
+            sink.claim_pending_create(),
+            Some((PendingCreate::Tab(None), Some(false)))
+        ));
+        assert!(matches!(
+            sink.claim_pending_create(),
+            Some((PendingCreate::Tab(None), Some(true)))
+        ));
+        assert!(sink.claim_pending_create().is_none());
+    }
+
+    // @lat: [[test#GPUI IPC Bridge#Named create answers take their own request]]
+    #[test]
+    fn requests_sharing_a_launch_id_are_claimed_oldest_first() {
+        let (out_tx, _out_rx) = outbound_channel();
+        let sink = IpcSink::new(out_tx);
+        sink.create_session(named_launch("shared", false)).unwrap();
+        sink.create_pane_session(named_launch("shared", false)).unwrap();
+        assert!(matches!(sink.claim_named_create("shared"), Some((PendingCreate::Tab(None), _))));
+        assert!(matches!(sink.claim_named_create("shared"), Some((PendingCreate::Pane(None), _))));
     }
 
     // @lat: [[test#GPUI IPC Bridge#Refused create leaves nothing to claim]]

@@ -4351,6 +4351,16 @@ The clone matters because the reader holds one handle and the GPUI view another;
 
 The count is what decides whether the reader adopts a session the server already attached or attaches it itself, so a claim that leaked or double-counted would either replay a fresh session or leave a reattached one unattached.
 
+### Named create answers take their own request
+
+A create answer or refusal that names its launch id is paired with the request that carried it; one that names nothing keeps the arrival-order pairing.
+
+In [[crates/scribe-client/src/ipc_bridge.rs]], `a_named_answer_claims_its_own_request_past_a_stale_one`, `a_named_refusal_retires_only_its_own_request` and `requests_sharing_a_launch_id_are_claimed_oldest_first` cover the queue itself: a named claim skips an unanswered older request and carries its own origin after the latch, a named refusal removes one request and leaves arrival order intact for the rest, and duplicates of one id are taken oldest first.
+
+In [[crates/scribe-client/src/main.rs]] the reader tests dispatch real frames. `a_refused_tab_create_does_not_turn_the_next_split_into_a_tab` and `a_refused_split_does_not_turn_the_next_tab_into_a_pane` are the reported failure in both directions, including the refused action reporting `Failed` and the next one completing with its own session. `an_unanswered_create_does_not_shift_a_named_answer` is the lost-acknowledgement case, and `a_named_answer_claims_its_request_after_a_list_named_the_session` the case where a `SessionList` names the session first. `an_answer_naming_nothing_still_claims_the_oldest_request` pins the older-server fallback, shift included.
+
+The GPUI half runs the real view headlessly. `a_refused_create_does_not_hand_its_launch_binding_to_the_next_session` refuses a Pi tool tab and requires the next plain tab to keep its own shell binding, and `a_refused_split_closes_the_pane_that_was_waiting_for_it` requires the empty pane to go and focus to return to the surviving one. `a_session_with_no_reported_launch_id_takes_the_oldest_binding` and `a_refusal_naming_nothing_leaves_the_waiting_pane_alone` pin the same two paths against a server that names nothing. The wire and server halves are in [[protocol#Server Messages#Session Events#Create answers name their request]].
+
 ### Refused create leaves nothing to claim
 
 A `create_session` refused by a closed writer leaves no claim behind, so the next `SessionCreated` — which cannot be that request's answer, because the request never went out — still takes the attach path.

@@ -1707,6 +1707,24 @@ fn retained_session_binding(
     LaunchBinding { launch_id: launch_id.unwrap_or_else(new_launch_id), kind, fallback_cwd: cwd }
 }
 
+/// Take the binding queued by the request a session answers.
+///
+/// A launch id the server reported for the session — echoed on its
+/// `SessionCreated`, or listed in a `SessionList` — picks exactly the binding
+/// queued under it, wherever it sits, and nothing when this window queued none
+/// for it (a reattach, a session another client made). So a request that was
+/// refused or never answered leaves an inert binding behind instead of handing
+/// its launch to the next session. With no reported id — an older server's
+/// answer — arrival order is all there is.
+fn take_requested_binding(
+    requested: &mut VecDeque<LaunchBinding>,
+    launch_id: Option<&str>,
+) -> Option<LaunchBinding> {
+    let Some(launch_id) = launch_id else { return requested.pop_front() };
+    let index = requested.iter().position(|binding| binding.launch_id == launch_id)?;
+    requested.remove(index)
+}
+
 fn retained_ai_ref(
     ai: Option<&(AiProvider, Option<String>)>,
 ) -> Option<(AiProvider, Option<&str>)> {
@@ -1747,9 +1765,10 @@ struct RestoreRuntime {
     /// a shell binding.
     bindings: HashMap<SessionId, LaunchBinding>,
     /// Bindings for sessions this window has asked for but not yet been given,
-    /// oldest first. `CreateSession` carries no id, so the answering
-    /// `SessionCreated` is matched by the FIFO order the single ordered writer
-    /// channel guarantees — the same rule `pending_workspaces` follows.
+    /// oldest first. A session whose launch id the server reported takes the
+    /// binding queued under that id; only one with no reported id falls back
+    /// to the FIFO order the single ordered writer channel guarantees. See
+    /// [`take_requested_binding`].
     requested: VecDeque<LaunchBinding>,
     /// This window's server-assigned id, adopted from `Welcome`. Nothing can be
     /// persisted before it arrives: both files are keyed by it.
@@ -7035,6 +7054,7 @@ impl TerminalView {
                 self.adopt_assigned_geometry(window_id, cx);
             }
         }
+        self.retire_refused_creates(cx);
         self.sync_launch_bindings();
         // Prompt rows ride the snapshot's launch records, so a prompt-history
         // change is snapshot staleness exactly as a layout change is.
@@ -7088,6 +7108,37 @@ impl TerminalView {
         self.restore.geometry_dirty_since = None;
     }
 
+    /// Retire what this window queued for creates the server refused by name.
+    ///
+    /// The reader has already failed whatever was waiting on the request.
+    /// What is left lives on this thread: the launch binding the request
+    /// queued, which would otherwise be handed to some later session, and a
+    /// split's empty pane, which would otherwise claim the next session to
+    /// arrive. Runs before either can be paired with anything — at the top of
+    /// the reconcile pass and ahead of the binding sync.
+    fn retire_refused_creates(&mut self, cx: &mut Context<Self>) {
+        let refused = self.sink.take_refused_creates();
+        let mut closed_pane = false;
+        for launch_id in &refused {
+            drop(take_requested_binding(&mut self.restore.requested, Some(launch_id)));
+            closed_pane |= self.shell.retire_pending_launch(launch_id, cx);
+        }
+        if refused.is_empty() {
+            return;
+        }
+        // The first shell's binding waits in its own slot until a session is live.
+        if let Ok(mut initial) = self.shared.initial_session.binding.lock()
+            && initial.as_ref().is_some_and(|binding| refused.contains(&binding.launch_id))
+        {
+            *initial = None;
+        }
+        if closed_pane {
+            tracing::info!(panes = self.shell.pane_count(cx), "closed the pane of a refused split");
+            self.focus_pane_session(cx);
+            self.after_layout_change(cx);
+        }
+    }
+
     /// Reconcile one live session with its retained launch metadata.
     fn sync_launch_binding(&mut self, session_id: SessionId, retained: RetainedSessionMetadata) {
         let (ai, shell_tool, cwd, launch_id, cleared) = retained;
@@ -7098,7 +7149,8 @@ impl TerminalView {
             return;
         }
 
-        let mut binding = self.restore.requested.pop_front().unwrap_or_else(|| {
+        let requested = take_requested_binding(&mut self.restore.requested, launch_id.as_deref());
+        let mut binding = requested.unwrap_or_else(|| {
             retained_session_binding(
                 retained_ai_ref(ai.as_ref()),
                 shell_tool,
@@ -7116,7 +7168,8 @@ impl TerminalView {
     /// A binding is what a snapshot's `LaunchRecord` is built from, so this is
     /// the thing that decides what a cold restart relaunches. Sessions this
     /// window asked for take the binding queued by the request that asked for
-    /// them, in the FIFO order the one ordered writer channel guarantees.
+    /// them: by the launch id the server reported, or for an older server in
+    /// the FIFO order the one ordered writer channel guarantees.
     /// Everything else (a reattach, a share join) is hydrated from the
     /// server-retained AI and CWD metadata already folded into shared chrome.
     /// Existing bindings are reconciled too, so each live `AiStateChanged` or
@@ -7268,6 +7321,15 @@ impl TerminalView {
         cx.notify();
     }
 
+    /// Drop the binding a create queued when the request never left this
+    /// client, so it cannot be handed to a session some later request makes.
+    /// `None` is a request that queued none (a remote window's).
+    fn forget_requested_binding(&mut self, launch_id: Option<&str>) {
+        if let Some(launch_id) = launch_id {
+            drop(take_requested_binding(&mut self.restore.requested, Some(launch_id)));
+        }
+    }
+
     /// Ask the server to re-create one restored pane's session.
     fn dispatch_replay_launch(
         &mut self,
@@ -7278,6 +7340,7 @@ impl TerminalView {
         // The binding is queued before the request goes out so the answering
         // `SessionCreated` re-adopts the pane's original launch id, which is
         // what keeps the next snapshot pointing at the same env envelope.
+        let queued = binding.map(|binding| binding.launch_id.clone());
         if let Some(binding) = binding {
             self.restore.requested.push_back(binding.clone());
         }
@@ -7304,7 +7367,11 @@ impl TerminalView {
                 rows = size.rows,
                 "requested a restored session"
             ),
-            Err(error) => tracing::warn!(%error, "restored session dropped: IPC writer closed"),
+            Err(error) => {
+                // The request never left, so nothing will answer its binding.
+                self.forget_requested_binding(queued.as_deref());
+                tracing::warn!(%error, "restored session dropped: IPC writer closed");
+            }
         }
     }
 
@@ -7572,7 +7639,8 @@ impl TerminalView {
         // environment under the same id the next snapshot will point at.
         let binding = launch_binding_for(&launch, cwd.clone());
         let launch_id = binding.launch_id.clone();
-        if self.shared.remote_target.is_none() {
+        let queued = self.shared.remote_target.is_none().then(|| launch_id.clone());
+        if queued.is_some() {
             self.restore.requested.push_back(binding);
         }
         let session_launch = SessionLaunch {
@@ -7591,6 +7659,7 @@ impl TerminalView {
         match result {
             Ok(()) => true,
             Err(error) => {
+                self.forget_requested_binding(queued.as_deref());
                 tracing::warn!(%error, "new tab dropped: IPC writer closed");
                 false
             }
@@ -8210,8 +8279,14 @@ impl TerminalView {
         };
         let binding = launch_binding_for(&SessionLaunchValues::default(), cwd.clone());
         let launch_id = binding.launch_id.clone();
-        if self.shared.remote_target.is_none() {
+        let queued = self.shared.remote_target.is_none().then(|| launch_id.clone());
+        if queued.is_some() {
             self.restore.requested.push_back(binding);
+        }
+        if as_pane {
+            // The split queued its pane just before this call. Naming the
+            // launch it waits on lets a refusal close that pane.
+            self.shell.name_pending_launch(&launch_id);
         }
         let session_launch = SessionLaunch {
             workspace_id,
@@ -8235,6 +8310,7 @@ impl TerminalView {
         match result {
             Ok(()) => true,
             Err(error) => {
+                self.forget_requested_binding(queued.as_deref());
                 tracing::warn!(%error, "pane session dropped: IPC writer closed");
                 false
             }
@@ -8627,6 +8703,9 @@ impl TerminalView {
     /// `fill_pending_panes` consumes pending panes: the active session is the
     /// newest arrival while replay panes and launches are FIFO.
     fn reconcile_panes(&mut self, cx: &mut Context<Self>) {
+        // A split whose create the server refused gives its empty pane back
+        // before anything below can hand that pane some other session.
+        self.retire_refused_creates(cx);
         // The server's persisted split tree is folded in first: on a fresh
         // (re)connect it rebuilds regions and splits that everything below —
         // the root-region adoption, the metadata drain, and the active-session
@@ -20011,9 +20090,11 @@ async fn dispatch_server_message(
             workspace_id,
             shell_name,
             ai_launch_origin,
+            create_launch_id,
         } => {
             registry.on_session_created(session_id, workspace_id);
-            open_created_tab(ctx, session_id, workspace_id, shell_name, ai_launch_origin)?;
+            let created = CreatedSession { session_id, workspace_id, shell_name, ai_launch_origin };
+            open_created_tab(ctx, created, create_launch_id.as_deref())?;
         }
         ServerMessage::SessionExited { session_id, .. } => {
             on_session_exited(ctx, registry, session_id, attached)?;
@@ -20161,7 +20242,9 @@ async fn dispatch_server_message(
         ServerMessage::SearchResults { session_id, query, matches } => {
             on_search_results(ctx, session_id, query, matches, attached);
         }
-        ServerMessage::Error { message } => on_server_error(ctx, &message),
+        ServerMessage::Error { message, create_launch_id } => {
+            on_server_error(ctx, &message, create_launch_id.as_deref());
+        }
         // Feature 015: the four share/control notices are routed as one group so
         // this table stays a screen of routing decisions; the arm names each
         // variant, so none of them can fall through to the drop counter.
@@ -20664,9 +20747,39 @@ fn on_workspace_move_result(ctx: &ReaderCtx, move_id: u64, result: WorkspaceMove
 }
 
 /// Log one server rejection as window status.
-fn on_server_error(ctx: &ReaderCtx, message: &str) {
-    ctx.sink.invalidate_pending_create_origin();
+///
+/// A refusal that names the `CreateSession` it refuses retires exactly that
+/// request, so every other pairing is left as it was. One that names nothing —
+/// any other error, or a refusal from an older server or on a remote
+/// connection — could be about any request, so arrival order stops being proof
+/// of anything.
+fn on_server_error(ctx: &ReaderCtx, message: &str, create_launch_id: Option<&str>) {
+    match create_launch_id {
+        Some(launch_id) => fail_refused_create(ctx, launch_id),
+        None => ctx.sink.invalidate_pending_create_origin(),
+    }
     log_window_status(&ctx.shared.generation, message);
+}
+
+/// Retire the create the server refused by name and tell whoever waits on it.
+///
+/// The GPUI thread retires its own half — the launch binding and, for a
+/// split, the empty pane — from [`IpcSink::take_refused_creates`].
+fn fail_refused_create(ctx: &ReaderCtx, launch_id: &str) {
+    let Some(PendingCreate::Tab(completion) | PendingCreate::Pane(completion)) =
+        ctx.sink.refuse_named_create(launch_id)
+    else {
+        tracing::debug!(launch_id, "a create refusal named no outstanding request");
+        return;
+    };
+    let Some(completion) = completion else { return };
+    if let Err(error) = completion.report(AgentActionOutcome::Failed, None) {
+        tracing::warn!(
+            %error,
+            correlation_id = completion.correlation_id(),
+            "session action failure dropped: IPC writer closed"
+        );
+    }
 }
 
 /// Fold one `WorkspaceInfo` onto the window's chrome and park it for the shell.
@@ -21558,25 +21671,40 @@ fn dispatch_share_message(message: ServerMessage, ctx: &ReaderCtx) {
 /// `AttachSessions`, so only a genuine insert counts as a new tab — attaching
 /// on the echo would attach in an unbounded loop.
 ///
-/// Which of the two routes a genuine insert takes is decided by
-/// [`IpcSink::claim_pending_create`]: the answer to a `CreateSession` this
-/// window sent is already attached and already at the geometry the request
-/// named, so it is adopted rather than re-attached.
+/// Which of the two routes a genuine insert takes is decided by the claim: the
+/// answer to a `CreateSession` this window sent is already attached and
+/// already at the geometry the request named, so it is adopted rather than
+/// re-attached.
+///
+/// `create_launch_id` is the server naming the request it answers. Such an
+/// answer claims that request and no other ([`IpcSink::claim_named_create`]),
+/// so one refused or unanswered create cannot shift every later pairing. An
+/// older server, and any remote connection, names nothing; the answer then
+/// claims the oldest outstanding request, as it always did.
 fn open_created_tab(
     ctx: &ReaderCtx,
-    session_id: SessionId,
-    workspace_id: WorkspaceId,
-    shell_name: String,
-    ai_launch_origin: Option<bool>,
+    created: CreatedSession,
+    create_launch_id: Option<&str>,
 ) -> Result<(), String> {
+    let CreatedSession { session_id, workspace_id, shell_name, ai_launch_origin } = created;
     // The tab's label tracks the OSC 0/2 title once one arrives, so the shell a
     // pane actually runs is recorded separately — that, not the label, is what a
-    // dropped file path has to be quoted for.
+    // dropped file path has to be quoted for. A named answer also says which
+    // launch the session is, which is what picks its launch binding.
     update_chrome_metadata(ctx, |metadata| {
         metadata.set_shell_name(session_id, shell_name.clone());
+        if let Some(launch_id) = create_launch_id {
+            metadata.set_launch_id(session_id, launch_id.to_owned());
+        }
     });
     let existing = ctx.shared.tabs.lock().is_ok_and(|tabs| tabs.workspace_of(session_id).is_some());
-    let pending = if existing { None } else { ctx.sink.claim_pending_create() };
+    let pending = match create_launch_id {
+        // Only a genuine create answer is named, so it claims its request even
+        // when a `SessionList` put the session in the strip first.
+        Some(launch_id) => ctx.sink.claim_named_create(launch_id),
+        None if existing => None,
+        None => ctx.sink.claim_pending_create(),
+    };
     if let Some(origin) =
         ai_launch_origin.or_else(|| pending.as_ref().and_then(|(_, origin)| *origin))
         && let Ok(mut origins) = ctx.shared.ai_launch_origin.lock()
@@ -21597,6 +21725,12 @@ fn open_created_tab(
     }
     let entry = TabEntry::new(session_id, workspace_id, shell_name);
     if !ctx.shared.tabs.lock().is_ok_and(|mut tabs| tabs.insert_active(entry)) {
+        // Already in the strip: an attach echo, or a named answer that a
+        // `SessionList` overtook. Only the latter holds a claim; the strip is
+        // left as the list made it and whoever waits on the create is told.
+        if let Some(PendingCreate::Tab(completion)) = pending {
+            report_created_session_completion(completion, session_id);
+        }
         return Ok(());
     }
     match pending {
@@ -21612,6 +21746,14 @@ fn open_created_tab(
     // a split's session never reached this path.
     tracing::info!(session = %session_id, "opened a new tab");
     Ok(())
+}
+
+/// One `SessionCreated`, as the reader hands it to [`open_created_tab`].
+struct CreatedSession {
+    session_id: SessionId,
+    workspace_id: WorkspaceId,
+    shell_name: String,
+    ai_launch_origin: Option<bool>,
 }
 
 fn report_created_session_completion(completion: Option<ActionCompletion>, session_id: SessionId) {
@@ -22303,6 +22445,7 @@ mod tests {
                 workspace_id: workspace,
                 shell_name: "bash".into(),
                 ai_launch_origin: None,
+                create_launch_id: None,
             },
             &ctx,
             &mut registry,
@@ -22315,7 +22458,13 @@ mod tests {
         launch.ai_launch = None;
         ctx.sink.create_session(launch).unwrap();
         // An attach acknowledgement cannot steal the next create's plain-shell intent.
-        open_created_tab(&ctx, session, workspace, "bash".into(), None).unwrap();
+        let echo = CreatedSession {
+            session_id: session,
+            workspace_id: workspace,
+            shell_name: "bash".into(),
+            ai_launch_origin: None,
+        };
+        open_created_tab(&ctx, echo, None).unwrap();
         assert_eq!(ctx.shared.ai_launch_origin.lock().unwrap().get(&session), Some(&true));
         assert!(matches!(
             ctx.sink.claim_pending_create(),
@@ -22373,7 +22522,7 @@ mod tests {
         assert!(matches!(backend.ipc.out_rx.try_recv(), Some(ClientMessage::CreateSession { .. })));
         runtime
             .block_on(dispatch_server_message(
-                ServerMessage::Error { message: "create refused".into() },
+                ServerMessage::Error { message: "create refused".into(), create_launch_id: None },
                 &ctx,
                 &mut registry,
                 None,
@@ -22397,6 +22546,7 @@ mod tests {
                         workspace_id: workspace,
                         shell_name: "bash".into(),
                         ai_launch_origin: None,
+                        create_launch_id: None,
                     },
                     &ctx,
                     &mut registry,
@@ -22431,6 +22581,357 @@ mod tests {
         cx: &mut gpui::TestAppContext,
     ) {
         assert_rejected_create_origin(cx, false);
+    }
+
+    /// One reader-side create exchange, with the helpers the correlation tests
+    /// share: `named` is a server that echoes each request's launch id.
+    struct CreateExchange {
+        backend: PreparedWindowBackend,
+        ctx: ReaderCtx,
+        registry: session_lifecycle::SessionRegistry,
+        workspace: WorkspaceId,
+    }
+
+    impl CreateExchange {
+        fn new() -> Self {
+            let backend = suspend_test_backend();
+            let ctx = reader_ctx(&backend.ipc, false);
+            Self {
+                backend,
+                ctx,
+                registry: session_lifecycle::SessionRegistry::new(),
+                workspace: WorkspaceId::new(),
+            }
+        }
+
+        fn launch(&self, launch_id: &str) -> SessionLaunch {
+            SessionLaunch {
+                launch_id: launch_id.into(),
+                ..suspend_test_launch(self.workspace, false)
+            }
+        }
+
+        async fn dispatch(&mut self, message: ServerMessage) {
+            dispatch_server_message(message, &self.ctx, &mut self.registry, None, false)
+                .await
+                .unwrap();
+        }
+
+        async fn refuse(&mut self, create_launch_id: Option<&str>) {
+            self.dispatch(ServerMessage::Error {
+                message: "failed to create session".into(),
+                create_launch_id: create_launch_id.map(str::to_owned),
+            })
+            .await;
+        }
+
+        async fn answer(&mut self, create_launch_id: Option<&str>) -> SessionId {
+            let session_id = SessionId::new();
+            self.dispatch(ServerMessage::SessionCreated {
+                session_id,
+                workspace_id: self.workspace,
+                shell_name: "bash".into(),
+                ai_launch_origin: None,
+                create_launch_id: create_launch_id.map(str::to_owned),
+            })
+            .await;
+            session_id
+        }
+
+        /// Whether the strip shows `session_id` as a tab of its own.
+        fn is_strip_tab(&self, session_id: SessionId) -> bool {
+            let tabs = self.ctx.shared.tabs.lock().unwrap();
+            tabs.entries().any(|tab| tab.session_id == session_id)
+        }
+
+        /// Whether `session_id` is filed as a pane inside a tab.
+        fn is_pane(&self, session_id: SessionId) -> bool {
+            let tabs = self.ctx.shared.tabs.lock().unwrap();
+            tabs.workspace_of(session_id).is_some()
+                && tabs.entries().all(|tab| tab.session_id != session_id)
+        }
+
+        /// Every action completion queued so far, in order.
+        fn completions(&mut self) -> Vec<(u64, AgentActionOutcome, Option<SessionId>)> {
+            drain_outbound(&mut self.backend)
+                .into_iter()
+                .filter_map(|message| match message {
+                    ClientMessage::ActionCompleted {
+                        correlation_id,
+                        outcome,
+                        created_session_id,
+                    } => Some((correlation_id, outcome, created_session_id)),
+                    _ => None,
+                })
+                .collect()
+        }
+    }
+
+    // @lat: [[test#GPUI IPC Bridge#Named create answers take their own request]]
+    #[tokio::test]
+    async fn a_refused_tab_create_does_not_turn_the_next_split_into_a_tab() {
+        let mut exchange = CreateExchange::new();
+        let sink = exchange.ctx.sink.clone();
+        sink.create_session_for_action(exchange.launch("refused-tab"), sink.action_completion(11))
+            .unwrap();
+        exchange.refuse(Some("refused-tab")).await;
+        sink.create_pane_session_for_action(exchange.launch("split"), sink.action_completion(12))
+            .unwrap();
+        let split = exchange.answer(Some("split")).await;
+
+        assert!(exchange.is_pane(split), "the split's answer was filed as a strip tab");
+        assert_eq!(
+            exchange.completions(),
+            vec![
+                (11, AgentActionOutcome::Failed, None),
+                (12, AgentActionOutcome::Completed, Some(split)),
+            ]
+        );
+        assert_eq!(sink.take_refused_creates(), vec!["refused-tab".to_owned()]);
+        assert!(sink.claim_pending_create().is_none(), "nothing is left to shift a later answer");
+    }
+
+    // @lat: [[test#GPUI IPC Bridge#Named create answers take their own request]]
+    #[tokio::test]
+    async fn a_refused_split_does_not_turn_the_next_tab_into_a_pane() {
+        let mut exchange = CreateExchange::new();
+        let sink = exchange.ctx.sink.clone();
+        sink.create_pane_session(exchange.launch("refused-split")).unwrap();
+        exchange.refuse(Some("refused-split")).await;
+        sink.create_session(exchange.launch("tab")).unwrap();
+        // A refusal that names its request leaves the origin fallback trusted.
+        let tab = exchange.answer(Some("tab")).await;
+
+        assert!(exchange.is_strip_tab(tab), "the tab's answer was filed as a pane");
+        assert_eq!(exchange.ctx.shared.ai_launch_origin.lock().unwrap().get(&tab), Some(&false));
+        assert!(sink.claim_pending_create().is_none());
+    }
+
+    // @lat: [[test#GPUI IPC Bridge#Named create answers take their own request]]
+    #[tokio::test]
+    async fn an_unanswered_create_does_not_shift_a_named_answer() {
+        let mut exchange = CreateExchange::new();
+        let sink = exchange.ctx.sink.clone();
+        // Written, then lost with its connection: no answer and no refusal.
+        sink.create_session_for_action(exchange.launch("lost-tab"), sink.action_completion(31))
+            .unwrap();
+        sink.invalidate_pending_create_origin();
+        sink.create_pane_session_for_action(exchange.launch("split"), sink.action_completion(32))
+            .unwrap();
+        let split = exchange.answer(Some("split")).await;
+
+        assert!(exchange.is_pane(split));
+        assert_eq!(
+            exchange.completions(),
+            vec![(32, AgentActionOutcome::Completed, Some(split))],
+            "the lost create's action must not be completed by someone else's session"
+        );
+        assert_eq!(
+            exchange.ctx.shared.ai_launch_origin.lock().unwrap().get(&split),
+            Some(&false),
+            "a named answer proves its own origin"
+        );
+        // The lost request is an inert leftover, still there for its own answer.
+        assert!(matches!(sink.claim_named_create("lost-tab"), Some((PendingCreate::Tab(_), _))));
+    }
+
+    // @lat: [[test#GPUI IPC Bridge#Named create answers take their own request]]
+    #[tokio::test]
+    async fn an_answer_naming_nothing_still_claims_the_oldest_request() {
+        // An older server: neither the refusal nor the answer says which
+        // request it is about, so arrival order is all there is.
+        let mut exchange = CreateExchange::new();
+        let sink = exchange.ctx.sink.clone();
+        sink.create_session_for_action(exchange.launch("first"), sink.action_completion(21))
+            .unwrap();
+        exchange.refuse(None).await;
+        sink.create_pane_session_for_action(exchange.launch("second"), sink.action_completion(22))
+            .unwrap();
+        let session = exchange.answer(None).await;
+
+        assert!(exchange.is_strip_tab(session), "the oldest request was a tab");
+        assert_eq!(
+            exchange.completions(),
+            vec![(21, AgentActionOutcome::Completed, Some(session))]
+        );
+        assert!(!exchange.ctx.shared.ai_launch_origin.lock().unwrap().contains_key(&session));
+        assert!(sink.take_refused_creates().is_empty());
+        assert!(matches!(sink.claim_pending_create(), Some((PendingCreate::Pane(_), None))));
+    }
+
+    // @lat: [[test#GPUI IPC Bridge#Named create answers take their own request]]
+    #[tokio::test]
+    async fn a_named_answer_claims_its_request_after_a_list_named_the_session() {
+        let mut exchange = CreateExchange::new();
+        let sink = exchange.ctx.sink.clone();
+        let workspace = exchange.workspace;
+        sink.create_session_for_action(exchange.launch("tab"), sink.action_completion(41)).unwrap();
+        sink.create_pane_session_for_action(exchange.launch("split"), sink.action_completion(42))
+            .unwrap();
+        // A list broadcast for some other reason overtakes both answers.
+        let (tab, split) = (SessionId::new(), SessionId::new());
+        let listed = [topology_session(tab, workspace), topology_session(split, workspace)];
+        on_session_list(&exchange.ctx, &mut exchange.registry, &listed, &[], false).unwrap();
+        for (session_id, launch_id) in [(tab, "tab"), (split, "split")] {
+            exchange
+                .dispatch(ServerMessage::SessionCreated {
+                    session_id,
+                    workspace_id: workspace,
+                    shell_name: "bash".into(),
+                    ai_launch_origin: None,
+                    create_launch_id: Some(launch_id.into()),
+                })
+                .await;
+        }
+
+        assert!(exchange.is_strip_tab(tab));
+        assert!(exchange.is_pane(split), "the list filed the split as a tab and it stayed one");
+        assert_eq!(
+            exchange.completions(),
+            vec![
+                (41, AgentActionOutcome::Completed, Some(tab)),
+                (42, AgentActionOutcome::Completed, Some(split)),
+            ]
+        );
+        assert!(sink.claim_pending_create().is_none());
+    }
+
+    /// The launch ids of the `CreateSession` frames queued so far, in order.
+    fn drain_create_launch_ids(backend: &mut PreparedWindowBackend) -> Vec<String> {
+        drain_outbound(backend)
+            .into_iter()
+            .filter_map(|message| match message {
+                ClientMessage::CreateSession { env_envelope_id, .. } => env_envelope_id,
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// A Pi tool tab is refused, then a plain tab is created. Returns the
+    /// plain tab's own launch id and the binding its session ended up with.
+    fn binding_after_a_refused_create(
+        cx: &mut gpui::TestAppContext,
+        named: bool,
+    ) -> (String, LaunchBinding) {
+        let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        let mut exchange = CreateExchange::new();
+        let workspace = exchange.workspace;
+        let window = suspend_test_window(cx, &exchange.backend);
+        window
+            .update(cx, |probe, _, cx| {
+                probe.0.update(cx, |view, _| {
+                    let tool = SessionLaunchValues {
+                        shell_tool: Some(ShellTool::Pi),
+                        ..SessionLaunchValues::default()
+                    };
+                    assert!(view.create_tab(Some(workspace), tool, None, None));
+                    assert!(view.create_tab(
+                        Some(workspace),
+                        SessionLaunchValues::default(),
+                        None,
+                        None
+                    ));
+                });
+            })
+            .unwrap();
+        let ids = drain_create_launch_ids(&mut exchange.backend);
+        let [refused, kept] = ids.as_slice() else { panic!("expected two creates, got {ids:?}") };
+        runtime.block_on(exchange.refuse(named.then_some(refused.as_str())));
+        let session = runtime.block_on(exchange.answer(named.then_some(kept.as_str())));
+        let binding = window
+            .update(cx, |probe, _, cx| {
+                probe.0.update(cx, |view, cx| {
+                    view.retire_refused_creates(cx);
+                    view.sync_launch_bindings();
+                    assert_eq!(view.restore.requested.len(), usize::from(!named));
+                    view.restore.bindings.get(&session).cloned().unwrap()
+                })
+            })
+            .unwrap();
+        (kept.clone(), binding)
+    }
+
+    // @lat: [[test#GPUI IPC Bridge#Named create answers take their own request]]
+    #[gpui::test]
+    fn a_refused_create_does_not_hand_its_launch_binding_to_the_next_session(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let (own_launch_id, binding) = binding_after_a_refused_create(cx, true);
+        assert_eq!(binding.launch_id, own_launch_id);
+        assert!(
+            matches!(binding.kind, LaunchKind::Shell),
+            "a cold restart would relaunch the refused Pi tab here: {binding:?}"
+        );
+    }
+
+    // @lat: [[test#GPUI IPC Bridge#Named create answers take their own request]]
+    #[gpui::test]
+    fn a_session_with_no_reported_launch_id_takes_the_oldest_binding(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        // An older server names neither the refusal nor the answer, so the
+        // session still takes the binding at the head of the queue.
+        let (own_launch_id, binding) = binding_after_a_refused_create(cx, false);
+        assert_ne!(binding.launch_id, own_launch_id);
+        assert!(matches!(binding.kind, LaunchKind::ShellTool { tool: ShellTool::Pi }));
+    }
+
+    /// Split the one pane of a seeded window and refuse the split's create.
+    /// Reports how many panes are left, whether one is still waiting, whether
+    /// the original session has focus, and how many bindings stay queued.
+    fn panes_after_a_refused_split(
+        cx: &mut gpui::TestAppContext,
+        named: bool,
+    ) -> (usize, bool, bool, usize) {
+        let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        let mut exchange = CreateExchange::new();
+        let session = SessionId::new();
+        exchange.ctx.shared.tabs.lock().unwrap().insert_active(TabEntry::new(
+            session,
+            exchange.workspace,
+            "bash".into(),
+        ));
+        *exchange.ctx.shared.active_session.lock().unwrap() = Some(session);
+        let window = suspend_test_window(cx, &exchange.backend);
+        window
+            .update(cx, |probe, _, cx| {
+                probe.0.update(cx, |view, cx| {
+                    view.sync_tabs(cx);
+                    view.reconcile_panes(cx);
+                    assert!(view.split_pane(SplitDirection::Horizontal, None, cx));
+                    assert_eq!(view.shell.pane_count(cx), 2);
+                    assert!(view.shell.has_pending());
+                });
+            })
+            .unwrap();
+        let ids = drain_create_launch_ids(&mut exchange.backend);
+        let [split] = ids.as_slice() else { panic!("expected one create, got {ids:?}") };
+        runtime.block_on(exchange.refuse(named.then_some(split.as_str())));
+        window
+            .update(cx, |probe, _, cx| {
+                probe.0.update(cx, |view, cx| {
+                    view.reconcile_panes(cx);
+                    (
+                        view.shell.pane_count(cx),
+                        view.shell.has_pending(),
+                        view.focused_session() == Some(session),
+                        view.restore.requested.len(),
+                    )
+                })
+            })
+            .unwrap()
+    }
+
+    // @lat: [[test#GPUI IPC Bridge#Named create answers take their own request]]
+    #[gpui::test]
+    fn a_refused_split_closes_the_pane_that_was_waiting_for_it(cx: &mut gpui::TestAppContext) {
+        assert_eq!(panes_after_a_refused_split(cx, true), (1, false, true, 0));
+    }
+
+    // @lat: [[test#GPUI IPC Bridge#Named create answers take their own request]]
+    #[gpui::test]
+    fn a_refusal_naming_nothing_leaves_the_waiting_pane_alone(cx: &mut gpui::TestAppContext) {
+        assert_eq!(panes_after_a_refused_split(cx, false), (2, true, true, 1));
     }
 
     async fn serve_connection_origin_test_create(
@@ -22488,6 +22989,7 @@ mod tests {
                     }).await.unwrap();
                     write_message(&mut server, &ServerMessage::SessionCreated {
                         session_id, workspace_id, shell_name: "bash".into(), ai_launch_origin: None,
+                        create_launch_id: None,
                     }).await.unwrap();
                     loop {
                         if let ClientMessage::Subscribe { session_ids } =
@@ -22568,6 +23070,7 @@ mod tests {
                     workspace_id: workspace,
                     shell_name: "bash".into(),
                     ai_launch_origin: Some(true),
+                    create_launch_id: None,
                 },
                 &ctx,
                 &mut registry,

@@ -254,7 +254,9 @@ async fn blocked_input_overflow_disconnects_without_writing_queued_keys() {
             write_message(&mut client, &key(id, b"x")).await.unwrap();
         }
         let reply: ServerMessage = read_message(&mut fixture.client_read).await.unwrap();
-        assert!(matches!(reply, ServerMessage::Error { message } if message.contains("backlog")));
+        assert!(
+            matches!(reply, ServerMessage::Error { message, .. } if message.contains("backlog"))
+        );
         assert!(matches!(task.await.unwrap(), LoopExit::Disconnected));
     })
     .await

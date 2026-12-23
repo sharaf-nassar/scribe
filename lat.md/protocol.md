@@ -406,6 +406,16 @@ A replay's position in the stream is load-bearing: everything the server sent ah
 
 `SessionExited` carries the wait status the server's child-exit watcher observed: `exit_code` for a normal exit, `signal` for a signal termination. They are separate additive fields rather than one overloaded number, so a `SIGKILL` is never mistaken for an exit status and an older sender that omits `signal` still decodes. Both are absent when no status could be observed — an explicit `CloseSession`/`CloseWindow`, or a handoff-inherited session whose child predates the running server process.
 
+#### Create answers name their request
+
+A `CreateSession` is answered by name: `SessionCreated.create_launch_id` and `Error.create_launch_id` echo the `env_envelope_id` the request carried.
+
+`CreateSession` has no request id of its own, but every desktop create already carries a launch id minted for that one request. [[crates/scribe-server/src/ipc_server.rs#announce_created_session]] echoes it on the genuine create answer and [[crates/scribe-server/src/ipc_server.rs#refuse_create]] on each of the four refusals in [[crates/scribe-server/src/ipc_server.rs#handle_create_session]], so the client pairs the answer with the request that asked rather than with whichever request is oldest, and a refusal retires exactly one request. See [[client#GPUI Client Spike#Session Lifecycle#Create answers are matched by launch id]].
+
+Both fields are additive on the named MessagePack wire: `#[serde(default)]`, and left off when absent, so a frame that names nothing is byte-identical to the old encoding. That is every `SessionCreated` acknowledging an `AttachSessions`, every other `Error`, a request that named no id (the CLI, the test harness), and every remote connection, whose id the server clears before the handler sees it ([[protocol#Server Messages#Launch identity is local-only]]). An older client skips the extra key; an older server's answer decodes as "names nothing" and the client falls back to arrival order. No capability bit is needed because the echo is self-describing. `create_launch_id_echo_is_additive_in_both_directions` in [[crates/scribe-common/src/protocol.rs]] pins both directions and the byte identity; `a_create_answer_and_a_create_refusal_name_the_request_they_answer` in [[crates/scribe-server/src/ipc_server.rs]] pins the server half, including that the attach acknowledgement of a session created under a launch id names nothing.
+
+`CreateWorkspace` is still answered by arrival order: it is a unit variant, so it cannot carry an id without a non-additive wire change, and the server never refuses it.
+
 ### Metadata
 
 `AiStateChanged` and `AiStateCleared` report AI process state from OSC 1337. `CwdChanged` identifies one session and its working directory. `WorkspaceNamed` identifies a region and the project selected by its shown tab.
@@ -584,7 +594,7 @@ Each [[crates/scribe-common/src/protocol.rs#Release]] carries `version`, `name`,
 
 ### Error
 
-`Error` carries a human-readable error message string.
+`Error` carries a human-readable error message string. A refused `CreateSession` also carries `create_launch_id`; see [[protocol#Server Messages#Session Events#Create answers name their request]].
 
 ## Mobile Display Frames
 

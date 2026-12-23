@@ -290,6 +290,10 @@ pub struct PaneShell {
     /// so the pane that asked is queued here and claims the next session the
     /// reconcile pass finds unattached.
     pending: VecDeque<PaneId>,
+    /// The launch id a split's queued pane is waiting on, so a refusal that
+    /// names the launch closes that pane instead of leaving it to claim some
+    /// later session.
+    pending_launches: HashMap<String, PaneId>,
     /// Whether the root region has adopted the server's real workspace ID.
     adopted_server_workspace: bool,
     /// Regions that asked the server for a workspace and are still showing a
@@ -327,6 +331,7 @@ impl PaneShell {
             pending_tab_roots: HashMap::new(),
             sessions: HashMap::new(),
             pending: VecDeque::new(),
+            pending_launches: HashMap::new(),
             adopted_server_workspace: false,
             pending_workspaces: VecDeque::new(),
             server_workspaces: HashSet::new(),
@@ -931,6 +936,7 @@ impl PaneShell {
     /// been closed while their session was in flight.
     pub fn take_pending(&mut self, cx: &App) -> Option<PaneId> {
         while let Some(pane) = self.pending.pop_front() {
+            self.pending_launches.retain(|_, queued| *queued != pane);
             if self.tab_for_pane(pane, cx).is_some()
                 || self
                     .pending_regions
@@ -941,6 +947,40 @@ impl PaneShell {
             }
         }
         None
+    }
+
+    /// Record that the newest queued pane waits on the session `launch_id`
+    /// asks for. Called right after the split that queued it.
+    pub fn name_pending_launch(&mut self, launch_id: &str) {
+        if let Some(pane) = self.pending.back() {
+            self.pending_launches.insert(launch_id.to_owned(), *pane);
+        }
+    }
+
+    /// Close the split pane that was waiting on `launch_id`, whose session
+    /// will never arrive.
+    ///
+    /// Left queued, the empty pane would claim the next session to arrive and
+    /// every later split would fill the pane before its own. Returns whether a
+    /// pane was closed: only a pane still waiting beside at least one other in
+    /// its tab is, exactly as closing it by hand would.
+    pub fn retire_pending_launch(&mut self, launch_id: &str, cx: &mut App) -> bool {
+        let Some(pane) = self.pending_launches.remove(launch_id) else { return false };
+        let Some(index) = self.pending.iter().position(|queued| *queued == pane) else {
+            return false;
+        };
+        let Some(tab) = self.tab_for_pane(pane, cx) else { return false };
+        let Some(tree) = self.trees.get(&tab).cloned() else { return false };
+        if self.sessions.contains_key(&pane) || tree.read(cx).all_pane_ids().len() <= 1 {
+            return false;
+        }
+        self.pending.remove(index);
+        let next = tree.read(cx).next_pane(pane);
+        tree.update(cx, |panes, ctx| panes.close(pane, ctx));
+        if self.focused.get(&tab) == Some(&pane) {
+            self.focused.insert(tab, next);
+        }
+        true
     }
 
     /// Split the focused pane in its active tab and queue the new pane.
@@ -1570,6 +1610,7 @@ impl PaneShell {
         self.pending_tab_roots = pending_tab_roots;
         self.sessions.clear();
         self.pending = rebuilt.launches.iter().map(|launch| launch.pane_id).collect();
+        self.pending_launches.clear();
         // The snapshot's regions are the ids the replay's own `CreateSession`
         // frames name, so the server knows them from the first launch onward and
         // nothing here is waiting on a `WorkspaceInfo` to be re-keyed.
@@ -1644,6 +1685,7 @@ impl PaneShell {
         self.pending_tab_roots.clear();
         self.sessions = sessions;
         self.pending.clear();
+        self.pending_launches.clear();
         self.pending_workspaces.clear();
         // Every region id comes out of the tree the server itself persisted,
         // so all of them may be named in a `MoveSession` or `CloseWorkspace`
