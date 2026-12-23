@@ -1,31 +1,23 @@
 //! GPUI entity wrapper around the pure pane split tree ([`LayoutTree`]).
 //!
-//! [`PaneTree`] holds a [`LayoutTree`] and turns each structural mutation
-//! (split, close, ratio change, equalize) into a [`PaneTreeEvent::Changed`]
-//! event plus a `cx.notify()`, so subscribers repaint and the owning workspace
-//! model can re-report its serialized tree. Splitting auto-equalizes every
-//! ratio so all panes rebalance evenly the moment a split lands; closing
-//! promotes the sibling and preserves ratios outside the changed subtree.
+//! [`PaneTree`] holds a [`LayoutTree`] and follows each structural mutation
+//! (split, close, ratio change, equalize) with a `cx.notify()`, which is what
+//! repaints a window that read this entity while drawing. Nothing is emitted:
+//! the shell reports the layout itself, through `PaneShell::wire_tree`.
+//! Splitting auto-equalizes every ratio so all panes rebalance evenly the
+//! moment a split lands; closing promotes the sibling and preserves ratios
+//! outside the changed subtree.
 
-use gpui::{Context, EventEmitter};
+use gpui::Context;
 
 use crate::layout::{
     FocusDirection, LayoutNode, LayoutTree, PaneEdges, PaneId, Rect, SplitDirection,
 };
 
-/// Event emitted whenever the pane tree's structure or ratios change.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum PaneTreeEvent {
-    /// The tree was mutated (split, close, ratio change, or equalize).
-    Changed,
-}
-
 /// A GPUI model owning one tab's pane split tree.
 pub struct PaneTree {
     tree: LayoutTree,
 }
-
-impl EventEmitter<PaneTreeEvent> for PaneTree {}
 
 impl PaneTree {
     /// Create a pane tree with a single root pane.
@@ -70,7 +62,7 @@ impl PaneTree {
 
     /// Find the nearest pane in the given direction, wrapping at the edge.
     ///
-    /// Read-only: does not mutate the tree or emit an event. The caller
+    /// Read-only: does not mutate the tree or notify. The caller
     /// supplies the rects (from [`Self::compute_rects`]) for the current layout.
     pub fn find_pane_in_direction(
         &self,
@@ -84,8 +76,8 @@ impl PaneTree {
     /// Split `pane_id` in the given direction, then re-equalize all ratios
     /// so every pane in the tab rebalances to equal space.
     ///
-    /// Returns the new pane's ID, or `None` if the pane was not found. Emits
-    /// [`PaneTreeEvent::Changed`] only when a split actually happened.
+    /// Returns the new pane's ID, or `None` if the pane was not found. Notifies
+    /// only when a split actually happened.
     pub fn split(
         &mut self,
         pane_id: PaneId,
@@ -101,7 +93,7 @@ impl PaneTree {
     /// Close `pane_id`, promoting its sibling into the freed extent.
     ///
     /// Returns `true` if the pane was found and removed. The sole root leaf is
-    /// never removed. Emits [`PaneTreeEvent::Changed`] only when a pane closed.
+    /// never removed. Notifies only when a pane closed.
     pub fn close(&mut self, pane_id: PaneId, cx: &mut Context<Self>) -> bool {
         if !self.tree.close_pane(pane_id) {
             return false;
@@ -113,8 +105,8 @@ impl PaneTree {
     /// Set the ratio of the split with `first` in its first subtree and
     /// `second` in its second (clamped to 0.1..=0.9).
     ///
-    /// Returns `true` if the split was found and the ratio set. Emits
-    /// [`PaneTreeEvent::Changed`] only when the ratio was applied.
+    /// Returns `true` if the split was found and the ratio set. Notifies only
+    /// when the ratio was applied.
     pub fn set_ratio(
         &mut self,
         first: PaneId,
@@ -136,7 +128,6 @@ impl PaneTree {
     }
 
     fn changed(cx: &mut Context<Self>) {
-        cx.emit(PaneTreeEvent::Changed);
         cx.notify();
     }
 }
@@ -157,25 +148,25 @@ mod tests {
     use super::PaneTree;
     use crate::layout::{FocusDirection, LayoutNode, PaneId, Rect, SplitDirection};
 
-    /// Subscribe to a pane tree's events and return a live counter that
-    /// increments once per emitted `Changed` event (the enum's only variant).
+    /// Observe a pane tree and return a live counter that increments once per
+    /// notification, which is what repaints a window drawing the tree.
     fn change_counter(entity: &Entity<PaneTree>, cx: &mut TestAppContext) -> Arc<AtomicUsize> {
         let count = Arc::new(AtomicUsize::new(0));
         let sink = Arc::clone(&count);
         cx.update(|app| {
-            app.subscribe(entity, move |_, _, _| {
+            app.observe(entity, move |_, _| {
                 sink.fetch_add(1, Ordering::SeqCst);
             })
             .detach();
         });
-        // Flush the deferred subscription activation before any mutation.
+        // Flush the deferred observer activation before any mutation.
         cx.update(|_| {});
         count
     }
 
     // @lat: [[client#GPUI Client Spike#GPUI Layout Entities#Pane Tree Model]]
     #[gpui::test]
-    fn split_grows_the_tree_and_emits(cx: &mut TestAppContext) {
+    fn split_grows_the_tree_and_notifies(cx: &mut TestAppContext) {
         let tree = cx.new(|_| PaneTree::new());
         let count = change_counter(&tree, cx);
 
@@ -187,7 +178,7 @@ mod tests {
         tree.read_with(cx, |t, _| {
             assert_eq!(t.all_pane_ids().len(), 2);
         });
-        assert_eq!(count.load(Ordering::SeqCst), 1, "split emits exactly one Changed");
+        assert_eq!(count.load(Ordering::SeqCst), 1, "split notifies exactly once");
     }
 
     // @lat: [[client#GPUI Client Spike#GPUI Layout Entities#Pane Tree Model]]
@@ -200,7 +191,7 @@ mod tests {
             tree.update(cx, |t, cx| t.split(PaneId::from_raw(9999), SplitDirection::Vertical, cx));
 
         assert_eq!(result, None);
-        assert_eq!(count.load(Ordering::SeqCst), 0, "no split, no event");
+        assert_eq!(count.load(Ordering::SeqCst), 0, "no split, no notification");
     }
 
     // @lat: [[client#GPUI Client Spike#GPUI Layout Entities#Pane Tree Model]]

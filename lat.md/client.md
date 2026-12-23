@@ -650,25 +650,25 @@ At `cell_width = 6.3` and a pane 428.4 pixels wide the `f32` quotient floors to 
 
 The GPUI rebuild ports the two-level split tree into a `lib` target alongside the scaffold binary, so the pure trees and their entity wrappers are library API covered by `#[gpui::test]` headless suites.
 
-The pane split tree is  (binary `Leaf`/`Split` nodes, ratios clamped 0.1-0.9, spatial-overlap directional focus with edge wrap). The workspace split tree is , whose `WorkspaceSlot` carries tabs, active tab index, accent color, name, and project root. `TabState` drops the winit client's `selection` field until terminal selection is ported in Phase B. Its `restored_focused_pane` is snapshot-only: `PaneShell::snapshot_layout` writes it and the restore replay reads it, while the live focused pane is the shell's own `focused` map. The name says so because a same-named `focused_pane` invited a runtime read that returned whatever the last snapshot recorded.
+The pane split tree is [[crates/scribe-client/src/layout.rs#LayoutTree]] (binary `Leaf`/`Split` nodes, ratios clamped 0.1-0.9, spatial-overlap directional focus with edge wrap). The workspace split tree is [[crates/scribe-client/src/workspace_layout.rs#WindowLayout]], whose `WorkspaceSlot` carries accent color, name, and project root, plus a tab list and active tab index that only a cold-restart scratch layout fills (the running window's tabs live in `TabSessions`). `TabState` drops the winit client's `selection` field until terminal selection is ported in Phase B. Its `restored_focused_pane` is snapshot-only: `PaneShell::snapshot_layout` writes it and the restore replay reads it, while the live focused pane is the shell's own `focused` map. The name says so because a same-named `focused_pane` invited a runtime read that returned whatever the last snapshot recorded.
 
 #### Pane Tree Model
 
- is a `gpui::Entity` wrapping a `LayoutTree`. Every structural mutation emits `PaneTreeEvent::Changed` and calls `notify()`.
+[[crates/scribe-client/src/pane_tree.rs#PaneTree]] is a `gpui::Entity` wrapping a `LayoutTree`. Every structural mutation calls `notify()`, which repaints the window drawing it; nothing is emitted.
 
- re-equalizes every ratio after a split lands, so all panes in the tab immediately rebalance to equal space, while  promotes the closed pane's sibling into the freed extent and preserves ratios outside the changed subtree. `close` refuses to remove the sole root leaf.  remains the explicit balance action,  clamps to 0.1-0.9, and `find_pane_in_direction` resolves directional focus (with edge wrap) without mutating or emitting.
+ re-equalizes every ratio after a split lands, so all panes in the tab immediately rebalance to equal space, while  promotes the closed pane's sibling into the freed extent and preserves ratios outside the changed subtree. `close` refuses to remove the sole root leaf.  remains the explicit balance action,  clamps to 0.1-0.9, and `find_pane_in_direction` resolves directional focus (with edge wrap) without mutating or notifying.
 
 #### Workspace Tree Model
 
- is a `gpui::Entity` wrapping a `WindowLayout` plus the running `PaneId -> SessionId` map. Every mutation re-serializes the tree and emits `WorkspaceTreeEvent::Report`.
+[[crates/scribe-client/src/workspace_tree.rs#WorkspaceTree]] is a `gpui::Entity` wrapping a `WindowLayout`: region topology plus each slot's name, accent, and project root. It holds no tabs and emits no events.
 
-The event payload is the exact `WorkspaceTreeNode` the client forwards to the server as  `ReportWorkspaceTree`.
+Every mutation calls `notify()`, which repaints the window drawing the tree. Those mutations are workspace split, region rename and removal, focus change, workspace ratio change (clamped 0.1-0.9), in-place slot edits via `update_slot`, and workspace-pill rearrangement through [[crates/scribe-client/src/workspace_tree.rs#WorkspaceTree#rearrange_workspace]].
 
-Reported mutations include workspace split, tab add/remove, , workspace ratio change (clamped 0.1-0.9), in-place slot edits via `update_slot`, and workspace-pill rearrangement through [[crates/scribe-client/src/workspace_tree.rs#WorkspaceTree#rearrange_workspace]]. [[crates/scribe-client/src/workspace_layout.rs#WindowLayout#remove_tab]] settles the surviving selection through the shared [[crates/scribe-common/src/protocol.rs#active_tab_index_after_departure]] rather than a clamp of its own: this model's `active_tab` rides the reported tree the server persists, and the old clamp-only rule kept the *index* while the list shifted, so removing a tab before the shown one silently re-filed the selection and the wrong tab came back after a reconnect. On reconnect the restore path pushes tabs (each auto-activating the last) and then replays `active_tab_index` through `set_active_tab` to restore the originally focused tab, matching the winit client's post-pass.
+The `ReportWorkspaceTree` payload is not produced here. [[crates/scribe-client/src/pane_shell.rs#PaneShell#wire_tree]] takes the topology from `WorkspaceTree::to_tree`, whose leaves are empty, and fills each region's ordered tabs, pane trees, and `active_tab_index` in from `TabSessions` and the per-tab `PaneTree` entities. The binary sends it from `report_workspace_tree` after each layout change. The surviving selection after a tab leaves is settled by [[crates/scribe-client/src/tab_session.rs#TabSessions#remove]] through the shared [[crates/scribe-common/src/protocol.rs#active_tab_index_after_departure]].
 
 [[crates/scribe-client/src/workspace_layout.rs#WindowLayout#rearrange_workspace]] applies the shared `WorkspaceTreeNode` extract/insert/swap operations, then lowers the edited topology back over the existing client-owned slots. Edge moves therefore re-equalize ratios; center swaps preserve shape and ratios; tab state, pane layouts, metadata, active-tab selection, and the moved workspace's focus stay attached to their IDs.
 
- renames a region and  drops one, both reporting like every other mutation. The shell needs the first because it builds its region before the server has named a workspace, and the second when a region's last pane closes.
+[[crates/scribe-client/src/workspace_tree.rs#WorkspaceTree#set_workspace_id]] renames a region and [[crates/scribe-client/src/workspace_tree.rs#WorkspaceTree#remove_workspace]] drops one, both notifying like every other mutation. The shell needs the first because it builds its region before the server has named a workspace, and the second when a region's last pane closes.
 
 ### GPUI Pane And Workspace Shell
 
@@ -3326,7 +3326,7 @@ If no direct pane or workspace neighbor exists in that direction, focus wraps to
 
 Defined in , the window-level tree splits the viewport into workspace regions. Each `WorkspaceSlot` holds a workspace ID, tab list, active tab index, accent color, name, and project root path.
 
-Splitting a workspace automatically re-equalizes all workspace ratios through [[crates/scribe-client/src/workspace_layout.rs#WindowLayout#equalize_all_workspace_ratios]] — which weights each split by the leaf count on either side — so every region rebalances to equal space the moment the split lands. Removing a workspace promotes its sibling into the freed extent and preserves the other ratios. Restoration (`split_workspace_with_id`, `from_tree`) preserves reported ratios and never equalizes.
+Splitting a workspace automatically re-equalizes all workspace ratios through [[crates/scribe-client/src/workspace_layout.rs#WindowLayout#equalize_all_workspace_ratios]] — which weights each split by the leaf count on either side — so every region rebalances to equal space the moment the split lands. Removing a workspace promotes its sibling into the freed extent and preserves the other ratios. Restoration (`from_tree`) preserves reported ratios and never equalizes.
 
 On reconnect, a reported workspace tree is authoritative for workspace topology. Only the legacy no-tree fallback applies `WorkspaceInfo.split_direction` patches, and each workspace is patched once during startup so later tab or session updates cannot rearrange the live split tree.
 
@@ -3336,9 +3336,9 @@ The per-workspace `active_tab_index` reported in each tree leaf is also applied 
 
 ### Tab State
 
-Each tab in a workspace owns a `LayoutTree` for its panes, a focused pane ID, and an optional text selection. Tabs are created, removed, and reordered within their workspace slot.
+Each tab owns a pane split tree and a focused pane. In the running window those are `PaneShell`'s per-tab `PaneTree` entities and its `focused` map, and the ordered tabs are `TabSessions`.
 
-The workspace's `active_tab` index lives on  and rides the  `Leaf` variant as `active_tab_index`. Client reports it via `ReportWorkspaceTree` on every tab switch () alongside the existing report-on-split/close triggers, so the server's per-window tree (used for handoff and reconnect) always reflects the latest focused tab.
+`TabState` on a `WorkspaceSlot` is the cold-restart scratch form of the same data, filled only while a snapshot is written or replayed. A region's active tab lives on its `WorkspaceTabs` and rides the [[crates/scribe-common/src/protocol.rs#WorkspaceTreeNode]] `Leaf` variant as `active_tab_index`. Client reports it via `ReportWorkspaceTree` on every tab switch () alongside the existing report-on-split/close triggers, so the server's per-window tree (used for handoff and reconnect) always reflects the latest focused tab.
 
 ## Tab Bar
 
