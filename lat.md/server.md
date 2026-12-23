@@ -837,6 +837,18 @@ whose SHA-256 filename identifies that root under
 `/tmp/scribe-beads-writes-{uid}`. Scribe verifies the directory and file are
 owned by the effective uid and enforces modes 0700 and 0600.
 
+Issue detail and issue writes wait on `bd`, so the connection's message loop
+does not run them itself.
+[[crates/scribe-server/src/ipc_server/beads_lane.rs#Lane]] queues both for one
+worker task per local connection, and the loop reads the next frame at once.
+Run on the loop, a card open or a drag held every keystroke of that window for
+as long as `bd` took, up to its full deadline chain under load. One worker,
+not a task per request, keeps them in send order: two quick writes to one
+issue, and a detail read sent after a write, are served as the client sent
+them. The lane holds 64 requests and a full lane makes the loop wait. The
+board read is spawned on its own and the epic graph only reads the cache, so
+both stay on the loop.
+
 Every Scribe server process for that uid uses the same lock path. Different
 roots use different files and proceed independently. Direct external `bd`
 processes do not take Scribe's lock, so this is serialization among Scribe

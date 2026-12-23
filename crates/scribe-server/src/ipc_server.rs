@@ -1,3 +1,4 @@
+mod beads_lane;
 mod ci_replay;
 mod mobile_control;
 mod remote_input;
@@ -6345,6 +6346,7 @@ where
     let idle_timeout = is_remote.then_some(REMOTE_IDLE_READ_TIMEOUT);
     let output = conn.writer.lock().await.queue();
     let mut inputs = remote_input::Pending::default();
+    let mut beads = beads_lane::Lane::default();
     loop {
         // Race each client-message read against the sever signal so a disable
         // (T023) drops a remote connection out of its loop; on sever, fall through
@@ -6399,7 +6401,9 @@ where
                 return LoopExit::Disconnected;
             }
         } else {
-            let dispatch = dispatch_message(msg, &mut context);
+            // Requests that wait on `bd` are queued for the connection's Beads
+            // lane, so the next frame (a keystroke) is read without them.
+            let dispatch = beads.dispatch(msg, &mut context);
             tokio::pin!(dispatch);
             let exit = tokio::select! {
                 biased;
@@ -16677,6 +16681,63 @@ mod tests {
         for (sink, reader) in [(&writer, &mut client), (&replacement, &mut replacement_client)] {
             send_message(sink, &ServerMessage::QuitRequested).await;
             assert!(matches!(next_frame(reader, "sentinel").await, ServerMessage::QuitRequested));
+        }
+    }
+
+    /// A Beads request that waits on `bd` must not hold the frames behind it:
+    /// the loop queues it for the connection's lane and reads on, and the
+    /// lane still answers in send order.
+    #[tokio::test]
+    async fn a_stalled_beads_request_does_not_hold_the_connection_loop() {
+        let window_id = WindowId::new();
+        // A path beneath this executable cannot be a directory or invoke bd.
+        let base = std::env::current_exe().unwrap();
+        let mut manager = WorkspaceManager::new(vec![base.clone()]);
+        let workspace_id = add_ci_workspace(&mut manager, window_id, &base.join("missing"));
+        let (writer, mut client) = ci_test_writer();
+        let shares = new_window_shares();
+        shares.write().await.insert(window_id, ci_share(&writer, false));
+        let server = transfer_server_state(
+            Arc::new(RwLock::new(manager)),
+            new_live_session_registry(),
+            shares,
+        );
+        let attached_ids = AttachedSessionIds::default();
+        let conn = ConnState { server: &server, writer: &writer, attached_ids: &attached_ids };
+        let (mut frames, mut reader) = tokio::io::duplex(4096);
+        let serving = run_client_message_loop(&mut reader, window_id, conn, None);
+        tokio::pin!(serving);
+        assert!(futures_util::poll!(&mut serving).is_pending());
+
+        // A write without the shown root is refused without reaching `bd`, and
+        // the refusal needs the connection's sink. Holding the sink therefore
+        // stalls the request the way a slow `bd` would.
+        let held = writer.lock().await;
+        for issue_id in ["first", "second"] {
+            let write = ClientMessage::BeadsIssueWrite {
+                workspace_id,
+                issue_id: issue_id.into(),
+                verb: BeadsIssueWrite::Claim,
+                guards: BeadsIssueWriteGuards::default(),
+                expected_project_root: None,
+            };
+            write_message(&mut frames, &write).await.unwrap();
+        }
+        drop(frames);
+
+        // The loop reads past both stalled writes to the end of the stream.
+        let exit = tokio::time::timeout(std::time::Duration::from_secs(3), serving).await;
+        assert!(
+            matches!(exit, Ok(LoopExit::Disconnected)),
+            "the loop waited behind a stalled Beads request"
+        );
+
+        drop(held);
+        for expected in ["first", "second"] {
+            assert!(matches!(next_frame(&mut client, "write refusal").await,
+                ServerMessage::BeadsIssueWriteResult { issue_id,
+                    result: BeadsIssueWriteResult::PreconditionFailed, .. }
+                    if issue_id == expected));
         }
     }
 
