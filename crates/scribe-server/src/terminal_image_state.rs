@@ -1542,8 +1542,7 @@ impl SessionTerminal {
         bytes: &[u8],
     ) -> Result<SessionTerminalCommit, SessionTerminalError> {
         let storage_budget = Arc::clone(&self.storage_budget);
-        let _transaction =
-            storage_budget.lock_transaction().map_err(SessionTerminalError::Storage)?;
+        let _transaction = lock_storage_transaction(&storage_budget)?;
         let checkpoint = storage_budget.checkpoint().map_err(SessionTerminalError::Storage)?;
         let kitty_existed = self.pending_kitty_decode.is_some();
         if let Some(pending) = self.pending_kitty_decode.as_mut() {
@@ -1771,8 +1770,7 @@ impl SessionTerminal {
         retirement: TransferRetirement,
     ) -> Result<SessionTerminalCommit, SessionTerminalError> {
         let storage_budget = Arc::clone(&self.storage_budget);
-        let _transaction =
-            storage_budget.lock_transaction().map_err(SessionTerminalError::Storage)?;
+        let _transaction = lock_storage_transaction(&storage_budget)?;
         let checkpoint = storage_budget.checkpoint().map_err(SessionTerminalError::Storage)?;
         let result = self.retire_transaction(retirement);
         if result.is_err() {
@@ -2120,8 +2118,7 @@ impl SessionTerminal {
         apply: impl FnOnce(&mut Self, &mut MutationLog) -> Result<(), SessionTerminalError>,
     ) -> Result<MutationLog, SessionTerminalError> {
         let storage_budget = Arc::clone(&self.storage_budget);
-        let _transaction =
-            storage_budget.lock_transaction().map_err(SessionTerminalError::Storage)?;
+        let _transaction = lock_storage_transaction(&storage_budget)?;
         let checkpoint = storage_budget.checkpoint().map_err(SessionTerminalError::Storage)?;
         let mut log =
             MutationLog::new(Arc::clone(&storage_budget)).map_err(SessionTerminalError::Storage)?;
@@ -2458,13 +2455,15 @@ impl SessionTerminal {
         // Continuation chunks may omit every control, so the published final
         // boundary carries the transfer's first-command controls and presence.
         command.adopt_transfer_controls(controls, presence);
-        let decoded = self
+        let transfer = &self
             .pending_kitty_decode
             .as_ref()
             .ok_or(SessionTerminalError::Storage(GraphicsStorageRejection::InternalInvariant))?
-            .transfer
-            .finish_preserving(budget)
-            .map_err(kitty_boundary_error);
+            .transfer;
+        // Inflate, PNG decode and normalization all happen here, bounded only
+        // by the decode deadline.
+        let decoded =
+            run_blocking(|| transfer.finish_preserving(budget)).map_err(kitty_boundary_error);
         let mut pixels = None;
         let canonical = match decoded {
             Ok(_decoded) if controls.action == KittyAction::Query => None,
@@ -2640,7 +2639,7 @@ impl SessionTerminal {
                 );
             }
         };
-        let (canonical, pixels) = match self.decode_sixel(&command, &permit) {
+        let (canonical, pixels) = match run_blocking(|| self.decode_sixel(&command, &permit)) {
             Ok(decoded) => {
                 let canonical = DecodedImageMeta {
                     width: u32::try_from(decoded.width).unwrap_or(u32::MAX),
@@ -3021,6 +3020,45 @@ fn stage_handoff_records(
         return Err(reject(ImageBoundError::InconsistentCanonicalLength));
     }
     Ok(staged)
+}
+
+/// Whether the calling thread belongs to a multi-thread tokio runtime.
+///
+/// That is the only place [`tokio::task::block_in_place`] is both useful and
+/// allowed: it panics on a current-thread runtime, and outside a runtime there
+/// is nothing to hand the thread's work to. The validation probes drive this
+/// seam from plain threads and current-thread runtimes, so the check is what
+/// keeps them on the direct path.
+fn on_multi_thread_runtime() -> bool {
+    tokio::runtime::Handle::try_current()
+        .is_ok_and(|handle| handle.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread)
+}
+
+/// Run work that can occupy this thread for as long as an image decode.
+///
+/// The PTY reader calls the seam straight from an async task. On a
+/// multi-thread runtime the worker's queue is handed to another thread first,
+/// so the runtime keeps serving every other task while this one is busy or
+/// parked; anywhere else the work simply runs.
+// @lat: [[terminal-images#Terminal Images#Exact Requested Storage Accounting]]
+fn run_blocking<R>(work: impl FnOnce() -> R) -> R {
+    if on_multi_thread_runtime() { tokio::task::block_in_place(work) } else { work() }
+}
+
+/// Enter the process-wide storage transaction gate.
+///
+/// Every session of a process shares the gate and one of them can hold it for
+/// a whole decode. An uncontended gate is taken directly; a contended one is
+/// waited for through [`run_blocking`], so a pane queued behind another pane's
+/// decode gives up its runtime worker instead of pinning it.
+// @lat: [[terminal-images#Terminal Images#Exact Requested Storage Accounting]]
+fn lock_storage_transaction(
+    storage: &DecodeStorage,
+) -> Result<std::sync::MutexGuard<'_, ()>, SessionTerminalError> {
+    if let Some(guard) = storage.try_lock_transaction().map_err(SessionTerminalError::Storage)? {
+        return Ok(guard);
+    }
+    run_blocking(|| storage.lock_transaction()).map_err(SessionTerminalError::Storage)
 }
 
 fn decode_limits(limits: ImageLimits) -> DecodeLimits {
@@ -4107,5 +4145,131 @@ mod unreachable_definition_tests {
         let state = successor.state();
         assert_eq!((state.definition_count, state.placement_count), (1, 1));
         assert_eq!(successor.terminal.canonical_rgba.len(), 1);
+    }
+}
+
+/// One pane's image work must not take a runtime worker away from every other
+/// task. Each test runs on a runtime with a single worker and queues a task
+/// on that worker before making it wait, so the task can only run if the
+/// worker handed its queue to another thread.
+#[cfg(test)]
+mod runtime_worker_tests {
+    use std::sync::{Arc, Barrier, mpsc};
+    use std::time::Duration;
+
+    use scribe_pty::graphics_framing::GraphicsStorageRejection;
+
+    use super::{
+        PtyTerminalImageState, SessionTerminalError, StorageAllocationClass,
+        TerminalImageProcessPolicy, TerminalOutputSequence,
+    };
+
+    /// How long a test waits for the queued task before calling the worker
+    /// pinned. The task is ready immediately, so only a pinned worker waits.
+    const PROOF_OF_LIFE: Duration = Duration::from_secs(10);
+
+    /// One complete single-band Sixel.
+    const SIXEL: &[u8] = b"\x1bPq~\x1b\\";
+
+    /// A policy with its own process ledger, so its transaction gate is not
+    /// the one every other test in this binary shares.
+    fn private_policy() -> Arc<TerminalImageProcessPolicy> {
+        TerminalImageProcessPolicy::with_storage_limits_for_validation(u64::MAX, u64::MAX)
+    }
+
+    /// Queue a ready task on the calling worker, then run one read on it.
+    ///
+    /// Called from inside a task, so the queued task sits in that worker's own
+    /// queue and the runtime has no other worker to steal it: it signals only
+    /// if the read released the worker before it started waiting.
+    fn read_behind_a_queued_task(
+        mut pane: PtyTerminalImageState,
+        bytes: &'static [u8],
+        alive: mpsc::Sender<()>,
+    ) -> Result<TerminalOutputSequence, SessionTerminalError> {
+        tokio::spawn(async move { alive.send(()).ok() });
+        pane.process_bytes(bytes).map(|commit| commit.through_sequence)
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+    async fn a_read_queued_behind_another_panes_transaction_frees_its_worker() {
+        let policy = private_policy();
+        let other_pane = PtyTerminalImageState::new(Arc::clone(&policy));
+        let pane = PtyTerminalImageState::new(policy);
+
+        // Another pane holds the process gate, as it does for a whole decode.
+        let (held_tx, held_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel::<()>();
+        let holder = std::thread::spawn(move || {
+            let storage = Arc::clone(&other_pane.terminal.storage_budget);
+            let gate = storage.lock_transaction().expect("the gate is healthy");
+            held_tx.send(()).expect("the test is waiting");
+            release_rx.recv().expect("the test releases the gate");
+            drop(gate);
+        });
+        held_rx.recv().expect("the other pane took the gate");
+
+        let (alive_tx, alive_rx) = mpsc::channel();
+        let read =
+            tokio::spawn(async move { read_behind_a_queued_task(pane, b"plain text", alive_tx) });
+        let alive = alive_rx.recv_timeout(PROOF_OF_LIFE);
+        release_tx.send(()).expect("the other pane is waiting");
+        holder.join().expect("the other pane exits");
+
+        assert!(alive.is_ok(), "the runtime's only worker was pinned behind the gate");
+        assert!(read.await.expect("the read task ran").is_ok());
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+    async fn a_decode_frees_its_worker_while_it_runs() {
+        // The first decoded-Sixel reservation parks inside the decoder until
+        // the test lets it go, standing in for a decode that takes its whole
+        // deadline, and then fails the read with the injected rejection.
+        let reached = Arc::new(Barrier::new(2));
+        let resume = Arc::new(Barrier::new(2));
+        let policy = TerminalImageProcessPolicy::with_paused_storage_rejection_for_validation(
+            StorageAllocationClass::DecodedSixel,
+            1,
+            GraphicsStorageRejection::SessionLimit,
+            Arc::clone(&reached),
+            Arc::clone(&resume),
+        );
+        let pane = PtyTerminalImageState::new(policy);
+
+        let (alive_tx, alive_rx) = mpsc::channel();
+        let read = tokio::spawn(async move { read_behind_a_queued_task(pane, SIXEL, alive_tx) });
+        let alive = alive_rx.recv_timeout(PROOF_OF_LIFE);
+        reached.wait();
+        resume.wait();
+
+        assert!(alive.is_ok(), "the runtime's only worker was pinned behind the decode");
+        assert_eq!(
+            read.await.expect("the read task ran"),
+            Err(SessionTerminalError::Storage(GraphicsStorageRejection::SessionLimit))
+        );
+    }
+
+    /// A current-thread runtime has no second thread to hand work to and
+    /// `block_in_place` panics there, so the seam has to notice and run the
+    /// same work inline — including a wait for a contended gate.
+    #[tokio::test]
+    async fn a_current_thread_runtime_waits_and_decodes_inline() {
+        let policy = private_policy();
+        let other_pane = PtyTerminalImageState::new(Arc::clone(&policy));
+        let mut pane = PtyTerminalImageState::new(policy);
+
+        let (held_tx, held_rx) = mpsc::channel();
+        let holder = std::thread::spawn(move || {
+            let storage = Arc::clone(&other_pane.terminal.storage_budget);
+            let gate = storage.lock_transaction().expect("the gate is healthy");
+            held_tx.send(()).expect("the test is waiting");
+            std::thread::sleep(Duration::from_millis(50));
+            drop(gate);
+        });
+        held_rx.recv().expect("the other pane took the gate");
+
+        let commit = pane.process_bytes(SIXEL).expect("the read waits, then decodes");
+        assert_eq!(commit.through_sequence.0, 1);
+        holder.join().expect("the other pane exits");
     }
 }
