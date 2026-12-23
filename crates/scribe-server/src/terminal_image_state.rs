@@ -1008,10 +1008,8 @@ pub struct TerminalImageProcessPolicy {
     process_storage: Arc<StorageProcess>,
     session_storage_limit: u64,
     observed_capacity_extra: usize,
-    storage_validation_fault: Option<StorageLedgerValidationFault>,
-    storage_validation_rejection: Option<StorageValidationRejection>,
-    storage_validation_snapshot_fault: Option<StorageSnapshotValidationFault>,
-    storage_validation_pause: Option<StorageValidationPause>,
+    /// Fault injection for the validation probes; empty for the v1 policy.
+    validation: StorageValidation,
     decode_scheduler: Arc<DecodeScheduler>,
 }
 
@@ -1045,51 +1043,44 @@ impl TerminalImageProcessPolicy {
                 process_storage: StorageProcess::new(ImageLimits::V1.max_process_retained_bytes),
                 session_storage_limit: ImageLimits::V1.max_session_retained_cpu_bytes,
                 observed_capacity_extra: 0,
-                storage_validation_fault: None,
-                storage_validation_rejection: None,
-                storage_validation_snapshot_fault: None,
-                storage_validation_pause: None,
+                validation: StorageValidation::default(),
                 decode_scheduler: v1_decode_scheduler(),
             })
         }))
+    }
+
+    /// The v1 policy's values with a ledger and scheduler binding of their own,
+    /// as the starting point for a validation policy.
+    ///
+    /// Each validation constructor below spells only the fields it changes and
+    /// takes the rest from here. [`Self::v1`] deliberately does not: the one
+    /// policy production uses stays a complete literal, so nothing it depends
+    /// on can be inherited by accident.
+    fn v1_base() -> Self {
+        Self {
+            limits: ImageLimits::V1,
+            output_sequence_ceiling: u64::MAX,
+            generation_ceiling: u64::MAX,
+            process_storage: StorageProcess::new(ImageLimits::V1.max_process_retained_bytes),
+            session_storage_limit: ImageLimits::V1.max_session_retained_cpu_bytes,
+            observed_capacity_extra: 0,
+            validation: StorageValidation::default(),
+            decode_scheduler: v1_decode_scheduler(),
+        }
     }
 
     /// Construct immutable v1 policy with a smaller sequence ceiling for
     /// deterministic exhaustion validation through the production seam.
     #[must_use]
     pub fn with_sequence_ceiling_for_validation(output_sequence_ceiling: u64) -> Arc<Self> {
-        Arc::new(Self {
-            limits: ImageLimits::V1,
-            output_sequence_ceiling,
-            generation_ceiling: u64::MAX,
-            process_storage: StorageProcess::new(ImageLimits::V1.max_process_retained_bytes),
-            session_storage_limit: ImageLimits::V1.max_session_retained_cpu_bytes,
-            observed_capacity_extra: 0,
-            storage_validation_fault: None,
-            storage_validation_rejection: None,
-            storage_validation_snapshot_fault: None,
-            storage_validation_pause: None,
-            decode_scheduler: v1_decode_scheduler(),
-        })
+        Arc::new(Self { output_sequence_ceiling, ..Self::v1_base() })
     }
 
     /// Construct immutable v1 policy with a smaller generation ceiling so
     /// validation can reach generation exhaustion through the production seam.
     #[must_use]
     pub fn with_generation_ceiling_for_validation(generation_ceiling: u64) -> Arc<Self> {
-        Arc::new(Self {
-            limits: ImageLimits::V1,
-            output_sequence_ceiling: u64::MAX,
-            generation_ceiling,
-            process_storage: StorageProcess::new(ImageLimits::V1.max_process_retained_bytes),
-            session_storage_limit: ImageLimits::V1.max_session_retained_cpu_bytes,
-            observed_capacity_extra: 0,
-            storage_validation_fault: None,
-            storage_validation_rejection: None,
-            storage_validation_snapshot_fault: None,
-            storage_validation_pause: None,
-            decode_scheduler: v1_decode_scheduler(),
-        })
+        Arc::new(Self { generation_ceiling, ..Self::v1_base() })
     }
 
     /// Construct immutable v1 limits with a smaller per-command work ceiling so
@@ -1098,16 +1089,7 @@ impl TerminalImageProcessPolicy {
     pub fn with_work_ceiling_for_validation(max_work_units_per_command: u64) -> Arc<Self> {
         Arc::new(Self {
             limits: ImageLimits { max_work_units_per_command, ..ImageLimits::V1 },
-            output_sequence_ceiling: u64::MAX,
-            generation_ceiling: u64::MAX,
-            process_storage: StorageProcess::new(ImageLimits::V1.max_process_retained_bytes),
-            session_storage_limit: ImageLimits::V1.max_session_retained_cpu_bytes,
-            observed_capacity_extra: 0,
-            storage_validation_fault: None,
-            storage_validation_rejection: None,
-            storage_validation_snapshot_fault: None,
-            storage_validation_pause: None,
-            decode_scheduler: v1_decode_scheduler(),
+            ..Self::v1_base()
         })
     }
 
@@ -1118,17 +1100,9 @@ impl TerminalImageProcessPolicy {
         process_storage_limit: u64,
     ) -> Arc<Self> {
         Arc::new(Self {
-            limits: ImageLimits::V1,
-            output_sequence_ceiling: u64::MAX,
-            generation_ceiling: u64::MAX,
             process_storage: StorageProcess::new(process_storage_limit),
             session_storage_limit,
-            observed_capacity_extra: 0,
-            storage_validation_fault: None,
-            storage_validation_rejection: None,
-            storage_validation_snapshot_fault: None,
-            storage_validation_pause: None,
-            decode_scheduler: v1_decode_scheduler(),
+            ..Self::v1_base()
         })
     }
 
@@ -1141,17 +1115,10 @@ impl TerminalImageProcessPolicy {
         observed_capacity_extra: usize,
     ) -> Arc<Self> {
         Arc::new(Self {
-            limits: ImageLimits::V1,
-            output_sequence_ceiling: u64::MAX,
-            generation_ceiling: u64::MAX,
             process_storage: StorageProcess::new(process_storage_limit),
             session_storage_limit,
             observed_capacity_extra,
-            storage_validation_fault: None,
-            storage_validation_rejection: None,
-            storage_validation_snapshot_fault: None,
-            storage_validation_pause: None,
-            decode_scheduler: v1_decode_scheduler(),
+            ..Self::v1_base()
         })
     }
 
@@ -1164,17 +1131,14 @@ impl TerminalImageProcessPolicy {
         fault: StorageLedgerValidationFault,
     ) -> Arc<Self> {
         Arc::new(Self {
-            limits: ImageLimits::V1,
-            output_sequence_ceiling: u64::MAX,
-            generation_ceiling: u64::MAX,
             process_storage: StorageProcess::new(process_storage_limit),
             session_storage_limit,
             observed_capacity_extra,
-            storage_validation_fault: Some(fault),
-            storage_validation_rejection: None,
-            storage_validation_snapshot_fault: None,
-            storage_validation_pause: None,
-            decode_scheduler: v1_decode_scheduler(),
+            validation: StorageValidation {
+                ledger_fault: Some(fault),
+                ..StorageValidation::default()
+            },
+            ..Self::v1_base()
         })
     }
 
@@ -1190,21 +1154,13 @@ impl TerminalImageProcessPolicy {
     ) -> Arc<Self> {
         assert!(matching_ordinal > 0, "validation rejection ordinal must be nonzero");
         Arc::new(Self {
-            limits: ImageLimits::V1,
-            output_sequence_ceiling: u64::MAX,
-            generation_ceiling: u64::MAX,
             process_storage: StorageProcess::new(process_storage_limit),
             session_storage_limit,
-            observed_capacity_extra: 0,
-            storage_validation_fault: None,
-            storage_validation_rejection: Some(StorageValidationRejection {
-                class,
-                matching_ordinal,
-                rejection,
-            }),
-            storage_validation_snapshot_fault: None,
-            storage_validation_pause: None,
-            decode_scheduler: v1_decode_scheduler(),
+            validation: StorageValidation {
+                rejection: Some(StorageValidationRejection { class, matching_ordinal, rejection }),
+                ..StorageValidation::default()
+            },
+            ..Self::v1_base()
         })
     }
 
@@ -1221,26 +1177,14 @@ impl TerminalImageProcessPolicy {
     ) -> Arc<Self> {
         assert!(matching_ordinal > 0, "validation rejection ordinal must be nonzero");
         Arc::new(Self {
-            limits: ImageLimits::V1,
-            output_sequence_ceiling: u64::MAX,
-            generation_ceiling: u64::MAX,
             process_storage: StorageProcess::new(u64::MAX),
             session_storage_limit: u64::MAX,
-            observed_capacity_extra: 0,
-            storage_validation_fault: None,
-            storage_validation_rejection: Some(StorageValidationRejection {
-                class,
-                matching_ordinal,
-                rejection,
-            }),
-            storage_validation_snapshot_fault: None,
-            storage_validation_pause: Some(StorageValidationPause {
-                class,
-                matching_ordinal,
-                reached,
-                resume,
-            }),
-            decode_scheduler: v1_decode_scheduler(),
+            validation: StorageValidation {
+                rejection: Some(StorageValidationRejection { class, matching_ordinal, rejection }),
+                pause: Some(StorageValidationPause { class, matching_ordinal, reached, resume }),
+                ..StorageValidation::default()
+            },
+            ..Self::v1_base()
         })
     }
 
@@ -1253,17 +1197,14 @@ impl TerminalImageProcessPolicy {
         fault: StorageSnapshotValidationFault,
     ) -> Arc<Self> {
         Arc::new(Self {
-            limits: ImageLimits::V1,
-            output_sequence_ceiling: u64::MAX,
-            generation_ceiling: u64::MAX,
             process_storage: StorageProcess::new(process_storage_limit),
             session_storage_limit,
             observed_capacity_extra,
-            storage_validation_fault: None,
-            storage_validation_rejection: None,
-            storage_validation_snapshot_fault: Some(fault),
-            storage_validation_pause: None,
-            decode_scheduler: v1_decode_scheduler(),
+            validation: StorageValidation {
+                snapshot_fault: Some(fault),
+                ..StorageValidation::default()
+            },
+            ..Self::v1_base()
         })
     }
 
@@ -1271,19 +1212,7 @@ impl TerminalImageProcessPolicy {
     /// ceilings so admission ordering is observable in bounded wall time.
     #[must_use]
     pub fn with_decode_ceilings_for_validation(ceilings: DecodeCeilings) -> Arc<Self> {
-        Arc::new(Self {
-            limits: ImageLimits::V1,
-            output_sequence_ceiling: u64::MAX,
-            generation_ceiling: u64::MAX,
-            process_storage: StorageProcess::new(ImageLimits::V1.max_process_retained_bytes),
-            session_storage_limit: ImageLimits::V1.max_session_retained_cpu_bytes,
-            observed_capacity_extra: 0,
-            storage_validation_fault: None,
-            storage_validation_rejection: None,
-            storage_validation_snapshot_fault: None,
-            storage_validation_pause: None,
-            decode_scheduler: DecodeScheduler::new(ceilings),
-        })
+        Arc::new(Self { decode_scheduler: DecodeScheduler::new(ceilings), ..Self::v1_base() })
     }
 
     /// Return a copy of the immutable process limits.
@@ -1527,12 +1456,7 @@ impl SessionTerminal {
             Arc::clone(&policy.process_storage),
             policy.session_storage_limit,
             policy.observed_capacity_extra,
-            StorageValidation {
-                ledger_fault: policy.storage_validation_fault,
-                rejection: policy.storage_validation_rejection,
-                snapshot_fault: policy.storage_validation_snapshot_fault,
-                pause: policy.storage_validation_pause.clone(),
-            },
+            policy.validation.clone(),
         );
         let decode_session = policy.decode_scheduler.new_session();
         Self {
@@ -5031,5 +4955,54 @@ mod failure_reason_tests {
             )]
         );
         assert_eq!(replies(&commit), ["\x1b_Gi=4;ENOSYS\x1b\\"]);
+    }
+}
+
+#[cfg(test)]
+mod policy_tests {
+    use std::sync::Arc;
+
+    use super::{ImageLimits, TerminalImageProcessPolicy};
+
+    /// The production policy is spelled out in full and the validation
+    /// policies start from a separate base, so the two must describe the same
+    /// v1 values or the probes would certify something production never runs.
+    #[test]
+    fn the_validation_base_carries_the_same_values_as_the_v1_policy() {
+        let v1 = TerminalImageProcessPolicy::v1();
+        let base = TerminalImageProcessPolicy::v1_base();
+
+        assert_eq!(base.limits, v1.limits);
+        assert_eq!(base.limits, ImageLimits::V1);
+        assert_eq!(base.output_sequence_ceiling, v1.output_sequence_ceiling);
+        assert_eq!(base.generation_ceiling, v1.generation_ceiling);
+        assert_eq!(base.session_storage_limit, v1.session_storage_limit);
+        assert_eq!(base.observed_capacity_extra, v1.observed_capacity_extra);
+        assert!(Arc::ptr_eq(&base.decode_scheduler, &v1.decode_scheduler));
+        for validation in [&base.validation, &v1.validation] {
+            assert!(validation.ledger_fault.is_none());
+            assert!(validation.rejection.is_none());
+            assert!(validation.snapshot_fault.is_none());
+            assert!(validation.pause.is_none());
+        }
+        // Each policy still owns its own process ledger.
+        assert!(!Arc::ptr_eq(&base.process_storage, &v1.process_storage));
+    }
+
+    /// A validation policy changes exactly the fields its constructor names.
+    #[test]
+    fn a_validation_policy_overrides_only_what_it_names() {
+        let sequence = TerminalImageProcessPolicy::with_sequence_ceiling_for_validation(7);
+        assert_eq!(sequence.output_sequence_ceiling, 7);
+        assert_eq!(sequence.generation_ceiling, u64::MAX);
+
+        let storage = TerminalImageProcessPolicy::with_storage_limits_for_validation(11, 13);
+        assert_eq!(storage.session_storage_limit, 11);
+        assert_eq!(storage.limits, ImageLimits::V1);
+        assert!(storage.validation.rejection.is_none());
+
+        let work = TerminalImageProcessPolicy::with_work_ceiling_for_validation(5);
+        assert_eq!(work.limits.max_work_units_per_command, 5);
+        assert_eq!(work.session_storage_limit, ImageLimits::V1.max_session_retained_cpu_bytes);
     }
 }
