@@ -121,15 +121,15 @@ pub(super) enum Guard {
     PeerMember,
     /// Window control only.
     WindowControl,
-    /// A focus report: window control, and a remote connection queues it in
-    /// order with its input. The handler drops each session the window no
-    /// longer owns.
+    /// A focus report: window control, and the connection queues it in order
+    /// with its input. The handler drops each session the window no longer
+    /// owns.
     Focus,
     /// Window control, and the window must still own the session the frame
     /// names. A workspace transfer re-homes sessions without revoking the
     /// attachments of the window they left.
     Session(SessionId),
-    /// Typed or pasted input: as `Session`, queued in order on a remote
+    /// Typed or pasted input: as `Session`, queued in order on the
     /// connection, and refused without an input generation from a client that
     /// negotiated session controls.
     Input { session_id: SessionId, generation: Option<u64> },
@@ -156,8 +156,8 @@ impl Guard {
         }
     }
 
-    /// Whether a remote connection writes the frame through its per-session
-    /// input queue, so that it reaches the PTY in the order it was sent.
+    /// Whether a connection writes the frame through its per-session input
+    /// lane, so that it reaches the PTY in the order it was sent.
     pub(super) fn is_ordered_input(self) -> bool {
         match self {
             Self::Focus | Self::Input { .. } => true,
@@ -334,7 +334,7 @@ pub(super) fn first_frame(msg: &ClientMessage) -> FirstFrame {
 mod tests {
     use super::super::remote_policy::tests::{samples, variant_name};
     use super::super::{
-        is_transient_first_frame, needs_established_window, remote_input, requires_window_control,
+        input_lanes, is_transient_first_frame, needs_established_window, requires_window_control,
     };
     use super::{ClientMessage, FirstFrame, Guard, Route, first_frame, guard, route};
     use std::collections::{BTreeMap, BTreeSet};
@@ -502,7 +502,7 @@ mod tests {
         assert_eq!(names_where(is_transient_first_frame), named(&TRANSIENT));
         assert_eq!(names_where(needs_established_window), named(&NEEDS_WINDOW));
         assert_eq!(
-            names_where(remote_input::is_input),
+            names_where(input_lanes::is_input),
             named(&["FocusChanged", "KeyInput", "PasteInput"])
         );
         assert_eq!(samples().len(), VARIANTS);

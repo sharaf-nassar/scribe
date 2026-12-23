@@ -1,11 +1,11 @@
 mod beads_lane;
 mod capabilities;
 mod ci_replay;
+mod input_lanes;
 mod message_policy;
 mod mobile_control;
 mod output;
 mod pty_input;
-mod remote_input;
 mod remote_policy;
 mod session_access;
 mod session_handles;
@@ -5181,13 +5181,40 @@ async fn run_client_message_loop<R>(
 where
     R: tokio::io::AsyncRead + Unpin,
 {
+    let sender = match sever_rx {
+        Some(_) => input_lanes::Sender::Remote,
+        None => input_lanes::Sender::Local,
+    };
+    let mut inputs = input_lanes::Pending::new(sender);
+    // Boxed: the frame loop carries a whole dispatch on its frame, and callers
+    // keep this future inside theirs.
+    let serving = serve_client_frames(reader, window_id, conn, &mut sever_rx, &mut inputs);
+    let exit = Box::pin(serving).await;
+    // A peer's unstarted input is cancelled here. A local window's gets a
+    // moment to reach its PTYs first, so a client that types and exits is
+    // still heard.
+    inputs.close().await;
+    exit
+}
+
+/// Read and serve one connection's frames until it ends. Keys, pastes and
+/// focus reports are queued on `inputs`; every other frame is dispatched here.
+async fn serve_client_frames<'a, R>(
+    reader: &mut R,
+    window_id: WindowId,
+    conn: ConnState<'a>,
+    sever_rx: &mut Option<tokio::sync::oneshot::Receiver<()>>,
+    inputs: &mut input_lanes::Pending<'a>,
+) -> LoopExit
+where
+    R: tokio::io::AsyncRead + Unpin,
+{
     let is_remote = sever_rx.is_some();
     // Post-handshake reads carry the remote idle-read timeout so a vanished
     // peer's slot is reclaimed; local reads stay untimed (the pre-Hello bound
     // applies only to the first frame).
     let idle_timeout = is_remote.then_some(REMOTE_IDLE_READ_TIMEOUT);
     let output = conn.writer.queue();
-    let mut inputs = remote_input::Pending::default();
     let mut beads = beads_lane::Lane::default();
     loop {
         // Race each client-message read against the sever signal so a disable
@@ -5200,30 +5227,12 @@ where
             () = output.failed() => return LoopExit::Disconnected,
             // Observe an already closed socket before starting any queued work.
             read = read_client_frame(reader, idle_timeout) => read,
-            () = inputs.drive(), if is_remote => return LoopExit::Disconnected,
+            () = inputs.drive() => return LoopExit::Disconnected,
         };
-        let msg: ClientMessage = match read {
-            Some(Ok(Frame::Message(msg))) => msg,
-            None => {
-                debug!(%window_id, "remote connection idle past timeout; disconnecting");
-                return LoopExit::Disconnected;
-            }
-            Some(Err(ScribeError::Io { .. })) => {
-                debug!(%window_id, "client disconnected");
-                return LoopExit::Disconnected;
-            }
-            Some(Ok(Frame::Undecodable(frame))) => {
-                // The frame body is already consumed, leaving the next length
-                // prefix aligned. Discard only this malformed message.
-                warn!(%window_id, "skipping undecodable client frame: {}", frame.source);
-                continue;
-            }
-            Some(Err(e)) => {
-                // I/O and size failures do not guarantee that the declared frame
-                // was consumed, so the stream is unsafe to continue parsing.
-                warn!(%window_id, "failed to read client frame; disconnecting: {e}");
-                return LoopExit::Disconnected;
-            }
+        let msg = match served_frame(read, window_id) {
+            ServedFrame::Message(msg) => msg,
+            ServedFrame::Skipped => continue,
+            ServedFrame::End => return LoopExit::Disconnected,
         };
 
         let mut context = ClientDispatchContext {
@@ -5233,7 +5242,7 @@ where
             window_id,
             is_remote,
         };
-        if is_remote && remote_input::is_input(&msg) {
+        if input_lanes::is_input(&msg) {
             // A continuously readable socket must not starve earlier input.
             if futures_util::poll!(std::pin::pin!(inputs.drive())).is_ready() {
                 return LoopExit::Disconnected;
@@ -5247,18 +5256,60 @@ where
             // lane, so the next frame (a keystroke) is read without them.
             let dispatch = beads.dispatch(msg, &mut context);
             tokio::pin!(dispatch);
+            // The lanes are polled ahead of the handler, so input the PTY
+            // takes at once is written before the frame that followed it.
             let exit = tokio::select! {
                 biased;
                 () = await_sever(sever_rx.as_mut()) => LoopExit::Severed,
                 () = output.failed() => LoopExit::Disconnected,
-                () = inputs.drive(), if is_remote => LoopExit::Disconnected,
+                () = inputs.drive() => LoopExit::Disconnected,
                 () = &mut dispatch => continue,
             };
-            // Cancel uncommitted input immediately, but never abandon a
-            // workspace transaction mid-commit.
-            drop(inputs);
+            // Cancel a peer's uncommitted input immediately, but never abandon
+            // a workspace transaction mid-commit.
+            if is_remote {
+                inputs.cancel();
+            }
             dispatch.await;
             return exit;
+        }
+    }
+}
+
+/// What the read loop does with one frame read.
+enum ServedFrame {
+    Message(ClientMessage),
+    /// A frame this build cannot decode, consumed whole.
+    Skipped,
+    /// The connection is over or can no longer be parsed.
+    End,
+}
+
+fn served_frame(
+    read: Option<Result<Frame<ClientMessage>, ScribeError>>,
+    window_id: WindowId,
+) -> ServedFrame {
+    match read {
+        Some(Ok(Frame::Message(msg))) => ServedFrame::Message(msg),
+        None => {
+            debug!(%window_id, "remote connection idle past timeout; disconnecting");
+            ServedFrame::End
+        }
+        Some(Err(ScribeError::Io { .. })) => {
+            debug!(%window_id, "client disconnected");
+            ServedFrame::End
+        }
+        Some(Ok(Frame::Undecodable(frame))) => {
+            // The frame body is already consumed, leaving the next length
+            // prefix aligned. Discard only this malformed message.
+            warn!(%window_id, "skipping undecodable client frame: {}", frame.source);
+            ServedFrame::Skipped
+        }
+        Some(Err(e)) => {
+            // I/O and size failures do not guarantee that the declared frame
+            // was consumed, so the stream is unsafe to continue parsing.
+            warn!(%window_id, "failed to read client frame; disconnecting: {e}");
+            ServedFrame::End
         }
     }
 }
@@ -14802,6 +14853,7 @@ mod tests {
     mod agent_compat;
     mod ci_delivery;
     mod config_applied;
+    mod local_input;
     mod remote_pty;
     mod session_graphics;
     mod session_input;
