@@ -88,7 +88,7 @@ fn update_dialog_install_and_restart_flows() {
 }
 
 fn parked(text: &str) -> ParkedPaste {
-    ParkedPaste { text: text.to_owned(), bracketed: false, risk: risk(text) }
+    ParkedPaste { text: text.to_owned(), bracketed: false, risk: risk(text), target: None }
 }
 
 fn risk(text: &str) -> PasteRisk {

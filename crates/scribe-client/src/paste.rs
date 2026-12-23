@@ -16,6 +16,7 @@
 //! gate (matching the winit resume path).
 
 use gpui::{Context, EventEmitter};
+use scribe_common::ids::SessionId;
 
 /// Bracketed-paste mode start marker (DEC 2004).
 const BRACKETED_PASTE_START: &[u8] = b"\x1b[200~";
@@ -139,13 +140,18 @@ pub struct ParkedPaste {
     pub bracketed: bool,
     /// Why the paste was gated.
     pub risk: PasteRisk,
+    /// The session the paste was asked for, or `None` for the focused pane. It
+    /// is parked with the bytes so that confirming delivers to the session the
+    /// user was shown the confirmation for, whatever was pasted in between.
+    pub target: Option<SessionId>,
 }
 
 /// Event emitted by [`PasteGate`] for one paste request.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum PasteGateEvent {
-    /// Deliver `text` to the focused pane now (bracketed flag on the pane).
-    Send { text: String, bracketed: bool },
+    /// Deliver `text` now to `target`, or to the focused pane for `None`
+    /// (bracketed flag on the pane).
+    Send { text: String, bracketed: bool, target: Option<SessionId> },
     /// Park the paste behind the confirmation dialog before any byte is sent.
     Confirm(ParkedPaste),
 }
@@ -185,15 +191,21 @@ impl PasteGate {
         self.parked.is_some()
     }
 
-    /// Request a paste of `text` into a pane whose bracketed-paste mode is
-    /// `bracketed`.
+    /// Request a paste of `text` into `target` (the focused pane for `None`),
+    /// a pane whose bracketed-paste mode is `bracketed`.
     ///
     /// Emits [`PasteGateEvent::Confirm`] and parks the request iff the gate is
     /// enabled, the pane has not enabled bracketed paste, and the content
     /// classifies as risky; otherwise emits [`PasteGateEvent::Send`]. Empty
     /// pastes are dropped. The enabled/bracketed checks short-circuit before
     /// classification so the common path adds no work.
-    pub fn request(&mut self, text: &str, bracketed: bool, cx: &mut Context<Self>) {
+    pub fn request(
+        &mut self,
+        text: &str,
+        bracketed: bool,
+        target: Option<SessionId>,
+        cx: &mut Context<Self>,
+    ) {
         if text.is_empty() {
             return;
         }
@@ -201,20 +213,24 @@ impl PasteGate {
             && !bracketed
             && let Some(risk) = classify_paste(text)
         {
-            let parked = ParkedPaste { text: text.to_owned(), bracketed, risk };
+            let parked = ParkedPaste { text: text.to_owned(), bracketed, risk, target };
             self.parked = Some(parked.clone());
             cx.emit(PasteGateEvent::Confirm(parked));
             return;
         }
-        cx.emit(PasteGateEvent::Send { text: text.to_owned(), bracketed });
+        cx.emit(PasteGateEvent::Send { text: text.to_owned(), bracketed, target });
     }
 
     /// Resume a parked paste after the user confirms: emit [`PasteGateEvent::Send`]
-    /// on the original bytes (bypassing the gate) and clear the parked state.
+    /// on the original bytes and target (bypassing the gate) and clear the parked state.
     /// A no-op when nothing is parked.
     pub fn confirm(&mut self, cx: &mut Context<Self>) {
         if let Some(parked) = self.parked.take() {
-            cx.emit(PasteGateEvent::Send { text: parked.text, bracketed: parked.bracketed });
+            cx.emit(PasteGateEvent::Send {
+                text: parked.text,
+                bracketed: parked.bracketed,
+                target: parked.target,
+            });
         }
     }
 
@@ -230,6 +246,7 @@ mod tests {
     use std::sync::{Arc, Mutex};
 
     use gpui::{AppContext as _, Entity, TestAppContext};
+    use scribe_common::ids::SessionId;
 
     use super::{PasteGate, PasteGateEvent, classify_paste};
 
@@ -291,7 +308,7 @@ mod tests {
         let gate = cx.new(|_| PasteGate::new(true));
         let events = record_events(&gate, cx);
 
-        gate.update(cx, |gate, cx| gate.request("rm -rf /\nyes", false, cx));
+        gate.update(cx, |gate, cx| gate.request("rm -rf /\nyes", false, None, cx));
 
         gate.read_with(cx, |gate, _| assert!(gate.is_parked()));
         let events = events.lock().unwrap();
@@ -306,7 +323,7 @@ mod tests {
         let events = record_events(&gate, cx);
 
         // Same risky content, but the pane enabled bracketed paste.
-        gate.update(cx, |gate, cx| gate.request("rm -rf /\nyes", true, cx));
+        gate.update(cx, |gate, cx| gate.request("rm -rf /\nyes", true, None, cx));
 
         gate.read_with(cx, |gate, _| assert!(!gate.is_parked()));
         let events = events.lock().unwrap();
@@ -320,7 +337,7 @@ mod tests {
         let gate = cx.new(|_| PasteGate::new(false));
         let events = record_events(&gate, cx);
 
-        gate.update(cx, |gate, cx| gate.request("multi\nline", false, cx));
+        gate.update(cx, |gate, cx| gate.request("multi\nline", false, None, cx));
 
         gate.read_with(cx, |gate, _| assert!(!gate.is_parked()));
         assert!(matches!(events.lock().unwrap()[0], PasteGateEvent::Send { bracketed: false, .. }));
@@ -332,7 +349,7 @@ mod tests {
         let gate = cx.new(|_| PasteGate::new(true));
         let events = record_events(&gate, cx);
 
-        gate.update(cx, |gate, cx| gate.request("echo hello", false, cx));
+        gate.update(cx, |gate, cx| gate.request("echo hello", false, None, cx));
 
         gate.read_with(cx, |gate, _| assert!(!gate.is_parked()));
         assert!(matches!(events.lock().unwrap()[0], PasteGateEvent::Send { .. }));
@@ -344,7 +361,7 @@ mod tests {
         let gate = cx.new(|_| PasteGate::new(true));
         let events = record_events(&gate, cx);
 
-        gate.update(cx, |gate, cx| gate.request("danger\ncmd", false, cx));
+        gate.update(cx, |gate, cx| gate.request("danger\ncmd", false, None, cx));
         gate.update(cx, super::PasteGate::confirm);
 
         gate.read_with(cx, |gate, _| assert!(!gate.is_parked()));
@@ -352,7 +369,7 @@ mod tests {
         assert_eq!(events.len(), 2, "one Confirm then one Send on resume");
         assert!(matches!(events[0], PasteGateEvent::Confirm(_)));
         match &events[1] {
-            PasteGateEvent::Send { text, bracketed } => {
+            PasteGateEvent::Send { text, bracketed, .. } => {
                 assert_eq!(text, "danger\ncmd");
                 assert!(!bracketed);
             }
@@ -362,11 +379,38 @@ mod tests {
 
     // @lat: [[client#GPUI Client Spike#Bracketed Paste Gate]]
     #[gpui::test]
+    fn confirmed_paste_keeps_its_target_across_an_unrelated_paste(cx: &mut TestAppContext) {
+        let gate = cx.new(|_| PasteGate::new(true));
+        let events = record_events(&gate, cx);
+        let confirmed_for = SessionId::new();
+        let other = SessionId::new();
+
+        // A risky paste parks for one session; a harmless paste for another
+        // goes straight through while the confirmation is still up.
+        gate.update(cx, |gate, cx| gate.request("danger\ncmd", false, Some(confirmed_for), cx));
+        gate.update(cx, |gate, cx| gate.request("echo hello", false, Some(other), cx));
+        gate.update(cx, super::PasteGate::confirm);
+
+        let events = events.lock().unwrap();
+        assert_eq!(events.len(), 3, "Confirm, the unrelated Send, then the resumed Send");
+        assert!(matches!(
+            &events[1],
+            PasteGateEvent::Send { text, target, .. } if text == "echo hello" && *target == Some(other)
+        ));
+        assert!(matches!(
+            &events[2],
+            PasteGateEvent::Send { text, target, .. }
+                if text == "danger\ncmd" && *target == Some(confirmed_for)
+        ));
+    }
+
+    // @lat: [[client#GPUI Client Spike#Bracketed Paste Gate]]
+    #[gpui::test]
     fn cancel_drops_parked_paste_without_sending(cx: &mut TestAppContext) {
         let gate = cx.new(|_| PasteGate::new(true));
         let events = record_events(&gate, cx);
 
-        gate.update(cx, |gate, cx| gate.request("danger\ncmd", false, cx));
+        gate.update(cx, |gate, cx| gate.request("danger\ncmd", false, None, cx));
         gate.update(cx, |gate, _| gate.cancel());
 
         gate.read_with(cx, |gate, _| assert!(!gate.is_parked()));

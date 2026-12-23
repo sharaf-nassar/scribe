@@ -1305,6 +1305,56 @@ struct PendingOsc8Open {
     origin: Osc8ActivationOrigin,
 }
 
+/// What the open modal's answer is owed to.
+///
+/// Stored with the dialog rather than beside it, so the reply a choice is
+/// routed with is by construction the one that dialog was raised for, and
+/// [`TerminalView::open_dialog`] cannot put another dialog in the slot without
+/// first looking at what the one already there still owes.
+enum ModalReply {
+    /// The outcome alone says what to do: the close confirmation, and the
+    /// visual-test seam's clipboard dialog.
+    Plain,
+    /// A risky paste. The gate holds the exact bytes and their target.
+    Paste,
+    /// Which update flow the confirmation resolves, so the chosen
+    /// [`UpdateAction`] routes to install-vs-restart.
+    Update(UpdateDialogKind),
+    /// The link the disallowed-scheme dialog is asking about. Ctrl+click
+    /// retains its grid anchor so "Open Anyway" stays on the observed path;
+    /// context-menu activation remains fire-and-forget.
+    Osc8(PendingOsc8Open),
+    /// `request_id` of the LAN device approval, correlating the choice back to
+    /// the connection the server is holding open.
+    LanApproval(u64),
+    /// The OSC 52 request the server parked until its `request_id` resolves.
+    Clipboard(ClipboardPrompt),
+    /// The agent capability prompt: the `prompt_id` the response must echo and
+    /// the capability an `Always*` choice persists.
+    AgentConsent(PromptId, AgentCapability),
+}
+
+impl ModalReply {
+    /// Whether the server is holding a peer, a PTY program or an agent's call
+    /// open until this reply is sent. Such a dialog may only leave the screen
+    /// by being answered or by the server withdrawing it.
+    const fn is_server_held(&self) -> bool {
+        matches!(self, Self::LanApproval(_)) || self.is_consent()
+    }
+
+    /// Whether this answers a consent prompt raised over the session's own
+    /// connection, which a replaced remote connection voids.
+    const fn is_consent(&self) -> bool {
+        matches!(self, Self::Clipboard(_) | Self::AgentConsent(..))
+    }
+}
+
+/// The modal on screen together with what its answer is owed to.
+struct OpenModal {
+    view: Entity<DialogView>,
+    reply: ModalReply,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct Osc8HoverCell {
     session_id: SessionId,
@@ -2016,10 +2066,6 @@ struct ClipboardSurfaces {
     /// menu — is requested through it, and it decides whether the bytes go
     /// straight to the pane or park behind the confirmation modal.
     gate: Entity<PasteGate>,
-    /// The OSC 52 request the open clipboard modal is answering, so its choice
-    /// can be correlated back to the `request_id` the server is holding. The
-    /// dialog owns its own copy for display; this is the reply copy.
-    pending_prompt: Option<ClipboardPrompt>,
 }
 
 /// The window's desktop-notification surfaces, grouped because neither half is
@@ -2079,7 +2125,7 @@ impl ClipboardSurfaces {
     /// Open a live host clipboard handle around an already-subscribed paste
     /// gate, with no OSC 52 prompt in flight.
     fn new(gate: Entity<PasteGate>) -> Self {
-        Self { handle: ArboardClipboard::new(), gate, pending_prompt: None }
+        Self { handle: ArboardClipboard::new(), gate }
     }
 }
 
@@ -2426,31 +2472,16 @@ struct TerminalView {
     /// The modal dialog overlay, present only while a modal is open. The spike
     /// wires two representative dialogs (close + clipboard) so the visual E2E
     /// can screenshot the ported modal chrome and its focus/button behaviour;
-    /// the update confirmation on top of them is a live surface.
-    dialog: Option<Entity<DialogView>>,
+    /// the update confirmation on top of them is a live surface. Carries what
+    /// its answer is owed to ([`ModalReply`]), so the two cannot drift apart.
+    dialog: Option<OpenModal>,
     /// Can cover a pending prompt without resolving it or reclaiming a displaced window.
     disconnect_dialog: Option<Entity<DialogView>>,
-    /// Which update flow the open modal is confirming, so the resolved
-    /// [`UpdateAction`] routes to install-vs-restart. `None` whenever the open
-    /// modal is not an update confirmation.
-    update_dialog_kind: Option<UpdateDialogKind>,
-    /// OSC 8 URI and activation origin held while the disallowed-scheme dialog
-    /// is up. Ctrl+click retains its grid anchor so "Open Anyway" stays on the
-    /// observed path; context-menu activation remains fire-and-forget.
-    pending_osc8_open: Option<PendingOsc8Open>,
     /// Per-pane observed opener waits and failed-open annotations.
     link_feedback: LinkFeedback,
     /// Cell-granularity bare-hover preview for explicit OSC 8 spans.
     osc8_hover: Osc8Hover,
-    /// `request_id` of the LAN device approval the open modal is answering, so
-    /// the resolved choice can be correlated back to the held connection. The
-    /// dialog owns its own copy for display; this is the reply copy.
-    pending_lan_approval: Option<u64>,
-    /// The agent capability prompt the open modal is answering: the `prompt_id`
-    /// the response must echo and the capability an `Always*` choice persists.
-    /// The dialog owns its own copy for display; this is the reply copy.
-    pending_agent_prompt: Option<(PromptId, AgentCapability)>,
-    /// Host clipboard handle, paste gate, and the OSC 52 prompt in flight.
+    /// Host clipboard handle and paste gate.
     clipboard: ClipboardSurfaces,
     /// Click classification and drag state behind terminal text selection.
     pointer: PointerState,
@@ -2511,9 +2542,6 @@ struct TerminalView {
     swallowed_suspend_z: bool,
     /// Floating windows mirroring one of this window's pane sessions.
     mirrors: Vec<mirror_window::TabMirror>,
-    /// The session a paste waiting on the confirmation gate is bound for, when
-    /// a tab mirror rather than the focused pane asked for it.
-    paste_target: Option<SessionId>,
     /// IME composition state, handed to the platform by the focused pane's
     /// paint pass. Owning it here (rather than per pane) matches the platform:
     /// a window has exactly one input handler, and it belongs to whichever pane
@@ -3470,12 +3498,8 @@ impl TerminalView {
             context_menu: None,
             dialog: None,
             disconnect_dialog: None,
-            update_dialog_kind: None,
-            pending_osc8_open: None,
             link_feedback: LinkFeedback::default(),
             osc8_hover: Osc8Hover::default(),
-            pending_lan_approval: None,
-            pending_agent_prompt: None,
             clipboard: ClipboardSurfaces::new(gate),
             pointer: PointerState::default(),
             annotation_demo: AnnotationDemo::Default,
@@ -3494,7 +3518,6 @@ impl TerminalView {
             x11_focus,
             swallowed_suspend_z: false,
             mirrors: Vec::new(),
-            paste_target: None,
             ime: Self::start_ime(cx),
             bell,
             notifications,
@@ -5375,67 +5398,73 @@ impl TerminalView {
             return;
         }
         let scheme = url_detect::extract_scheme(&uri).unwrap_or_default();
-        self.pending_osc8_open = Some(PendingOsc8Open { uri: uri.clone(), origin });
-        self.open_dialog(AnyDialog::DisallowedScheme(DisallowedSchemeDialog::new(uri, scheme)), cx);
+        let reply = ModalReply::Osc8(PendingOsc8Open { uri: uri.clone(), origin });
+        let dialog = AnyDialog::DisallowedScheme(DisallowedSchemeDialog::new(uri, scheme));
+        self.open_dialog(dialog, reply, cx);
     }
 
-    /// Route a resolved modal choice.
+    /// Route a resolved modal choice together with what that modal's answer
+    /// was owed to.
     ///
-    /// Four outcomes have a live consumer: an update decision goes to
-    /// [`Self::route_update_action`], a close decision to
-    /// [`Self::route_close_action`], a LAN device-approval decision to
-    /// [`Self::route_lan_approval_action`], and a disallowed-scheme "Open
+    /// An update decision goes to [`Self::route_update_action`], a close
+    /// decision to [`Self::route_close_action`], a LAN device-approval decision
+    /// to [`Self::route_lan_approval_action`], and a disallowed-scheme "Open
     /// Anyway" activates the parked URI without the allowlist guard. The paste
-    /// and clipboard modals answer server prompts and are wired with those
-    /// surfaces; Escape / backdrop resolves to each modal's safe action, which
-    /// for the close dialog is Cancel and therefore a deliberate no-op — but for
-    /// the approval prompt is an explicit Decline that still has to reach the
-    /// server, because a peer is being held open waiting for it.
-    fn route_dialog_outcome(&mut self, outcome: DialogOutcome, cx: &mut Context<Self>) {
-        if self.dismiss_retired_consent(cx) {
+    /// modal resumes or drops the bytes the gate holds, and the clipboard and
+    /// agent-consent modals answer server prompts. Escape / backdrop resolves
+    /// to each modal's safe action, which for the close dialog is Cancel and
+    /// therefore a deliberate no-op — but for a server-held prompt is an
+    /// explicit Decline that still has to reach the server, because something
+    /// is being held open waiting for it.
+    fn route_dialog_outcome(
+        &mut self,
+        outcome: DialogOutcome,
+        reply: ModalReply,
+        cx: &mut Context<Self>,
+    ) {
+        // The choice was made on a consent modal whose connection has since
+        // been replaced: the new connection never asked, so nothing is sent.
+        if self.take_retired_consent() && reply.is_consent() {
             return;
         }
-        // Four consumers read state the dialog parked on the view, so take the
-        // pending URI, the pending approval id and the pending clipboard prompt
-        // up front and clear the update kind only once the update route (which
-        // reads it) has run.
-        let pending = self.pending_osc8_open.take();
-        let approval = self.pending_lan_approval.take();
-        let clipboard_prompt = self.clipboard.pending_prompt.take();
-        let agent_prompt = self.pending_agent_prompt.take();
-        match outcome {
-            DialogOutcome::Update(action) => self.route_update_action(action),
-            DialogOutcome::Close(action) => self.route_close_action(action),
-            DialogOutcome::LanApproval(action) => {
-                self.route_lan_approval_action(approval, action);
+        match (outcome, reply) {
+            (DialogOutcome::Update(action), ModalReply::Update(kind)) => {
+                self.route_update_action(kind, action);
             }
-            DialogOutcome::DisallowedScheme(DisallowedSchemeAction::OpenAnyway) => {
-                self.open_pending_osc8(pending, cx);
+            (DialogOutcome::Close(action), _) => self.route_close_action(action),
+            (DialogOutcome::LanApproval(action), ModalReply::LanApproval(request_id)) => {
+                self.route_lan_approval_action(request_id, action);
             }
+            (
+                DialogOutcome::DisallowedScheme(DisallowedSchemeAction::OpenAnyway),
+                ModalReply::Osc8(pending),
+            ) => self.open_pending_osc8(pending, cx),
             // The gate still holds the exact bytes, so confirming resumes on
             // them rather than on anything re-read from the clipboard since.
-            DialogOutcome::Paste(PasteConfirmationAction::Paste) => {
+            (DialogOutcome::Paste(PasteConfirmationAction::Paste), _) => {
                 self.clipboard.gate.update(cx, PasteGate::confirm);
             }
-            DialogOutcome::Paste(PasteConfirmationAction::Cancel) => {
+            (DialogOutcome::Paste(PasteConfirmationAction::Cancel), _) => {
                 tracing::info!("paste dropped at the confirmation");
-                self.paste_target = None;
                 self.clipboard.gate.update(cx, |gate, _| gate.cancel());
             }
-            DialogOutcome::Clipboard(action) => {
-                self.answer_clipboard_prompt(clipboard_prompt, action);
+            (DialogOutcome::Clipboard(action), ModalReply::Clipboard(prompt)) => {
+                self.answer_clipboard_prompt(&prompt, action);
             }
-            DialogOutcome::AgentConsent(decision) => {
-                self.answer_agent_prompt(agent_prompt, decision);
+            (DialogOutcome::AgentConsent(decision), ModalReply::AgentConsent(id, capability)) => {
+                self.answer_agent_prompt((id, capability), decision);
             }
-            DialogOutcome::DisallowedScheme(_) => {}
+            (DialogOutcome::DisallowedScheme(_), _) => {}
+            // A dialog raised without the reply its kind answers with: only
+            // the visual-test seam's clipboard dialog does that on purpose.
+            (unmatched, _) => {
+                tracing::warn!(outcome = ?unmatched, "dialog answered with nothing pending for it");
+            }
         }
-        // The dialog is gone either way, so its kind must not outlive it.
-        self.update_dialog_kind = None;
     }
 
-    fn open_pending_osc8(&mut self, pending: Option<PendingOsc8Open>, cx: &mut Context<Self>) {
-        let Some(PendingOsc8Open { uri, origin }) = pending else { return };
+    fn open_pending_osc8(&mut self, pending: PendingOsc8Open, cx: &mut Context<Self>) {
+        let PendingOsc8Open { uri, origin } = pending;
         match origin {
             Osc8ActivationOrigin::FireAndForget => url_detect::open_uri_unguarded(&uri),
             Osc8ActivationOrigin::Observed { pane, anchor } => {
@@ -5621,7 +5650,9 @@ impl TerminalView {
         self.request_paste_into(text, None, cx);
     }
 
-    /// [`Self::request_paste`] aimed at `target`, held until the gate answers.
+    /// [`Self::request_paste`] aimed at `target`, which travels through the
+    /// gate with the bytes so a parked paste resumes into the session it was
+    /// confirmed for.
     fn request_paste_into(
         &mut self,
         text: &str,
@@ -5636,23 +5667,27 @@ impl TerminalView {
         let bracketed = pane
             .and_then(|pane| pane.try_read(|terminal| terminal.bracketed_paste()))
             .unwrap_or(false);
-        self.paste_target = target;
         self.clipboard.gate.update(cx, |gate, ctx| {
-            gate.request(text, bracketed, ctx);
+            gate.request(text, bracketed, target, ctx);
         });
     }
 
     /// Route the paste gate's decision: deliver now, or raise the confirmation.
     fn on_paste_gate_event(&mut self, event: PasteGateEvent, cx: &mut Context<Self>) {
         match event {
-            PasteGateEvent::Send { text, bracketed } => {
+            PasteGateEvent::Send { text, bracketed, target } => {
                 tracing::info!(bytes = text.len(), bracketed, "delivering a paste to the pane");
-                let target = self.paste_target.take();
                 self.deliver_paste(&text, bracketed, target);
             }
             PasteGateEvent::Confirm(parked) => {
                 tracing::info!(bytes = parked.text.len(), "paste parked behind the confirmation");
-                self.open_dialog(AnyDialog::Paste(PasteConfirmationDialog::new(parked)), cx);
+                let dialog = AnyDialog::Paste(PasteConfirmationDialog::new(parked));
+                if !self.open_dialog(dialog, ModalReply::Paste, cx) {
+                    // The confirmation could not be shown, so the bytes must
+                    // not stay parked with nothing on screen to resolve them.
+                    tracing::info!("paste dropped: a server-held prompt is waiting for an answer");
+                    self.clipboard.gate.update(cx, |gate, _| gate.cancel());
+                }
             }
         }
     }
@@ -5751,8 +5786,7 @@ impl TerminalView {
             prompt.selection,
             prompt.preview.clone(),
         );
-        self.clipboard.pending_prompt = Some(prompt);
-        self.open_dialog(AnyDialog::Clipboard(dialog), cx);
+        self.open_dialog(AnyDialog::Clipboard(dialog), ModalReply::Clipboard(prompt), cx);
     }
 
     /// Perform one server-forwarded host clipboard job.
@@ -5798,15 +5832,7 @@ impl TerminalView {
     /// including the Esc / backdrop default — is sent just as deliberately as
     /// an Allow. An `Always*` choice also persists the matching policy axis, so
     /// the answer outlives this session exactly as it does in the winit client.
-    fn answer_clipboard_prompt(
-        &mut self,
-        prompt: Option<ClipboardPrompt>,
-        action: ClipboardDialogAction,
-    ) {
-        let Some(prompt) = prompt else {
-            tracing::warn!("clipboard prompt answered with no pending request");
-            return;
-        };
+    fn answer_clipboard_prompt(&mut self, prompt: &ClipboardPrompt, action: ClipboardDialogAction) {
         let decision = action.decision();
         tracing::info!(
             request_id = prompt.request_id.0,
@@ -6180,13 +6206,18 @@ impl TerminalView {
     /// instead of stacking two — the peer is held either way.
     fn poll_lan_approval(&mut self, cx: &mut Context<Self>) {
         // Answered on another window, or its hold ran out: the prompt comes
-        // down unanswered, since a decision now would decide nothing. The id
-        // guard keeps this from closing a different modal.
+        // down unanswered, since a decision now would decide nothing. Matching
+        // on what the open modal is answering keeps this from closing a
+        // different one.
         let withdrawn =
             self.shared.lan.lock().ok().and_then(|mut lan| lan.take_withdrawn_approval());
-        if withdrawn.is_some() && withdrawn == self.pending_lan_approval {
-            tracing::info!(request_id = ?withdrawn, "closing the withdrawn LAN approval prompt");
-            self.pending_lan_approval = None;
+        if let Some(request_id) = withdrawn
+            && matches!(
+                &self.dialog,
+                Some(OpenModal { reply: ModalReply::LanApproval(open), .. }) if *open == request_id
+            )
+        {
+            tracing::info!(request_id, "closing the withdrawn LAN approval prompt");
             self.dialog = None;
             cx.notify();
             return;
@@ -6199,9 +6230,8 @@ impl TerminalView {
             return;
         };
         let request_id = request.request_id();
-        self.pending_lan_approval = Some(request_id);
         tracing::info!(request_id, "raising the LAN device-approval prompt");
-        self.open_dialog(AnyDialog::LanApproval(request), cx);
+        self.open_dialog(AnyDialog::LanApproval(request), ModalReply::LanApproval(request_id), cx);
     }
 
     /// Raise the agent capability prompt the IPC reader parked, if any.
@@ -6236,21 +6266,24 @@ impl TerminalView {
             capability = ?pending.1,
             "raising the agent capability prompt",
         );
-        self.pending_agent_prompt = Some(pending);
-        self.open_dialog(AnyDialog::AgentConsent(prompt), cx);
+        let reply = ModalReply::AgentConsent(pending.0, pending.1);
+        self.open_dialog(AnyDialog::AgentConsent(prompt), reply, cx);
     }
 
     /// Close a consent modal the server withdrew, sending nothing.
     ///
     /// The prompt is gone server-side, so any decision would be fabricated
-    /// consent for a request that no longer exists. The id guard keeps this
-    /// from tearing down a different modal that opened over the consent one.
+    /// consent for a request that no longer exists. Matching on what the open
+    /// modal is answering keeps this from tearing down any other modal.
     fn close_withdrawn_agent_prompt(&mut self, prompt_id: PromptId, cx: &mut Context<Self>) {
-        if self.pending_agent_prompt.is_none_or(|(pending, _)| pending != prompt_id) {
+        let showing = matches!(
+            &self.dialog,
+            Some(OpenModal { reply: ModalReply::AgentConsent(open, _), .. }) if *open == prompt_id
+        );
+        if !showing {
             return;
         }
         tracing::info!(prompt_id = prompt_id.0, "closing the withdrawn agent capability prompt");
-        self.pending_agent_prompt = None;
         self.dialog = None;
         cx.notify();
     }
@@ -6265,17 +6298,13 @@ impl TerminalView {
     /// the OSC 52 prompt does.
     fn answer_agent_prompt(
         &mut self,
-        pending: Option<(PromptId, AgentCapability)>,
+        (prompt_id, capability): (PromptId, AgentCapability),
         decision: ClipboardDecision,
     ) {
         if let Ok(mut slot) = self.shared.agent_prompt.lock() {
             slot.displayed = None;
             slot.withdrawn = None;
         }
-        let Some((prompt_id, capability)) = pending else {
-            tracing::warn!("agent prompt answered with no pending request");
-            return;
-        };
         tracing::info!(
             prompt_id = prompt_id.0,
             ?capability,
@@ -6292,13 +6321,8 @@ impl TerminalView {
     ///
     /// The reply is not optional: the server holds the peer's connection open —
     /// revealing nothing — until this `request_id` is resolved, so Decline is
-    /// sent just as deliberately as Approve. A missing id means the prompt was
-    /// resolved twice, which the server treats as a harmless no-op anyway.
-    fn route_lan_approval_action(&mut self, request_id: Option<u64>, action: LanApprovalAction) {
-        let Some(request_id) = request_id else {
-            tracing::warn!("LAN approval answered with no pending request id");
-            return;
-        };
+    /// sent just as deliberately as Approve.
+    fn route_lan_approval_action(&mut self, request_id: u64, action: LanApprovalAction) {
         let approve = matches!(action, LanApprovalAction::Approve);
         tracing::info!(request_id, approve, "answering the LAN device-approval prompt");
         if let Err(error) = self.sink.lan_approval_decision(request_id, approve) {
@@ -6317,7 +6341,7 @@ impl TerminalView {
             }
         } else if self.dialog.is_none() {
             let count = self.shared.tabs.lock().map_or(0, |tabs| tabs.len());
-            self.open_dialog(AnyDialog::Close(CloseDialog::new(count)), cx);
+            self.open_dialog(AnyDialog::Close(CloseDialog::new(count)), ModalReply::Plain, cx);
         }
         false
     }
@@ -13356,30 +13380,62 @@ impl TerminalView {
         }
     }
 
-    /// Open a modal dialog, subscribing so a choice or a backdrop click tears the
-    /// overlay down. The other overlays are dismissed so only one modal is up.
+    /// Open a modal dialog that answers with `reply`, subscribing so a choice
+    /// or a backdrop click tears the overlay down. The other overlays are
+    /// dismissed so only one modal is up. Returns whether the dialog opened.
     ///
-    /// The resolved [`DialogOutcome`] is routed before the overlay is dropped,
-    /// so a modal that owns a side effect — today the update confirmation —
-    /// performs it. Modals whose outcome is not wired yet simply close.
-    fn open_dialog(&mut self, dialog: AnyDialog, cx: &mut Context<Self>) {
+    /// There is one modal slot, so a newcomer displaces whatever is in it, and
+    /// what happens to the displaced dialog is decided here rather than left to
+    /// each caller. A server-held prompt is never displaced: the newcomer is
+    /// refused and the caller keeps or drops what it wanted to ask, because
+    /// the server is holding a peer, a PTY program or an agent's call open for
+    /// an answer only the user can give, and the prompt would not come back.
+    /// Any other dialog gives way unanswered, which for each of them is its
+    /// safe outcome; a displaced paste confirmation takes its parked bytes
+    /// with it unless the newcomer is the gate's next confirmation.
+    ///
+    /// The resolved [`DialogOutcome`] is routed with the reply after the
+    /// overlay is dropped, so a routed action may raise another overlay.
+    fn open_dialog(
+        &mut self,
+        dialog: AnyDialog,
+        reply: ModalReply,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if let Some(open) = self.dialog.as_ref() {
+            if open.reply.is_server_held() {
+                tracing::warn!("dialog not opened: a server-held prompt is waiting for an answer");
+                return false;
+            }
+            if matches!(open.reply, ModalReply::Paste) && !matches!(reply, ModalReply::Paste) {
+                tracing::info!("paste dropped: its confirmation gave way to another dialog");
+                self.clipboard.gate.update(cx, |gate, _| gate.cancel());
+            }
+        }
         self.command_palette = None;
         self.context_menu = None;
         self.remote_probe = None;
         self.remote_connect.close();
         let colors = DialogColors::from(&self.chrome);
         let view = cx.new(|cx| DialogView::new(dialog, colors, cx));
-        cx.subscribe(&view, |this, _view, event: &DialogEvent, ctx| {
+        cx.subscribe(&view, |this, chosen_in, event: &DialogEvent, ctx| {
             let DialogEvent::Chosen(outcome) = event;
+            // Only the modal on screen may resolve. One that was displaced or
+            // withdrawn can still deliver a choice made in its last frame, and
+            // that choice must not consume the reply of the dialog now open.
+            if this.dialog.as_ref().is_none_or(|open| open.view != chosen_in) {
+                return;
+            }
             // Tear the overlay down first: a routed action may raise another
             // overlay, and clearing afterwards would wipe it out.
-            this.dialog = None;
+            let Some(resolved) = this.dialog.take() else { return };
             ctx.notify();
-            this.route_dialog_outcome(*outcome, ctx);
+            this.route_dialog_outcome(*outcome, resolved.reply, ctx);
         })
         .detach();
-        self.dialog = Some(view);
+        self.dialog = Some(OpenModal { view, reply });
         cx.notify();
+        true
     }
 
     /// Open the update confirmation the centred status-bar CTA resolves to.
@@ -13392,12 +13448,11 @@ impl TerminalView {
         else {
             return;
         };
-        let kind = match &dialog {
-            AnyDialog::Update(update) => Some(update.kind()),
-            _ => None,
+        let reply = match &dialog {
+            AnyDialog::Update(update) => ModalReply::Update(update.kind()),
+            _ => ModalReply::Plain,
         };
-        self.open_dialog(dialog, cx);
-        self.update_dialog_kind = kind;
+        self.open_dialog(dialog, reply, cx);
     }
 
     /// Route the update confirmation's choice onto the wire.
@@ -13408,22 +13463,21 @@ impl TerminalView {
     /// The restart-required flow starts a detached cold-restart helper, then
     /// asks every client window to flush its restore snapshot and exit. The
     /// helper waits for those exits before replacing the server and relaunching.
-    fn route_update_action(&mut self, action: UpdateAction) {
-        let kind = self.update_dialog_kind;
+    fn route_update_action(&mut self, kind: UpdateDialogKind, action: UpdateAction) {
         match (kind, action) {
-            (Some(UpdateDialogKind::InstallAvailable), UpdateAction::Primary) => {
+            (UpdateDialogKind::InstallAvailable, UpdateAction::Primary) => {
                 self.mutate_update_state(UpdateState::on_triggered);
                 if let Err(error) = self.sink.trigger_update() {
                     tracing::warn!(%error, "dropped TriggerUpdate: IPC writer closed");
                 }
             }
-            (Some(UpdateDialogKind::InstallAvailable), UpdateAction::Secondary) => {
+            (UpdateDialogKind::InstallAvailable, UpdateAction::Secondary) => {
                 self.mutate_update_state(UpdateState::on_dismissed);
                 if let Err(error) = self.sink.dismiss_update() {
                     tracing::warn!(%error, "dropped DismissUpdate: IPC writer closed");
                 }
             }
-            (Some(UpdateDialogKind::RestartRequired), UpdateAction::Primary) => {
+            (UpdateDialogKind::RestartRequired, UpdateAction::Primary) => {
                 match server_lifecycle::spawn_update_restart_helper() {
                     Ok(()) => {
                         tracing::info!("user approved deferred cold restart");
@@ -13434,10 +13488,9 @@ impl TerminalView {
                     }
                 }
             }
-            (Some(UpdateDialogKind::RestartRequired), UpdateAction::Secondary) => {
+            (UpdateDialogKind::RestartRequired, UpdateAction::Secondary) => {
                 tracing::info!("user postponed the deferred cold restart");
             }
-            (None, _) => tracing::warn!("update action without an open update dialog"),
         }
     }
 
@@ -13501,6 +13554,7 @@ impl TerminalView {
                         scribe_common::protocol::ClipboardSelection::Clipboard,
                         Some("export TOKEN=hunter2".to_owned()),
                     )),
+                    ModalReply::Plain,
                     cx,
                 );
             }
@@ -13709,7 +13763,7 @@ impl TerminalView {
 
         // A modal dialog owns the keyboard while it is up: Tab/Shift+Tab cycle
         // focus, Enter activates the focused button, Esc dismisses (safe action).
-        if let Some(dialog) = self.dialog.clone() {
+        if let Some(dialog) = self.dialog.as_ref().map(|open| open.view.clone()) {
             Self::handle_dialog_key(&dialog, event, cx);
             return true;
         }
@@ -15753,21 +15807,23 @@ impl TerminalView {
         Some((pane, anchor))
     }
 
-    /// Never send a decision from a previous connection to its replacement.
-    fn dismiss_retired_consent(&mut self, cx: &mut Context<Self>) -> bool {
-        if self
-            .shared
-            .remote_target
-            .as_ref()
-            .is_some_and(|target| target.recovery.take_retired_consent())
-            && (self.clipboard.pending_prompt.take().is_some()
-                || self.pending_agent_prompt.take().is_some())
+    /// Never send a decision from a previous connection to its replacement:
+    /// a consent modal that connection raised comes down unanswered.
+    fn dismiss_retired_consent(&mut self, cx: &mut Context<Self>) {
+        if self.take_retired_consent()
+            && self.dialog.as_ref().is_some_and(|open| open.reply.is_consent())
         {
             self.dialog = None;
             cx.notify();
-            return true;
         }
-        false
+    }
+
+    /// Consume the remote connection's "consent prompts are void" signal.
+    fn take_retired_consent(&self) -> bool {
+        self.shared
+            .remote_target
+            .as_ref()
+            .is_some_and(|target| target.recovery.take_retired_consent())
     }
 
     fn remote_recovering(&self) -> bool {
@@ -15827,7 +15883,7 @@ impl TerminalView {
         let modal = self
             .disconnect_dialog
             .as_ref()
-            .or(self.dialog.as_ref())
+            .or(self.dialog.as_ref().map(|open| &open.view))
             .map(|dialog| dialog.focus_handle(cx))
             .or_else(|| self.command_palette.as_ref().map(|palette| palette.focus_handle(cx)));
         if let Some(focus) = modal {
@@ -16121,7 +16177,7 @@ impl Render for TerminalView {
             .child(status_bar)
             .children(self.command_palette.clone())
             .children(self.context_menu.clone())
-            .children(self.dialog.clone())
+            .children(self.dialog.as_ref().map(|open| open.view.clone()))
             .children(remote_picker)
             .children(share)
             .children(workspace_drag_layers)
@@ -22102,6 +22158,169 @@ mod tests {
         assert_eq!(remote_opening_zoom(Some("-99"), None).level(), -7);
     }
 
+    fn drain_outbound(backend: &mut PreparedWindowBackend) -> Vec<ClientMessage> {
+        std::iter::from_fn(|| backend.ipc.out_rx.try_recv()).collect()
+    }
+
+    /// Park an agent consent prompt the way the IPC reader does and let the
+    /// foreground raise it.
+    fn raise_agent_consent(
+        cx: &mut gpui::TestAppContext,
+        backend: &PreparedWindowBackend,
+        handle: WindowHandle<SuspendRouterProbe>,
+        prompt_id: PromptId,
+    ) {
+        backend.shared.agent_prompt.lock().unwrap().parked = Some(AgentConsentDialog::new(
+            prompt_id,
+            "claude-code".to_owned(),
+            AgentCapability::ReadContent,
+            "session-1".to_owned(),
+            scribe_common::protocol::AgentPromptContext::default(),
+        ));
+        handle
+            .update(cx, |probe, _, cx| probe.0.update(cx, TerminalView::poll_agent_prompt))
+            .unwrap();
+    }
+
+    fn shows_agent_consent(view: &TerminalView, prompt_id: PromptId) -> bool {
+        matches!(
+            &view.dialog,
+            Some(OpenModal { reply: ModalReply::AgentConsent(open, _), .. }) if *open == prompt_id
+        )
+    }
+
+    // @lat: [[client#GPUI Dialogs#One modal slot]]
+    #[gpui::test]
+    fn a_new_dialog_cannot_displace_a_server_held_prompt(cx: &mut gpui::TestAppContext) {
+        let mut backend = suspend_test_backend();
+        let handle = suspend_test_window(cx, &backend);
+        raise_agent_consent(cx, &backend, handle, PromptId(7));
+
+        // A risky paste from a tab mirror asks for its confirmation while the
+        // consent prompt is up, and so does a server-dispatched action.
+        handle
+            .update(cx, |probe, _, cx| {
+                probe.0.update(cx, |view, cx| {
+                    assert!(shows_agent_consent(view, PromptId(7)));
+                    view.clipboard.gate.update(cx, |gate, _| gate.set_confirmation_enabled(true));
+                    view.request_paste_into("rm -rf /\nyes", Some(SessionId::new()), cx);
+                    let close = AnyDialog::Close(CloseDialog::new(1));
+                    assert!(!view.open_dialog(close, ModalReply::Plain, cx));
+                });
+            })
+            .unwrap();
+        cx.run_until_parked();
+
+        // The prompt is still the one on screen, the paste is not left parked
+        // behind a confirmation nobody can see, and Escape still answers it.
+        handle
+            .update(cx, |probe, window, cx| {
+                probe.0.update(cx, |view, cx| {
+                    assert!(shows_agent_consent(view, PromptId(7)));
+                    assert!(!view.clipboard.gate.read(cx).is_parked());
+                    view.handle_root_key_down(
+                        &key_down("escape", gpui::Modifiers::default()),
+                        window,
+                        cx,
+                    );
+                });
+            })
+            .unwrap();
+        cx.run_until_parked();
+
+        handle.update(cx, |probe, _, cx| assert!(probe.0.read(cx).dialog.is_none())).unwrap();
+        let sent = drain_outbound(&mut backend);
+        assert!(
+            matches!(
+                sent.as_slice(),
+                [ClientMessage::AgentPromptResponse {
+                    prompt_id: PromptId(7),
+                    decision: ClipboardDecision::DenyOnce,
+                }]
+            ),
+            "only the consent answer may reach the wire, got {sent:?}"
+        );
+    }
+
+    // @lat: [[client#GPUI Dialogs#One modal slot]]
+    #[gpui::test]
+    fn a_confirmed_paste_reaches_the_session_it_was_confirmed_for(cx: &mut gpui::TestAppContext) {
+        let mut backend = suspend_test_backend();
+        let (confirmed_for, other) = (SessionId::new(), SessionId::new());
+        backend.sink.set_session_controls([], HashMap::from([(confirmed_for, 1), (other, 1)]));
+        let handle = suspend_test_window(cx, &backend);
+
+        handle
+            .update(cx, |probe, _, cx| {
+                probe.0.update(cx, |view, cx| {
+                    view.clipboard.gate.update(cx, |gate, _| gate.set_confirmation_enabled(true));
+                    view.request_paste_into("danger\ncmd", Some(confirmed_for), cx);
+                });
+            })
+            .unwrap();
+        cx.run_until_parked();
+        // A harmless paste for another session goes straight through while the
+        // confirmation is up; then the user confirms (Tab to Paste, Enter).
+        handle
+            .update(cx, |probe, window, cx| {
+                probe.0.update(cx, |view, cx| {
+                    assert!(matches!(
+                        &view.dialog,
+                        Some(OpenModal { reply: ModalReply::Paste, .. })
+                    ));
+                    view.request_paste_into("echo hello", Some(other), cx);
+                    for key in ["tab", "enter"] {
+                        view.handle_root_key_down(
+                            &key_down(key, gpui::Modifiers::default()),
+                            window,
+                            cx,
+                        );
+                    }
+                });
+            })
+            .unwrap();
+        cx.run_until_parked();
+
+        let pastes: Vec<(SessionId, String)> = drain_outbound(&mut backend)
+            .into_iter()
+            .filter_map(|message| match message {
+                ClientMessage::PasteInput { session_id, text, .. } => Some((session_id, text)),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            pastes,
+            vec![(other, "echo hello".to_owned()), (confirmed_for, "danger\ncmd".to_owned())]
+        );
+    }
+
+    // @lat: [[client#GPUI Dialogs#One modal slot]]
+    #[gpui::test]
+    fn a_withdrawal_closes_only_the_modal_that_shows_its_prompt(cx: &mut gpui::TestAppContext) {
+        let mut backend = suspend_test_backend();
+        let handle = suspend_test_window(cx, &backend);
+        raise_agent_consent(cx, &backend, handle, PromptId(7));
+
+        handle
+            .update(cx, |probe, _, cx| {
+                probe.0.update(cx, |view, cx| {
+                    view.close_withdrawn_agent_prompt(PromptId(8), cx);
+                    assert!(shows_agent_consent(view, PromptId(7)), "another id closes nothing");
+                    view.close_withdrawn_agent_prompt(PromptId(7), cx);
+                    assert!(view.dialog.is_none());
+
+                    // With a different modal up, the same withdrawal is inert.
+                    let close = AnyDialog::Close(CloseDialog::new(1));
+                    assert!(view.open_dialog(close, ModalReply::Plain, cx));
+                    view.close_withdrawn_agent_prompt(PromptId(7), cx);
+                    assert!(view.dialog.is_some());
+                });
+            })
+            .unwrap();
+        cx.run_until_parked();
+        assert!(drain_outbound(&mut backend).is_empty(), "a withdrawal sends no decision");
+    }
+
     // @lat: [[client#Dialogs#Close Dialog]]
     #[gpui::test]
     fn remote_disconnect_can_cover_a_prompt_without_answering_it(cx: &mut gpui::TestAppContext) {
@@ -22125,9 +22344,10 @@ mod tests {
                             "demo:test".into(),
                             "demo".into(),
                         )),
+                        ModalReply::Plain,
                         cx,
                     );
-                    let prompt = view.dialog.clone().unwrap();
+                    let prompt = view.dialog.as_ref().unwrap().view.clone();
                     assert!(!view.request_window_close(cx));
                     assert!(view.disconnect_dialog.is_some());
                     view.handle_root_key_down(
@@ -22143,7 +22363,7 @@ mod tests {
             .update(cx, |probe, window, cx| {
                 probe.0.update(cx, |view, cx| {
                     assert!(view.disconnect_dialog.is_none());
-                    assert_eq!(view.dialog.as_ref(), Some(&prompt));
+                    assert_eq!(view.dialog.as_ref().map(|open| &open.view), Some(&prompt));
                     assert!(!view.request_window_close(cx));
                     for key in ["tab", "enter"] {
                         view.handle_root_key_down(
