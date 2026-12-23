@@ -360,6 +360,45 @@ fn default_shell_name() -> String {
     String::from("shell")
 }
 
+#[cfg(test)]
+impl HandoffSession {
+    /// Test support: the record of a plain 80x24 shell of this process with
+    /// 1x1-pixel cells and every optional field unset. A fixture names only
+    /// the fields its test is about and takes the rest from here with
+    /// struct-update syntax, so a newly carried field needs no fixture edit.
+    /// The golden-bytes fixtures stay exhaustive on purpose.
+    pub(crate) fn minimal(session_id: SessionId, workspace_id: WorkspaceId) -> Self {
+        Self {
+            session_id,
+            workspace_id,
+            child_pid: std::process::id(),
+            child_identity: None,
+            cols: 80,
+            rows: 24,
+            cell_width: 1,
+            cell_height: 1,
+            snapshot: None,
+            session_replay: None,
+            title: None,
+            icon_title: None,
+            shell_name: default_shell_name(),
+            task_label: None,
+            codex_task_label: None,
+            cwd: None,
+            cwd_reported: None,
+            context: None,
+            ai_state: None,
+            ai_provider_hint: None,
+            ai_launch_origin: None,
+            shell_tool: None,
+            prompt_state: None,
+            env_window_id: None,
+            env_envelope_id: None,
+            image_state: None,
+        }
+    }
+}
+
 /// Per-workspace state transferred during handoff.
 #[derive(Serialize, Deserialize)]
 pub struct HandoffWorkspace {

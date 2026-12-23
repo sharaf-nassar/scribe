@@ -1568,32 +1568,8 @@ mod tests_session_cap {
         for _ in 0..count {
             let pty = nix::pty::openpty(None, None).expect("openpty");
             sessions.push(HandoffSession {
-                session_id: SessionId::new(),
-                workspace_id: WorkspaceId::new(),
-                child_pid: std::process::id(),
-                child_identity: None,
-                cols: 80,
-                rows: 24,
-                cell_width: 1,
-                cell_height: 1,
-                snapshot: None,
-                session_replay: None,
-                title: None,
-                icon_title: None,
                 shell_name: String::from("zsh"),
-                task_label: None,
-                codex_task_label: None,
-                cwd: None,
-                cwd_reported: None,
-                context: None,
-                ai_state: None,
-                ai_provider_hint: None,
-                ai_launch_origin: None,
-                shell_tool: None,
-                prompt_state: None,
-                env_window_id: None,
-                env_envelope_id: None,
-                image_state: None,
+                ..HandoffSession::minimal(SessionId::new(), WorkspaceId::new())
             });
             masters.push(pty.master);
             slaves.push(pty.slave);

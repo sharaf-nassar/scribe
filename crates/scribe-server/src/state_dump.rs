@@ -463,15 +463,9 @@ mod tests {
 
     fn session(envelope_id: Option<&str>, replay: bool) -> crate::handoff::HandoffSession {
         crate::handoff::HandoffSession {
-            session_id: scribe_common::ids::SessionId::new(),
-            workspace_id: scribe_common::ids::WorkspaceId::new(),
             child_pid: 1,
-            child_identity: None,
-            cols: 80,
-            rows: 24,
             cell_width: 8,
             cell_height: 16,
-            snapshot: None,
             session_replay: replay.then(|| SessionReplay {
                 cols: 80,
                 rows: 24,
@@ -483,22 +477,12 @@ mod tests {
                 alt_screen: false,
                 replay_zstd: vec![1, 2, 3],
             }),
-            title: None,
-            icon_title: None,
             shell_name: String::from("bash"),
-            task_label: None,
-            codex_task_label: None,
-            cwd: None,
-            cwd_reported: None,
-            context: None,
-            ai_state: None,
-            ai_provider_hint: None,
-            ai_launch_origin: None,
-            shell_tool: None,
-            prompt_state: None,
-            env_window_id: None,
             env_envelope_id: envelope_id.map(str::to_owned),
-            image_state: None,
+            ..crate::handoff::HandoffSession::minimal(
+                scribe_common::ids::SessionId::new(),
+                scribe_common::ids::WorkspaceId::new(),
+            )
         }
     }
 
