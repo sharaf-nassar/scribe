@@ -4925,9 +4925,17 @@ The one-shot relay parses an optional old-server PID plus start-time-qualified c
 
 ### A peer cannot quit or update the host
 
-`QuitAll`, `TriggerUpdate` and `DismissUpdate` are app lifecycle requests, which the dispatcher drops on a remote connection.
+`QuitAll`, `TriggerUpdate` and `DismissUpdate` are app lifecycle requests, which the remote-access table classes as local-only so the dispatcher drops them on a remote connection.
 
 A window request such as `ListWindows` is not one. `QuitAll` is also no longer a transient first frame, so quitting is reachable only from an established local window ([[server#Server#Updater#Updates stay on the owning machine]]).
+
+### A peer cannot answer the host's approval prompt
+
+A `LanApprovalDecision` dispatched on a remote connection leaves the pending approval unresolved; the same frame on a local connection resolves it.
+
+### A remote desktop's reach is a pinned table
+
+One sample of every `ClientMessage` variant is classified, and the local-only and peer sets must equal two literal name lists, so a change to what a remote desktop can have dispatched shows up as a diff to those lists.
 
 ### Agent requests are a transient local action
 

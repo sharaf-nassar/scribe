@@ -2,6 +2,7 @@ mod beads_lane;
 mod ci_replay;
 mod mobile_control;
 mod remote_input;
+mod remote_policy;
 mod session_access;
 mod session_layout;
 mod session_project;
@@ -93,6 +94,7 @@ use crate::workspace_manager::{
     TabTransferRequest, WorkspaceManager, WorkspaceMoveCandidates, WorkspaceMoveRequest,
 };
 use crate::workspace_transfer::RecordedWorkspaceMove;
+use remote_policy::{RemoteAccess, remote_access};
 
 /// Buffer size for PTY reads. 64 KiB balances throughput and latency.
 const PTY_READ_BUF_SIZE: usize = 64 * 1024;
@@ -6782,6 +6784,12 @@ async fn dispatch_session_control_message(
 
 /// Dispatch a single `ClientMessage` to the appropriate handler.
 async fn dispatch_message(mut msg: ClientMessage, context: &mut ClientDispatchContext<'_>) {
+    // A remote desktop reaches only the frames `remote_access` classes as a
+    // peer's; the rest act on, or reveal, this machine rather than a window.
+    if context.is_remote && remote_access(&msg) == RemoteAccess::LocalOnly {
+        debug!(?msg, "ignoring a local-only message from a remote connection");
+        return;
+    }
     // Desktop clients always supply a launch ID. A peer may start a fresh
     // shell but must never select a local environment or recovered history.
     if context.is_remote
@@ -6860,13 +6868,11 @@ async fn dispatch_message(mut msg: ClientMessage, context: &mut ClientDispatchCo
         // The connect picker enumerates peers from within its already-`Hello`ed
         // session connection (feature 013/014), so the local-only peer-list
         // queries are answered here too — not only on the pre-`Hello` transient
-        // path. Gated to LOCAL connections: a remote (tailnet/LAN) peer must never
-        // enumerate this machine's tailnet/LAN view, so a remote sender falls
-        // through to the ignore arm (the same guarantee the pre-`Hello` path gets
+        // path. LOCAL connections only: a remote (tailnet/LAN) peer must never
+        // enumerate this machine's tailnet/LAN view, so `remote_access` drops a
+        // remote sender's above (the same guarantee the pre-`Hello` path gets
         // from `establish_client_window` refusing non-`Hello` frames).
-        msg @ (ClientMessage::ListRemotePeers | ClientMessage::ListLanPeers)
-            if !context.is_remote =>
-        {
+        msg @ (ClientMessage::ListRemotePeers | ClientMessage::ListLanPeers) => {
             dispatch_local_query_message(msg, context).await;
         }
         msg @ (ClientMessage::MirrorViewport { .. }
@@ -6921,7 +6927,7 @@ async fn dispatch_clipboard_answer(msg: ClientMessage, context: &mut ClientDispa
 /// (013 tailnet) and `ListLanPeers` (014 LAN) — that arrive on the connecting
 /// client's live post-`Hello` session connection. Split out of
 /// [`dispatch_message`] to keep its match under Clippy's cognitive-complexity
-/// budget; the caller has already gated this to local connections, so both
+/// budget; [`remote_access`] has already dropped a remote sender's, so both
 /// replies stay local-socket only.
 async fn dispatch_local_query_message(msg: ClientMessage, context: &mut ClientDispatchContext<'_>) {
     match msg {
@@ -6936,18 +6942,15 @@ async fn dispatch_local_query_message(msg: ClientMessage, context: &mut ClientDi
 /// Deliver the owning user's decision on a pending LAN device approval
 /// (feature 014, contracts/lan-protocol.md). Local-socket only: the GUI answers
 /// the prompt, so a decision arriving over any remote transport (a peer past
-/// `Hello`) is IGNORED — a remote device must never approve another device's
-/// pending connection. Correlates by `request_id` via
-/// [`PendingApprovals::resolve`]; a stale/duplicate id is a harmless no-op.
+/// `Hello`) never gets here — [`remote_access`] drops it, because a remote
+/// device must never approve another device's pending connection. Correlates
+/// by `request_id` via [`PendingApprovals::resolve`]; a stale/duplicate id is a
+/// harmless no-op.
 fn handle_lan_approval_decision(
     context: &ClientDispatchContext<'_>,
     request_id: u64,
     approve: bool,
 ) {
-    if context.is_remote {
-        debug!(request_id, "ignoring LanApprovalDecision from a remote connection");
-        return;
-    }
     context.server.remote_control.pending_approvals.resolve(request_id, approve);
 }
 
@@ -7741,21 +7744,11 @@ async fn beads_detail_request_root(
     workspaces.window_workspace_root(request.window_id, request.workspace_id).map(Path::to_path_buf)
 }
 
-/// Requests that act on this machine's app rather than on a window: quitting
-/// every client, or installing and dismissing an update. A peer controls
-/// windows and may send none of them.
-fn is_app_lifecycle_request(msg: &ClientMessage) -> bool {
-    matches!(
-        msg,
-        ClientMessage::QuitAll | ClientMessage::TriggerUpdate | ClientMessage::DismissUpdate
-    )
-}
-
+/// Window-scoped requests, plus the three that act on this machine's app
+/// rather than on a window: quitting every client, or installing and dismissing
+/// an update. A peer controls windows, so [`remote_access`] drops those three
+/// from a remote connection before they get here.
 async fn dispatch_window_message(msg: ClientMessage, context: &mut ClientDispatchContext<'_>) {
-    if context.is_remote && is_app_lifecycle_request(&msg) {
-        debug!(?msg, "ignoring an app lifecycle request from a remote connection");
-        return;
-    }
     match msg {
         ClientMessage::CloseWindow { window_id: target_window } => {
             handle_close_window(target_window, context).await;
@@ -16120,11 +16113,46 @@ mod tests {
         for request in
             [ClientMessage::QuitAll, ClientMessage::TriggerUpdate, ClientMessage::DismissUpdate]
         {
-            assert!(is_app_lifecycle_request(&request), "{request:?} must be refused");
+            assert_eq!(
+                remote_access(&request),
+                RemoteAccess::LocalOnly,
+                "{request:?} must be refused"
+            );
         }
-        assert!(!is_app_lifecycle_request(&ClientMessage::ListWindows));
+        assert_eq!(remote_access(&ClientMessage::ListWindows), RemoteAccess::Peer);
         // Quitting is in-session only: no pre-`Hello` frame reaches it.
         assert!(!is_transient_first_frame(&ClientMessage::QuitAll));
+    }
+
+    // @lat: [[test#Test Harness#Server lifecycle#A peer cannot answer the host's approval prompt]]
+    #[tokio::test]
+    async fn a_peer_cannot_answer_the_hosts_approval_prompt() {
+        let (socket, _reader) = unix_stream_pair();
+        let writer = test_shared_writer(socket);
+        let attached_ids = Arc::new(Mutex::new(HashSet::new()));
+        let server = transfer_server_state(
+            Arc::new(RwLock::new(WorkspaceManager::new(Vec::new()))),
+            new_live_session_registry(),
+            new_window_shares(),
+        );
+        let ticket = server.remote_control.pending_approvals.begin().expect("a pending approval");
+        let request_id = ticket.request_id();
+        let mut context = ClientDispatchContext {
+            server: &server,
+            writer: &writer,
+            attached_ids: &attached_ids,
+            window_id: WindowId::new(),
+            is_remote: true,
+        };
+
+        let approve = ClientMessage::LanApprovalDecision { request_id, approve: true };
+        dispatch_message(approve, &mut context).await;
+        context.is_remote = false;
+        let decline = ClientMessage::LanApprovalDecision { request_id, approve: false };
+        dispatch_message(decline, &mut context).await;
+
+        // The peer's approval never resolved the hold; the host's own answer did.
+        assert!(matches!(ticket.wait(APPROVAL_TIMEOUT).await, ApprovalOutcome::Declined));
     }
 
     // @lat: [[test#Test Harness#Server lifecycle#Agent requests are a transient local action]]
