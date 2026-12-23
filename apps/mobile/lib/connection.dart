@@ -27,9 +27,13 @@ typedef FoundHost = ({String name, SavedHost host});
 /// attached session's frames, control and the ordered input queue. Screens
 /// listen to it and never talk to the bridge themselves.
 class Connection extends ChangeNotifier with WidgetsBindingObserver {
-  Connection() {
+  /// [dial] makes the dialer of each attempt. A test hands in one that
+  /// answers as told, which is how a failing link is reached without one.
+  Connection({Dial Function() dial = Dial.new}) : _newDial = dial {
     WidgetsBinding.instance.addObserver(this);
   }
+
+  final Dial Function() _newDial;
 
   final saved = SavedState();
 
@@ -290,7 +294,7 @@ class Connection extends ChangeNotifier with WidgetsBindingObserver {
       }
       final credential = demo ? null : await _credential();
       if (_disposed || generation != _generation || !_foreground) return;
-      final dial = Dial();
+      final dial = _newDial();
       _dial = dial;
       _set(() {
         status = demo

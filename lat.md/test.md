@@ -318,6 +318,19 @@ changes the host grid only while controlling, narrower on a phone and wider on
 an iPad; release returns it to 80 columns.
 Ordinary tests never start this listener, and no user shell or live server is used.
 
+`connection_link_test.dart` runs the real `Connection` against a computer
+that fails on demand. `Connection` is handed the function that makes each
+attempt's dialer; `FakeHost` and `FakeRemote` in `test/support.dart` stand in
+for the bridge's dial and session, while which failures mean a lost link stays
+the Rust side's answer. On the test's own clock it requires a dropped link to
+be redialled after 0.5, 1, 2, 4 and 8 seconds and then left to the user, with
+or without a session open; a redial that connects to reopen that session and
+start the count again; a session gone by then to be reported and not
+reopened; a first dial that fails, and a link ended by a refusal, to redial
+nothing; a refused request that leaves the link up to keep it; control that
+ends to drop unsent strokes and latched modifiers; and input cut off mid-send
+or left unconfirmed to leave a warning the reconnect keeps, never sent again.
+
 The driver passes `--no-uninstall` to `flutter test` and `--keep-app-running`
 to `flutter drive`, because both otherwise uninstall the app when they finish
 and an uninstall takes its home-screen icon with it; it force-stops the app
