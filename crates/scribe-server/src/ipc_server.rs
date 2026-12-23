@@ -15548,7 +15548,7 @@ mod tests {
         let (socket, mut reader) = unix_stream_pair();
         let writer = test_shared_writer(socket);
         let window_id = WindowId::new();
-        let participant = Participant::local(&writer, false);
+        let participant = Participant::local(&writer);
         let attached_ids = Arc::clone(&participant.attached_ids);
         let shares = new_window_shares();
         shares.write().await.insert(
@@ -18242,7 +18242,7 @@ mod tests {
 
         let refusal: ServerMessage = read_message(&mut displaced_client).await.unwrap();
         assert!(
-            matches!(refusal, ServerMessage::Error { message } if message.contains("no longer holds"))
+            matches!(refusal, ServerMessage::Error { message, .. } if message.contains("no longer holds"))
         );
         // The controller's own action is the first thing its client is asked
         // to run: the displaced connection's `CloseTab` never reached it.
