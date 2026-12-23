@@ -7064,14 +7064,7 @@ async fn dispatch_session_message(msg: ClientMessage, context: &mut ClientDispat
             .await;
         }
         ClientMessage::CloseSession { session_id } => {
-            handle_close_session(
-                session_id,
-                &context.server.workspace_manager,
-                &context.server.live_sessions,
-                &context.server.window_shares,
-                context.attached_ids,
-            )
-            .await;
+            handle_close_session(session_id, context.server, context.attached_ids).await;
             context.server.workspace_manager.write().await.remove_session_from_window(session_id);
         }
         ClientMessage::Resize { session_id, size } => {
@@ -9975,11 +9968,10 @@ fn signal_if_handoff_session(session_id: SessionId, session: &LiveSession) {
 /// explicitly issues a `CloseSession`.
 async fn handle_close_session(
     session_id: SessionId,
-    workspace_manager: &Arc<RwLock<WorkspaceManager>>,
-    live_sessions: &LiveSessionRegistry,
-    window_shares: &WindowShares,
+    server: &IpcServerState,
     attached_ids: &AttachedSessionIds,
 ) {
+    let IpcServerState { workspace_manager, live_sessions, window_shares, .. } = server;
     if !attached_contains(attached_ids, session_id).await {
         tracing::warn!(%session_id, "client sent CloseSession for unattached session");
         return;
@@ -9995,6 +9987,11 @@ async fn handle_close_session(
     // Step 2 — released. Nothing below reacquires it, and the workspace guard
     // is only taken once this one is gone.
     //
+    // Forget the env-store state now that hook ingress can no longer find the
+    // session. Dropping the persist scheduler here, well ahead of the envelope
+    // delete below, is what keeps an armed debounce from writing the envelope
+    // back after that delete.
+    server.env_store.forget_session(session_id).await;
     // Capture envelope coordinates before the session value is dropped so
     // we can fire the delete after SIGHUP cleanup. Cloned (rather than
     // moved) to keep the existing `drop(removed)` ordering.
@@ -10043,7 +10040,8 @@ async fn handle_close_session(
     // Best-effort envelope + DEK delete. `delete_envelope` is idempotent
     // and swallows `NotFound`, so it's safe to call when the feature was
     // off at create time (no envelope ever existed) or when the persist
-    // scheduler had not yet flushed a first write. Failures are logged
+    // scheduler had not yet flushed a first write — the scheduler was
+    // dropped above, so it cannot flush one afterwards. Failures are logged
     // but do not block the close.
     if let Some((window_id, launch_id)) = envelope_coords
         && let Err(err) = crate::env_store::store::delete_envelope(window_id, &launch_id).await
@@ -10132,6 +10130,11 @@ async fn handle_close_window(window_id: WindowId, context: &ClientDispatchContex
                 .iter()
                 .filter_map(|&sid| sessions.remove(&sid).map(|session| (sid, session))),
         );
+    }
+    // Forget each session's env-store state before the envelope sweep below,
+    // so no armed persist debounce can write an envelope back after it.
+    for &sid in &session_ids {
+        context.server.env_store.forget_session(sid).await;
     }
     // Step 2 — released. For handoff-restored sessions (`pty: None`) we signal
     // explicitly; fresh sessions keep their `PtyGuard`, torn down below. Exit
@@ -16331,6 +16334,80 @@ mod tests {
             dispatch_message(ClientMessage::CloseSession { session_id }, &mut ctx).await;
         }
         assert!(attached_ids.lock().await.is_empty());
+    }
+
+    /// An explicit close takes the session's env-store state with it. The
+    /// store used to keep every closed session's baseline (its full exported
+    /// environment), delta and persist scheduler until the server exited,
+    /// and a scheduler left armed could write the envelope back after the
+    /// close had deleted it.
+    #[tokio::test]
+    async fn explicit_close_forgets_the_sessions_env_store_state() {
+        let (socket, _reader) = unix_stream_pair();
+        let writer = test_shared_writer(socket);
+        let window_id = WindowId::new();
+        let participant = Participant::local(&writer, false);
+        let attached_ids = Arc::clone(&participant.attached_ids);
+        let shares = new_window_shares();
+        shares.write().await.insert(
+            window_id,
+            WindowShare::new(
+                participant,
+                scribe_config::SharingMode::FreeForAll,
+                scribe_config::ControlAcquisition::FreeClaim,
+                None,
+            ),
+        );
+        let server = transfer_server_state(
+            Arc::new(RwLock::new(WorkspaceManager::new(Vec::new()))),
+            new_live_session_registry(),
+            shares,
+        );
+        let mut ctx = ClientDispatchContext {
+            server: &server,
+            writer: &writer,
+            attached_ids: &attached_ids,
+            window_id,
+            is_remote: false,
+        };
+        for _ in 0..2 {
+            let create = ClientMessage::CreateSession {
+                workspace_id: WorkspaceId::new(),
+                split_direction: None,
+                cwd: None,
+                size: Some(viewport(80, 24)),
+                command: Some(vec!["/bin/cat".into()]),
+                ai_launch: None,
+                shell_tool: None,
+                env_envelope_id: None,
+            };
+            dispatch_message(create, &mut ctx).await;
+        }
+        let ids = server.workspace_manager.read().await.sessions_for_window(window_id);
+        assert_eq!(ids.len(), 2);
+        // Baseline and delta only: no persist is scheduled, so nothing here
+        // reaches the keystore or the state directory.
+        for &session_id in &ids {
+            let baseline = crate::env_store::StartupBaseline {
+                vars: std::collections::BTreeMap::from([("PATH".to_owned(), "/bin".to_owned())]),
+                captured_at: std::time::Instant::now(),
+            };
+            server.env_store.record_baseline(session_id, baseline).await;
+            let change = crate::env_store::EnvChangeEvent {
+                added: vec![("FOO".to_owned(), "bar".to_owned())],
+                removed: Vec::new(),
+            };
+            assert!(server.env_store.fold_event(session_id, change).await);
+        }
+
+        dispatch_message(ClientMessage::CloseSession { session_id: ids[0] }, &mut ctx).await;
+        assert!(!server.env_store.has_baseline(ids[0]).await, "CloseSession must forget");
+        assert!(server.env_store.current_delta(ids[0]).await.is_none());
+        assert!(server.env_store.has_baseline(ids[1]).await, "an open session keeps its state");
+
+        dispatch_message(ClientMessage::CloseWindow { window_id }, &mut ctx).await;
+        assert!(!server.env_store.has_baseline(ids[1]).await, "CloseWindow must forget");
+        assert!(server.env_store.current_delta(ids[1]).await.is_none());
     }
 
     #[tokio::test]
