@@ -1233,7 +1233,10 @@ async fn a_pause_applies_a_synchronized_update_the_reader_was_still_buffering() 
     fx.child_writes(BEGIN_SYNC);
     fx.child_writes(b"frame-part-one");
     let buffered = base + 8 + 14;
-    fx.wait_for_commit(buffered).await;
+    // At least, not exactly: on a stalled machine the processor's own
+    // timeout may flush before this looks, which adds its one commit step
+    // early and changes nothing asserted below.
+    fx.wait_until("the frame was consumed", |fx| fx.attach.term_commit.get() >= buffered).await;
 
     let pause =
         ipc_server::pause_pty_readers_for_handoff(&fx.registry, std::time::Duration::from_secs(5))
@@ -1568,14 +1571,16 @@ fn a_state_send_to_a_receiver_that_stopped_reading_ends_at_its_deadline() {
     // A long timeout left on the socket by an earlier step must not decide
     // how long this one waits: each attempt is armed with what is left.
     ours.set_write_timeout(Some(std::time::Duration::from_secs(30))).unwrap();
+    // Built before the clock starts: generating four megabytes can take
+    // longer than the whole step on a busy machine, and a step that is over
+    // before its first attempt arms nothing.
+    let state = oversized_state();
+    let step = std::time::Duration::from_millis(500);
     let started = std::time::Instant::now();
 
     let error = crate::handoff::send_state_bytes(
-        crate::handoff::BoundedStep::new(
-            ours.as_fd(),
-            started + std::time::Duration::from_millis(200),
-        ),
-        &oversized_state(),
+        crate::handoff::BoundedStep::new(ours.as_fd(), started + step),
+        &state,
     )
     .unwrap_err();
 
@@ -1585,10 +1590,7 @@ fn a_state_send_to_a_receiver_that_stopped_reading_ends_at_its_deadline() {
         "the step must end at its deadline, not after a full socket timeout"
     );
     let armed = ours.write_timeout().unwrap().expect("a timeout must be armed");
-    assert!(
-        armed <= std::time::Duration::from_millis(200),
-        "the last wait was armed with {armed:?}, more than the step had left"
-    );
+    assert!(armed <= step, "the last wait was armed with {armed:?}, more than the step had left");
 }
 
 // @lat: [[server#Server#Handoff#Sender Bounds]]
