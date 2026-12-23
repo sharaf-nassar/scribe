@@ -406,18 +406,34 @@ impl ReaderPause {
     /// whatever parked rather than stalling the upgrade. A straggler's pause
     /// stays requested, so it still parks the moment it gets back to its loop.
     pub async fn wait_parked(&self, timeout: Duration) -> usize {
-        let deadline = Instant::now() + timeout;
-        let mut unparked = 0usize;
-        for gate in &self.gates {
-            // One deadline for the whole set: the readers park in parallel, so
-            // the bound is paid once rather than once per session. Past it,
-            // each remaining gate is still polled once, so a reader that did
-            // park is never miscounted.
-            if tokio::time::timeout_at(deadline, gate.reader_quiesced()).await.is_err() {
-                unparked = unparked.saturating_add(1);
+        wait_gates_parked(&self.gates, timeout).await
+    }
+
+    /// Extend this pause to every gate in `gates` it does not hold yet, and
+    /// wait up to `timeout` for those to park. Returns how many were added
+    /// and how many of them had not acknowledged by then.
+    ///
+    /// The snapshot calls this with the gates of exactly the sessions it is
+    /// about to serialize, read under the same registry guard, so a session
+    /// created after the first pause went out can never be snapshotted with
+    /// its reader still running.
+    pub async fn cover(
+        &mut self,
+        gates: Vec<Arc<SessionExitGate>>,
+        timeout: Duration,
+    ) -> (usize, usize) {
+        let first_new = self.gates.len();
+        for gate in gates {
+            if !self.gates.iter().any(|held| Arc::ptr_eq(held, &gate)) {
+                gate.request_pause();
+                self.gates.push(gate);
             }
         }
-        unparked
+        let added = self.gates.get(first_new..).unwrap_or_default();
+        if added.is_empty() {
+            return (0, 0);
+        }
+        (added.len(), wait_gates_parked(added, timeout).await)
     }
 
     /// How many readers this pause covers.
@@ -435,6 +451,23 @@ impl ReaderPause {
     pub fn commit(mut self) {
         self.resume_on_drop = false;
     }
+}
+
+/// Wait until every reader behind `gates` is parked or ended, giving up at
+/// `timeout`; returns how many had not acknowledged by then.
+async fn wait_gates_parked(gates: &[Arc<SessionExitGate>], timeout: Duration) -> usize {
+    let deadline = Instant::now() + timeout;
+    let mut unparked = 0usize;
+    for gate in gates {
+        // One deadline for the whole set: the readers park in parallel, so the
+        // bound is paid once rather than once per session. Past it, each
+        // remaining gate is still polled once, so a reader that did park is
+        // never miscounted.
+        if tokio::time::timeout_at(deadline, gate.reader_quiesced()).await.is_err() {
+            unparked = unparked.saturating_add(1);
+        }
+    }
+    unparked
 }
 
 impl Drop for ReaderPause {

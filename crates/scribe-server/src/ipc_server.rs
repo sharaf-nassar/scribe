@@ -14084,15 +14084,51 @@ impl LiveSession {
 pub async fn serialize_live_for_handoff(
     live_sessions: &LiveSessionRegistry,
 ) -> (Vec<HandoffSession>, Vec<Arc<OwnedFd>>) {
+    serialize_live_sessions(live_sessions, None).await
+}
+
+/// [`serialize_live_for_handoff`] for the handoff itself: every session that
+/// goes into the payload is covered by `readers` before it is snapshotted.
+///
+/// [`pause_pty_readers_for_handoff`] read the registry once, earlier, and a
+/// session created since then has a reader nobody paused. The set serialized
+/// here and the set paused must be the same set, so the gates are taken under
+/// the very guard that stages the sessions and the pause is extended to any
+/// it does not hold, waiting at most `timeout` for those readers to park.
+pub async fn serialize_paused_live_for_handoff(
+    live_sessions: &LiveSessionRegistry,
+    readers: &mut ReaderPause,
+    timeout: std::time::Duration,
+) -> (Vec<HandoffSession>, Vec<Arc<OwnedFd>>) {
+    serialize_live_sessions(live_sessions, Some((readers, timeout))).await
+}
+
+async fn serialize_live_sessions(
+    live_sessions: &LiveSessionRegistry,
+    cover: Option<(&mut ReaderPause, std::time::Duration)>,
+) -> (Vec<HandoffSession>, Vec<Arc<OwnedFd>>) {
     // Copy the sync metadata and clone the per-session lock handles under the
     // registry guard, then release it: the Term and image-seam locks below are
     // awaited, and the registry must never be held across an `.await` (see
     // [`LiveSessionRegistry`]), or every attach/create/close stalls for the
     // whole snapshot walk.
-    let staged: Vec<StagedHandoffSession> = {
+    let (staged, gates): (Vec<StagedHandoffSession>, Vec<Arc<SessionExitGate>>) = {
         let sessions = live_sessions.read().await;
-        sessions.iter().map(|(&id, live)| live.stage_for_handoff(id)).collect()
+        sessions
+            .iter()
+            .map(|(&id, live)| (live.stage_for_handoff(id), Arc::clone(&live.handles.exit_gate)))
+            .unzip()
     };
+    if let Some((readers, timeout)) = cover {
+        let (added, unparked) = readers.cover(gates, timeout).await;
+        if added > 0 {
+            warn!(
+                added,
+                unparked,
+                "sessions appeared after the handoff pause went out; paused them before the snapshot"
+            );
+        }
+    }
     let mut handoff_sessions = Vec::with_capacity(staged.len());
     let mut fds = Vec::with_capacity(staged.len());
     // One export per payload, so the shared image-byte ceiling is charged
@@ -14269,9 +14305,14 @@ pub const READER_PAUSE_TIMEOUT: std::time::Duration = READER_JOIN_TIMEOUT;
 /// The master fds the handoff passes share one open file description with the
 /// ones this process keeps, so a byte this process reads after a session's
 /// snapshot never reaches the successor's Term. Call this before
-/// `serialize_live_for_handoff` and hold the returned [`ReaderPause`] until the
-/// handoff's outcome is known: dropping it resumes every reader, and only
-/// `commit` — after the successor's ACK — leaves them parked.
+/// [`serialize_paused_live_for_handoff`], pass it the returned
+/// [`ReaderPause`], and hold that until the handoff's outcome is known:
+/// dropping it resumes every reader, and only `commit` — after the
+/// successor's ACK — leaves them parked.
+///
+/// This first pass parks the bulk of the readers in parallel before the
+/// snapshot holds any lock; the snapshot itself then covers whatever session
+/// was created in between.
 ///
 /// The wait is bounded by `timeout`. Readers that had not parked by then are
 /// logged and the handoff proceeds without them.
