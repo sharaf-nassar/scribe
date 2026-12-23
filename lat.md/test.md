@@ -6948,6 +6948,12 @@ A selection anchored on the oldest surviving scrollback line is dropped outright
 
 [[crates/scribe-client/src/terminal.rs#DisplayOnlyTerminal#trim_history]] clears it because alacritty's `Line` addressing has no notion of a row that no longer exists — a selection left anchored above the new history floor would index past the ring buffer's surviving length on the next read.
 
+### The display ring follows the configured scrollback
+
+A display grid built with a scrollback capacity keeps exactly that many rows of history, below or above the grid library's default, and a trim regrows the ring to that capacity.
+
+[[crates/scribe-client/src/terminal.rs#DisplayOnlyTerminal#set_scrollback_lines]] changes it live: a shrink drops the oldest rows, reports the count and clears the selection, and a grow drops nothing. At the window level the configured `terminal.scrollback_lines`, clamped to the shared maximum, reaches panes minted afterwards and panes already live, and a shrink shifts a live pane's prompt marks by the rows it dropped.
+
 ### A resize drops a selection it can no longer address
 
 A line selection ending on the last column is dropped outright when the pane loses columns, and a live drag is dropped with it, both on a local resize and on the reshape an authoritative rebuild performs.

@@ -728,6 +728,12 @@ A split window shows several live terminals at once, so  keys one  per session i
 
 The coalescing drain already carries a `SessionId` with every batch, so  advances the grid the batch names and a background pane's burst can never land in the focused pane's scrollback. `PtyOutput` / `SessionReplay` / `ScreenSnapshot` are gated on the set of attached sessions () rather than on the single focused one, because every pane streams.
 
+#### Scrollback capacity
+
+Each display grid is built with the configured `terminal.scrollback_lines`, the same capacity the server builds the session's own grid with, clamped to the shared [[crates/scribe-common/src/config.rs#MAX_SCROLLBACK_LINES]].
+
+[[crates/scribe-client/src/main.rs#apply_scrollback_capacity]] runs when a window reads its config and on every config reload: it records the capacity on [[crates/scribe-client/src/terminal.rs#PaneGrids]] for panes minted later and applies it to live panes through [[crates/scribe-client/src/terminal.rs#DisplayOnlyTerminal#set_scrollback_lines]]. A shrink that drops rows clears that pane's selection and shifts its prompt marks, as a server-driven trim does. The settings stepper is bounded by the same maximum.
+
 #### Parsing off the registry lock
 
 A VTE parse is the longest thing the client does with a lock held, so [[crates/scribe-client/src/terminal.rs#PaneGrids]] guards only its own map and every parse runs with that lock released.

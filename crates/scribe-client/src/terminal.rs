@@ -300,8 +300,10 @@ pub struct DisplayOnlyTerminal {
     /// lazily. Invalidated by [`Self::make_content`], which is the one place
     /// every path that can move a visible cell already funnels through.
     urls: PaneUrlCache,
-    /// Scrollback capacity this grid was built with, restored after a
-    /// [`Self::trim_history`] shrinks the ring to drop rows.
+    /// Scrollback capacity of this grid, restored after a
+    /// [`Self::trim_history`] shrinks the ring to drop rows. Follows the
+    /// configured `terminal.scrollback_lines` through
+    /// [`Self::set_scrollback_lines`].
     scrollback_lines: usize,
     /// Scrollback rows above the viewport a tab mirror taller than this pane
     /// asked to see; `0` (no mirror) publishes none.
@@ -310,13 +312,34 @@ pub struct DisplayOnlyTerminal {
     history: Arc<Vec<Arc<Vec<Cell>>>>,
 }
 
+/// The scrollback capacity a display grid has before a configured value
+/// reaches it.
+fn default_scrollback_lines() -> usize {
+    Config::default().scrolling_history
+}
+
+/// The display grid's `Term` options at a given scrollback capacity.
+fn display_term_config(scrollback_lines: usize) -> Config {
+    Config {
+        kitty_keyboard: true,
+        osc52: Osc52::Disabled,
+        scrolling_history: scrollback_lines,
+        ..Config::default()
+    }
+}
+
 impl DisplayOnlyTerminal {
-    /// Creates an empty terminal at the dimensions sent with `AttachSessions`.
+    /// Creates an empty terminal at the dimensions sent with `AttachSessions`,
+    /// with the grid library's default scrollback capacity.
     pub fn new(columns: usize, lines: usize) -> Self {
+        Self::with_scrollback(columns, lines, default_scrollback_lines())
+    }
+
+    /// Creates an empty terminal whose ring keeps `scrollback_lines` rows of
+    /// history, the capacity the server builds the session's own grid with.
+    pub fn with_scrollback(columns: usize, lines: usize, scrollback_lines: usize) -> Self {
         let dimensions = TerminalDimensions { columns, lines };
-        let config = Config { kitty_keyboard: true, osc52: Osc52::Disabled, ..Config::default() };
-        let scrollback_lines = config.scrolling_history;
-        let term = Term::new(config, &dimensions, VoidListener);
+        let term = Term::new(display_term_config(scrollback_lines), &dimensions, VoidListener);
         let mut terminal = Self {
             term,
             output_processor: vte::ansi::Processor::new(),
@@ -662,6 +685,32 @@ impl DisplayOnlyTerminal {
     pub fn trim_history(&mut self, kept_rows: usize) -> usize {
         let dropped = self.trim_history_without_publish(kept_rows);
         if dropped > 0 {
+            self.make_content();
+        }
+        dropped
+    }
+
+    /// Change the ring's scrollback capacity, returning how many of the oldest
+    /// rows a shrink dropped.
+    ///
+    /// Growing only raises the limit later output fills. Shrinking below the
+    /// rows already held drops the oldest of them, exactly as the server's own
+    /// grid does on the same config reload, so the caller forwards the count to
+    /// the absolute-row anchors the way it does for [`Self::trim_history`], and
+    /// the selection goes for the reason given there. Rows dropped from the
+    /// primary screen while the alternate screen is showing are not counted:
+    /// the hidden grid's history cannot be read.
+    pub fn set_scrollback_lines(&mut self, scrollback_lines: usize) -> usize {
+        if scrollback_lines == self.scrollback_lines {
+            return 0;
+        }
+        self.scrollback_lines = scrollback_lines;
+        let before = self.history_size();
+        self.term.set_options(display_term_config(scrollback_lines));
+        let dropped = before.saturating_sub(self.history_size());
+        if dropped > 0 {
+            self.bump_content_revision();
+            self.selection.clear();
             self.make_content();
         }
         dropped
@@ -1435,8 +1484,13 @@ pub struct PaneGrid {
 }
 
 impl PaneGrid {
+    #[cfg(test)]
     fn new(columns: usize, lines: usize) -> Self {
-        let terminal = DisplayOnlyTerminal::new(columns, lines);
+        Self::with_scrollback(columns, lines, default_scrollback_lines())
+    }
+
+    fn with_scrollback(columns: usize, lines: usize, scrollback_lines: usize) -> Self {
+        let terminal = DisplayOnlyTerminal::with_scrollback(columns, lines, scrollback_lines);
         let published = Arc::new(PaneFrame::capture(&terminal));
         Self {
             stream: Mutex::new(PaneStream { queue: SyncFrameQueue::default(), terminal }),
@@ -1647,22 +1701,43 @@ pub struct PaneGrids {
     /// published a per-pane size for its session.
     default_columns: usize,
     default_lines: usize,
+    /// Scrollback capacity a freshly minted grid is built with: the configured
+    /// `terminal.scrollback_lines` once the window has read it.
+    scrollback_lines: usize,
     grids: HashMap<SessionId, Arc<PaneGrid>>,
 }
 
 impl PaneGrids {
     /// Create an empty set whose grids default to `columns` x `lines`.
     pub fn new(columns: usize, lines: usize) -> Self {
-        Self { default_columns: columns, default_lines: lines, grids: HashMap::new() }
+        Self {
+            default_columns: columns,
+            default_lines: lines,
+            scrollback_lines: default_scrollback_lines(),
+            grids: HashMap::new(),
+        }
+    }
+
+    /// Set the scrollback capacity later grids are built with, reporting
+    /// whether it changed.
+    ///
+    /// Grids are minted lazily and outlive a config reload, so on a change the
+    /// caller also applies the capacity to every live pane through
+    /// [`DisplayOnlyTerminal::set_scrollback_lines`], with this lock released.
+    pub fn set_scrollback_lines(&mut self, scrollback_lines: usize) -> bool {
+        let changed = self.scrollback_lines != scrollback_lines;
+        self.scrollback_lines = scrollback_lines;
+        changed
     }
 
     /// Take a handle on `session_id`'s pane, creating it at the default
     /// geometry. Release the registry lock before using the handle.
     pub fn pane(&mut self, session_id: SessionId) -> Arc<PaneGrid> {
         let (columns, lines) = (self.default_columns, self.default_lines);
-        Arc::clone(
-            self.grids.entry(session_id).or_insert_with(|| Arc::new(PaneGrid::new(columns, lines))),
-        )
+        let scrollback_lines = self.scrollback_lines;
+        Arc::clone(self.grids.entry(session_id).or_insert_with(|| {
+            Arc::new(PaneGrid::with_scrollback(columns, lines, scrollback_lines))
+        }))
     }
 
     /// A handle on `session_id`'s pane only when one already exists, so a
@@ -2132,6 +2207,42 @@ mod tests {
         assert_eq!(dropped, 5);
         assert!(!terminal.has_selection());
         assert_eq!(terminal.selection_text(), None);
+    }
+
+    // @lat: [[test#GPUI Terminal Viewport#The display ring follows the configured scrollback]]
+    #[gpui::test]
+    fn display_ring_honours_configured_scrollback() {
+        let numbered =
+            |count: usize| (1..=count).map(|n| format!("l{n:05}")).collect::<Vec<_>>().join("\r\n");
+
+        // A small capacity caps the ring well below the library default.
+        let mut small = DisplayOnlyTerminal::with_scrollback(20, 3, 50);
+        small.feed_output(numbered(200).as_bytes());
+        assert_eq!(small.history_size(), 50);
+
+        // A trim regrows the ring to the configured capacity, not the default.
+        assert_eq!(small.trim_history(4), 46);
+        small.feed_output(numbered(200).as_bytes());
+        assert_eq!(small.history_size(), 50);
+
+        // A live shrink drops the oldest rows and reports how many went, with
+        // the selection anchored in them; a live grow drops nothing.
+        assert!(small.scroll_to_abs(0));
+        small.begin_selection(ViewportPoint { row: 0, col: 0 }, SelectionMode::Line);
+        small.end_selection_drag();
+        assert_eq!(small.set_scrollback_lines(10), 40);
+        assert_eq!(small.history_size(), 10);
+        assert!(!small.has_selection());
+        assert_eq!(small.set_scrollback_lines(10), 0);
+        assert_eq!(small.set_scrollback_lines(60), 0);
+        small.feed_output(numbered(200).as_bytes());
+        assert_eq!(small.history_size(), 60);
+
+        // A large capacity is not silently capped at the library default.
+        let default_cap = default_scrollback_lines();
+        let mut large = DisplayOnlyTerminal::with_scrollback(20, 3, default_cap + 500);
+        large.feed_output(numbered(default_cap + 400).as_bytes());
+        assert!(large.history_size() > default_cap);
     }
 
     // @lat: [[test#GPUI Terminal Viewport#A resize drops a selection it can no longer address]]
