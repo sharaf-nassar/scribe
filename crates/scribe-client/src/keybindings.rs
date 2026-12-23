@@ -512,11 +512,13 @@ pub enum LayoutAction {
 /// one place, in favour of the configured binding.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum OverlayChord {
-    /// Cycle the failed-link annotation visual-test demo.
+    /// Cycle the failed-link annotation visual-test demo. A test seam: see
+    /// [`TEST_SEAM_CHORDS`].
     AnnotationDemo,
     /// Open the close-confirmation dialog.
     CloseDialog,
-    /// Open the clipboard-confirmation dialog.
+    /// Open a demo clipboard-confirmation dialog. A test seam: see
+    /// [`TEST_SEAM_CHORDS`].
     ClipboardDialog,
     /// Toggle vi / copy mode over the terminal grid.
     ///
@@ -528,19 +530,54 @@ pub enum OverlayChord {
     ViMode,
 }
 
-/// The fixed chord for each [`OverlayChord`].
+/// The fixed chord for each user-facing [`OverlayChord`].
 ///
 /// Every entry is deliberately kept off the default binding table so the
 /// overlays stay reachable out of the box: `ctrl+shift+q` (`close_tab`) and
 /// `ctrl+shift+n` (`new_window`) are user actions and are therefore NOT used
 /// here. A rebind can still move a user action onto one of these chords, which
 /// [`translate_overlay_chord`] resolves in the user's favour.
-pub const OVERLAY_CHORDS: [(&str, OverlayChord); 4] = [
+pub const OVERLAY_CHORDS: [(&str, OverlayChord); 2] =
+    [("ctrl+shift+d", OverlayChord::CloseDialog), ("ctrl+shift+space", OverlayChord::ViMode)];
+
+/// Environment switch that arms [`TEST_SEAM_CHORDS`].
+///
+/// An environment variable rather than a cargo feature because the visual E2E
+/// suite drives the staged release binaries: a feature would make the tested
+/// binary differ from the shipped one. `docker/entrypoint-visual.sh` exports
+/// it for every visual script.
+pub const TEST_SEAM_CHORDS_ENV: &str = "SCRIBE_VISUAL_TEST_SEAMS";
+
+/// The fixed chords for the visual-test seams.
+///
+/// These paint demo state a scripted test needs a deterministic way to raise.
+/// They are claimed only while [`TEST_SEAM_CHORDS_ENV`] is truthy, so on an
+/// ordinary launch both chords stay ordinary keystrokes for the terminal
+/// application.
+pub const TEST_SEAM_CHORDS: [(&str, OverlayChord); 2] = [
     ("ctrl+shift+u", OverlayChord::AnnotationDemo),
-    ("ctrl+shift+d", OverlayChord::CloseDialog),
     ("ctrl+shift+k", OverlayChord::ClipboardDialog),
-    ("ctrl+shift+space", OverlayChord::ViMode),
 ];
+
+/// Whether [`TEST_SEAM_CHORDS`] are claimed by this process.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TestSeamChords {
+    /// An ordinary launch: the seam chords are plain keystrokes.
+    Off,
+    /// A visual-test launch: the seam chords open their demos.
+    Armed,
+}
+
+impl TestSeamChords {
+    /// Resolve the switch from [`TEST_SEAM_CHORDS_ENV`]. Call once at startup.
+    #[must_use]
+    pub fn from_env() -> Self {
+        let armed = std::env::var_os(TEST_SEAM_CHORDS_ENV)
+            .as_deref()
+            .is_some_and(crate::animation::env_is_truthy);
+        if armed { Self::Armed } else { Self::Off }
+    }
+}
 
 /// Match a key event against the shell-owned overlay chords.
 ///
@@ -549,15 +586,27 @@ pub const OVERLAY_CHORDS: [(&str, OverlayChord); 4] = [
 /// binding dispatcher instead of swallowing the keystroke. That precedence is
 /// what keeps every bound action reachable no matter which chord the shell
 /// hard-codes, and it survives a rebind in either direction.
+///
+/// [`TestSeamChords::Armed`] adds [`TEST_SEAM_CHORDS`] to the table; without
+/// it those chords are not claimed and reach the terminal encoder like any
+/// other key.
 #[must_use]
-pub fn translate_overlay_chord(input: &KeyInput, bindings: &Bindings) -> Option<OverlayChord> {
+pub fn translate_overlay_chord(
+    input: &KeyInput,
+    bindings: &Bindings,
+    test_seams: TestSeamChords,
+) -> Option<OverlayChord> {
     if !input.is_down() {
         return None;
     }
     if translate_key_action(input, bindings).is_some() {
         return None;
     }
-    OVERLAY_CHORDS.iter().find_map(|(combo, chord)| {
+    let seams: &[(&str, OverlayChord)] = match test_seams {
+        TestSeamChords::Armed => &TEST_SEAM_CHORDS,
+        TestSeamChords::Off => &[],
+    };
+    OVERLAY_CHORDS.iter().chain(seams).find_map(|(combo, chord)| {
         Keybinding::parse(combo).is_some_and(|binding| binding.matches(input)).then_some(*chord)
     })
 }

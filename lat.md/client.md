@@ -3106,13 +3106,13 @@ A right-press on any tab, in the titlebar or a lower region's bar, raises the sa
 
 [[crates/scribe-client/src/main.rs#TerminalView#open_context_menu]] derives additional rows only from the cell under the pointer and matching configured rules. Blank grid without matching actions has exactly the three standard rows. Demo entries and test payloads must never be injected by the app; E2E tests supply their own data through real user inputs.
 
-[[crates/scribe-client/src/main.rs#AnnotationDemo]] is the Ctrl+Shift+U visual-test seam for failed-link feedback. It cycles default, busy-row, clamped, and top-flip anchors by inserting the same per-pane annotation state the observed opener path uses; [[crates/scribe-client/src/link_feedback.rs#AnnotationLayout]] computes every placement and [[crates/scribe-client/src/terminal_element.rs#TerminalElement#with_annotation]] paints it. `tests/e2e/visual/overlays.sh` captures every state through the live renderer.
+[[crates/scribe-client/src/main.rs#AnnotationDemo]] is the Ctrl+Shift+U visual-test seam for failed-link feedback, claimed only when the process is launched with `SCRIBE_VISUAL_TEST_SEAMS` truthy (see [[crates/scribe-client/src/keybindings.rs#TEST_SEAM_CHORDS]]); on an ordinary launch the chord reaches the terminal application. It cycles default, busy-row, clamped, and top-flip anchors by inserting the same per-pane annotation state the observed opener path uses; [[crates/scribe-client/src/link_feedback.rs#AnnotationLayout]] computes every placement and [[crates/scribe-client/src/terminal_element.rs#TerminalElement#with_annotation]] paints it. `tests/e2e/visual/overlays.sh` captures every state through the live renderer.
 
 #### Overlay Chords Yield To Bindings
 
 Surfaces with no `KeybindingsConfig` field of their own are opened from a fixed chord the shell hard-codes, and a hard-coded chord must never shadow a configured action.
 
- is that table — the annotation demo, the close dialog, the clipboard dialog, and vi mode — and  resolves a keystroke against it *after*  has had first refusal, returning `None` whenever a binding claims the key. The precedence is load-bearing because  runs ahead of : a chord claimed there never reaches the binding dispatcher at all. During the rebuild the close dialog sat on `ctrl+shift+q`, the Linux default for `close_tab`, so the action was unreachable without a rebind. The dialog moved to `ctrl+shift+d`, and the precedence rule keeps any future collision — including one a user creates by rebinding onto an overlay chord — resolved in the user's favour.
+ is that table — the close dialog and vi mode, plus the annotation demo and the demo clipboard dialog from [[crates/scribe-client/src/keybindings.rs#TEST_SEAM_CHORDS]] when the process was launched with `SCRIBE_VISUAL_TEST_SEAMS` truthy — and  resolves a keystroke against it *after*  has had first refusal, returning `None` whenever a binding claims the key. The precedence is load-bearing because  runs ahead of : a chord claimed there never reaches the binding dispatcher at all. During the rebuild the close dialog sat on `ctrl+shift+q`, the Linux default for `close_tab`, so the action was unreachable without a rebind. The dialog moved to `ctrl+shift+d`, and the precedence rule keeps any future collision — including one a user creates by rebinding onto an overlay chord — resolved in the user's favour.
 
 ### Overlay Action Routing
 
@@ -3182,7 +3182,7 @@ Each modal is one variant of  —  (quit / kill / cancel, warning about active s
 
 While a modal exists, [[crates/scribe-client/src/main.rs#TerminalView#ensure_focus]] moves GPUI keyboard focus onto its [[crates/scribe-client/src/dialog.rs#DialogView]] handle. Root dispatch applies the compositor guard, then [[crates/scribe-client/src/main.rs#TerminalView#handle_overlay_key]], before plain Tab may enter [[crates/scribe-client/src/main.rs#TerminalView#focus_next_titlebar_control]]. Tab and Shift+Tab therefore cycle only modal buttons; ordinary titlebar traversal resumes once the modal closes.
 
-The spike wires two representative modals into  — Ctrl+Shift+D opens the close dialog and Ctrl+Shift+K opens the clipboard dialog — and `tests/e2e/visual/dialogs.sh` requires both modals, their focus transitions, and safe dismissal to change the live window by bounded pixel deltas.
+The spike wires two representative modals into  — Ctrl+Shift+D opens the close dialog and Ctrl+Shift+K opens the clipboard dialog, the latter a demo with a fabricated preview that is a test seam and so claimed only under `SCRIBE_VISUAL_TEST_SEAMS` — and `tests/e2e/visual/dialogs.sh` requires both modals, their focus transitions, and safe dismissal to change the live window by bounded pixel deltas.
 
 The update confirmation is the first of the five that is a live surface rather than a demo:  routes the resolved  before dropping the overlay, so `DialogOutcome::Update` reaches  and turns into IPC (see ). The other four still only close.
 

@@ -77,7 +77,7 @@ use scribe_client::drag_drop::dropped_path_insertion;
 use scribe_client::gpui_image_lifecycle::GpuiImageCache;
 use scribe_client::input::{self, KeyInput, KeyState, KittyFlags, TerminalMode};
 use scribe_client::keybindings::{
-    KeyAction, LayoutAction, OverlayChord, any_matches, translate_key_action,
+    KeyAction, LayoutAction, OverlayChord, TestSeamChords, any_matches, translate_key_action,
     translate_overlay_chord,
 };
 use scribe_client::lan::{LanChrome, LanConnectOutcome, LanEnvSummary};
@@ -2459,6 +2459,10 @@ struct TerminalView {
     pointer: PointerState,
     /// Next state for the Ctrl+Shift+U failed-link annotation visual-test seam.
     annotation_demo: AnnotationDemo,
+    /// Whether the visual-test seam chords are claimed, read once from
+    /// `SCRIBE_VISUAL_TEST_SEAMS`. Off on an ordinary launch, where those
+    /// chords belong to the terminal application.
+    test_seam_chords: TestSeamChords,
     /// Workspace board painted this frame and whether it is pinned.
     visible_beads_boards: Vec<(WorkspaceId, bool)>,
     /// One cached strip view per visible workspace board. The entity is what
@@ -3471,6 +3475,7 @@ impl TerminalView {
             clipboard: ClipboardSurfaces::new(gate),
             pointer: PointerState::default(),
             annotation_demo: AnnotationDemo::Default,
+            test_seam_chords: TestSeamChords::from_env(),
             visible_beads_boards: Vec::new(),
             beads_strip_views: HashMap::new(),
             beads_panel_views: HashMap::new(),
@@ -13450,7 +13455,9 @@ impl TerminalView {
     /// Two things are claimed ahead of the PTY here: the configured
     /// command-palette chord, and the fixed [`OverlayChord`] table. Both
     /// decisions are read off the live bindings before anything is opened, so
-    /// a saved keybinding edit takes effect on the very next keystroke.
+    /// a saved keybinding edit takes effect on the very next keystroke. The
+    /// visual-test seam chords are in that table only when the process was
+    /// launched with them armed.
     ///
     /// Returns `false` for everything else — including a chord
     /// [`translate_overlay_chord`] declined because a configured binding claims
@@ -13462,7 +13469,7 @@ impl TerminalView {
         let bindings = self.config.bindings();
         let opens_palette =
             matches!(translate_key_action(&input, bindings), Some(KeyAction::OpenCommandPalette));
-        let chord = translate_overlay_chord(&input, bindings);
+        let chord = translate_overlay_chord(&input, bindings, self.test_seam_chords);
 
         if opens_palette {
             self.open_command_palette(cx);
@@ -13609,8 +13616,9 @@ impl TerminalView {
 
     /// A displaced remote window can leave without taking control first.
     fn handle_displaced_key(&mut self, event: &KeyDownEvent, cx: &mut Context<Self>) {
-        let chord = KeyInput::from_key_down(event)
-            .and_then(|key| translate_overlay_chord(&key, self.config.bindings()));
+        let chord = KeyInput::from_key_down(event).and_then(|key| {
+            translate_overlay_chord(&key, self.config.bindings(), self.test_seam_chords)
+        });
         if self.shared.remote_target.is_some() && matches!(chord, Some(OverlayChord::CloseDialog)) {
             self.request_window_close(cx);
         } else if LostControlState::reclaim_requested(ReclaimKey::from_keystroke(

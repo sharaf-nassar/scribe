@@ -2,6 +2,10 @@
 set -euo pipefail
 
 export SCRIBE_E2E_SANDBOX=1
+# Arm the client's visual-test seam chords (Ctrl+Shift+U annotation demo,
+# Ctrl+Shift+K demo clipboard dialog). They are off on an ordinary launch;
+# overlays.sh, dialogs.sh, terminal-links.sh and x11-focus-guard.sh drive them.
+export SCRIBE_VISUAL_TEST_SEAMS=1
 
 RESOLUTION="${RESOLUTION:-1920x1080}"
 VISUAL_APP="${SCRIBE_VISUAL_APP:-client}"
