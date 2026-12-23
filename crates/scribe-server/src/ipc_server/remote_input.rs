@@ -2,18 +2,15 @@
 //! uncommitted writes, so dropping the read loop cancels them synchronously.
 
 use super::{
-    Arc, ClientDispatchContext, ClientMessage, ConnState, FOCUS_GAINED, FOCUS_LOST, HashMap,
-    LegacyInputData, LegacyInputHandles, MAX_KEY_INPUT_BYTES, SessionId, VecDeque, WindowId,
-    attached_contains, connection_may_type, focus_reporting, guard, legacy_input_bytes,
-    owned_session_id, prepare_focus_event, prepare_key_input, prepare_paste_input,
+    ClientDispatchContext, ClientMessage, ConnState, HashMap, LegacyInputData, LegacyInputHandles,
+    SessionId, VecDeque, WindowId, attached_contains, connection_may_type, guard, owned_session_id,
+    prepare_focus_event, prepare_key_input, prepare_paste_input, pty_input,
     session_message_is_authorized, session_owned_by_window, share_connection_may_type,
 };
 use futures_util::{StreamExt as _, future::BoxFuture, stream::FuturesUnordered};
-use std::borrow::Cow;
 use std::collections::hash_map::Entry;
 use std::io;
-use std::task::{Poll, ready};
-use tokio::io::AsyncWriteExt as _;
+use std::task::{Context, Poll, ready};
 use tracing::warn;
 
 // Match the desktop outbound queue; count active heads as well as waiting frames.
@@ -105,15 +102,7 @@ impl<'a> Pending<'a> {
         self.frames += 1;
         self.paste_bytes += paste_bytes;
         let id = job.id;
-        let write: Write<'a> = Box::pin(async move {
-            let mut exit = job.handles.exit.subscribe();
-            let result = tokio::select! {
-                biased;
-                () = exit.cancelled() => Ok(()),
-                result = job.write() => result,
-            };
-            (id, paste_bytes, result)
-        });
+        let write: Write<'a> = Box::pin(async move { (id, paste_bytes, job.write().await) });
         match self.waiting.entry(id) {
             Entry::Occupied(mut lane) => lane.get_mut().push_back(write),
             Entry::Vacant(lane) => {
@@ -153,89 +142,42 @@ struct Job<'a> {
 }
 
 impl Job<'_> {
-    async fn bytes(&self) -> Cow<'_, [u8]> {
-        let data = match &self.msg {
-            ClientMessage::KeyInput { data, .. } => LegacyInputData::Key(data),
+    fn data(&self) -> LegacyInputData<'_> {
+        match &self.msg {
             ClientMessage::PasteInput { text, .. } => LegacyInputData::Paste(text),
-            ClientMessage::FocusChanged { gained, .. } if focus_reporting(&self.handles).await => {
-                return Cow::Borrowed(if gained.is_some() { FOCUS_GAINED } else { FOCUS_LOST });
-            }
-            _ => return Cow::Borrowed(&[]),
-        };
-        legacy_input_bytes(&self.handles, data).await
+            ClientMessage::FocusChanged { gained, .. } => LegacyInputData::Focus(gained.is_some()),
+            ClientMessage::KeyInput { data, .. } => LegacyInputData::Key(data),
+            _ => LegacyInputData::Key(&[]),
+        }
     }
 
+    /// Run this job's input transaction. The connection may have lost the
+    /// session or the window while the job waited, so both are asked again:
+    /// attachment and ownership once the transaction holds the writer, and
+    /// control of the window on every attempt to start the write.
     async fn write(&self) -> io::Result<()> {
-        let handles = &self.handles;
-        let handoff = Arc::clone(&handles.handoff).lock_owned().await;
-        let mut writer = Arc::clone(&handles.writer).lock_owned().await;
-        let bytes = self.bytes().await;
-        let Some(first) = bytes.chunks(MAX_KEY_INPUT_BYTES).next() else { return Ok(()) };
-        if !attached_contains(self.conn.attached_ids, self.id).await
-            || !session_owned_by_window(&self.conn.server.workspace_manager, self.id, self.window)
+        let entitled = async {
+            attached_contains(self.conn.attached_ids, self.id).await
+                && session_owned_by_window(
+                    &self.conn.server.workspace_manager,
+                    self.id,
+                    self.window,
+                )
                 .await
-        {
-            return Ok(());
-        }
-        let Some(written) = self.first_write(&mut *writer, first).await? else { return Ok(()) };
-        if written == 0 {
-            return Err(io::ErrorKind::WriteZero.into());
-        }
-        if written == bytes.len() {
-            return Ok(());
-        }
-
-        // Only a committed suffix may outlive the connection. Keep the handoff
-        // barrier to the closing marker, yielding the writer between chunks for
-        // terminal replies. Session teardown cancels even a wedged suffix.
-        let bytes = bytes.into_owned();
-        let pty = Arc::clone(&handles.writer);
-        let mut exit = handles.exit.subscribe();
-        tokio::spawn(async move {
-            let _handoff = handoff;
-            tokio::select! {
-                biased;
-                () = exit.cancelled() => Ok(()),
-                result = async {
-                    let mut chunks = bytes.chunks(MAX_KEY_INPUT_BYTES);
-                    if let Some(chunk) = chunks.next() {
-                        writer.write_all(chunk.get(written..).unwrap_or_default()).await?;
-                    }
-                    drop(writer);
-                    for chunk in chunks {
-                        pty.lock().await.write_all(chunk).await?;
-                    }
-                    Ok(())
-                } => result,
-            }
-        })
-        .await?
-    }
-
-    // Recheck even after EAGAIN. Hold the share guard only for the nonblocking
-    // poll, never while waiting for the PTY to become writable.
-    async fn first_write(
-        &self,
-        writer: &mut (impl tokio::io::AsyncWrite + Unpin),
-        first: &[u8],
-    ) -> io::Result<Option<usize>> {
+        };
+        // The share guard is the permit: the transaction holds it across the
+        // nonblocking write, so a takeover cannot land between the check and
+        // the bytes, and never while waiting for the PTY to become writable.
         let shares = &self.conn.server.window_shares;
         let mut access = std::pin::pin!(shares.read());
-        std::future::poll_fn(|cx| {
+        let permit = |cx: &mut Context<'_>| {
             let guard = ready!(access.as_mut().poll(cx));
             access.set(shares.read());
-            if !guard
+            let may_type = guard
                 .get(&self.window)
-                .is_some_and(|share| share_connection_may_type(share, self.conn.writer, &self.msg))
-                || !crate::session_control::permits_legacy_at(
-                    &self.handles.authority,
-                    self.handles.generation,
-                )
-            {
-                return Poll::Ready(Ok(None));
-            }
-            std::pin::Pin::new(&mut *writer).poll_write(cx, first).map_ok(Some)
-        })
-        .await
+                .is_some_and(|share| share_connection_may_type(share, self.conn.writer, &self.msg));
+            Poll::Ready(may_type.then_some(guard))
+        };
+        pty_input::write(&self.handles, self.data(), entitled, permit).await
     }
 }

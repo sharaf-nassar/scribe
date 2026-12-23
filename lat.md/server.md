@@ -2224,6 +2224,8 @@ When a sleeping laptop loses its connection, [[crates/scribe-server/src/ipc_serv
 
 The connection admits at most 1024 input jobs and 8 MiB of paste text, counting active jobs. Overflow closes the stream instead of dropping a command prefix. Before starting a write the server checks attachment and ownership, then rechecks control and generation on each writable attempt. No window registry lock spans a blocked write. Disconnect cancels unstarted jobs. An already started transaction retains its handoff guard through the final byte, including a bracketed paste's end marker, unless the session ends. Input never retries on another connection.
 
+Every desktop key, paste and focus write runs one transaction, [[crates/scribe-server/src/ipc_server/pty_input.rs#write]], whether its frame waited in a lane or was dispatched directly. It takes the session's input barrier and then the PTY writer, asks the caller and the input authority again before the first byte, and holds the barrier to the last one. Cancelling the session's exit gate ends it at any point. Mobile and agent input take the same two locks in the same order under their own deadlines.
+
 ### Disable and Sever
 
 Turning `remote.enabled` off must sever within 2 s (FR-016).  stops accepting, then  fires every live connection's sever channel; each connection best-effort-sends `RemoteDisconnect { reason: Disabled }` under a bounded write timeout and closes.

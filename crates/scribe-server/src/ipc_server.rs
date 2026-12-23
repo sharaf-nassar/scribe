@@ -4,6 +4,7 @@ mod ci_replay;
 mod message_policy;
 mod mobile_control;
 mod output;
+mod pty_input;
 mod remote_input;
 mod remote_policy;
 mod session_access;
@@ -113,6 +114,7 @@ pub use output::{
     spawn_output_queue,
 };
 use output::{RepairTarget, keep_batch_cost, shutdown_output_queue};
+use pty_input::{LegacyInputData, LegacyInputHandles};
 use remote_policy::{RemoteAccess, remote_access};
 use session_handles::SessionHandles;
 
@@ -8490,20 +8492,6 @@ async fn prepare_key_input(
     prepare_legacy_input(session_id, dismisses_attention, generation, live_sessions).await
 }
 
-struct LegacyInputHandles {
-    exit: Arc<SessionExitGate>,
-    generation: u64,
-    writer: Arc<Mutex<WriteHalf<scribe_pty::async_fd::AsyncPtyFd>>>,
-    authority: crate::session_control::SharedAuthority,
-    handoff: Arc<Mutex<()>>,
-    term: Arc<Mutex<alacritty_terminal::Term<scribe_pty::event_listener::ScribeEventListener>>>,
-}
-
-enum LegacyInputData<'a> {
-    Key(&'a [u8]),
-    Paste(&'a str),
-}
-
 async fn prepare_legacy_input(
     session_id: SessionId,
     dismisses_attention: bool,
@@ -8569,57 +8557,15 @@ async fn prepare_paste_input(
     prepare_legacy_input(session_id, true, generation, &context.server.live_sessions).await
 }
 
+/// Write one dispatched key or paste through the session's input
+/// transaction, logging a PTY that refused it.
 async fn write_legacy_input(
     session_id: SessionId,
     handles: LegacyInputHandles,
     data: LegacyInputData<'_>,
 ) {
-    let _handoff = handles.handoff.lock().await;
-    let mut initial = Some(handles.writer.lock().await);
-    if !crate::session_control::permits_legacy_at(&handles.authority, handles.generation) {
-        return;
-    }
-    let bytes = legacy_input_bytes(&handles, data).await;
-    // Yield the PTY lock between chunks so terminal-query replies keep flowing.
-    // The separate handoff barrier prevents a mobile claim cutting the paste.
-    for chunk in bytes.chunks(MAX_KEY_INPUT_BYTES) {
-        let mut writer = match initial.take() {
-            Some(writer) => writer,
-            None => handles.writer.lock().await,
-        };
-        if !crate::session_control::permits_legacy(&handles.authority) {
-            return;
-        }
-        if let Err(error) = writer.write_all(chunk).await {
-            warn!(%session_id, %error, "failed to write user input to PTY");
-            return;
-        }
-    }
-}
-
-async fn legacy_input_bytes<'a>(
-    handles: &LegacyInputHandles,
-    data: LegacyInputData<'a>,
-) -> Cow<'a, [u8]> {
-    match data {
-        LegacyInputData::Key(bytes) => Cow::Borrowed(bytes),
-        LegacyInputData::Paste(text) => {
-            let bracketed = handles
-                .term
-                .lock()
-                .await
-                .mode()
-                .contains(alacritty_terminal::term::TermMode::BRACKETED_PASTE);
-            if bracketed {
-                let mut bytes = Vec::with_capacity(text.len() + 12);
-                bytes.extend_from_slice(b"\x1b[200~");
-                bytes.extend_from_slice(text.as_bytes());
-                bytes.extend_from_slice(b"\x1b[201~");
-                Cow::Owned(bytes)
-            } else {
-                Cow::Borrowed(text.as_bytes())
-            }
-        }
+    if let Err(error) = pty_input::write_dispatched(&handles, data).await {
+        warn!(%session_id, %error, "failed to write user input to PTY");
     }
 }
 
@@ -8656,10 +8602,6 @@ async fn prepare_focus_event(
         .then(|| legacy_input_handles(session, authority.generation()))
 }
 
-async fn focus_reporting(handles: &LegacyInputHandles) -> bool {
-    handles.term.lock().await.mode().contains(alacritty_terminal::term::TermMode::FOCUS_IN_OUT)
-}
-
 /// Send CSI focus events to PTY sessions that have DECSET 1004 enabled.
 async fn handle_focus_changed(
     gained: Option<SessionId>,
@@ -8667,22 +8609,19 @@ async fn handle_focus_changed(
     live_sessions: &LiveSessionRegistry,
     attached_ids: &AttachedSessionIds,
 ) {
-    for (id, focused, bytes) in [(lost, false, FOCUS_LOST), (gained, true, FOCUS_GAINED)] {
+    for (id, focused) in [(lost, false), (gained, true)] {
         let Some(id) = id else { continue };
         let Some(handles) = prepare_focus_event(id, focused, live_sessions, attached_ids).await
         else {
             continue;
         };
-        if focus_reporting(&handles).await {
-            // A shared desktop's focus must not split another participant's paste.
-            let _handoff = handles.handoff.lock().await;
-            let mut writer = handles.writer.lock().await;
-            if !handles.exit.is_cancelled()
-                && crate::session_control::permits_legacy_at(&handles.authority, handles.generation)
-                && let Err(error) = writer.write_all(bytes).await
-            {
-                debug!(%error, "focus event write failed");
-            }
+        // Asked here as well as inside the transaction, so a session that
+        // wants no report never waits behind another participant's paste.
+        if pty_input::focus_reporting(&handles).await
+            && let Err(error) =
+                pty_input::write_dispatched(&handles, LegacyInputData::Focus(focused)).await
+        {
+            debug!(%error, "focus event write failed");
         }
     }
 }

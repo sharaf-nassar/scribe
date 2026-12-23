@@ -1,0 +1,178 @@
+//! The one transaction that writes desktop input to a session's PTY.
+//!
+//! A key, a paste or a focus report from a desktop window reaches the PTY
+//! through [`write`], whether its frame was dispatched directly or waited in
+//! a connection's input lane. The protocol lives here so that no writer can
+//! differ on it:
+//!
+//! 1. **Barrier, then writer.** The session's input barrier is taken first
+//!    and held to the last byte, so a control change or another participant's
+//!    input cannot cut a paste. The PTY writer is taken second.
+//! 2. **Encode under both.** A paste is bracketed when the program asked for
+//!    it, and a focus report is dropped when the program did not.
+//! 3. **Ask again before the first byte.** The caller's entitlement is asked
+//!    once, and on every attempt to start the write so are the caller's
+//!    permit and the session's input authority at the generation the input
+//!    was admitted under. Input that waited through a control change is
+//!    dropped whole.
+//! 4. **Commit.** Once a byte is out, the rest is written by a task of its
+//!    own, so the caller going away cannot leave half a paste behind. The
+//!    writer is released between chunks so terminal replies keep flowing.
+//! 5. **Session exit cancels.** Waiting or writing, the transaction ends
+//!    when the session's exit gate is cancelled.
+
+use super::{Arc, Cow, FOCUS_GAINED, FOCUS_LOST, MAX_KEY_INPUT_BYTES, Mutex, WriteHalf};
+use crate::session_exit::SessionExitGate;
+use std::future::Future;
+use std::io;
+use std::task::{Context, Poll, ready};
+use tokio::io::{AsyncWrite as _, AsyncWriteExt as _};
+
+/// What one input transaction needs of its session, cloned out of the
+/// registry when the input is admitted.
+pub(super) struct LegacyInputHandles {
+    pub(super) exit: Arc<SessionExitGate>,
+    /// The input authority's generation when the input was admitted.
+    pub(super) generation: u64,
+    pub(super) writer: Arc<Mutex<WriteHalf<scribe_pty::async_fd::AsyncPtyFd>>>,
+    pub(super) authority: crate::session_control::SharedAuthority,
+    pub(super) handoff: Arc<Mutex<()>>,
+    pub(super) term:
+        Arc<Mutex<alacritty_terminal::Term<scribe_pty::event_listener::ScribeEventListener>>>,
+}
+
+/// One desktop input, as its frame carried it.
+pub(super) enum LegacyInputData<'a> {
+    Key(&'a [u8]),
+    Paste(&'a str),
+    /// A focus report: `true` when the session gained focus.
+    Focus(bool),
+}
+
+/// Whether the session's program asked for focus reports (DECSET 1004).
+pub(super) async fn focus_reporting(handles: &LegacyInputHandles) -> bool {
+    handles.term.lock().await.mode().contains(alacritty_terminal::term::TermMode::FOCUS_IN_OUT)
+}
+
+/// The bytes `data` becomes for the program as it is now. Empty means there
+/// is nothing to write.
+async fn encode<'a>(handles: &LegacyInputHandles, data: LegacyInputData<'a>) -> Cow<'a, [u8]> {
+    match data {
+        LegacyInputData::Key(bytes) => Cow::Borrowed(bytes),
+        LegacyInputData::Paste(text) => {
+            let bracketed = handles
+                .term
+                .lock()
+                .await
+                .mode()
+                .contains(alacritty_terminal::term::TermMode::BRACKETED_PASTE);
+            if bracketed {
+                let mut bytes = Vec::with_capacity(text.len() + 12);
+                bytes.extend_from_slice(b"\x1b[200~");
+                bytes.extend_from_slice(text.as_bytes());
+                bytes.extend_from_slice(b"\x1b[201~");
+                Cow::Owned(bytes)
+            } else {
+                Cow::Borrowed(text.as_bytes())
+            }
+        }
+        LegacyInputData::Focus(_) if !focus_reporting(handles).await => Cow::Borrowed(&[]),
+        LegacyInputData::Focus(gained) => {
+            Cow::Borrowed(if gained { FOCUS_GAINED } else { FOCUS_LOST })
+        }
+    }
+}
+
+/// Write `data` to the session's PTY as one transaction, or write nothing.
+///
+/// `entitled` is asked once, with the barrier and the writer held. `permit`
+/// is asked on every attempt to start the write, and what it returns is held
+/// across that attempt, so a caller that returns a lock guard keeps the state
+/// it checked from changing before the bytes go out. `None` from it, like a
+/// refusal from `entitled` or from the session's input authority, ends the
+/// transaction with nothing written.
+///
+/// # Errors
+///
+/// Returns the PTY's error when it refuses bytes. Anything written before it
+/// stays written and nothing is retried.
+pub(super) async fn write<P>(
+    handles: &LegacyInputHandles,
+    data: LegacyInputData<'_>,
+    entitled: impl Future<Output = bool>,
+    permit: impl FnMut(&mut Context<'_>) -> Poll<Option<P>>,
+) -> io::Result<()> {
+    let mut exit = handles.exit.subscribe();
+    tokio::select! {
+        biased;
+        () = exit.cancelled() => Ok(()),
+        result = transact(handles, data, entitled, permit) => result,
+    }
+}
+
+/// [`write`] for a frame its dispatcher authorized a moment ago: only the
+/// session's own input authority is asked again.
+pub(super) async fn write_dispatched(
+    handles: &LegacyInputHandles,
+    data: LegacyInputData<'_>,
+) -> io::Result<()> {
+    write(handles, data, std::future::ready(true), |_| Poll::Ready(Some(()))).await
+}
+
+async fn transact<P>(
+    handles: &LegacyInputHandles,
+    data: LegacyInputData<'_>,
+    entitled: impl Future<Output = bool>,
+    mut permit: impl FnMut(&mut Context<'_>) -> Poll<Option<P>>,
+) -> io::Result<()> {
+    let handoff = Arc::clone(&handles.handoff).lock_owned().await;
+    let mut writer = Arc::clone(&handles.writer).lock_owned().await;
+    let bytes = encode(handles, data).await;
+    let Some(first) = bytes.chunks(MAX_KEY_INPUT_BYTES).next() else { return Ok(()) };
+    if !entitled.await {
+        return Ok(());
+    }
+    // Ask again even after EAGAIN. The permit is held only for the
+    // nonblocking poll, never while waiting for the PTY to become writable.
+    let started = std::future::poll_fn(|cx| {
+        let Some(_held) = ready!(permit(cx)) else { return Poll::Ready(Ok(None)) };
+        if !crate::session_control::permits_legacy_at(&handles.authority, handles.generation) {
+            return Poll::Ready(Ok(None));
+        }
+        std::pin::Pin::new(&mut *writer).poll_write(cx, first).map_ok(Some)
+    })
+    .await?;
+    let Some(written) = started else { return Ok(()) };
+    if written == 0 {
+        return Err(io::ErrorKind::WriteZero.into());
+    }
+    if written == bytes.len() {
+        return Ok(());
+    }
+
+    // Only a committed suffix may outlive the caller. Keep the barrier to the
+    // closing marker, yielding the writer between chunks for terminal
+    // replies. Session teardown cancels even a wedged suffix.
+    let bytes = bytes.into_owned();
+    let pty = Arc::clone(&handles.writer);
+    let mut exit = handles.exit.subscribe();
+    tokio::spawn(async move {
+        let _handoff = handoff;
+        tokio::select! {
+            biased;
+            () = exit.cancelled() => Ok(()),
+            result = async {
+                let mut chunks = bytes.chunks(MAX_KEY_INPUT_BYTES);
+                if let Some(chunk) = chunks.next() {
+                    writer.write_all(chunk.get(written..).unwrap_or_default()).await?;
+                }
+                drop(writer);
+                for chunk in chunks {
+                    pty.lock().await.write_all(chunk).await?;
+                }
+                Ok(())
+            } => result,
+        }
+    })
+    .await?
+}
