@@ -1187,6 +1187,75 @@ async fn an_acknowledged_handoff_leaves_the_readers_parked_for_the_successor() {
     );
 }
 
+// @lat: [[server#Server#Handoff#Reader Pause]]
+#[tokio::test]
+async fn a_pause_applies_a_synchronized_update_the_reader_was_still_buffering() {
+    const BEGIN_SYNC: &[u8] = b"\x1b[?2026h";
+    const END_SYNC: &[u8] = b"\x1b[?2026l";
+    let fx = LiveReaderFixture::start().await;
+    let base = fx.commit().await;
+
+    // A frame split across reads: the processor buffers everything after the
+    // begin marker until the end marker or its 150 ms timeout, so these bytes
+    // are off the PTY but not yet in the Term.
+    fx.child_writes(BEGIN_SYNC);
+    fx.child_writes(b"frame-part-one");
+    let buffered = base + 8 + 14;
+    fx.wait_for_commit(buffered).await;
+
+    let pause =
+        ipc_server::pause_pty_readers_for_handoff(&fx.registry, std::time::Duration::from_secs(5))
+            .await;
+    assert!(fx.attach.exit_gate.is_reader_parked());
+    {
+        // A parked reader never reaches the sync timeout, so the park itself
+        // must have put the consumed bytes into the Term the handoff
+        // snapshots. The flush counts as one commit step.
+        let term = fx.attach.term.lock().await;
+        let rows = visible_rows(&term);
+        assert_eq!(rows[0], "frame-part-one", "consumed bytes must be in the Term: {rows:?}");
+        assert_eq!(fx.attach.term_commit.get(), buffered + 1);
+    }
+
+    // The rest of the frame is the successor's to read, whole and in order.
+    fx.child_writes(b"-two");
+    fx.child_writes(END_SYNC);
+    LiveReaderFixture::let_a_live_reader_run().await;
+    assert_eq!(fx.commit().await, buffered + 1, "a parked reader must not take the rest");
+
+    // On a failed handoff this server picks the frame up where it left off.
+    drop(pause);
+    fx.wait_for_commit(buffered + 1 + 4 + 8).await;
+    let term = fx.attach.term.lock().await;
+    let rows = visible_rows(&term);
+    assert_eq!(rows[0], "frame-part-one-two", "the frame must continue in order: {rows:?}");
+}
+
+// @lat: [[server#Server#Handoff#Reader Pause]]
+#[tokio::test]
+async fn a_pause_lets_a_sequence_split_across_reads_finish_before_parking() {
+    let fx = LiveReaderFixture::start().await;
+    let base = fx.commit().await;
+
+    // The reader has consumed the first byte of a three-byte character; the
+    // text parser is holding it, and parser state does not cross a handoff.
+    fx.child_writes(b"ab\xe2");
+    fx.wait_for_commit(base + 3).await;
+
+    // The pause request and the rest of the character land together, before
+    // the reader runs again. The sleep blocks this single-threaded runtime,
+    // so only the kernel moves: it gets the bytes onto the master.
+    let pause = crate::session_exit::ReaderPause::request(vec![Arc::clone(&fx.attach.exit_gate)]);
+    fx.child_writes(b"\x94\x80");
+    std::thread::sleep(std::time::Duration::from_millis(30));
+
+    assert_eq!(pause.wait_parked(std::time::Duration::from_secs(5)).await, 0);
+    assert_eq!(fx.commit().await, base + 5, "output already arriving must be taken first");
+    let term = fx.attach.term.lock().await;
+    let rows = visible_rows(&term);
+    assert_eq!(rows[0], "ab\u{2500}", "the character must be whole in the snapshot: {rows:?}");
+}
+
 #[tokio::test]
 async fn the_shared_collector_does_not_pause_readers_for_the_crash_dump() {
     let fx = LiveReaderFixture::start().await;
