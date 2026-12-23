@@ -795,7 +795,7 @@ viewer to latch the session, which the environment cannot know at spawn.
 
 Typed image records reach the attached sinks that can render them and no others, so one incapable connection cannot suppress or corrupt a capable viewer's convergence.
 
-[[crates/scribe-server/src/ipc_server.rs#AttachedSinks#fan_out_images]] walks the
+[[crates/scribe-server/src/ipc_server/output.rs#AttachedSinks#fan_out_images]] walks the
 per-session sink set and skips any sink whose `Hello` capability does not support
 the session's latched subset. Each connection's advertised capability lives on
 its lock-free output-queue handle rather than behind the connection mutex,
@@ -946,11 +946,11 @@ scene it can never complete.
 
 A capable sink needs a full scene when it attaches or loses image updates. A text replay alone cannot reconstruct pixels.
 
-[[crates/scribe-server/src/ipc_server.rs#AttachedSinks#fan_out_images]] stops sending deltas when the queue refuses an image record. A different pane can also trigger overflow after a record was accepted. [[crates/scribe-server/src/ipc_server.rs#drop_pty_backlog]] records those losses by session in `dirty_images` on the affected connection. A replacement scene queued before repair clears that entry.
+[[crates/scribe-server/src/ipc_server/output.rs#AttachedSinks#fan_out_images]] stops sending deltas when the queue refuses an image record. A different pane can also trigger overflow after a record was accepted. [[crates/scribe-server/src/ipc_server/output.rs#drop_pty_backlog]] records those losses by session in `dirty_images` on the affected connection. A replacement scene queued before repair clears that entry.
 
 [[crates/scribe-server/src/ipc_server.rs#drain_image_replay_debt]] runs after attach and after an overflow repair releases buffered output. This also repairs an idle pane without waiting for another PTY read. The committed-read path can deliver the scene sooner. Sessions without enabled image sharing skip the drain.
 
-[[crates/scribe-server/src/ipc_server.rs#AttachedSinks#fan_out_image_replay]]
+[[crates/scribe-server/src/ipc_server/output.rs#AttachedSinks#fan_out_image_replay]]
 delivers one planned burst to every sink that owes one and clears their debt
 together. Replay records are non-droppable only after the complete burst is
 chosen: the server first checks the plan against each sink's remaining Keep
