@@ -675,7 +675,12 @@ The unreleased session profile remains version `1`. Frames include `ControlStatu
 whose `role` is exactly one of observer, pending or holder, and whose additive
 `shared` flag says the host shares the session: input then names epoch zero,
 no claim is offered and none is accepted. A status never carries both `shared`
-and an epoch, and the client rejects one that does;
+and an epoch, and the client rejects one that does.
+[[crates/scribe-remote-core/src/session.rs#Refusal]] and
+[[crates/scribe-remote-core/src/session.rs#ControlRole]] each end in an
+`unknown` that catches any name a build predates, as `RunState` does, so a
+host newer than a phone cannot end its connection by naming a new reason or
+role; a host never sends `unknown` itself, and an unknown role observes.
 `Claim`, `Release` and `Input` require the current attachment UUID. Claims require
 a delivered frame; under request-and-grant they return `pending` status and
 `Release` with epoch zero withdraws the petition. `ApprovalDenied` appears once
