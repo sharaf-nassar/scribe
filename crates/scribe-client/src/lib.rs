@@ -12,9 +12,10 @@
 //! It also hosts the ported pane/workspace split trees and their GPUI entity
 //! wrappers. The pure split-tree logic lives in [`layout`] and
 //! [`workspace_layout`]; the [`pane_tree`] and [`workspace_tree`] modules wrap
-//! that logic in `gpui::Entity` models that emit change events (the workspace
-//! model emits the `ReportWorkspaceTree` payload) on every mutation so the
-//! chrome and IPC layers can react.
+//! that logic in `gpui::Entity` models that call `notify()` on every mutation,
+//! which repaints the window drawing them. They emit no events: the
+//! `ReportWorkspaceTree` payload is built by the binary's
+//! `PaneShell::wire_tree` and sent after each layout change.
 //!
 //! Alongside those it hosts the ported terminal-interaction pieces: [`preedit`]
 //! (IME composition state, overlay geometry, and a `gpui::EntityInputHandler`),

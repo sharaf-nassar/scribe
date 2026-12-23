@@ -282,15 +282,6 @@ impl LayoutTree {
         equalize_node(&mut self.root);
     }
 
-    /// Swap the positions of two leaf panes in the tree.
-    ///
-    /// Uses a three-pass sentinel approach to avoid double-mutable-borrow:
-    /// replace `a` with a sentinel, replace `b` with `a`, replace sentinel
-    /// with `b`. Returns `true` if both panes were found and swapped.
-    pub fn swap_panes(&mut self, a: PaneId, b: PaneId) -> bool {
-        swap_panes_in(&mut self.root, a, b)
-    }
-
     /// Find the nearest pane in the given direction from `current`.
     ///
     /// Uses the precomputed `rects` (as returned by [`Self::compute_rects`])
@@ -527,33 +518,6 @@ fn equalize_node(node: &mut LayoutNode) {
     *ratio = left_f / total_f;
     equalize_node(first);
     equalize_node(second);
-}
-
-/// Sentinel `PaneId` used internally by `swap_panes_in`.
-const SWAP_SENTINEL: PaneId = PaneId(u32::MAX);
-
-/// Swap two leaf panes using a three-pass sentinel technique.
-fn swap_panes_in(node: &mut LayoutNode, a: PaneId, b: PaneId) -> bool {
-    // Pass 1: replace `a` with the sentinel.
-    replace_pane_id(node, a, SWAP_SENTINEL);
-    // Pass 2: replace `b` with `a`.
-    replace_pane_id(node, b, a);
-    // Pass 3: replace sentinel with `b`.
-    replace_pane_id(node, SWAP_SENTINEL, b);
-    // If the sentinel is gone, both panes were found and swapped.
-    !contains_pane(node, SWAP_SENTINEL)
-}
-
-/// Recursively replace every leaf whose `PaneId` equals `target` with `replacement`.
-fn replace_pane_id(node: &mut LayoutNode, target: PaneId, replacement: PaneId) {
-    match node {
-        LayoutNode::Leaf(id) if *id == target => *id = replacement,
-        LayoutNode::Leaf(_) => {}
-        LayoutNode::Split { first, second, .. } => {
-            replace_pane_id(first, target, replacement);
-            replace_pane_id(second, target, replacement);
-        }
-    }
 }
 
 // ---------------------------------------------------------------------------
@@ -850,14 +814,6 @@ mod tests {
         assert_eq!(layout.next_pane(pane_c), pane_d);
         // Last pane in depth-first order wraps back to the first.
         assert_eq!(layout.next_pane(pane_d), pane_a);
-    }
-
-    #[test]
-    fn swap_panes_exchanges_leaf_positions() {
-        let (mut layout, pane_a, pane_b, pane_c, pane_d, _) = two_by_two_grid();
-        assert!(layout.swap_panes(pane_a, pane_d));
-        // A and D trade slots; depth-first order reflects the exchange.
-        assert_eq!(layout.all_pane_ids(), vec![pane_d, pane_b, pane_c, pane_a]);
     }
 
     #[test]

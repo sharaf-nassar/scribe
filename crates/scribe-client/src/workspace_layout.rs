@@ -5,13 +5,18 @@
 //! [`WindowLayout`]. Each region holds a [`WorkspaceSlot`] containing
 //! tabbed sessions ([`TabState`]). Each tab owns a [`LayoutTree`] for
 //! sub-pane splits within that session.
+//!
+//! The running window uses only the region topology and the slot metadata
+//! (name, accent, project root): its tabs live in `TabSessions` and its panes
+//! in `PaneShell`'s per-tab trees. The slot tab list is filled only on a
+//! scratch layout, as the conversion format a cold-restart snapshot is
+//! written from and replayed into.
 
 use std::collections::{HashMap, HashSet};
 
 use scribe_common::ids::{SessionId, WorkspaceId};
 use scribe_common::protocol::{
     LayoutDirection, PaneTreeNode, WorkspaceTreeEdge, WorkspaceTreeError, WorkspaceTreeNode,
-    active_tab_index_after_departure,
 };
 
 use crate::layout::{
@@ -47,7 +52,9 @@ pub enum WindowNode {
 /// One workspace region of the window.
 pub struct WorkspaceSlot {
     pub workspace_id: WorkspaceId,
+    /// Snapshot/restore scratch only; empty on the live window's layout.
     pub tabs: Vec<TabState>,
+    /// Index into `tabs`; like it, meaningful only on a scratch layout.
     pub active_tab: usize,
     pub accent_color: [f32; 4],
     pub name: Option<String>,
@@ -143,40 +150,12 @@ impl WindowLayout {
         self.find_workspace_mut(self.focused_workspace)
     }
 
-    /// Shortcut to the focused workspace's active tab.
-    pub fn active_tab(&self) -> Option<&TabState> {
-        self.focused_workspace().and_then(WorkspaceSlot::active_tab)
-    }
-
-    /// Shortcut to the focused workspace's active tab (mutable).
-    pub fn active_tab_mut(&mut self) -> Option<&mut TabState> {
-        self.focused_workspace_mut().and_then(WorkspaceSlot::active_tab_mut)
-    }
-
     /// Return a mutable reference to the active tab of a specific workspace.
     pub fn active_tab_for_workspace_mut(
         &mut self,
         workspace_id: WorkspaceId,
     ) -> Option<&mut TabState> {
         self.find_workspace_mut(workspace_id).and_then(WorkspaceSlot::active_tab_mut)
-    }
-
-    /// Add a tab to the specified workspace.
-    ///
-    /// Returns the [`PaneId`] of the new tab's initial pane, or `None` if the
-    /// workspace was not found.
-    pub fn add_tab(&mut self, workspace_id: WorkspaceId, session_id: SessionId) -> Option<PaneId> {
-        let ws = self.find_workspace_mut(workspace_id)?;
-        let layout = LayoutTree::new();
-        let focused_pane = layout.initial_pane_id();
-        let pane_id = focused_pane;
-        ws.tabs.push(TabState {
-            session_id,
-            pane_layout: layout,
-            restored_focused_pane: focused_pane,
-        });
-        ws.active_tab = ws.tabs.len().saturating_sub(1);
-        Some(pane_id)
     }
 
     /// Add a tab to the specified workspace, restoring a previously serialised
@@ -202,32 +181,6 @@ impl WindowLayout {
         });
         ws.active_tab = ws.tabs.len().saturating_sub(1);
         Some(pairs)
-    }
-
-    /// Remove a tab from the specified workspace.
-    ///
-    /// The surviving selection is decided by the same shared
-    /// [`active_tab_index_after_departure`] the titlebar depart and the
-    /// server's tab-subtree removal use. This model's `active_tab` rides the
-    /// reported workspace tree, which the server persists and replays on
-    /// reconnect — the old clamp-only rule kept the index but not the tab, so
-    /// removing a tab before the shown one restored the wrong selection.
-    pub fn remove_tab(&mut self, workspace_id: WorkspaceId, session_id: SessionId) {
-        let Some(ws) = self.find_workspace_mut(workspace_id) else { return };
-        let Some(idx) = ws.tabs.iter().position(|t| t.session_id == session_id) else { return };
-
-        ws.tabs.remove(idx);
-        ws.active_tab = active_tab_index_after_departure(ws.tabs.len(), idx, ws.active_tab);
-    }
-
-    /// Replace a tab's session ID (e.g. when the server confirms creation).
-    pub fn update_tab_session(&mut self, old_session_id: SessionId, new_session_id: SessionId) {
-        update_tab_session_in(&mut self.root, old_session_id, new_session_id);
-    }
-
-    /// Return `true` if the specified workspace has no tabs.
-    pub fn is_workspace_empty(&self, workspace_id: WorkspaceId) -> bool {
-        self.find_workspace(workspace_id).is_some_and(|ws| ws.tabs.is_empty())
     }
 
     /// Remove an empty workspace from the layout tree.
@@ -357,35 +310,13 @@ impl WindowLayout {
         true
     }
 
-    /// Split the focused workspace region, creating a new workspace with a
-    /// specific ID alongside it.
-    ///
-    /// Unlike [`split_workspace`] this does *not* move focus to the new
-    /// workspace, making it suitable for bulk workspace restoration.
-    pub fn split_workspace_with_id(
-        &mut self,
-        direction: SplitDirection,
-        accent: Option<[f32; 4]>,
-        workspace_id: WorkspaceId,
-    ) -> bool {
-        let new_slot = WorkspaceSlot {
-            workspace_id,
-            tabs: Vec::new(),
-            active_tab: 0,
-            accent_color: accent.unwrap_or(FALLBACK_ACCENT),
-            name: None,
-            project_root: None,
-        };
-        split_workspace_node(&mut self.root, self.focused_workspace, direction, new_slot).is_ok()
-    }
-
     /// Split the focused workspace region, creating a new workspace alongside
     /// it, then re-equalize all region ratios so every region rebalances to
     /// equal space.
     ///
     /// Returns the new workspace ID, or `None` if the focused workspace was
-    /// not found in the tree. Restoration goes through
-    /// [`Self::split_workspace_with_id`] instead, which preserves ratios.
+    /// not found in the tree. Restoration goes through [`Self::from_tree`]
+    /// instead, which preserves ratios.
     pub fn split_workspace(
         &mut self,
         direction: SplitDirection,
@@ -419,20 +350,6 @@ impl WindowLayout {
     /// Find a workspace slot by ID (mutable).
     pub fn find_workspace_mut(&mut self, id: WorkspaceId) -> Option<&mut WorkspaceSlot> {
         find_workspace_in_mut(&mut self.root, id)
-    }
-
-    /// Update the split direction of the parent split node that contains the
-    /// given workspace.
-    ///
-    /// Returns `true` if the workspace was found inside a split node and the
-    /// direction was updated.  Returns `false` if the workspace is the root
-    /// (no parent split) or was not found.
-    pub fn update_split_direction_for(
-        &mut self,
-        workspace_id: WorkspaceId,
-        direction: SplitDirection,
-    ) -> bool {
-        update_split_direction_in(&mut self.root, workspace_id, direction)
     }
 
     /// Set the active tab index for a workspace.
@@ -596,56 +513,9 @@ fn node_from_topology_with_slots(
 // ---------------------------------------------------------------------------
 
 impl WorkspaceSlot {
-    /// Return a reference to the active tab, if any.
-    pub fn active_tab(&self) -> Option<&TabState> {
-        self.tabs.get(self.active_tab)
-    }
-
     /// Return a mutable reference to the active tab, if any.
     pub fn active_tab_mut(&mut self) -> Option<&mut TabState> {
         self.tabs.get_mut(self.active_tab)
-    }
-
-    /// Return the index of the next tab, wrapping around to 0 after the last.
-    ///
-    /// Returns 0 when the tab list is empty.
-    pub fn next_tab_index(&self) -> usize {
-        let len = self.tabs.len().max(1);
-        (self.active_tab + 1) % len
-    }
-
-    /// Return the index of the previous tab, wrapping to the last tab from 0.
-    ///
-    /// Returns 0 when the tab list is empty.
-    pub fn prev_tab_index(&self) -> usize {
-        let len = self.tabs.len().max(1);
-        self.active_tab.checked_sub(1).unwrap_or(len.saturating_sub(1))
-    }
-
-    /// Return the number of tabs in this workspace.
-    pub fn tab_count(&self) -> usize {
-        self.tabs.len()
-    }
-
-    /// Move a tab from one position to another within this workspace.
-    ///
-    /// Adjusts `active_tab` so the currently active tab remains active after
-    /// the reorder.  No-op when `from == to` or either index is out of bounds.
-    pub fn reorder_tab(&mut self, from: usize, to: usize) {
-        if from == to || from >= self.tabs.len() || to >= self.tabs.len() {
-            return;
-        }
-        let tab = self.tabs.remove(from);
-        self.tabs.insert(to, tab);
-        // Adjust active_tab to follow the moved tab.
-        if self.active_tab == from {
-            self.active_tab = to;
-        } else if from < self.active_tab && to >= self.active_tab {
-            self.active_tab = self.active_tab.saturating_sub(1);
-        } else if from > self.active_tab && to <= self.active_tab {
-            self.active_tab =
-                self.active_tab.saturating_add(1).min(self.tabs.len().saturating_sub(1));
-        }
     }
 }
 
@@ -835,37 +705,6 @@ fn remove_workspace_node(node: &mut WindowNode, target_id: WorkspaceId) -> bool 
     remove_workspace_node(first, target_id) || remove_workspace_node(second, target_id)
 }
 
-/// Walk the tree to find the split node whose direct child is the workspace
-/// with the given ID, then update that split node's direction.
-///
-/// Used as a fallback when reconnecting to an old server that does not send
-/// a workspace tree.  When the tree is available, directions are already
-/// correct and this function is not called.
-fn update_split_direction_in(
-    node: &mut WindowNode,
-    target_id: WorkspaceId,
-    new_direction: SplitDirection,
-) -> bool {
-    let WindowNode::Split { direction, first, second, .. } = node else {
-        return false;
-    };
-
-    // If either direct child is the target workspace, update *this* split.
-    let first_match =
-        matches!(first.as_ref(), WindowNode::Workspace(s) if s.workspace_id == target_id);
-    let second_match =
-        matches!(second.as_ref(), WindowNode::Workspace(s) if s.workspace_id == target_id);
-
-    if first_match || second_match {
-        *direction = new_direction;
-        return true;
-    }
-
-    // Recurse.
-    update_split_direction_in(first, target_id, new_direction)
-        || update_split_direction_in(second, target_id, new_direction)
-}
-
 // ---------------------------------------------------------------------------
 // Tree serialisation / deserialisation helpers
 // ---------------------------------------------------------------------------
@@ -1005,24 +844,6 @@ pub fn pane_tree_to_layout_node(tree: &PaneTreeNode) -> (LayoutNode, Vec<(Sessio
                 },
                 pairs,
             )
-        }
-    }
-}
-
-/// Recursively find and update a tab's session ID across all workspaces.
-fn update_tab_session_in(node: &mut WindowNode, old_id: SessionId, new_id: SessionId) {
-    match node {
-        WindowNode::Workspace(slot) => {
-            for tab in &mut slot.tabs {
-                if tab.session_id == old_id {
-                    tab.session_id = new_id;
-                    return;
-                }
-            }
-        }
-        WindowNode::Split { first, second, .. } => {
-            update_tab_session_in(first, old_id, new_id);
-            update_tab_session_in(second, old_id, new_id);
         }
     }
 }
@@ -1441,29 +1262,6 @@ mod tests {
         assert_eq!(restored.focused_workspace_id(), ws_id);
     }
 
-    /// Removing a tab before the shown one keeps the same tab selected.
-    ///
-    /// The clamp-only rule this replaced kept the *index*, silently shifting
-    /// the selection onto the departed tab's successor — and this model's
-    /// `active_tab` rides the reported tree the server replays on reconnect,
-    /// so the wrong tab came back selected after a restart.
-    #[test]
-    fn remove_preceding_tab_keeps_the_shown_tab() {
-        let ws = WorkspaceId::new();
-        let mut layout = WindowLayout::new(ws, None);
-        let first = SessionId::new();
-        let last = SessionId::new();
-        layout.add_tab(ws, first).expect("workspace exists");
-        layout.add_tab(ws, SessionId::new()).expect("workspace exists");
-        layout.add_tab(ws, last).expect("workspace exists");
-
-        layout.remove_tab(ws, first);
-
-        let slot = layout.find_workspace(ws).expect("workspace survives");
-        assert_eq!(slot.active_tab, 1, "selection follows the shifted tab list");
-        assert_eq!(slot.active_tab().expect("a tab is shown").session_id, last);
-    }
-
     /// Two-workspace split preserves direction and workspace order.
     #[test]
     fn roundtrip_two_workspace_split() {
@@ -1721,7 +1519,7 @@ mod tests {
         assert_eq!(pairs[1].0, sid_split);
 
         // Verify the pane layout has two leaves.
-        let tab = layout.find_workspace(ws_id).and_then(|ws| ws.active_tab()).unwrap();
+        let tab = layout.find_workspace(ws_id).and_then(|ws| ws.tabs.get(ws.active_tab)).unwrap();
         let pane_ids = tab.pane_layout.all_pane_ids();
         assert_eq!(pane_ids.len(), 2);
     }
@@ -1759,8 +1557,9 @@ mod tests {
         let mut layout = WindowLayout::from_tree(&tree);
         let first_session = SessionId::new();
         let active = SessionId::new();
-        layout.add_tab(ws_a, first_session);
-        layout.add_tab(ws_a, active);
+        for session_id in [first_session, active] {
+            layout.add_tab_with_pane_tree(ws_a, session_id, &PaneTreeNode::Leaf { session_id });
+        }
         assert!(layout.set_active_tab(ws_a, 1));
         let slot = layout.find_workspace_mut(ws_a).expect("source slot");
         slot.name = Some("source".to_owned());
@@ -1772,7 +1571,7 @@ mod tests {
         let moved = layout.find_workspace(ws_a).expect("moved source slot");
         assert_eq!(moved.name.as_deref(), Some("source"));
         assert_eq!(moved.active_tab, 1);
-        assert_eq!(moved.active_tab().map(|tab| tab.session_id), Some(active));
+        assert_eq!(moved.tabs.get(moved.active_tab).map(|tab| tab.session_id), Some(active));
         for (actual, expected) in moved.accent_color.into_iter().zip([0.1_f32, 0.2, 0.3, 1.0]) {
             assert_eq!(actual.to_bits(), expected.to_bits());
         }
