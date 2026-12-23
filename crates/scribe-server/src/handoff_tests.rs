@@ -1399,27 +1399,42 @@ async fn refuse_two_peers(path: std::path::PathBuf) {
     }
 }
 
+/// Run an async test body on its own thread and single-threaded runtime, and
+/// fail with `hung` if it has not finished after twenty seconds.
+///
+/// For tests that guard against a blocking call that never returns. Such a
+/// call parks the very thread a timer or `tokio::time::timeout` would fire
+/// on, so inside an ordinary `#[tokio::test]` the regression hangs the suite
+/// instead of failing it. The watchdog here waits on a different thread.
+fn run_or_fail_if_hung<Body, Fut>(hung: &str, body: Body)
+where
+    Body: FnOnce() -> Fut + Send + 'static,
+    Fut: std::future::Future<Output = ()>,
+{
+    let (finished_tx, finished_rx) = std::sync::mpsc::channel();
+    let worker = std::thread::spawn(move || {
+        let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        runtime.block_on(body());
+        let _sent = finished_tx.send(());
+    });
+
+    match finished_rx.recv_timeout(std::time::Duration::from_secs(20)) {
+        // A dropped sender means the body panicked: the join reports it.
+        Ok(()) | Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => worker.join().unwrap(),
+        Err(std::sync::mpsc::RecvTimeoutError::Timeout) => panic!("{hung}"),
+    }
+}
+
 // @lat: [[server#Server#Handoff#Sender Bounds]]
 #[test]
 fn a_refused_peer_returns_the_handoff_listener_to_service_without_blocking() {
     let dir = handoff_test_dir("refused");
     let path = dir.join("handoff.sock");
-    let (finished_tx, finished_rx) = std::sync::mpsc::channel();
-    // Own thread and runtime, so that a listener which parks its thread in
-    // accept(2) between peers fails this test instead of hanging the suite:
-    // the timer that would end the wait runs on the thread it blocks.
-    let worker = std::thread::spawn(move || {
-        let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
-        runtime.block_on(refuse_two_peers(path));
-        let _sent = finished_tx.send(());
+    // A listener that parks its thread in accept(2) between peers never
+    // reaches the end of this body.
+    run_or_fail_if_hung("the handoff listener blocked its runtime thread between peers", || {
+        refuse_two_peers(path)
     });
-
-    match finished_rx.recv_timeout(std::time::Duration::from_secs(20)) {
-        Ok(()) | Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => worker.join().unwrap(),
-        Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
-            panic!("the handoff listener blocked its runtime thread between peers")
-        }
-    }
     drop(std::fs::remove_dir_all(&dir));
 }
 
@@ -1521,37 +1536,45 @@ fn a_state_send_to_a_receiver_that_stopped_reading_ends_at_its_deadline() {
 }
 
 // @lat: [[server#Server#Handoff#Sender Bounds]]
-#[tokio::test]
-async fn a_receiver_that_never_acknowledges_times_out_and_resumes_the_readers() {
-    let fx = LiveReaderFixture::start().await;
-    let base = fx.commit().await;
-    let ci = crate::github_ci::GithubCiTrackerHandle::default();
-    let transfers = new_transfer_gate();
-    let (ours, theirs) = std::os::unix::net::UnixStream::pair().unwrap();
-    let (release, released) = std::sync::mpsc::channel();
-    let peer = spawn_handoff_peer(theirs, PeerReply::SilentThenLate(released));
-    // Kept open past the call: the sender must shut the socket down itself,
-    // not rely on the descriptor being dropped.
-    let ours = OwnedFd::from(ours);
-    let timeouts = crate::handoff::HandoffTimeouts {
-        ack: std::time::Duration::from_millis(200),
-        ..TEST_TIMEOUTS
-    };
+#[test]
+fn a_receiver_that_never_acknowledges_times_out_and_resumes_the_readers() {
+    // An unbounded ACK wait blocks in recvmsg for good, on the thread any
+    // in-test timeout would need.
+    run_or_fail_if_hung("the sender waited for an ACK without a bound", || async {
+        let fx = LiveReaderFixture::start().await;
+        let base = fx.commit().await;
+        let ci = crate::github_ci::GithubCiTrackerHandle::default();
+        let transfers = new_transfer_gate();
+        let (ours, theirs) = std::os::unix::net::UnixStream::pair().unwrap();
+        let (release, released) = std::sync::mpsc::channel();
+        let peer = spawn_handoff_peer(theirs, PeerReply::SilentThenLate(released));
+        // Kept open past the call: the sender must shut the socket down
+        // itself, not rely on the descriptor being dropped.
+        let ours = OwnedFd::from(ours);
+        let timeouts = crate::handoff::HandoffTimeouts {
+            ack: std::time::Duration::from_millis(200),
+            ..TEST_TIMEOUTS
+        };
 
-    let started = std::time::Instant::now();
-    let done =
-        crate::handoff::hand_off_to_peer(&ours, fx.sources_with(&ci, &transfers, timeouts)).await;
+        let started = std::time::Instant::now();
+        let done =
+            crate::handoff::hand_off_to_peer(&ours, fx.sources_with(&ci, &transfers, timeouts))
+                .await;
 
-    assert!(!done, "a receiver that stays silent has not taken over");
-    assert!(
-        started.elapsed() < std::time::Duration::from_secs(4),
-        "the ACK wait must end at its own bound, not hold the main task"
-    );
-    assert!(!fx.attach.exit_gate.is_pause_requested(), "a timed-out handoff must lift the pause");
-    release.send(()).unwrap();
-    assert_eq!(peer.join().unwrap(), 1);
-    fx.child_writes(b"still-here");
-    fx.wait_for_commit(base + 10).await;
+        assert!(!done, "a receiver that stays silent has not taken over");
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(4),
+            "the ACK wait must end at its own bound, not hold the main task"
+        );
+        assert!(
+            !fx.attach.exit_gate.is_pause_requested(),
+            "a timed-out handoff must lift the pause"
+        );
+        release.send(()).unwrap();
+        assert_eq!(peer.join().unwrap(), 1);
+        fx.child_writes(b"still-here");
+        fx.wait_for_commit(base + 10).await;
+    });
 }
 
 // ── Giving up on a receiver without two owners ──────────────────
