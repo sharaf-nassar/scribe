@@ -875,16 +875,19 @@ mod tests {
     use std::ffi::OsString;
 
     use super::{
-        agent_envelope, agent_label, exchange_agent_request_on, origin_session_id,
-        parse_dispatch_response, render_agent_skill,
+        AgentCommand, CliCommand, agent_command_capability, agent_envelope, agent_label,
+        exchange_agent_request_on, origin_session_id, parse_dispatch_response, render_agent_skill,
+        to_automation_action,
     };
     use clap::{Command, CommandFactory, Parser};
-    use scribe_common::agent::{AgentError, AgentPayload, AgentRequest, AgentResponse};
+    use scribe_common::agent::{
+        AgentCapability, AgentError, AgentPayload, AgentRequest, AgentResponse,
+    };
     use scribe_common::config::AgentApiConfig;
     use scribe_common::error::ScribeError;
     use scribe_common::framing::{read_message, write_message};
-    use scribe_common::ids::WindowId;
-    use scribe_common::protocol::{ClientMessage, ServerMessage};
+    use scribe_common::ids::{SessionId, WindowId};
+    use scribe_common::protocol::{AutomationAction, ClientMessage, ServerMessage};
 
     use crate::Cli;
 
@@ -931,6 +934,160 @@ mod tests {
             Cli::command().get_subcommands().filter(|command| command.get_name() == "agent")
         {
             assert_agent_skill_covers_tree(agent, &mut Vec::new(), &skill);
+        }
+    }
+
+    /// A value clap accepts for one positional of an agent action.
+    fn placeholder(positional: &clap::Arg) -> String {
+        if positional.get_id() == "session_id" {
+            SessionId::new().to_full_string()
+        } else {
+            String::from("x")
+        }
+    }
+
+    /// Parse one `scribe agent action …` command line into the action the
+    /// server would be asked to dispatch.
+    fn parse_agent_action(argv: &[String]) -> AutomationAction {
+        let cli = Cli::try_parse_from(argv).expect("action parses with placeholders");
+        let Some(CliCommand::Agent { command: AgentCommand::Action { action, .. }, .. }) =
+            cli.command
+        else {
+            panic!("{argv:?} did not parse as an agent action");
+        };
+        to_automation_action(action)
+    }
+
+    /// Every `scribe agent action <name>` with the action it dispatches.
+    fn agent_actions() -> Vec<(String, AutomationAction)> {
+        let root = Cli::command();
+        let agent = root.find_subcommand("agent").expect("agent command");
+        let actions = agent.find_subcommand("action").expect("agent action command");
+        actions
+            .get_subcommands()
+            .map(|subcommand| {
+                let name = subcommand.get_name().to_owned();
+                let mut argv: Vec<String> =
+                    ["scribe", "agent", "action", &name].map(String::from).to_vec();
+                argv.extend(subcommand.get_positionals().map(placeholder));
+                (name, parse_agent_action(&argv))
+            })
+            .collect()
+    }
+
+    fn repo_file(relative: &str) -> String {
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..").join(relative);
+        std::fs::read_to_string(&path).unwrap_or_else(|e| panic!("read {}: {e}", path.display()))
+    }
+
+    /// Text between the first pair of backticks in a markdown table cell.
+    fn first_code_span(cell: &str) -> &str {
+        cell.split('`').nth(1).unwrap_or_else(|| panic!("no code span in {cell:?}"))
+    }
+
+    /// The wire name of a serialized unit variant or internally tagged enum.
+    fn wire_name(json: &serde_json::Value) -> String {
+        json.get("type").unwrap_or(json).as_str().expect("a string tag").to_owned()
+    }
+
+    /// `scribe agent skill` classifies actions through a table keyed by
+    /// command name; the server gates them through
+    /// `AgentCapability::for_action`. A name the table lacks renders as "no
+    /// capability policy is defined", and a wrong entry cites the wrong
+    /// settings key, in the skill installed for Claude and Codex.
+    #[test]
+    fn agent_action_capabilities_match_the_server_gate() {
+        let actions = agent_actions();
+        assert!(actions.len() >= 17, "expected every agent action, got {}", actions.len());
+        for (name, action) in &actions {
+            let path = [String::from("action"), name.clone()];
+            assert_eq!(
+                agent_command_capability(&path),
+                Some(AgentCapability::for_action(action)),
+                "`scribe agent action {name}` is classified differently from the server's gate"
+            );
+        }
+    }
+
+    /// The action table in docs/agent-api.md repeats each action's name, its
+    /// JSON `action.type` and its capability. All three columns must match
+    /// what this binary parses and the server enforces.
+    #[test]
+    fn agent_api_doc_table_matches_the_action_mapping() {
+        let doc = repo_file("docs/agent-api.md");
+        let rows: Vec<Vec<&str>> = doc
+            .lines()
+            .skip_while(|line| !line.starts_with("| CLI action |"))
+            .skip(2)
+            .take_while(|line| line.starts_with('|'))
+            .map(|line| line.trim_matches('|').split(" | ").map(str::trim).collect())
+            .collect();
+
+        let actions = agent_actions();
+        let mut documented: Vec<&str> = Vec::new();
+        for row in &rows {
+            let [name_cell, type_cell, capability] = row.as_slice() else {
+                panic!("unexpected action table row {row:?}");
+            };
+            let name = first_code_span(name_cell).split(' ').next().unwrap_or_default();
+            let (_, action) = actions
+                .iter()
+                .find(|(known, _)| known == name)
+                .unwrap_or_else(|| panic!("docs list `{name}`, which is not an agent action"));
+            let action_json = serde_json::to_value(action).expect("action serializes");
+            let gate = serde_json::to_value(AgentCapability::for_action(action))
+                .expect("capability serializes");
+            assert_eq!(first_code_span(type_cell), wire_name(&action_json), "type of `{name}`");
+            assert_eq!(*capability, wire_name(&gate).replace('_', "-"), "capability of `{name}`");
+            documented.push(name);
+        }
+        let mut known: Vec<&str> = actions.iter().map(|(name, _)| name.as_str()).collect();
+        documented.sort_unstable();
+        known.sort_unstable();
+        assert_eq!(documented, known, "docs/agent-api.md action table rows");
+    }
+
+    /// The Pi extension lists the action names again as its tool's enum and
+    /// names the destructive ones in the tool description. It may leave out
+    /// the names the docs mark as aliases, and nothing else.
+    #[test]
+    fn pi_extension_lists_every_action_and_its_destructive_set() {
+        let doc = repo_file("docs/agent-api.md");
+        let aliases: Vec<&str> = doc
+            .lines()
+            .filter(|line| line.starts_with("| `") && line.contains("(alias of `"))
+            .map(first_code_span)
+            .collect();
+        assert_eq!(aliases.len(), 2, "aliases documented in docs/agent-api.md: {aliases:?}");
+
+        let extension = repo_file("dist/pi-extension.ts");
+        let (_, after) =
+            extension.split_once("const AGENT_ACTION_NAMES = [").expect("AGENT_ACTION_NAMES");
+        let (list, _) = after.split_once("];").expect("end of AGENT_ACTION_NAMES");
+        let mut pi_names: Vec<&str> = list.split('"').skip(1).step_by(2).collect();
+
+        let actions = agent_actions();
+        let mut expected: Vec<&str> = actions
+            .iter()
+            .map(|(name, _)| name.as_str())
+            .filter(|name| !aliases.contains(name))
+            .collect();
+        pi_names.sort_unstable();
+        expected.sort_unstable();
+        assert_eq!(pi_names, expected, "AGENT_ACTION_NAMES in dist/pi-extension.ts");
+
+        let clause = extension
+            .split(['.', ';'])
+            .find(|clause| clause.contains("are destructive"))
+            .expect("the destructive-action clause of the Pi tool description");
+        for (name, action) in &actions {
+            let destructive =
+                AgentCapability::for_action(action) == AgentCapability::DispatchDestructiveAction;
+            assert_eq!(
+                clause.contains(name.as_str()),
+                destructive,
+                "`{name}` in the Pi tool description's destructive list ({clause:?})"
+            );
         }
     }
 

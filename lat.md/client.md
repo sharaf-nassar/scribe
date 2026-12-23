@@ -1064,6 +1064,8 @@ Data commands reserve stdout for a versioned JSON envelope: `{"v":1,"ok":true,"d
 
 [[crates/scribe-cli/src/main.rs#render_agent_skill]] walks the live clap tree and current `AgentApiConfig`, so generated guidance names every current command and marks each gated command as unavailable, promptable, or allowed with its exact settings key. Claude and Codex setup scripts wrap that output in an ownership-marked `scribe-terminal/SKILL.md`, update atomically only when content changes, and refuse non-regular or foreign files. Packaged startup repair reruns those scripts when the managed skill is missing.
 
+The skill's capability per action comes from a name-keyed table in the CLI, and the action names recur in Pi's tool enum and in `docs/agent-api.md`. CLI unit tests parse every `agent action` subcommand and require the table to agree with `AgentCapability::for_action`, the docs table's three columns to match the parsed action, its wire type and its gate, and Pi's list and destructive-action sentence to match too, the documented aliases aside.
+
 Pi receives six typed tools from [[dist/pi-extension.ts#registerAgentTools]] rather than a skill document. Each tool shells to the same CLI with `--agent pi`, `scribe-dev-cli` when [[dist/pi-extension.ts#scribeCli]] finds the pane's helper under `/usr/share/scribe-dev` so devScribe panes reach their own server, returns its JSON text to the model, and rechecks `SCRIBE_SESSION_ID`; outside a Scribe pane the extension registers no handlers/tools or returns an explicit no-op response.
 
 #### Session arguments accept tab references
