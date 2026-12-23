@@ -835,6 +835,10 @@ fn native_titlebar(remote: Option<&RemoteTarget>) -> TitlebarOptions {
 }
 
 /// Shared handles for the IPC thread and foreground GPUI view.
+///
+/// The connection reader holds a clone of this whole struct ([`ReaderCtx`]),
+/// not a field-by-field copy, so a new reader-to-view channel is added here
+/// and in [`prepare_window_backend`] and nowhere else.
 #[derive(Clone)]
 struct Shared {
     remote_target: Option<Arc<RemoteTarget>>,
@@ -959,8 +963,9 @@ struct Shared {
     /// and its answer leaves through `IpcSink::lan_approval_decision`.
     lan: Arc<Mutex<LanChrome>>,
     /// Per-session OSC 133 command records. The coalescing drain anchors each
-    /// `PromptMark` against the grid it has just advanced; the key path reads
-    /// them back to resolve the three mark-relative jumps.
+    /// `PromptMark` against the grid it has just advanced; the reader shifts
+    /// them on a `TrimScrollback`; the key path reads them back to resolve the
+    /// three mark-relative jumps.
     prompt_marks: Arc<Mutex<PromptMarks>>,
     /// `WorkspaceInfo` updates the reader has taken off the wire and the GPUI
     /// thread has not yet folded onto the window's regions. The reader cannot
@@ -18224,44 +18229,9 @@ where
 /// an upgrade can resume draining the same ordered queue after the redial.
 fn reader_ctx(ctx: &IpcThread, fan_out_other_windows: bool) -> ReaderCtx {
     ReaderCtx {
+        shared: ctx.shared.clone(),
         is_remote: ctx.shared.remote_target.is_some(),
         fan_out_other_windows,
-        panes: Arc::clone(&ctx.shared.panes),
-        attached: Arc::clone(&ctx.shared.attached),
-        generation: Arc::clone(&ctx.shared.generation),
-        active_session: Arc::clone(&ctx.shared.active_session),
-        focused_size: Arc::clone(&ctx.shared.focused_size),
-        ai: Arc::clone(&ctx.shared.ai),
-        ai_launch_origin: Arc::clone(&ctx.shared.ai_launch_origin),
-        agent_activity: Arc::clone(&ctx.shared.agent_activity),
-        chrome_metadata: Arc::clone(&ctx.shared.chrome_metadata),
-        tabs: Arc::clone(&ctx.shared.tabs),
-        pi_provider: Arc::clone(&ctx.shared.pi_provider),
-        workspace_transfer: Arc::clone(&ctx.shared.workspace_transfer),
-        workspace_transfers: Arc::clone(&ctx.shared.workspace_transfers),
-        workspace_move: Arc::clone(&ctx.shared.workspace_move),
-        tab_transfer: Arc::clone(&ctx.shared.tab_transfer),
-        workspace_moves: Arc::clone(&ctx.shared.workspace_moves),
-        session_list_seen: Arc::clone(&ctx.shared.session_list_seen),
-        initial_session: Arc::clone(&ctx.shared.initial_session),
-        share: Arc::clone(&ctx.shared.share),
-        update: Arc::clone(&ctx.shared.update),
-        ci_runs: Arc::clone(&ctx.shared.ci_runs),
-        mirror_feeds: Arc::clone(&ctx.shared.mirror_feeds),
-        lifecycle: Arc::clone(&ctx.shared.lifecycle),
-        bells: Arc::clone(&ctx.shared.bells),
-        ai_notices: Arc::clone(&ctx.shared.ai_notices),
-        deferred_grids: Arc::clone(&ctx.shared.deferred_grids),
-        find: Arc::clone(&ctx.shared.find),
-        lan: Arc::clone(&ctx.shared.lan),
-        prompt_marks: Arc::clone(&ctx.shared.prompt_marks),
-        workspaces: Arc::clone(&ctx.shared.workspaces),
-        server_topology: Arc::clone(&ctx.shared.server_topology),
-        clipboard: Arc::clone(&ctx.shared.clipboard),
-        agent_prompt: Arc::clone(&ctx.shared.agent_prompt),
-        remote: Arc::clone(&ctx.shared.remote),
-        beads_boards: Arc::clone(&ctx.shared.beads_boards),
-        beads_panels: Arc::clone(&ctx.shared.beads_panels),
         out_tx: ctx.out_tx.clone(),
         in_tx: ctx.in_tx.clone(),
         sink: ctx.sink.clone(),
@@ -18769,90 +18739,13 @@ fn live_panes(panes: &Arc<Mutex<PaneGrids>>) -> Vec<Arc<PaneGrid>> {
 
 /// Handles owned by the inbound read loop.
 struct ReaderCtx {
+    /// The window's shared state: the same object the view holds, so a new
+    /// reader-to-view channel is one field on [`Shared`] and nothing here.
+    shared: Shared,
     is_remote: bool,
     /// Whether this connection may act on `Welcome`'s `other_windows` — true
     /// only for the process bootstrap's first, window-less claim.
     fan_out_other_windows: bool,
-    /// Per-session display grids, so an exited session's grid can be dropped.
-    panes: Arc<Mutex<PaneGrids>>,
-    /// Sessions the client has attached; the pane-output gate reads it.
-    attached: Arc<Mutex<HashSet<SessionId>>>,
-    generation: Arc<RedrawSignal>,
-    active_session: Arc<Mutex<Option<SessionId>>>,
-    /// The focused pane's live grid; see the `focused_size` field of `Shared`.
-    focused_size: Arc<Mutex<TerminalSize>>,
-    /// AI state + prompt history the chrome renders from.
-    ai: Arc<Mutex<AiChrome>>,
-    ai_launch_origin: Arc<Mutex<HashMap<SessionId, bool>>>,
-    /// Server-owned agent activity leases the tab strip renders from.
-    agent_activity: Arc<Mutex<HashSet<SessionId>>>,
-    /// Server-reported terminal chrome the status bar renders from.
-    chrome_metadata: Arc<Mutex<ChromeMetadata>>,
-    /// Ordered tab strip the reader rebuilds from server session traffic.
-    tabs: Arc<Mutex<TabSessions>>,
-    /// Negotiated workspace-transfer support for this connection.
-    workspace_transfer: Arc<AtomicBool>,
-    /// Correlated tear-out state shared with the foreground window.
-    workspace_transfers: Arc<Mutex<WorkspaceTransfers>>,
-    /// Negotiated existing-window move support for this connection.
-    workspace_move: Arc<AtomicBool>,
-    /// Negotiated cross-window tab move and tab tear-out support.
-    tab_transfer: Arc<AtomicBool>,
-    /// Correlated existing-window move state shared with the foreground window.
-    workspace_moves: Arc<Mutex<WorkspaceMoves>>,
-    /// Negotiated structured Pi provider support for this connection.
-    pi_provider: Arc<AtomicBool>,
-    /// Latched by the first `SessionList`; see the `session_list_seen` field of
-    /// `Shared`.
-    session_list_seen: Arc<AtomicBool>,
-    /// One-shot first-shell state; see the `initial_session` field of `Shared`.
-    initial_session: Arc<InitialSessionBootstrap>,
-    /// Feature-015 share state the reader folds roster and control notices into.
-    share: Arc<Mutex<ShareChrome>>,
-    /// Update availability / progress the centred status-bar CTA renders from.
-    update: Arc<Mutex<UpdateState>>,
-    /// Repository-keyed CI snapshots the workspace-region bands render from.
-    ci_runs: Arc<Mutex<CiWindow>>,
-    /// Program-rendered mirror grids; see the `mirror_feeds` field of `Shared`.
-    mirror_feeds: mirror_window::MirrorFeeds,
-    /// Window-lifecycle state the reader adopts a window id into and folds the
-    /// server's close / quit / window-list answers onto.
-    lifecycle: Arc<Mutex<WindowLifecycle>>,
-    /// Bell queue the reader appends to and the foreground's [`BellController`]
-    /// drains; see the `bells` field of `Shared`.
-    bells: Arc<Mutex<Vec<SessionId>>>,
-    /// AI transitions queued for the foreground's notification gate; see the
-    /// `ai_notices` field of `Shared`.
-    ai_notices: Arc<Mutex<Vec<AiNotice>>>,
-    /// Panes whose grid the reattach left unannounced; see the `deferred_grids`
-    /// field of `Shared`.
-    deferred_grids: Arc<Mutex<Vec<SessionId>>>,
-    /// Latest `SearchResults` reply the find overlay renders and highlights.
-    find: Arc<Mutex<FindResults>>,
-    /// Feature-014 LAN state the reader parks approval requests in and folds the
-    /// peer-list, environment, and dial-gate answers onto.
-    lan: Arc<Mutex<LanChrome>>,
-    /// Per-session OSC 133 command records. The reader shifts them on a
-    /// `TrimScrollback`; the drain anchors new marks into them.
-    prompt_marks: Arc<Mutex<PromptMarks>>,
-    /// `WorkspaceInfo` answers the reader parks for the shell's reconcile pass;
-    /// see the `workspaces` field of `Shared`.
-    workspaces: Arc<Mutex<Vec<WorkspaceInfo>>>,
-    /// The server's persisted workspace tree parked for the shell's reconcile
-    /// pass; see the `server_topology` field of `Shared`.
-    server_topology: ServerTopologySlot,
-    /// Spec-010 OSC 52 state the reader records gating on, parks confirmation
-    /// requests in, and queues host clipboard jobs onto.
-    clipboard: Arc<Mutex<ClipboardBridge>>,
-    /// Spec-027 agent capability prompt the reader parks for the foreground.
-    agent_prompt: Arc<Mutex<AgentPromptSlot>>,
-    /// Feature-013 tailnet state the reader folds every remote answer onto and
-    /// queues inbound automation actions in.
-    remote: Arc<Mutex<RemoteChrome>>,
-    /// Beads-board states written by the reader and painted by the window.
-    beads_boards: Arc<Mutex<BeadsBoards>>,
-    /// Beads issue detail panels written by the reader and painted by the window.
-    beads_panels: Arc<Mutex<BeadsPanels>>,
     out_tx: OutboundSender,
     in_tx: InboundSender,
     sink: IpcSink,
@@ -18865,7 +18758,7 @@ struct ReaderCtx {
 /// opens at, so a poisoned lock costs at most the resize a first redraw would
 /// have published anyway.
 fn reader_attach_size(ctx: &ReaderCtx) -> TerminalSize {
-    ctx.focused_size.lock().map_or_else(|_| default_terminal_size(), |size| *size)
+    ctx.shared.focused_size.lock().map_or_else(|_| default_terminal_size(), |size| *size)
 }
 
 /// Park a clicked notification's session for the foreground's lifecycle tick.
@@ -18888,7 +18781,7 @@ fn record_notification_click(clicks: &Mutex<Vec<SessionId>>, session_id: Session
 /// dispatcher handle the view owns. A poisoned queue costs notifications, never
 /// the pane's output stream.
 fn queue_ai_notice(ctx: &ReaderCtx, notice: AiNotice) {
-    if let Ok(mut queue) = ctx.ai_notices.lock() {
+    if let Ok(mut queue) = ctx.shared.ai_notices.lock() {
         queue.push(notice);
     } else {
         tracing::warn!("AI notice queue mutex poisoned; dropping notice");
@@ -18901,14 +18794,14 @@ fn queue_ai_notice(ctx: &ReaderCtx, notice: AiNotice) {
 /// indicator update must never tear down the reader and with it the pane's
 /// terminal output.
 fn update_ai_chrome(ctx: &ReaderCtx, mutate: impl FnOnce(&mut AiChrome)) {
-    let Ok(mut guard) = ctx.ai.lock() else {
+    let Ok(mut guard) = ctx.shared.ai.lock() else {
         tracing::warn!("AI chrome mutex poisoned; dropping update");
         return;
     };
     guard.tracker.advance_wall_clock();
     mutate(&mut guard);
     drop(guard);
-    ctx.generation.bump();
+    ctx.shared.generation.bump();
 }
 
 /// Apply one server-owned activity transition to the active session set.
@@ -18922,14 +18815,14 @@ fn apply_agent_activity(
 
 /// Consume an `AgentActivity` edge and repaint the tab strip when it changes.
 fn on_agent_activity(ctx: &ReaderCtx, session_id: SessionId, active: bool) {
-    let Ok(mut active_sessions) = ctx.agent_activity.lock() else {
+    let Ok(mut active_sessions) = ctx.shared.agent_activity.lock() else {
         tracing::warn!("agent activity mutex poisoned; dropping update");
         return;
     };
     let changed = apply_agent_activity(&mut active_sessions, session_id, active);
     drop(active_sessions);
     if changed {
-        ctx.generation.bump();
+        ctx.shared.generation.bump();
     }
 }
 
@@ -18954,13 +18847,13 @@ fn on_ai_message(ctx: &ReaderCtx, message: ServerMessage) {
         ServerMessage::AiStateCleared { session_id } => {
             queue_ai_notice(ctx, AiNotice::Cleared { session_id });
             let label_changed =
-                ctx.tabs.lock().is_ok_and(|mut tabs| tabs.set_task_label(session_id, None));
+                ctx.shared.tabs.lock().is_ok_and(|mut tabs| tabs.set_task_label(session_id, None));
             // `forget`, not just the tracker halves: the provider exiting must
             // also take the prompt bar down with it, or the pane keeps a stale
             // prompt history the next conversation never clears.
             update_ai_chrome(ctx, |ai| ai.clear(session_id));
             if label_changed {
-                ctx.generation.bump();
+                ctx.shared.generation.bump();
             }
         }
         ServerMessage::PromptReceived { session_id, text, .. } => {
@@ -18976,13 +18869,13 @@ fn on_ai_message(ctx: &ReaderCtx, message: ServerMessage) {
 /// Same failure contract as [`update_ai_chrome`]: a poisoned mutex costs one
 /// status-bar segment update, never the pane's output stream.
 fn update_chrome_metadata(ctx: &ReaderCtx, mutate: impl FnOnce(&mut ChromeMetadata)) {
-    let Ok(mut guard) = ctx.chrome_metadata.lock() else {
+    let Ok(mut guard) = ctx.shared.chrome_metadata.lock() else {
         tracing::warn!("chrome metadata mutex poisoned; dropping update");
         return;
     };
     mutate(&mut guard);
     drop(guard);
-    ctx.generation.bump();
+    ctx.shared.generation.bump();
 }
 
 /// Apply `mutate` to the shared feature-015 share chrome and request a repaint.
@@ -18990,13 +18883,13 @@ fn update_chrome_metadata(ctx: &ReaderCtx, mutate: impl FnOnce(&mut ChromeMetada
 /// Like [`update_ai_chrome`], a poisoned mutex is dropped silently: losing a
 /// roster update must never tear down the reader and with it the pane's output.
 fn update_share_chrome(ctx: &ReaderCtx, mutate: impl FnOnce(&mut ShareChrome)) {
-    let Ok(mut guard) = ctx.share.lock() else {
+    let Ok(mut guard) = ctx.shared.share.lock() else {
         tracing::warn!("share chrome mutex poisoned; dropping update");
         return;
     };
     mutate(&mut guard);
     drop(guard);
-    ctx.generation.bump();
+    ctx.shared.generation.bump();
 }
 
 /// Apply `mutate` to the shared update state and request a repaint.
@@ -19005,13 +18898,13 @@ fn update_share_chrome(ctx: &ReaderCtx, mutate: impl FnOnce(&mut ShareChrome)) {
 /// losing an update banner must never tear down the reader and with it every
 /// attached pane's output.
 fn update_update_state(ctx: &ReaderCtx, mutate: impl FnOnce(&mut UpdateState)) {
-    let Ok(mut guard) = ctx.update.lock() else {
+    let Ok(mut guard) = ctx.shared.update.lock() else {
         tracing::warn!("update state mutex poisoned; dropping update");
         return;
     };
     mutate(&mut guard);
     drop(guard);
-    ctx.generation.bump();
+    ctx.shared.generation.bump();
 }
 
 /// Apply `mutate` to the shared window-lifecycle state and request a repaint.
@@ -19021,13 +18914,13 @@ fn update_update_state(ctx: &ReaderCtx, mutate: impl FnOnce(&mut UpdateState)) {
 /// repaint matters even for the shutdown arms, because the foreground's
 /// lifecycle tick is what turns an acknowledged exit into a real quit.
 fn update_lifecycle(ctx: &ReaderCtx, mutate: impl FnOnce(&mut WindowLifecycle)) {
-    let Ok(mut guard) = ctx.lifecycle.lock() else {
+    let Ok(mut guard) = ctx.shared.lifecycle.lock() else {
         tracing::warn!("window lifecycle mutex poisoned; dropping update");
         return;
     };
     mutate(&mut guard);
     drop(guard);
-    ctx.generation.bump();
+    ctx.shared.generation.bump();
 }
 
 /// Ask the server to permanently close this window through the one shared
@@ -19060,21 +18953,21 @@ fn request_permanent_window_close(lifecycle: &Mutex<WindowLifecycle>, sink: &Ipc
 /// the same reason it does for the lifecycle state: the foreground's tick is
 /// what turns a parked approval request into a real modal on screen.
 fn update_lan_chrome(ctx: &ReaderCtx, mutate: impl FnOnce(&mut LanChrome)) {
-    let Ok(mut guard) = ctx.lan.lock() else {
+    let Ok(mut guard) = ctx.shared.lan.lock() else {
         tracing::warn!("LAN chrome mutex poisoned; dropping update");
         return;
     };
     mutate(&mut guard);
     drop(guard);
-    ctx.generation.bump();
+    ctx.shared.generation.bump();
 }
 
 /// Fold a LAN update into the chrome and log its warning/error line, if any.
 fn update_lan_chrome_and_status(ctx: &ReaderCtx, mutate: impl FnOnce(&mut LanChrome)) {
     update_lan_chrome(ctx, mutate);
-    let line = ctx.lan.lock().ok().and_then(|lan| lan.status_line());
+    let line = ctx.shared.lan.lock().ok().and_then(|lan| lan.status_line());
     if let Some(line) = line {
-        log_window_status(&ctx.generation, &line);
+        log_window_status(&ctx.shared.generation, &line);
     }
 }
 
@@ -19084,21 +18977,21 @@ fn update_lan_chrome_and_status(ctx: &ReaderCtx, mutate: impl FnOnce(&mut LanChr
 /// losing one remote update must never tear the reader down and with it the
 /// pane's terminal output.
 fn update_remote_chrome(ctx: &ReaderCtx, mutate: impl FnOnce(&mut RemoteChrome)) {
-    let Ok(mut guard) = ctx.remote.lock() else {
+    let Ok(mut guard) = ctx.shared.remote.lock() else {
         tracing::warn!("remote chrome mutex poisoned; dropping update");
         return;
     };
     mutate(&mut guard);
     drop(guard);
-    ctx.generation.bump();
+    ctx.shared.generation.bump();
 }
 
 /// Fold a tailnet update into the chrome and log its warning/error line, if any.
 fn update_remote_chrome_and_status(ctx: &ReaderCtx, mutate: impl FnOnce(&mut RemoteChrome)) {
     update_remote_chrome(ctx, mutate);
-    let line = ctx.remote.lock().ok().and_then(|remote| remote.status_line());
+    let line = ctx.shared.remote.lock().ok().and_then(|remote| remote.status_line());
     if let Some(line) = line {
-        log_window_status(&ctx.generation, &line);
+        log_window_status(&ctx.shared.generation, &line);
     }
 }
 
@@ -19853,7 +19746,7 @@ fn on_session_exited(
     attached: Option<SessionId>,
 ) -> Result<(), String> {
     let existed = registry.on_session_exited(session_id);
-    if let Ok(mut origins) = ctx.ai_launch_origin.lock() {
+    if let Ok(mut origins) = ctx.shared.ai_launch_origin.lock() {
         origins.remove(&session_id);
     }
     update_ai_chrome(ctx, |ai| ai.forget(session_id));
@@ -19865,16 +19758,16 @@ fn on_session_exited(
     // The pane that showed it is retired by the view's reconcile pass; the
     // grid and the output gate are dropped here so a recycled session id can
     // never inherit the dead pane's scrollback.
-    if let Ok(mut streaming) = ctx.attached.lock() {
+    if let Ok(mut streaming) = ctx.shared.attached.lock() {
         streaming.remove(&session_id);
     }
-    if let Ok(mut grids) = ctx.panes.lock() {
+    if let Ok(mut grids) = ctx.shared.panes.lock() {
         grids.forget(session_id);
     }
-    if let Ok(mut marks) = ctx.prompt_marks.lock() {
+    if let Ok(mut marks) = ctx.shared.prompt_marks.lock() {
         marks.forget(session_id);
     }
-    let (refocused, tabs_empty) = ctx.tabs.lock().map_or((None, false), |mut tabs| {
+    let (refocused, tabs_empty) = ctx.shared.tabs.lock().map_or((None, false), |mut tabs| {
         let refocused = tabs.remove(session_id);
         (refocused, tabs.is_empty())
     });
@@ -19882,24 +19775,24 @@ fn on_session_exited(
         if ctx.is_remote {
             update_lifecycle(ctx, WindowLifecycle::on_quit_requested);
         } else {
-            request_permanent_window_close(&ctx.lifecycle, &ctx.sink);
+            request_permanent_window_close(&ctx.shared.lifecycle, &ctx.sink);
         }
     }
     match session_exit_focus(attached, session_id, refocused) {
         SessionExitFocus::Preserve => {}
         SessionExitFocus::Refocus(next) => attach_session(ctx, next)?,
         SessionExitFocus::Clear => {
-            if let Ok(mut active) = ctx.active_session.lock() {
+            if let Ok(mut active) = ctx.shared.active_session.lock() {
                 *active = None;
             }
         }
     }
     if existed && Some(session_id) == attached {
-        log_window_status(&ctx.generation, "attached pane exited");
+        log_window_status(&ctx.shared.generation, "attached pane exited");
     }
     // A background tab's exit reaches neither `log_window_status` nor `attach_session`,
     // so nothing above would repaint the tab strip until an unrelated tick.
-    ctx.generation.bump();
+    ctx.shared.generation.bump();
     Ok(())
 }
 
@@ -19965,7 +19858,7 @@ async fn forward_replay(ctx: &ReaderCtx, session_id: SessionId, replay: SessionR
             .await;
         }
         Err(error) => {
-            log_window_status(&ctx.generation, &error.to_string());
+            log_window_status(&ctx.shared.generation, &error.to_string());
             if let Err(sink_error) = ctx.sink.request_snapshot(session_id) {
                 tracing::warn!(%sink_error, "replay-failure snapshot request dropped");
             } else {
@@ -19986,7 +19879,7 @@ where
 {
     let mut registry = session_lifecycle::SessionRegistry::new();
     let mut first_session_list = true;
-    let resuming = ctx.is_remote && ctx.session_list_seen.load(Ordering::Acquire);
+    let resuming = ctx.is_remote && ctx.shared.session_list_seen.load(Ordering::Acquire);
     let mut occupancy = remote_connection::Occupancy::default();
     let mut restoring = ctx.is_remote;
     let mut displaced = false;
@@ -20037,13 +19930,13 @@ where
             ServerMessage::SessionList { sessions, .. }
                 if resuming && first_session_list && sessions.is_empty() =>
             {
-                if ctx.attached.lock().is_ok_and(|ids| !ids.is_empty()) {
+                if ctx.shared.attached.lock().is_ok_and(|ids| !ids.is_empty()) {
                     // The last PTY exited while offline. Match a live last-session exit.
                     update_lifecycle(&ctx, WindowLifecycle::on_quit_requested);
                     return Ok(());
                 }
                 // No shell was ever acknowledged and the host still has none.
-                ctx.initial_session.armed.store(true, Ordering::Release);
+                ctx.shared.initial_session.armed.store(true, Ordering::Release);
             }
             _ => {}
         }
@@ -20051,7 +19944,7 @@ where
         // The focused tab is shared state: the view moves it for `next_tab` /
         // `select_tab_N`, so output gating reads it fresh on every message
         // rather than caching a local `attached`.
-        let attached = ctx.active_session.lock().ok().and_then(|guard| *guard);
+        let attached = ctx.shared.active_session.lock().ok().and_then(|guard| *guard);
         dispatch_server_message(message, &ctx, &mut registry, attached, first_session_list).await?;
         if is_session_list && first_session_list {
             first_session_list = false;
@@ -20064,7 +19957,7 @@ where
         // reader, and the window it serves is already being torn down on the
         // GPUI thread. Stop here rather than draining frames for sessions the
         // server destroyed.
-        if ctx.lifecycle.lock().is_ok_and(|lifecycle| lifecycle.window_closed()) {
+        if ctx.shared.lifecycle.lock().is_ok_and(|lifecycle| lifecycle.window_closed()) {
             return Ok(());
         }
     }
@@ -20108,9 +20001,9 @@ async fn dispatch_server_message(
             }
             park_server_topology(ctx, registry, &sessions, workspace_tree, first_session_list);
             on_session_list(ctx, registry, &sessions, &workspaces, first_session_list)?;
-            if first_session_list && let Ok(mut ci) = ctx.ci_runs.lock() {
+            if first_session_list && let Ok(mut ci) = ctx.shared.ci_runs.lock() {
                 ci.replaying = false;
-                ctx.generation.bump();
+                ctx.shared.generation.bump();
             }
         }
         ServerMessage::SessionCreated {
@@ -20164,19 +20057,19 @@ async fn dispatch_server_message(
         info @ ServerMessage::WorkspaceInfo { .. } => on_workspace_info(ctx, info),
         ServerMessage::BeadsBoard { workspace_id, state, .. } => {
             let loading = matches!(state, scribe_common::protocol::BeadsBoardState::Loading { .. });
-            if let Ok(mut panels) = ctx.beads_panels.lock() {
+            if let Ok(mut panels) = ctx.shared.beads_panels.lock() {
                 panels.sync_board(workspace_id, &state);
             }
-            let classifier_won = ctx.beads_boards.lock().map_or_else(
+            let classifier_won = ctx.shared.beads_boards.lock().map_or_else(
                 |_| Vec::new(),
                 |mut boards| {
                     let classifier_won = boards.update(workspace_id, state);
-                    ctx.generation.bump();
+                    ctx.shared.generation.bump();
                     classifier_won
                 },
             );
             if let Some((card, lane)) = classifier_won.into_iter().last()
-                && let Ok(mut panels) = ctx.beads_panels.lock()
+                && let Ok(mut panels) = ctx.shared.beads_panels.lock()
             {
                 panels.classifier_won(workspace_id, &card, lane);
             }
@@ -20189,19 +20082,19 @@ async fn dispatch_server_message(
             }
         }
         ServerMessage::BeadsIssueDetail { workspace_id, issue_id, detail } => {
-            if let Ok(mut panels) = ctx.beads_panels.lock() {
+            if let Ok(mut panels) = ctx.shared.beads_panels.lock() {
                 panels.update(workspace_id, &issue_id, detail);
-                ctx.generation.bump();
+                ctx.shared.generation.bump();
             }
         }
         ServerMessage::BeadsEpicGraph { workspace_id, epic_id, outcome } => {
             // Every refusal, and every reply the fence has outlived, leaves
             // the board in lanes without a notice: the panel already opened,
             // so there is nothing for the reader to recover from.
-            if let Ok(mut boards) = ctx.beads_boards.lock()
+            if let Ok(mut boards) = ctx.shared.beads_boards.lock()
                 && boards.apply_epic_graph(workspace_id, &epic_id, outcome)
             {
-                ctx.generation.bump();
+                ctx.shared.generation.bump();
             }
         }
         ServerMessage::IssueFocused { session_id, issue_id } => {
@@ -20209,17 +20102,17 @@ async fn dispatch_server_message(
             // arriving binding is by construction live in this window. `None`
             // is the clear the agent's departure, session end, or disconnect
             // all produce, which is what stops a halo outliving its work.
-            if let Ok(mut boards) = ctx.beads_boards.lock()
+            if let Ok(mut boards) = ctx.shared.beads_boards.lock()
                 && boards.set_focused_issue(session_id, issue_id)
             {
-                ctx.generation.bump();
+                ctx.shared.generation.bump();
             }
         }
         ServerMessage::BeadsIssueWriteResult { workspace_id, issue_id, result, project_root } => {
             // Issue IDs can repeat across forks. A late acknowledgement must
             // never complete the new project's pending edit or optimistic drop.
             if let Some(root) = project_root
-                && !ctx.chrome_metadata.lock().is_ok_and(|metadata| {
+                && !ctx.shared.chrome_metadata.lock().is_ok_and(|metadata| {
                     metadata.workspace_root(workspace_id) == Some(root.as_path())
                 })
             {
@@ -20228,17 +20121,17 @@ async fn dispatch_server_message(
                     _ => "not saved",
                 };
                 log_window_status(
-                    &ctx.generation,
+                    &ctx.shared.generation,
                     &format!("{issue_id} {outcome} in {}", root.display()),
                 );
                 return Ok(());
             }
-            if let Ok(mut boards) = ctx.beads_boards.lock() {
+            if let Ok(mut boards) = ctx.shared.beads_boards.lock() {
                 boards.finish_card_drop(workspace_id, &issue_id, &result);
             }
-            if let Ok(mut panels) = ctx.beads_panels.lock() {
+            if let Ok(mut panels) = ctx.shared.beads_panels.lock() {
                 panels.finish_write(workspace_id, &issue_id, result);
-                ctx.generation.bump();
+                ctx.shared.generation.bump();
             }
         }
         ServerMessage::WorkspaceTransferResult { transfer_id, result } => {
@@ -20344,13 +20237,13 @@ async fn dispatch_server_message(
         // the mirror paints from, and a lost stream drops it so the mirror
         // returns to its own rendering.
         ServerMessage::MirrorOutput { session_id, size, data } => {
-            mirror_window::feed_mirror_frame(&ctx.mirror_feeds, session_id, size, &data);
-            ctx.generation.bump();
+            mirror_window::feed_mirror_frame(&ctx.shared.mirror_feeds, session_id, size, &data);
+            ctx.shared.generation.bump();
         }
         ServerMessage::MirrorFeed { session_id, available } => {
             if !available {
-                mirror_window::drop_mirror_feed(&ctx.mirror_feeds, session_id);
-                ctx.generation.bump();
+                mirror_window::drop_mirror_feed(&ctx.shared.mirror_feeds, session_id);
+                ctx.shared.generation.bump();
             }
         }
         // Addressed to the mirror stream, never to a window; a server that sent
@@ -20394,7 +20287,7 @@ fn park_server_topology(
     else {
         return;
     };
-    if let Ok(mut parked) = ctx.server_topology.lock() {
+    if let Ok(mut parked) = ctx.shared.server_topology.lock() {
         *parked = Some(topology);
     } else {
         tracing::warn!("server topology mutex poisoned; dropping workspace tree");
@@ -20415,7 +20308,7 @@ fn on_session_list(
     first_on_connection: bool,
 ) -> Result<(), String> {
     registry.rebuild_from_session_list(sessions);
-    if let Ok(mut origins) = ctx.ai_launch_origin.lock() {
+    if let Ok(mut origins) = ctx.shared.ai_launch_origin.lock() {
         let live: HashSet<_> = sessions.iter().map(|session| session.session_id).collect();
         origins.retain(|session, _| live.contains(session));
         for session in sessions {
@@ -20427,7 +20320,7 @@ fn on_session_list(
     // Latched before anything else folds the list in: the cold-restart replay
     // reads this to tell "the server has nothing" from "the server has not
     // answered yet", and only the former may replay a persisted snapshot.
-    ctx.session_list_seen.store(true, Ordering::Release);
+    ctx.shared.session_list_seen.store(true, Ordering::Release);
     tracing::info!(
         sessions = registry.len(),
         workspaces = registry.reconnect_topology().len(),
@@ -20464,7 +20357,7 @@ fn on_session_list(
         seed_ai_chrome_from_session_list(ctx, sessions);
         reattach_visible_sessions(ctx, sessions)?;
     }
-    let attached = ctx.active_session.lock().ok().and_then(|guard| *guard);
+    let attached = ctx.shared.active_session.lock().ok().and_then(|guard| *guard);
     sync_tab_strip(ctx, sessions, attached)?;
     request_initial_session(ctx, sessions.len(), first_on_connection)
 }
@@ -20480,7 +20373,7 @@ fn file_tree_pane_sessions(ctx: &ReaderCtx, tree: &WorkspaceTreeNode) {
     if panes.is_empty() {
         return;
     }
-    let Ok(mut tabs) = ctx.tabs.lock() else { return };
+    let Ok(mut tabs) = ctx.shared.tabs.lock() else { return };
     for (session_id, workspace_id) in panes {
         tabs.insert_pane(session_id, workspace_id);
     }
@@ -20514,7 +20407,7 @@ fn request_initial_session(
     session_count: usize,
     first_on_connection: bool,
 ) -> Result<(), String> {
-    if !ctx.initial_session.claim(first_on_connection, session_count) {
+    if !ctx.shared.initial_session.claim(first_on_connection, session_count) {
         return Ok(());
     }
     // A manual retry may be the first successful dial of a new remote window.
@@ -20525,9 +20418,9 @@ fn request_initial_session(
     let workspace_id = WorkspaceId::new();
     let binding = restore_replay::new_shell_binding(None);
     let launch_id = binding.launch_id.clone();
-    let Ok(mut pending) = ctx.initial_session.binding.lock() else {
-        ctx.initial_session.armed.store(true, Ordering::Release);
-        if let Some(completion) = ctx.initial_session.take_action_completion()
+    let Ok(mut pending) = ctx.shared.initial_session.binding.lock() else {
+        ctx.shared.initial_session.armed.store(true, Ordering::Release);
+        if let Some(completion) = ctx.shared.initial_session.take_action_completion()
             && let Err(error) = completion.report(AgentActionOutcome::Failed, None)
         {
             tracing::warn!(%error, "initial action failure report dropped");
@@ -20546,7 +20439,7 @@ fn request_initial_session(
         shell_tool: None,
         launch_id,
     };
-    let action_completion = ctx.initial_session.take_action_completion();
+    let action_completion = ctx.shared.initial_session.take_action_completion();
     let result = match action_completion.as_ref() {
         Some(completion) => ctx.sink.create_session_for_action(launch, completion.clone()),
         None => ctx.sink.create_session(launch),
@@ -20554,7 +20447,7 @@ fn request_initial_session(
     if let Err(error) = result {
         // The request never entered the ordered queue, so let the next
         // connection retry rather than leaving this fresh window empty.
-        ctx.initial_session.armed.store(true, Ordering::Release);
+        ctx.shared.initial_session.armed.store(true, Ordering::Release);
         if let Some(completion) = action_completion
             && let Err(report_error) = completion.report(AgentActionOutcome::Failed, None)
         {
@@ -20628,7 +20521,7 @@ fn reattach_panes(
 /// and Codex panes wait for the next measured publish.
 fn reattach_visible_sessions(ctx: &ReaderCtx, sessions: &[SessionInfo]) -> Result<(), String> {
     let live: HashSet<_> = sessions.iter().map(|session| session.session_id).collect();
-    let retained = ctx.attached.lock().map_or_else(
+    let retained = ctx.shared.attached.lock().map_or_else(
         |_| Vec::new(),
         |mut attached| {
             attached.retain(|session_id| live.contains(session_id));
@@ -20645,7 +20538,7 @@ fn reattach_visible_sessions(ctx: &ReaderCtx, sessions: &[SessionInfo]) -> Resul
 
     let focused = reader_attach_size(ctx);
     let fallback = GridSize { cols: focused.cols, rows: focused.rows };
-    let grids: Vec<GridSize> = ctx.panes.lock().map_or_else(
+    let grids: Vec<GridSize> = ctx.shared.panes.lock().map_or_else(
         |_| vec![fallback; retained.len()],
         |panes| {
             retained
@@ -20655,7 +20548,7 @@ fn reattach_visible_sessions(ctx: &ReaderCtx, sessions: &[SessionInfo]) -> Resul
         },
     );
     let cell_size = (f32::from(focused.cell_width), f32::from(focused.cell_height));
-    let shared_grid = ctx.share.lock().is_ok_and(|share| share.shared_grid());
+    let shared_grid = ctx.shared.share.lock().is_ok_and(|share| share.shared_grid());
     let panes = reattach_panes(sessions, &retained, &grids, cell_size, shared_grid);
 
     tracing::info!(sessions = retained.len(), "reattaching visible sessions");
@@ -20681,7 +20574,7 @@ fn reattach_visible_sessions(ctx: &ReaderCtx, sessions: &[SessionInfo]) -> Resul
     // that announced no grid must not stay at the size the view last published,
     // or `publish_pane_sizes` would skip it forever and the server would never
     // hear the real one.
-    if let Ok(mut deferred) = ctx.deferred_grids.lock() {
+    if let Ok(mut deferred) = ctx.shared.deferred_grids.lock() {
         deferred.extend(panes.iter().filter(|pane| !pane.resize_now).map(|pane| pane.session_id));
     } else {
         tracing::warn!("deferred-grid queue poisoned; a reattached pane may keep a stale size");
@@ -20713,14 +20606,14 @@ fn on_search_results(
         tracing::debug!(%session_id, "dropped SearchResults for a background pane");
         return;
     }
-    let Ok(mut results) = ctx.find.lock() else {
+    let Ok(mut results) = ctx.shared.find.lock() else {
         tracing::warn!("find results mutex poisoned; dropping SearchResults");
         return;
     };
     tracing::info!(%session_id, %query, matches = matches.len(), "search results received");
     results.accept(query, matches);
     drop(results);
-    ctx.generation.bump();
+    ctx.shared.generation.bump();
 }
 
 fn on_workspace_transfer_result(
@@ -20729,6 +20622,7 @@ fn on_workspace_transfer_result(
     result: WorkspaceTransferResult,
 ) {
     let disposition = ctx
+        .shared
         .workspace_transfers
         .lock()
         .map_or(WorkspaceTransferResultDisposition::Ignored, |mut transfers| {
@@ -20737,7 +20631,7 @@ fn on_workspace_transfer_result(
     match disposition {
         WorkspaceTransferResultDisposition::Accepted => {
             tracing::info!(transfer_id, ?result, "workspace transfer result accepted");
-            ctx.generation.bump();
+            ctx.shared.generation.bump();
         }
         WorkspaceTransferResultDisposition::Ignored => {
             tracing::debug!(transfer_id, "workspace transfer result ignored");
@@ -20752,6 +20646,7 @@ fn on_workspace_transfer_result(
 /// authoritative tree, and [`TerminalView::adopt_server_topology`] adopts it.
 fn on_workspace_move_result(ctx: &ReaderCtx, move_id: u64, result: WorkspaceMoveResult) {
     let disposition = ctx
+        .shared
         .workspace_moves
         .lock()
         .map_or(WorkspaceTransferResultDisposition::Ignored, |mut moves| {
@@ -20760,7 +20655,7 @@ fn on_workspace_move_result(ctx: &ReaderCtx, move_id: u64, result: WorkspaceMove
     match disposition {
         WorkspaceTransferResultDisposition::Accepted => {
             tracing::info!(move_id, ?result, "workspace move result accepted");
-            ctx.generation.bump();
+            ctx.shared.generation.bump();
         }
         WorkspaceTransferResultDisposition::Ignored => {
             tracing::debug!(move_id, "workspace move result ignored");
@@ -20771,7 +20666,7 @@ fn on_workspace_move_result(ctx: &ReaderCtx, move_id: u64, result: WorkspaceMove
 /// Log one server rejection as window status.
 fn on_server_error(ctx: &ReaderCtx, message: &str) {
     ctx.sink.invalidate_pending_create_origin();
-    log_window_status(&ctx.generation, message);
+    log_window_status(&ctx.shared.generation, message);
 }
 
 /// Fold one `WorkspaceInfo` onto the window's chrome and park it for the shell.
@@ -20808,7 +20703,7 @@ fn on_workspace_info(ctx: &ReaderCtx, message: ServerMessage) {
     });
     tracing::info!(%workspace_id, ?name, accent_color, "workspace info received");
     park_workspace_info(ctx, [WorkspaceInfo { workspace_id, name, accent, project_root }]);
-    ctx.generation.bump();
+    ctx.shared.generation.bump();
 }
 
 /// Park server-owned workspace metadata for the GPUI thread, asking for the
@@ -20820,7 +20715,7 @@ fn on_workspace_info(ctx: &ReaderCtx, message: ServerMessage) {
 /// `WorkspaceNamed` all route through here so neither transition gets parked
 /// without a request.
 fn park_workspace_info(ctx: &ReaderCtx, infos: impl IntoIterator<Item = WorkspaceInfo>) {
-    let Ok(mut parked) = ctx.workspaces.lock() else {
+    let Ok(mut parked) = ctx.shared.workspaces.lock() else {
         tracing::warn!("workspace info mutex poisoned; dropping workspace metadata");
         return;
     };
@@ -20849,13 +20744,19 @@ fn park_workspace_info(ctx: &ReaderCtx, infos: impl IntoIterator<Item = Workspac
 fn on_chrome_message(ctx: &ReaderCtx, message: ServerMessage) {
     match message {
         ServerMessage::TitleChanged { session_id, title } => {
-            if ctx.tabs.lock().is_ok_and(|mut tabs| tabs.set_title(session_id, Some(title))) {
-                ctx.generation.bump();
+            if ctx.shared.tabs.lock().is_ok_and(|mut tabs| tabs.set_title(session_id, Some(title)))
+            {
+                ctx.shared.generation.bump();
             }
         }
         ServerMessage::IconTitleChanged { session_id, title } => {
-            if ctx.tabs.lock().is_ok_and(|mut tabs| tabs.set_icon_title(session_id, Some(title))) {
-                ctx.generation.bump();
+            if ctx
+                .shared
+                .tabs
+                .lock()
+                .is_ok_and(|mut tabs| tabs.set_icon_title(session_id, Some(title)))
+            {
+                ctx.shared.generation.bump();
             }
         }
         ServerMessage::CwdChanged { session_id, cwd } => {
@@ -20915,13 +20816,13 @@ async fn on_pane_output_message(ctx: &ReaderCtx, message: ServerMessage) {
                 scribe_common::perf_probe::record_pty_output(session_id, data.len());
                 // Activity is continuity state, not a chrome change. The
                 // committed visible burst below owns the redraw wake.
-                let expired = ctx.ai.lock().is_ok_and(|mut ai| {
+                let expired = ctx.shared.ai.lock().is_ok_and(|mut ai| {
                     let expired = ai.tracker.advance_wall_clock();
                     ai.tracker.note_activity(session_id);
                     expired
                 });
                 if expired {
-                    ctx.generation.bump();
+                    ctx.shared.generation.bump();
                 }
                 forward_inbound(ctx, InboundEvent::PaneOutput { session_id, bytes: data }).await;
             }
@@ -20958,7 +20859,7 @@ async fn on_terminal_image_message(ctx: &ReaderCtx, message: ServerMessage) {
         }
         ServerMessage::TerminalImageCapabilityMismatch { session_id, mismatch } => {
             tracing::warn!(%session_id, ?mismatch, "terminal image capability mismatch");
-            log_window_status(&ctx.generation, &capability_mismatch_message(mismatch));
+            log_window_status(&ctx.shared.generation, &capability_mismatch_message(mismatch));
         }
         other => unhandled_server_message(&other),
     }
@@ -20998,7 +20899,7 @@ async fn on_positional_pane_message(ctx: &ReaderCtx, message: ServerMessage) {
 
 /// Whether this window has a pane streaming `session_id`.
 fn is_attached(ctx: &ReaderCtx, session_id: SessionId) -> bool {
-    ctx.attached.lock().is_ok_and(|attached| attached.contains(&session_id))
+    ctx.shared.attached.lock().is_ok_and(|attached| attached.contains(&session_id))
 }
 
 /// Fold one provider task-label notice onto the tab strip.
@@ -21035,10 +20936,13 @@ fn on_task_label_message(ctx: &ReaderCtx, message: ServerMessage) {
             return;
         }
     };
-    let changed =
-        ctx.tabs.lock().is_ok_and(|mut tabs| tabs.set_task_label(session_id, label.as_deref()));
+    let changed = ctx
+        .shared
+        .tabs
+        .lock()
+        .is_ok_and(|mut tabs| tabs.set_task_label(session_id, label.as_deref()));
     if changed {
-        ctx.generation.bump();
+        ctx.shared.generation.bump();
     }
     // The tab strip is pixels only, so log the transition: a scripted E2E can
     // then prove the label reached the strip and not just the socket.
@@ -21081,7 +20985,7 @@ fn on_update_message(ctx: &ReaderCtx, message: ServerMessage) {
 
 /// Fold one repository-scoped CI replacement or clear onto workspace chrome.
 fn on_ci_run_message(ctx: &ReaderCtx, message: ServerMessage) {
-    let Ok(mut ci) = ctx.ci_runs.lock() else {
+    let Ok(mut ci) = ctx.shared.ci_runs.lock() else {
         tracing::warn!("CI run state mutex poisoned; dropping update");
         return;
     };
@@ -21097,7 +21001,7 @@ fn on_ci_run_message(ctx: &ReaderCtx, message: ServerMessage) {
         }
     }
     drop(ci);
-    ctx.generation.bump();
+    ctx.shared.generation.bump();
 }
 
 /// Queue a terminal bell for the foreground's [`BellController`] gate.
@@ -21109,14 +21013,14 @@ fn on_ci_run_message(ctx: &ReaderCtx, message: ServerMessage) {
 /// Recording it unconditionally is deliberate: whether this bell is suppressed
 /// depends on the focus state at drain time, not at arrival time.
 fn on_bell_message(ctx: &ReaderCtx, session_id: SessionId) {
-    let Ok(mut queued) = ctx.bells.lock() else {
+    let Ok(mut queued) = ctx.shared.bells.lock() else {
         tracing::warn!("bell queue mutex poisoned; dropping bell");
         return;
     };
     queued.push(session_id);
     drop(queued);
     tracing::info!(%session_id, "terminal bell received");
-    ctx.generation.bump();
+    ctx.shared.generation.bump();
 }
 
 /// Fold one feature-014 LAN answer onto the shared [`LanChrome`].
@@ -21187,7 +21091,7 @@ fn on_lan_message(ctx: &ReaderCtx, message: ServerMessage) {
             };
             if current_network_addable {
                 update_lan_chrome(ctx, update);
-                log_window_status(&ctx.generation, "");
+                log_window_status(&ctx.shared.generation, "");
             } else {
                 update_lan_chrome_and_status(ctx, update);
             }
@@ -21207,7 +21111,7 @@ fn on_lan_message(ctx: &ReaderCtx, message: ServerMessage) {
             let outcome = lan_approval_outcome(approved, refusal);
             if outcome == LanConnectOutcome::Accepted {
                 update_lan_chrome(ctx, |lan| lan.settle_dial(outcome));
-                log_window_status(&ctx.generation, "");
+                log_window_status(&ctx.shared.generation, "");
             } else {
                 update_lan_chrome_and_status(ctx, |lan| lan.settle_dial(outcome));
             }
@@ -21265,7 +21169,7 @@ fn on_remote_message(ctx: &ReaderCtx, message: ServerMessage) {
             };
             if tailscale_detected {
                 update_remote_chrome(ctx, update);
-                log_window_status(&ctx.generation, "");
+                log_window_status(&ctx.shared.generation, "");
             } else {
                 update_remote_chrome_and_status(ctx, update);
             }
@@ -21299,6 +21203,7 @@ fn on_remote_message(ctx: &ReaderCtx, message: ServerMessage) {
         ServerMessage::RunActionCorrelated { correlation_id, action } => {
             tracing::info!(correlation_id, ?action, "correlated automation action received");
             let admitted = ctx
+                .shared
                 .remote
                 .lock()
                 .is_ok_and(|mut remote| remote.queue_correlated_action(correlation_id, action));
@@ -21358,17 +21263,17 @@ fn on_welcome(
         return;
     };
     registry.adopt_window(window_id);
-    if let Ok(mut ci) = ctx.ci_runs.lock() {
+    if let Ok(mut ci) = ctx.shared.ci_runs.lock() {
         ci.begin_replay();
     }
     ctx.sink.reset_session_controls();
     if let Err(error) = ctx.sink.negotiate_session_controls(session_controls) {
-        log_window_status(&ctx.generation, &format!("session input unavailable: {error}"));
+        log_window_status(&ctx.shared.generation, &format!("session input unavailable: {error}"));
     }
-    ctx.pi_provider.store(pi_provider, Ordering::Release);
-    ctx.workspace_transfer.store(workspace_transfer, Ordering::Release);
-    ctx.workspace_move.store(workspace_move, Ordering::Release);
-    ctx.tab_transfer.store(tab_transfer, Ordering::Release);
+    ctx.shared.pi_provider.store(pi_provider, Ordering::Release);
+    ctx.shared.workspace_transfer.store(workspace_transfer, Ordering::Release);
+    ctx.shared.workspace_move.store(workspace_move, Ordering::Release);
+    ctx.shared.tab_transfer.store(tab_transfer, Ordering::Release);
     update_lifecycle(ctx, |lifecycle| lifecycle.adopt_window(window_id));
     if ctx.fan_out_other_windows && !other_windows.is_empty() {
         tracing::info!(
@@ -21381,20 +21286,20 @@ fn on_welcome(
     // Spec 010 C7: the server echoes back whether it will route OSC 52 through
     // this client. Recording it here is what lets the clipboard arms below
     // refuse to act on a frame that arrived without a negotiated capability.
-    if let Ok(mut bridge) = ctx.clipboard.lock() {
+    if let Ok(mut bridge) = ctx.shared.clipboard.lock() {
         bridge.set_gating(clipboard_gating);
     }
-    if let Ok(mut panels) = ctx.beads_panels.lock() {
+    if let Ok(mut panels) = ctx.shared.beads_panels.lock() {
         panels.set_enabled(beads_detail);
         panels.set_write_enabled(beads_write);
         panels.reconnected();
     }
-    if let Ok(mut boards) = ctx.beads_boards.lock() {
+    if let Ok(mut boards) = ctx.shared.beads_boards.lock() {
         boards.set_flow_enabled(beads_flow);
         // The server dropped its focused-issue bindings with the old
         // connection and will not send their clears on this one.
         if boards.reconnected() {
-            ctx.generation.bump();
+            ctx.shared.generation.bump();
         }
     }
     tracing::info!(
@@ -21419,7 +21324,7 @@ fn on_welcome(
 /// have sent them, and acting on one would touch the host clipboard on the say
 /// so of a peer that never agreed to gate.
 fn on_clipboard_message(ctx: &ReaderCtx, message: ServerMessage) {
-    let Ok(mut bridge) = ctx.clipboard.lock() else {
+    let Ok(mut bridge) = ctx.shared.clipboard.lock() else {
         tracing::warn!("clipboard bridge mutex poisoned; dropping the OSC 52 message");
         return;
     };
@@ -21463,7 +21368,7 @@ fn on_clipboard_message(ctx: &ReaderCtx, message: ServerMessage) {
         other => unhandled_server_message(&other),
     }
     drop(bridge);
-    ctx.generation.bump();
+    ctx.shared.generation.bump();
 }
 
 /// Spec 027 — persist the capability mode an `Always*` consent choice settled.
@@ -21538,13 +21443,13 @@ fn on_agent_prompt_request(ctx: &ReaderCtx, prompt: AgentConsentDialog) {
         capability = ?prompt.capability(),
         "agent capability prompt requested",
     );
-    let Ok(mut slot) = ctx.agent_prompt.lock() else {
+    let Ok(mut slot) = ctx.shared.agent_prompt.lock() else {
         tracing::warn!("agent prompt mutex poisoned; dropping the capability prompt");
         return;
     };
     slot.parked = Some(prompt);
     drop(slot);
-    ctx.generation.bump();
+    ctx.shared.generation.bump();
 }
 
 /// Withdraw one spec-027 agent capability prompt the server can no longer
@@ -21556,7 +21461,7 @@ fn on_agent_prompt_request(ctx: &ReaderCtx, prompt: AgentConsentDialog) {
 /// dialog already on screen is closed by the foreground tick, never answered:
 /// sending a decision here would fabricate consent the user never gave.
 fn on_agent_prompt_dismiss(ctx: &ReaderCtx, prompt_id: PromptId) {
-    let Ok(mut slot) = ctx.agent_prompt.lock() else {
+    let Ok(mut slot) = ctx.shared.agent_prompt.lock() else {
         tracing::warn!("agent prompt mutex poisoned; dropping the capability dismissal");
         return;
     };
@@ -21566,7 +21471,7 @@ fn on_agent_prompt_dismiss(ctx: &ReaderCtx, prompt_id: PromptId) {
         return;
     }
     tracing::info!(prompt_id = prompt_id.0, "agent capability prompt withdrawn by the server");
-    ctx.generation.bump();
+    ctx.shared.generation.bump();
 }
 
 /// Fold one window-lifecycle answer into the shared [`WindowLifecycle`].
@@ -21631,11 +21536,11 @@ fn dispatch_share_message(message: ServerMessage, ctx: &ReaderCtx) {
             });
             // A live mode switch clears the server's viewport inventory.
             if mode_changed
-                && let Ok(attached) = ctx.attached.lock()
-                && let Ok(mut deferred) = ctx.deferred_grids.lock()
+                && let Ok(attached) = ctx.shared.attached.lock()
+                && let Ok(mut deferred) = ctx.shared.deferred_grids.lock()
             {
                 deferred.extend(attached.iter().copied());
-                ctx.generation.bump();
+                ctx.shared.generation.bump();
             }
         }
         ServerMessage::ShareEnded { window_id, reason } => {
@@ -21670,11 +21575,11 @@ fn open_created_tab(
     update_chrome_metadata(ctx, |metadata| {
         metadata.set_shell_name(session_id, shell_name.clone());
     });
-    let existing = ctx.tabs.lock().is_ok_and(|tabs| tabs.workspace_of(session_id).is_some());
+    let existing = ctx.shared.tabs.lock().is_ok_and(|tabs| tabs.workspace_of(session_id).is_some());
     let pending = if existing { None } else { ctx.sink.claim_pending_create() };
     if let Some(origin) =
         ai_launch_origin.or_else(|| pending.as_ref().and_then(|(_, origin)| *origin))
-        && let Ok(mut origins) = ctx.ai_launch_origin.lock()
+        && let Ok(mut origins) = ctx.shared.ai_launch_origin.lock()
     {
         origins.insert(session_id, origin);
     }
@@ -21683,7 +21588,7 @@ fn open_created_tab(
     // of its own: it is filed in the strip's pane set and adopted straight into
     // the pending pane, and the "opened a new tab" insert below is skipped.
     if let Some(PendingCreate::Pane(completion)) = pending {
-        if let Ok(mut tabs) = ctx.tabs.lock() {
+        if let Ok(mut tabs) = ctx.shared.tabs.lock() {
             tabs.insert_pane(session_id, workspace_id);
         }
         adopt_created_session(ctx, session_id)?;
@@ -21691,7 +21596,7 @@ fn open_created_tab(
         return Ok(());
     }
     let entry = TabEntry::new(session_id, workspace_id, shell_name);
-    if !ctx.tabs.lock().is_ok_and(|mut tabs| tabs.insert_active(entry)) {
+    if !ctx.shared.tabs.lock().is_ok_and(|mut tabs| tabs.insert_active(entry)) {
         return Ok(());
     }
     match pending {
@@ -21731,16 +21636,17 @@ fn sync_tab_strip(
     attached: Option<SessionId>,
 ) -> Result<(), String> {
     let entries = sessions.iter().map(tab_entry_for).collect();
-    let focused = ctx.tabs.lock().ok().and_then(|mut tabs| tabs.reconcile(entries, attached));
+    let focused =
+        ctx.shared.tabs.lock().ok().and_then(|mut tabs| tabs.reconcile(entries, attached));
     match focused {
         Some(session_id) if Some(session_id) != attached => {
             attach_session(ctx, session_id)?;
-            ctx.generation.bump();
+            ctx.shared.generation.bump();
         }
         // Already attached to the focused tab (or nothing focused); just
         // repaint so any label change carried by the list lands in the tab row.
         Some(_) | None => {
-            ctx.generation.bump();
+            ctx.shared.generation.bump();
         }
     }
     Ok(())
@@ -21786,12 +21692,12 @@ fn attach_session(ctx: &ReaderCtx, session_id: SessionId) -> Result<(), String> 
     // PTY to it crushes the session's real screen. A zero size makes the
     // server replay at the session's current dimensions; the deferred entry
     // makes the first measured publish announce the real grid.
-    let size = if ctx.share.lock().is_ok_and(|share| share.shared_grid()) {
+    let size = if ctx.shared.share.lock().is_ok_and(|share| share.shared_grid()) {
         None
     } else {
-        ctx.panes.lock().ok().and_then(|panes| pane_display_grid(&panes, session_id)).map(|grid| {
-            TerminalSize { cols: grid.cols, rows: grid.rows, ..reader_attach_size(ctx) }
-        })
+        ctx.shared.panes.lock().ok().and_then(|panes| pane_display_grid(&panes, session_id)).map(
+            |grid| TerminalSize { cols: grid.cols, rows: grid.rows, ..reader_attach_size(ctx) },
+        )
     };
     let announced = size.unwrap_or_default();
     tracing::info!(
@@ -21809,7 +21715,7 @@ fn attach_session(ctx: &ReaderCtx, session_id: SessionId) -> Result<(), String> 
     // Announce the client size through the sink, ahead of any KeyInput.
     if let Some(size) = size {
         ctx.sink.resize(session_id, size).map_err(|error| error.to_string())?;
-    } else if let Ok(mut deferred) = ctx.deferred_grids.lock() {
+    } else if let Ok(mut deferred) = ctx.shared.deferred_grids.lock() {
         deferred.push(session_id);
     }
     ctx.sink.subscribe(vec![session_id]).map_err(|error| error.to_string())?;
@@ -21841,10 +21747,10 @@ fn adopt_created_session(ctx: &ReaderCtx, session_id: SessionId) -> Result<(), S
 
 /// Record that this client now streams and types into `session_id`.
 fn adopt_attached_session(ctx: &ReaderCtx, session_id: SessionId) {
-    if let Ok(mut attached) = ctx.attached.lock() {
+    if let Ok(mut attached) = ctx.shared.attached.lock() {
         attached.insert(session_id);
     }
-    if let Ok(mut guard) = ctx.active_session.lock() {
+    if let Ok(mut guard) = ctx.shared.active_session.lock() {
         *guard = Some(session_id);
     }
 }
@@ -22405,12 +22311,12 @@ mod tests {
         )
         .await
         .unwrap();
-        assert_eq!(ctx.ai_launch_origin.lock().unwrap().get(&session), Some(&true));
+        assert_eq!(ctx.shared.ai_launch_origin.lock().unwrap().get(&session), Some(&true));
         launch.ai_launch = None;
         ctx.sink.create_session(launch).unwrap();
         // An attach acknowledgement cannot steal the next create's plain-shell intent.
         open_created_tab(&ctx, session, workspace, "bash".into(), None).unwrap();
-        assert_eq!(ctx.ai_launch_origin.lock().unwrap().get(&session), Some(&true));
+        assert_eq!(ctx.shared.ai_launch_origin.lock().unwrap().get(&session), Some(&true));
         assert!(matches!(
             ctx.sink.claim_pending_create(),
             Some((PendingCreate::Tab(_), Some(false)))
@@ -22421,21 +22327,21 @@ mod tests {
         {
             info.ai_launch_origin = wire;
             on_session_list(&ctx, &mut registry, &[info.clone()], &[], false).unwrap();
-            assert_eq!(ctx.ai_launch_origin.lock().unwrap().get(&session), Some(&retained));
+            assert_eq!(ctx.shared.ai_launch_origin.lock().unwrap().get(&session), Some(&retained));
         }
         on_ai_message(&ctx, ServerMessage::AiStateCleared { session_id: session });
-        assert_eq!(ctx.ai_launch_origin.lock().unwrap().get(&session), Some(&true));
+        assert_eq!(ctx.shared.ai_launch_origin.lock().unwrap().get(&session), Some(&true));
         on_session_exited(&ctx, &mut registry, session, Some(session)).unwrap();
-        assert!(!ctx.ai_launch_origin.lock().unwrap().contains_key(&session));
-        ctx.ai_launch_origin.lock().unwrap().insert(session, true);
+        assert!(!ctx.shared.ai_launch_origin.lock().unwrap().contains_key(&session));
+        ctx.shared.ai_launch_origin.lock().unwrap().insert(session, true);
         on_session_list(&ctx, &mut registry, &[], &[], false).unwrap();
-        assert!(ctx.ai_launch_origin.lock().unwrap().is_empty());
+        assert!(ctx.shared.ai_launch_origin.lock().unwrap().is_empty());
         info.ai_launch_origin = None;
         info.ai_provider_hint = Some(AiProvider::Pi);
         info.make_pi_provider_compatible(false);
         on_session_list(&ctx, &mut registry, &[info], &[], true).unwrap();
         assert!(
-            ctx.ai_launch_origin.lock().unwrap().is_empty(),
+            ctx.shared.ai_launch_origin.lock().unwrap().is_empty(),
             "observed or compatibility Pi is not launch authority"
         );
         while backend.ipc.out_rx.try_recv().is_some() {}
@@ -22506,7 +22412,7 @@ mod tests {
                 assert!(matches!(backend.ipc.out_rx.try_recv(), Some(ClientMessage::KeyInput { session_id, data, .. }) if session_id == session && data == b"\x1a"), "uncertain origin must retain native Ctrl+Z");
             })).unwrap();
             assert_eq!(
-                ctx.ai_launch_origin.lock().unwrap().get(&session),
+                ctx.shared.ai_launch_origin.lock().unwrap().get(&session),
                 None,
                 "neither true nor false can come from an ambiguous claim"
             );
@@ -22676,7 +22582,7 @@ mod tests {
             None,
         ));
         assert!(backend.ipc.out_rx.try_recv().is_none(), "written create is not replayed");
-        assert_eq!(ctx.ai_launch_origin.lock().unwrap().get(&known), Some(&true));
+        assert_eq!(ctx.shared.ai_launch_origin.lock().unwrap().get(&known), Some(&true));
         let mut ai_info = topology_session(server_ai, workspace);
         ai_info.ai_launch_origin = Some(true);
         let mut plain_info = topology_session(server_plain, workspace);
@@ -22690,14 +22596,14 @@ mod tests {
         while backend.ipc.out_rx.try_recv().is_some() {}
         window.update(cx, |probe, window, cx| probe.0.update(cx, |view, cx| {
             for (session, protected) in [(created, false), (known, true), (server_ai, true), (server_plain, false)] {
-                *ctx.active_session.lock().unwrap() = Some(session);
+                *ctx.shared.active_session.lock().unwrap() = Some(session);
                 view.handle_root_key_down(&key_down("z", gpui::Modifiers { control: true, ..Default::default() }), window, cx);
                 let message = backend.ipc.out_rx.try_recv();
                 if protected { assert!(message.is_none()); }
                 else { assert!(matches!(message, Some(ClientMessage::KeyInput { session_id, data, .. }) if session_id == session && data == b"\x1a")); }
             }
         })).unwrap();
-        let origins = ctx.ai_launch_origin.lock().unwrap();
+        let origins = ctx.shared.ai_launch_origin.lock().unwrap();
         assert_eq!(origins.get(&created), None);
         assert_eq!(origins.get(&known), Some(&true));
         assert_eq!(origins.get(&server_ai), Some(&true));
