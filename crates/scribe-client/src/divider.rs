@@ -35,6 +35,10 @@ pub struct Divider {
     pub parent_rect: Rect,
     /// First leaf pane in the first subtree (used for ratio adjustment).
     pub first_pane: PaneId,
+    /// First leaf pane in the second subtree. Together with `first_pane` it
+    /// names this split and no other: `first_pane` alone is shared with every
+    /// split nested along the first subtree's leading edge.
+    pub second_pane: PaneId,
 }
 
 /// State for an in-progress divider drag.
@@ -42,6 +46,8 @@ pub struct Divider {
 pub struct DividerDrag {
     /// The first pane adjacent to the divider being dragged.
     pub first_pane: PaneId,
+    /// A pane on the other side of the divider being dragged.
+    pub second_pane: PaneId,
     /// The direction of the split.
     pub direction: SplitDirection,
     /// The total extent (width or height) of the parent area.
@@ -71,6 +77,7 @@ pub fn start_drag(divider: &Divider, _viewport: Rect) -> DividerDrag {
 
     DividerDrag {
         first_pane: divider.first_pane,
+        second_pane: divider.second_pane,
         direction: divider.direction,
         parent_extent,
         parent_origin,
@@ -103,8 +110,13 @@ fn collect_dividers_inner(node: &LayoutNode, rect: Rect, out: &mut Vec<Divider>)
 
     // The divider sits between the two sub-rects.
     let divider_rect = divider_rect_between(&r1, *direction);
-    let first_pane = first_leaf_of(first);
-    out.push(Divider { rect: divider_rect, direction: *direction, parent_rect: rect, first_pane });
+    out.push(Divider {
+        rect: divider_rect,
+        direction: *direction,
+        parent_rect: rect,
+        first_pane: first_leaf_of(first),
+        second_pane: first_leaf_of(second),
+    });
 
     // Recurse into children.
     collect_dividers_inner(first, r1, out);
@@ -182,7 +194,7 @@ fn is_within_divider(divider: &Divider, mouse_x: f32, mouse_y: f32) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::layout::alloc_pane_id;
+    use crate::layout::{LayoutTree, alloc_pane_id};
 
     fn leaf() -> (LayoutNode, PaneId) {
         let id = alloc_pane_id();
@@ -256,6 +268,69 @@ mod tests {
         assert_eq!(collect_dividers(&node, viewport()).len(), 2);
     }
 
+    /// `(outer, inner)` ratios of a tree whose root's first child is a split.
+    fn nested_ratios(tree: &LayoutTree) -> (f32, f32) {
+        let LayoutNode::Split { ratio: outer, first, .. } = tree.root() else {
+            panic!("root is a split");
+        };
+        let LayoutNode::Split { ratio: inner, .. } = first.as_ref() else {
+            panic!("first child is a split");
+        };
+        (*outer, *inner)
+    }
+
+    /// Grab the divider under `at` and drag it to `to` along its own axis.
+    fn drag_divider_at(tree: &mut LayoutTree, at: (f32, f32), to: f32) -> Divider {
+        let dividers = collect_dividers(tree.root(), viewport());
+        let divider = *hit_test_divider(&dividers, at.0, at.1).unwrap();
+        let drag = start_drag(&divider, viewport());
+        assert!(tree.set_ratio_between(drag.first_pane, drag.second_pane, drag_ratio(&drag, to)));
+        divider
+    }
+
+    // @lat: [[test#GPUI Pane Dividers#An outer divider resizes its own split]]
+    #[test]
+    fn an_outer_divider_resizes_its_own_split() {
+        // Split a pane, then split the original pane again: the left column
+        // is itself a split, so both dividers share `a` as their first leaf.
+        let a = alloc_pane_id();
+        let b = alloc_pane_id();
+        let c = alloc_pane_id();
+        let left_column = LayoutNode::Split {
+            direction: SplitDirection::Vertical,
+            ratio: 0.5,
+            first: Box::new(LayoutNode::Leaf(a)),
+            second: Box::new(LayoutNode::Leaf(c)),
+        };
+        let root = LayoutNode::Split {
+            direction: SplitDirection::Horizontal,
+            ratio: 0.5,
+            first: Box::new(left_column),
+            second: Box::new(LayoutNode::Leaf(b)),
+        };
+        let mut tree = LayoutTree::from_root(root, a);
+
+        // The outer divider is the vertical line at x = 400.
+        let outer = drag_divider_at(&mut tree, (400.0, 450.0), 200.0);
+        assert_eq!(outer.direction, SplitDirection::Horizontal);
+        assert_eq!((outer.first_pane, outer.second_pane), (a, b));
+        let after_outer = nested_ratios(&tree);
+        assert!((after_outer.0 - 0.25).abs() < f32::EPSILON);
+        assert!((after_outer.1 - 0.5).abs() < f32::EPSILON);
+
+        // The inner divider still resizes the inner split, and only that.
+        let inner = drag_divider_at(&mut tree, (100.0, 300.0), 450.0);
+        assert_eq!(inner.direction, SplitDirection::Vertical);
+        assert_eq!((inner.first_pane, inner.second_pane), (a, c));
+        let after_inner = nested_ratios(&tree);
+        assert!((after_inner.0 - 0.25).abs() < f32::EPSILON);
+        assert!((after_inner.1 - 0.75).abs() < f32::EPSILON);
+
+        // Panes that sit on the same side of every split name no divider.
+        assert!(!tree.set_ratio_between(a, a, 0.5));
+        assert!(!tree.set_ratio_between(b, a, 0.5));
+    }
+
     // @lat: [[test#GPUI Pane Dividers#Hit test honors 4px tolerance]]
     #[test]
     fn hit_test_honors_four_pixel_tolerance() {
@@ -305,6 +380,7 @@ mod tests {
     fn drag_on_degenerate_parent_extent_falls_back_to_half() {
         let drag = DividerDrag {
             first_pane: alloc_pane_id(),
+            second_pane: alloc_pane_id(),
             direction: SplitDirection::Horizontal,
             parent_extent: 0.0,
             parent_origin: 0.0,

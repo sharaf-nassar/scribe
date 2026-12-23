@@ -6821,6 +6821,12 @@ Covers pure divider geometry in , live overlay wiring, and drag-resize math. `te
 
 A side-by-side (`SplitDirection::Horizontal`) split produces one 1px-wide vertical divider centered on the boundary between the two child rects, carrying the first subtree's leaf as its `first_pane`.
 
+### An outer divider resizes its own split
+
+When a split's first child is itself a split, dragging the outer divider changes the outer ratio and leaves the inner one alone, and the inner divider still resizes only the inner split.
+
+Both dividers share the same `first_pane`, so each also carries a `second_pane` from its other side and [[crates/scribe-client/src/layout.rs#LayoutTree#set_ratio_between]] matches the one split that has the pair on opposite sides.
+
 ### Vertical split divider is a centered horizontal line
 
 A stacked (`SplitDirection::Vertical`) split produces one 1px-tall horizontal divider centered on the boundary, spanning the full width and honoring the split ratio.

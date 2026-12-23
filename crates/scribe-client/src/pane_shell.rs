@@ -1355,11 +1355,18 @@ impl PaneShell {
         })
     }
 
-    /// Set the split ratio containing `pane_id` and report whether it changed.
-    pub fn set_pane_ratio(&mut self, pane_id: PaneId, ratio: f32, cx: &mut App) -> bool {
-        let Some(tab) = self.tab_for_pane(pane_id, cx) else { return false };
+    /// Set the ratio of the pane split between `first` and `second` (a pane
+    /// from each side of its divider) and report whether it changed.
+    pub fn set_pane_ratio(
+        &mut self,
+        first: PaneId,
+        second: PaneId,
+        ratio: f32,
+        cx: &mut App,
+    ) -> bool {
+        let Some(tab) = self.tab_for_pane(first, cx) else { return false };
         let Some(tree) = self.trees.get(&tab).cloned() else { return false };
-        tree.update(cx, |pane_tree, ctx| pane_tree.set_ratio(pane_id, ratio, ctx))
+        tree.update(cx, |pane_tree, ctx| pane_tree.set_ratio(first, second, ratio, ctx))
     }
 
     /// Reset every workspace-region and pane split so all surfaces share the

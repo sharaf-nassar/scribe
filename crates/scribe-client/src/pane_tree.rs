@@ -110,12 +110,19 @@ impl PaneTree {
         true
     }
 
-    /// Set the ratio of the split holding `pane_id` (clamped to 0.1..=0.9).
+    /// Set the ratio of the split with `first` in its first subtree and
+    /// `second` in its second (clamped to 0.1..=0.9).
     ///
     /// Returns `true` if the split was found and the ratio set. Emits
     /// [`PaneTreeEvent::Changed`] only when the ratio was applied.
-    pub fn set_ratio(&mut self, pane_id: PaneId, ratio: f32, cx: &mut Context<Self>) -> bool {
-        if !self.tree.set_ratio_for_pane(pane_id, ratio) {
+    pub fn set_ratio(
+        &mut self,
+        first: PaneId,
+        second: PaneId,
+        ratio: f32,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if !self.tree.set_ratio_between(first, second, ratio) {
             return false;
         }
         Self::changed(cx);
@@ -292,7 +299,7 @@ mod tests {
         let count = change_counter(&tree, cx);
 
         // Request a degenerate ratio far above the max; expect a clamp to 0.9.
-        assert!(tree.update(cx, |t, cx| t.set_ratio(a, 5.0, cx)));
+        assert!(tree.update(cx, |t, cx| t.set_ratio(a, b, 5.0, cx)));
         tree.read_with(cx, |t, _| {
             let rects = t.compute_rects(Rect { x: 0.0, y: 0.0, width: 100.0, height: 10.0 });
             let a_rect = rects.iter().find(|(id, _, _)| *id == a).map(|(_, r, _)| *r).unwrap();
@@ -300,7 +307,7 @@ mod tests {
         });
 
         // And far below the min; expect a clamp to 0.1.
-        assert!(tree.update(cx, |t, cx| t.set_ratio(a, -1.0, cx)));
+        assert!(tree.update(cx, |t, cx| t.set_ratio(a, b, -1.0, cx)));
         tree.read_with(cx, |t, _| {
             let rects = t.compute_rects(Rect { x: 0.0, y: 0.0, width: 100.0, height: 10.0 });
             let a_rect = rects.iter().find(|(id, _, _)| *id == a).map(|(_, r, _)| *r).unwrap();
