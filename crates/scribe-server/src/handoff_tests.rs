@@ -1038,8 +1038,10 @@ impl LiveReaderFixture {
 enum PeerReply {
     Ack,
     HangUp,
-    /// Say nothing and keep the socket open until the test lets go.
-    Silent(std::sync::mpsc::Receiver<()>),
+    /// Say nothing and keep the socket open until the test lets go, then try
+    /// to acknowledge after all. The sender has given up by then, so that
+    /// late ACK must be refused and the hang-up must be visible.
+    SilentThenLate(std::sync::mpsc::Receiver<()>),
 }
 
 /// Stand in for an upgrade receiver on the far end of a socket pair: read the
@@ -1062,8 +1064,18 @@ fn spawn_handoff_peer(
         match reply {
             PeerReply::Ack => peer.write_all(b"ACK").unwrap(),
             PeerReply::HangUp => {}
-            PeerReply::Silent(release) => {
+            PeerReply::SilentThenLate(release) => {
+                use std::os::fd::AsRawFd as _;
+
                 let _released = release.recv();
+                assert!(
+                    crate::handoff::sender_hung_up(peer.as_raw_fd()),
+                    "a receiver must see that the sender gave up before it takes the socket"
+                );
+                assert!(
+                    peer.write_all(b"ACK").is_err(),
+                    "an ACK sent after the sender gave up must not be accepted"
+                );
             }
         }
         decoded.sessions.len()
@@ -1449,18 +1461,18 @@ async fn a_receiver_that_never_acknowledges_times_out_and_resumes_the_readers() 
     let transfers = new_transfer_gate();
     let (ours, theirs) = std::os::unix::net::UnixStream::pair().unwrap();
     let (release, released) = std::sync::mpsc::channel();
-    let peer = spawn_handoff_peer(theirs, PeerReply::Silent(released));
+    let peer = spawn_handoff_peer(theirs, PeerReply::SilentThenLate(released));
+    // Kept open past the call: the sender must shut the socket down itself,
+    // not rely on the descriptor being dropped.
+    let ours = OwnedFd::from(ours);
     let timeouts = crate::handoff::HandoffTimeouts {
         ack: std::time::Duration::from_millis(200),
         ..TEST_TIMEOUTS
     };
 
     let started = std::time::Instant::now();
-    let done = crate::handoff::hand_off_to_peer(
-        &OwnedFd::from(ours),
-        fx.sources_with(&ci, &transfers, timeouts),
-    )
-    .await;
+    let done =
+        crate::handoff::hand_off_to_peer(&ours, fx.sources_with(&ci, &transfers, timeouts)).await;
 
     assert!(!done, "a receiver that stays silent has not taken over");
     assert!(
@@ -1472,4 +1484,43 @@ async fn a_receiver_that_never_acknowledges_times_out_and_resumes_the_readers() 
     assert_eq!(peer.join().unwrap(), 1);
     fx.child_writes(b"still-here");
     fx.wait_for_commit(base + 10).await;
+}
+
+// ── Giving up on a receiver without two owners ──────────────────
+
+// @lat: [[server#Server#Handoff#Sender Bounds]]
+#[test]
+fn an_ack_that_arrived_as_the_sender_gave_up_still_completes_the_handoff() {
+    use std::io::Write as _;
+
+    let (ours, mut theirs) = std::os::unix::net::UnixStream::pair().unwrap();
+    // The receiver's send succeeded, so it believes it has taken over.
+    theirs.write_all(b"ACK").unwrap();
+
+    assert!(
+        crate::handoff::peer_acknowledged_after_all(&OwnedFd::from(ours)),
+        "an ACK the kernel accepted commits the handoff, however late it was read"
+    );
+}
+
+// @lat: [[server#Server#Handoff#Sender Bounds]]
+#[test]
+fn a_sender_that_gave_up_cannot_be_acknowledged_and_is_seen_as_gone() {
+    use std::io::Write as _;
+    use std::os::fd::AsRawFd as _;
+
+    let (ours, mut theirs) = std::os::unix::net::UnixStream::pair().unwrap();
+    let ours = OwnedFd::from(ours);
+    assert!(!crate::handoff::sender_hung_up(theirs.as_raw_fd()), "a waiting sender is not gone");
+
+    assert!(!crate::handoff::peer_acknowledged_after_all(&ours), "nothing was acknowledged");
+
+    // `ours` is still open: the shutdown, not the close, is what decides it.
+    assert!(
+        crate::handoff::sender_hung_up(theirs.as_raw_fd()),
+        "the receiver must see the hang-up before it renames its listener over the socket"
+    );
+    assert!(theirs.write_all(b"ACK").is_err(), "a late ACK must be refused, not queued");
+    drop(ours);
+    assert!(crate::handoff::sender_hung_up(theirs.as_raw_fd()), "a closed sender is gone too");
 }
