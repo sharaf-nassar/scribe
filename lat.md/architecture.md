@@ -403,6 +403,10 @@ Trust-boundary forks, consumed as path dependencies rather than patches because 
 - `third_party/icy-sixel-decoder/` — decoder-only fork of `icy_sixel 0.5.0`, MIT OR Apache-2.0, consumed by `scribe-server`.
 - `third_party/image-png-decoder/` — decoder-only fork of `png 0.18.1` published locally as `scribe-png-decoder`, MIT OR Apache-2.0, consumed by `scribe-common`.
 
+Feature fork, wired in via `[patch."https://github.com/zed-industries/zed.git"]`:
+
+- `third_party/gpui-retained/` — upstream `gpui` and `gpui_wgpu` at the pinned Zed revision plus the Linux retained terminal-base path ([[rendering#Rendering]]). It has no `DEPENDENCY-TREE.txt`; instead `UPSTREAM` records the revision, `scribe-retained.patch` is the complete difference from upstream, `REBASING.md` is the procedure for moving the pin, and `tools/check-gpui-fork.sh` fails when the tree is not upstream plus that patch.
+
 Scribe maintainers own CVE and RustSec review, upstream-diff review, and emergency patches for both decoder forks. Each upstream release and each regular dependency advisory audit triggers a diff against the pinned revision; audited decoder security fixes are ported, the adversarial Docker corpus, `cargo deny`, and the dependency tree are rerun, and the pin, checksum, fork delta, and licenses are updated together. Report a suspected vulnerability privately through a GitHub security advisory on this repository rather than a public issue.
 
 `deny.toml` fails the pre-commit hook on any unignored RustSec advisory, so a fixable advisory is cleared by a patch bump of the named crate in `Cargo.lock` rather than an ignore. Each ignore entry names an owner, a review date, and the upstream change that retires it; the pinned GPUI revision owns the longest-lived set (zbus 5 family, rustybuzz, ttf-parser) because those move only when the GPUI pin does.

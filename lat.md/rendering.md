@@ -160,8 +160,16 @@ vendored complete except for upstream's `examples/`, `docs/`, `tests/` and
 `benches/`, which nothing here compiles and which were most of the copied
 bytes. Their `[[example]]`/`[[bench]]` manifest targets were removed with them.
 Upstream's own `gpui` unit tests cannot run in this tree regardless, because
-they `include_bytes!` fonts from Zed's repository-root `assets/`, so these two
-packages are linted with `--lib` rather than `--all-targets`.
+they `include_bytes!` fonts from Zed's repository-root `assets/`, so a lint of
+these two packages needs `--lib` rather than `--all-targets`; no gate lints them
+on their own. `UPSTREAM` in that directory records the pinned revision and the
+dropped directories, `scribe-retained.patch` is the whole difference from
+upstream (11 files, +979/−129 lines), and `tools/check-gpui-fork.sh`
+(`just gpui-fork-check`, part of `just ready` and a pre-commit hook) fails when
+a Zed pin differs from `UPSTREAM` or the tree is not upstream plus that patch.
+The full comparison needs upstream on disk, which cargo's git checkout cache
+supplies after any build, and is skipped with a notice otherwise.
+`REBASING.md` there is the procedure for moving the pin.
 [[third_party/gpui-retained/gpui/src/scene.rs#RetainedLayer]] holds an immutable
 captured scene behind one outer ordering reference. WGPU caches its texture by
 view owner and capture revision. Hits composite without base scene uploads;

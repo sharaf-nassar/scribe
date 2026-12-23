@@ -49,6 +49,13 @@ beads-board-contract-gen:
 beads-board-contract:
     python3 .impeccable/mocks/check-contract.py
 
+# Check that third_party/gpui-retained is upstream GPUI at the pinned revision
+# plus scribe-retained.patch. Compares against cargo's checkout of that
+# revision when it is on disk; otherwise checks the pins and that the patch
+# still fits the tree, and says the full comparison was skipped.
+gpui-fork-check:
+    tools/check-gpui-fork.sh
+
 # `--locked` for the cargo gates below when SCRIBE_CARGO_LOCKED is set. CI sets
 # it so a Cargo.lock that no longer matches the manifests fails the run; it
 # stays unset locally, where cargo may update the lockfile as usual.
@@ -72,6 +79,7 @@ ready:
     just reachability
     just parity-inventory
     just beads-board-contract
+    just gpui-fork-check
     just fmt
     just clippy
     just test
