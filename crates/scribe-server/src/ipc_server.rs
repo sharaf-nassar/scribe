@@ -7,7 +7,7 @@ mod session_project;
 
 use scribe_remote_core::bootstrap::{Hello as RemoteHello, Preamble};
 use std::borrow::Cow;
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::net::{IpAddr, SocketAddr};
 use std::os::fd::{AsFd, OwnedFd};
 use std::os::unix::fs::PermissionsExt as _;
@@ -14661,6 +14661,93 @@ pub fn detect_git_branch(cwd: &Path) -> Option<String> {
     }
 }
 
+/// How long a branch lookup waits for the `.git/HEAD` walk. The walk is a
+/// handful of small reads and normally returns in well under a millisecond;
+/// the bound is for a directory on a mount that no longer answers (a hard NFS
+/// mount, an sshfs without keepalives), where `open` never returns.
+const GIT_BRANCH_WALK_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(2);
+
+/// Walks that outlived [`GIT_BRANCH_WALK_TIMEOUT`], by the directory they
+/// started in.
+///
+/// A timed-out walk cannot be cancelled: its thread stays parked in the kernel
+/// on the blocking pool until the mount answers. Remembering it here keeps one
+/// dead mount to one parked thread, because a lookup for a directory whose
+/// walk is still parked answers "no branch" at once instead of starting
+/// another, however often the session list is rebuilt. The entry is forgotten
+/// once its walk returns, so a mount that recovers is walked again.
+struct ParkedGitWalks(std::sync::Mutex<BTreeMap<PathBuf, tokio::task::JoinHandle<Option<String>>>>);
+
+/// The process-wide set: a dead mount is dead for every session sitting in it.
+static PARKED_GIT_WALKS: ParkedGitWalks = ParkedGitWalks::new();
+
+impl ParkedGitWalks {
+    const fn new() -> Self {
+        Self(std::sync::Mutex::new(BTreeMap::new()))
+    }
+
+    /// Whether a walk of `cwd` is still parked. One that has since returned is
+    /// forgotten, so the caller walks the directory afresh.
+    fn is_parked(&self, cwd: &Path) -> bool {
+        // The critical section is a map probe, so poisoning cannot occur in
+        // practice; recover rather than propagate if it does.
+        let mut walks = self.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let parked = walks.get(cwd).is_some_and(|walk| !walk.is_finished());
+        if !parked {
+            walks.remove(cwd);
+        }
+        parked
+    }
+
+    fn park(&self, cwd: &Path, walk: tokio::task::JoinHandle<Option<String>>) {
+        self.0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .insert(cwd.to_path_buf(), walk);
+    }
+}
+
+/// [`detect_git_branch`] for async callers: off the Tokio workers and under
+/// [`GIT_BRANCH_WALK_TIMEOUT`], so a directory that never answers costs the
+/// caller the deadline once instead of a worker for good.
+async fn detect_git_branch_bounded(cwd: &Path) -> Option<String> {
+    bounded_git_walk(&PARKED_GIT_WALKS, cwd, GIT_BRANCH_WALK_TIMEOUT, detect_git_branch).await
+}
+
+/// Run `walk` for `cwd` on the blocking pool and wait at most `limit` for it.
+/// A walk that misses the deadline is parked in `parked` and reported as "no
+/// branch", as is every lookup of that directory until the walk returns.
+async fn bounded_git_walk<F>(
+    parked: &ParkedGitWalks,
+    cwd: &Path,
+    limit: std::time::Duration,
+    walk: F,
+) -> Option<String>
+where
+    F: FnOnce(&Path) -> Option<String> + Send + 'static,
+{
+    if parked.is_parked(cwd) {
+        return None;
+    }
+    let dir = cwd.to_path_buf();
+    let mut running = tokio::task::spawn_blocking(move || walk(&dir));
+    match tokio::time::timeout(limit, &mut running).await {
+        Ok(Ok(branch)) => branch,
+        Ok(Err(error)) => {
+            warn!(cwd = %cwd.display(), "git branch walk failed: {error}");
+            None
+        }
+        Err(_) => {
+            warn!(
+                cwd = %cwd.display(),
+                "git branch walk timed out; reporting no branch until the directory answers"
+            );
+            parked.park(cwd, running);
+            None
+        }
+    }
+}
+
 /// How long a resolved branch stays usable for a directory the session is
 /// still sitting in. A `ListSessions` read can arrive at any time and has no
 /// invalidation signal of its own, so the TTL bounds how stale a branch
@@ -14739,7 +14826,7 @@ async fn resolve_session_git_branch(
     if let BranchLookup::Hit(branch) = lookup {
         return branch;
     }
-    let branch = detect_git_branch(cwd);
+    let branch = detect_git_branch_bounded(cwd).await;
     if let Some(session) = live_sessions.read().await.get(&session_id) {
         session.git_branch_cache.store(cwd, branch.clone());
     }
@@ -14755,14 +14842,20 @@ async fn resolve_session_git_branch(
 /// on the directory rather than the session: distinct directories cost one
 /// `.git/HEAD` walk each, however many panes share them. Every pending session
 /// is then fed its answer so the next read is a hit.
+///
+/// The walks run together through [`detect_git_branch_bounded`], so the reply
+/// waits at most one [`GIT_BRANCH_WALK_TIMEOUT`] however many directories have
+/// stopped answering, and a timed-out directory is cached as "no branch".
 async fn resolve_pending_git_branches(
     pending: &[(SessionId, std::path::PathBuf)],
     live_sessions: &LiveSessionRegistry,
 ) -> HashMap<SessionId, Option<String>> {
-    let mut by_cwd: HashMap<&Path, Option<String>> = HashMap::new();
-    for (_, cwd) in pending {
-        by_cwd.entry(cwd.as_path()).or_insert_with(|| detect_git_branch(cwd));
-    }
+    let distinct: Vec<&Path> =
+        pending.iter().map(|(_, cwd)| cwd.as_path()).collect::<HashSet<_>>().into_iter().collect();
+    let branches =
+        futures_util::future::join_all(distinct.iter().map(|cwd| detect_git_branch_bounded(cwd)))
+            .await;
+    let by_cwd: HashMap<&Path, Option<String>> = distinct.into_iter().zip(branches).collect();
 
     let sessions = live_sessions.read().await;
     let mut resolved = HashMap::with_capacity(pending.len());
@@ -21919,6 +22012,61 @@ mod tests {
             assert_eq!(scrollback_lines.load(Ordering::Relaxed), 7);
             assert!(!preserve_ai_scrollback.load(Ordering::Relaxed));
         }
+    }
+
+    /// Wait for a parked walk of `cwd` to return and be forgotten.
+    async fn parked_walk_returned(parked: &ParkedGitWalks, cwd: &Path) {
+        while parked.is_parked(cwd) {
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+    }
+
+    /// A `.git/HEAD` walk on a mount that no longer answers must cost the
+    /// caller the deadline once and the blocking pool one thread, not a Tokio
+    /// worker per lookup.
+    #[tokio::test]
+    async fn a_hung_git_walk_times_out_once_and_is_not_restarted_while_parked() {
+        const HEALTHY: std::time::Duration = std::time::Duration::from_secs(3);
+        let parked = ParkedGitWalks::new();
+        let dead = Path::new("/mnt/dead/project");
+        let (release, hung) = std::sync::mpsc::channel::<()>();
+        let walks = Arc::new(AtomicUsize::new(0));
+
+        let hung_walks = Arc::clone(&walks);
+        let hung_walk = move |_: &Path| {
+            hung_walks.fetch_add(1, Ordering::Relaxed);
+            // Blocks until the test drops `release`.
+            hung.recv().is_err().then(|| "late".to_owned())
+        };
+        let first =
+            bounded_git_walk(&parked, dead, std::time::Duration::from_millis(20), hung_walk).await;
+        assert_eq!(first, None, "a walk past its deadline reports no branch");
+
+        // While that walk is parked the directory answers at once, and no
+        // second thread is sent after the first.
+        let repeat_walks = Arc::clone(&walks);
+        let repeat_walk = move |_: &Path| {
+            repeat_walks.fetch_add(1, Ordering::Relaxed);
+            Some("main".to_owned())
+        };
+        assert_eq!(bounded_git_walk(&parked, dead, HEALTHY, repeat_walk).await, None);
+        assert_eq!(walks.load(Ordering::Relaxed), 1, "a parked directory was walked again");
+
+        // Other directories are unaffected.
+        let alive = bounded_git_walk(&parked, Path::new("/srv/alive"), HEALTHY, |_| {
+            Some("main".to_owned())
+        })
+        .await;
+        assert_eq!(alive.as_deref(), Some("main"));
+
+        // The mount answers: the parked walk returns and the directory is
+        // walked afresh.
+        drop(release);
+        tokio::time::timeout(HEALTHY, parked_walk_returned(&parked, dead))
+            .await
+            .expect("the released walk returns");
+        let recovered = bounded_git_walk(&parked, dead, HEALTHY, |_| Some("main".to_owned())).await;
+        assert_eq!(recovered.as_deref(), Some("main"));
     }
 
     /// A failed `accept` must park the accept loop for the backoff, not hand
