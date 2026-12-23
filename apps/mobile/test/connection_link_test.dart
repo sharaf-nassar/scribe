@@ -1,0 +1,283 @@
+import 'dart:async';
+
+import 'package:flutter/widgets.dart';
+import 'package:flutter_test/flutter_test.dart';
+import 'package:scribe_mobile/connection.dart';
+import 'package:scribe_mobile/keys.dart';
+import 'package:scribe_mobile/src/rust/api/simple.dart';
+import 'package:scribe_mobile/src/rust/frb_generated.dart';
+import 'package:scribe_mobile/terminal_view.dart';
+
+import 'support.dart';
+
+const _lost = Failure(
+  code: FailureCode.connection,
+  message: 'The connection to that computer was lost.',
+);
+
+const _tick = Duration(milliseconds: 50);
+
+DisplayFrame _screen(String line, {ControlState control = viewing}) =>
+    frameOf([line], columns: 24, rows: 4, control: control);
+
+/// A link to [host] with its first session open and its screen showing.
+Future<Connection> _opened(FakeHost host) async {
+  final link = Connection(dial: host.dial);
+  await link.connect(demoHost);
+  await link.open(link.sessions.first);
+  expect(link.online, isTrue);
+  expect(link.frame, isNotNull);
+  return link;
+}
+
+// The real connection against a computer that fails on demand. The dial is
+// the only thing replaced: which failures mean the link is gone is still the
+// Rust side's answer. Time is the test's, so a backoff takes no time to wait
+// out; each test ends by disposing the link, which stops its timers.
+void main() {
+  TestWidgetsFlutterBinding.ensureInitialized();
+  setUpAll(() async => RustLib.init());
+
+  testWidgets('a dropped link is redialled five times, each wait twice the '
+      'last, and then left to the user', (tester) async {
+    final remote = FakeRemote(rows: sampleSessions, screen: _screen('ready'));
+    final host = FakeHost()..answers.add(remote);
+    final link = await _opened(host);
+
+    remote.failing['frame'] = _lost;
+    await tester.pump(_tick);
+    expect(link.online, isFalse);
+    expect(link.status, 'Disconnected');
+    expect(link.error, _lost.message);
+    // The session and its last screen stay, for the redial to come back to.
+    expect(link.selected, isNotNull);
+    expect(link.frame, isNotNull);
+
+    for (final (attempt, wait) in const [500, 1000, 2000, 4000, 8000].indexed) {
+      expect(link.retrying, isTrue);
+      await tester.pump(Duration(milliseconds: wait - 1));
+      expect(host.dials, attempt + 1, reason: 'dialled before ${wait}ms');
+      await tester.pump(const Duration(milliseconds: 1));
+      expect(host.dials, attempt + 2, reason: 'not dialled at ${wait}ms');
+    }
+    expect(link.retrying, isFalse);
+    await tester.pump(const Duration(minutes: 1));
+    expect(host.dials, 6);
+    expect(link.status, 'Disconnected');
+    link.dispose();
+  });
+
+  testWidgets('a redial that connects reopens the session that was on screen '
+      'and starts the count again', (tester) async {
+    final first = FakeRemote(rows: sampleSessions, screen: _screen('before'));
+    final second = FakeRemote(rows: sampleSessions, screen: _screen('after'));
+    final host = FakeHost()..answers.addAll([first, second]);
+    final link = await _opened(host);
+    final open = link.selected!;
+
+    first.failing['frame'] = _lost;
+    await tester.pump(_tick);
+    expect(link.retrying, isTrue);
+    await tester.pump(const Duration(milliseconds: 500));
+    expect(link.online, isTrue);
+    expect(link.retrying, isFalse);
+    expect(link.error, isNull);
+    expect(link.selected!.id, open.id);
+    expect(second.asked, contains('attach'));
+    expect(transcriptOf(link.frame!), contains('after'));
+
+    // Had the count carried over, this wait would be a second long.
+    second.failing['frame'] = _lost;
+    await tester.pump(_tick);
+    expect(link.online, isFalse);
+    await tester.pump(const Duration(milliseconds: 550));
+    expect(host.dials, 3);
+    link.dispose();
+  });
+
+  testWidgets('a session that ended while the link was away is reported and '
+      'not reopened', (tester) async {
+    final first = FakeRemote(rows: sampleSessions, screen: _screen('ready'));
+    final second = FakeRemote(rows: sampleSessions.sublist(1));
+    final host = FakeHost()..answers.addAll([first, second]);
+    final link = await _opened(host);
+
+    first.failing['frame'] = _lost;
+    await tester.pump(_tick);
+    await tester.pump(const Duration(milliseconds: 500));
+    expect(link.online, isTrue);
+    expect(link.selected, isNull);
+    expect(link.frame, isNull);
+    expect(link.error, 'That session has ended. Choose another one.');
+    expect(second.asked, isNot(contains('attach')));
+    link.dispose();
+  });
+
+  testWidgets('a link that drops with no session open is redialled too', (
+    tester,
+  ) async {
+    final first = FakeRemote(rows: sampleSessions);
+    final second = FakeRemote(rows: sampleSessions.sublist(1));
+    final host = FakeHost()..answers.addAll([first, second]);
+    final link = Connection(dial: host.dial);
+    await link.connect(demoHost);
+    expect(link.sessions, hasLength(sampleSessions.length));
+
+    // The list is read again at once and then every two seconds.
+    await tester.pump(const Duration(milliseconds: 1));
+    expect(first.asked.where((request) => request == 'sessions'), hasLength(2));
+    first.failing['sessions'] = _lost;
+    await tester.pump(const Duration(seconds: 2));
+    expect(link.online, isFalse);
+    expect(link.retrying, isTrue);
+    await tester.pump(const Duration(milliseconds: 500));
+    expect(link.online, isTrue);
+    expect(link.sessions, hasLength(sampleSessions.length - 1));
+    link.dispose();
+  });
+
+  testWidgets('only a lost link is redialled', (tester) async {
+    // A first dial that fails is the user's to try again.
+    final nowhere = FakeHost();
+    final unreached = Connection(dial: nowhere.dial);
+    await unreached.connect(demoHost);
+    expect(unreached.online, isFalse);
+    expect(unreached.status, 'Disconnected');
+    expect(unreached.error, isNotNull);
+    expect(unreached.retrying, isFalse);
+    await tester.pump(const Duration(minutes: 1));
+    expect(nowhere.dials, 1);
+    unreached.dispose();
+
+    // So is a link the computer ended on purpose.
+    final remote = FakeRemote(rows: sampleSessions, screen: _screen('ready'));
+    final host = FakeHost()..answers.add(remote);
+    final link = await _opened(host);
+    remote.failing['frame'] = const Failure(
+      code: FailureCode.refused,
+      message: 'This device may no longer connect to that computer.',
+    );
+    await tester.pump(_tick);
+    expect(link.online, isFalse);
+    expect(link.error, 'This device may no longer connect to that computer.');
+    expect(link.retrying, isFalse);
+    await tester.pump(const Duration(minutes: 1));
+    expect(host.dials, 1);
+    link.dispose();
+  });
+
+  testWidgets('a refusal that leaves the link up is shown and the link kept', (
+    tester,
+  ) async {
+    final remote = FakeRemote(rows: sampleSessions, screen: _screen('ready'));
+    final host = FakeHost()..answers.add(remote);
+    final link = await _opened(host);
+
+    remote.failing['takeControl'] = const Failure(
+      code: FailureCode.refused,
+      message: 'This host requires desktop approval.',
+    );
+    await link.toggleControl();
+    expect(link.online, isTrue);
+    expect(link.busy, isFalse);
+    expect(link.error, 'This host requires desktop approval.');
+    expect(link.deliveryWarning, isNull);
+    link.dispose();
+  });
+
+  testWidgets('control that ends drops what was typed and not yet sent', (
+    tester,
+  ) async {
+    final remote = FakeRemote(
+      rows: sampleSessions,
+      screen: _screen('ready', control: controllingState),
+    );
+    final host = FakeHost()..answers.add(remote);
+    final link = await _opened(host);
+    expect(link.controlling, isTrue);
+
+    // One stroke is crossing the link and one waits behind it, with Ctrl
+    // locked for whatever comes next.
+    remote.held = Completer<void>();
+    link.type('a');
+    link.type('b');
+    link
+      ..toggleModifier(modControl)
+      ..toggleModifier(modControl);
+    expect(link.lockedMods, modControl);
+
+    remote.screen = _screen('ready');
+    await tester.pump(_tick);
+    expect(link.controlling, isFalse);
+    expect(link.error, 'Control ended. Take control again when you are ready.');
+    expect(link.mods, 0);
+    expect(link.lockedMods, 0);
+
+    remote.held!.complete();
+    await tester.pump(_tick);
+    expect(remote.sent, ['a']);
+    expect(link.online, isTrue);
+    link.dispose();
+  });
+
+  testWidgets('input still crossing when the link is cut leaves a warning '
+      'that outlasts the reconnect, and is never sent again', (tester) async {
+    final first = FakeRemote(
+      rows: sampleSessions,
+      screen: _screen('ready', control: controllingState),
+    );
+    final second = FakeRemote(rows: sampleSessions, screen: _screen('back'));
+    final host = FakeHost()..answers.addAll([first, second]);
+    final link = await _opened(host);
+
+    first.held = Completer<void>();
+    final sending = link.sendText('make deploy', submit: true);
+    await tester.pump();
+    expect(first.asked.last, 'sendText');
+    link.didChangeAppLifecycleState(AppLifecycleState.paused);
+    expect(link.online, isFalse);
+    expect(link.status, 'Disconnected while in the background');
+    expect(link.deliveryWarning, contains(sampleSessions.first.title));
+    first.held!.complete();
+    expect(await sending, isFalse);
+
+    // Nothing is dialled from the background, however long it lasts.
+    await tester.pump(const Duration(minutes: 1));
+    expect(host.dials, 1);
+    link.didChangeAppLifecycleState(AppLifecycleState.resumed);
+    await tester.pump(_tick);
+    expect(link.online, isTrue);
+    expect(host.dials, 2);
+    expect(transcriptOf(link.frame!), contains('back'));
+    expect(link.deliveryWarning, isNotNull);
+    expect(second.sent, isEmpty);
+    link.acknowledgeDelivery();
+    expect(link.deliveryWarning, isNull);
+    link.dispose();
+  });
+
+  testWidgets('input the computer could not confirm ends the link and waits '
+      'for the user', (tester) async {
+    final remote = FakeRemote(
+      rows: sampleSessions,
+      screen: _screen('ready', control: controllingState),
+    );
+    final host = FakeHost()..answers.add(remote);
+    final link = await _opened(host);
+
+    remote.failing['sendText'] = const Failure(
+      code: FailureCode.inputUncertain,
+      message: 'Delivery is uncertain.',
+    );
+    expect(await link.sendText('rm -rf build', submit: true), isFalse);
+    expect(link.online, isFalse);
+    expect(link.status, 'Disconnected');
+    // The warning says it; the failure's own words would say it twice.
+    expect(link.error, isNull);
+    expect(link.deliveryWarning, contains(sampleSessions.first.title));
+    expect(link.retrying, isFalse);
+    await tester.pump(const Duration(minutes: 1));
+    expect(host.dials, 1);
+    link.dispose();
+  });
+}
