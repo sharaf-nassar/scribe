@@ -29,6 +29,7 @@ pub mod session_control;
 pub mod session_exit;
 pub mod session_frame;
 pub mod session_manager;
+mod session_meta;
 pub mod shell_integration;
 pub mod state_dump;
 pub mod stop_classifier;

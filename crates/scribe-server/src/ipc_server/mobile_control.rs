@@ -45,7 +45,7 @@ async fn target(server: &IpcServerState, session: SessionId) -> Result<Target, R
         exit: Arc::clone(&live.handles.exit_gate),
         desktop_focus: Arc::clone(&live.handles.has_focus),
         sinks: Arc::clone(&live.handles.client_writer),
-        ai_state_revision: live.ai_state.as_ref().map(|_| live.ai_state_revision),
+        ai_state_revision: live.meta.ai_state.as_ref().map(|_| live.ai_state_revision),
     })
 }
 
@@ -477,7 +477,7 @@ async fn resize(
             live.grid_target(attachment.session),
             Arc::clone(&live.handles.resize_fd),
             Arc::clone(&live.handles.input_authority),
-            (live.cell_width, live.cell_height),
+            (live.meta.cell_width, live.meta.cell_height),
         )
     };
     let current = {

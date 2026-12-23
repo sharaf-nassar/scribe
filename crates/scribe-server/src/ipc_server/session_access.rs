@@ -523,11 +523,12 @@ async fn catalog(server: &IpcServerState) -> Vec<SessionEntry> {
             .take(256)
             .map(|(id, live)| {
                 let title = live
+                    .meta
                     .task_label
                     .as_deref()
-                    .or(live.icon_title.as_deref())
-                    .or(live.title.as_deref())
-                    .unwrap_or(&live.shell_name);
+                    .or(live.meta.icon_title.as_deref())
+                    .or(live.meta.title.as_deref())
+                    .unwrap_or(&live.meta.shell_name);
                 (
                     *id,
                     live.workspace_id,
@@ -536,10 +537,15 @@ async fn catalog(server: &IpcServerState) -> Vec<SessionEntry> {
                         workspace_id: live.workspace_id.to_full_string(),
                         window_id: None,
                         title: display(title, 256),
-                        cwd: live.cwd.as_ref().map(|cwd| display(&cwd.to_string_lossy(), 1024)),
-                        shell: display(&live.shell_name, 64),
+                        cwd: live
+                            .meta
+                            .cwd
+                            .as_ref()
+                            .map(|cwd| display(&cwd.to_string_lossy(), 1024)),
+                        shell: display(&live.meta.shell_name, 64),
                         workspace: None,
                         ai_state: live
+                            .meta
                             .ai_state
                             .as_ref()
                             .map(|state| agent_state(&state.state).name().to_owned()),

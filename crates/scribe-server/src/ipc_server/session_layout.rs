@@ -78,8 +78,8 @@ async fn windows(server: &IpcServerState) -> Vec<Window> {
                 session_id: id.to_full_string(),
                 columns: size.columns,
                 rows: size.rows,
-                cell_width: live.cell_width.max(1),
-                cell_height: live.cell_height.max(1),
+                cell_width: live.meta.cell_width.max(1),
+                cell_height: live.meta.cell_height.max(1),
             }
         })
     };

@@ -47,7 +47,7 @@ async fn agent_snapshot_background_wait_is_negotiated_without_hello() {
     let mut waiting =
         AiProcessState::new_with_provider(AiProvider::Pi, AiState::WaitingForBackground);
     waiting.context = Some(42);
-    live_sessions.write().await.get_mut(&session_id).unwrap().ai_state = Some(waiting);
+    live_sessions.write().await.get_mut(&session_id).unwrap().meta.ai_state = Some(waiting);
     let mut manager = WorkspaceManager::new(Vec::new());
     let workspace_id = manager.create_workspace();
     manager.add_session(workspace_id, session_id, None);
@@ -106,7 +106,7 @@ async fn agent_snapshot_background_wait_is_negotiated_without_hello() {
         assert_eq!(snapshot.sessions[0].context_fill_percent, Some(42));
     }
     assert_eq!(
-        server.live_sessions.read().await[&session_id].ai_state.as_ref().unwrap().state,
+        server.live_sessions.read().await[&session_id].meta.ai_state.as_ref().unwrap().state,
         AiState::WaitingForBackground,
         "compatibility must not mutate retained state",
     );

@@ -42,7 +42,7 @@ async fn seed_device_session(
     let (images, term) = {
         let mut sessions = fixture.server.live_sessions.write().await;
         let session = sessions.get_mut(&fixture.left_session).unwrap();
-        session.title = Some("Mobile fixture".into());
+        session.meta.title = Some("Mobile fixture".into());
         let mut sharing = lock_image_sharing(&session.handles.image_sharing);
         sharing.set_master_enabled(true);
         sharing.latch(TerminalImageCapabilities::V1);
@@ -302,7 +302,7 @@ async fn queued_desktop_input_rechecks_authority_at_the_pty_write_boundary() {
         let mut sessions = fixture.server.live_sessions.write().await;
         let session = sessions.get_mut(&fixture.left_session).unwrap();
         session.handles.pty_write = Arc::clone(&writer);
-        session.ai_state = Some(AiProcessState::new(AiState::WaitingForInput));
+        session.meta.ai_state = Some(AiProcessState::new(AiState::WaitingForInput));
         (Arc::clone(&session.handles.input_authority), Arc::clone(&session.handles.input_handoff))
     };
     let held = handoff.lock().await;
@@ -314,7 +314,17 @@ async fn queued_desktop_input_rechecks_authority_at_the_pty_write_boundary() {
     });
     // Attention dismissal proves the first authorization check already passed.
     let attention_cleared = async {
-        while fixture.server.live_sessions.read().await.get(&target).unwrap().ai_state.is_some() {
+        while fixture
+            .server
+            .live_sessions
+            .read()
+            .await
+            .get(&target)
+            .unwrap()
+            .meta
+            .ai_state
+            .is_some()
+        {
             tokio::task::yield_now().await;
         }
     };
