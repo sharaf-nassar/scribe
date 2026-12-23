@@ -17884,8 +17884,32 @@ impl IpcThread {
     }
 }
 
+/// Says so when the IPC thread dies of a panic.
+///
+/// Nothing joins that thread. A panic on it used to leave `connected` set, so
+/// the connection dot stayed lit over a window whose reader, writer and
+/// supervisor were all gone and which nothing would ever redial.
+struct IpcThreadGuard {
+    connected: Arc<AtomicBool>,
+    generation: Arc<RedrawSignal>,
+}
+
+impl Drop for IpcThreadGuard {
+    fn drop(&mut self) {
+        if std::thread::panicking() {
+            self.connected.store(false, Ordering::Release);
+            tracing::error!("the IPC thread panicked; this window is no longer connected");
+            self.generation.bump();
+        }
+    }
+}
+
 fn start_ipc_thread(ctx: IpcThread) {
     std::thread::spawn(move || {
+        let _guard = IpcThreadGuard {
+            connected: Arc::clone(&ctx.shared.connected),
+            generation: Arc::clone(&ctx.shared.generation),
+        };
         let runtime = match tokio::runtime::Builder::new_current_thread().enable_all().build() {
             Ok(runtime) => runtime,
             Err(error) => {
@@ -18448,20 +18472,31 @@ struct BatchOutcome {
 /// `sink` is the drain's own outbound handle: the inbound queue is bounded, so
 /// whatever it had to drop is repaired by a `RequestSnapshot` per affected pane
 /// once the drain catches up.
+///
+/// The three tasks are spawned once per window and outlive every reconnect, so
+/// none of them may end because one pass panicked: a pass parses whatever a
+/// program wrote to its PTY. Each contains the panic to the panes it touched
+/// and has them repainted from the server; see [`run_drain`] and
+/// [`PaneWorker::run_pass`].
 fn spawn_drain(in_rx: InboundReceiver, sink: IpcSink, shared: &Shared) {
-    let panes = Arc::clone(&shared.panes);
-    let generation = Arc::clone(&shared.generation);
+    let worker = PaneWorker {
+        panes: Arc::clone(&shared.panes),
+        generation: Arc::clone(&shared.generation),
+        sink: sink.clone(),
+    };
     let attached = Arc::clone(&shared.attached);
     let prompt_marks = Arc::clone(&shared.prompt_marks);
     let expiry_wake = Arc::new(Notify::new());
     let pacer_wake = Arc::new(Notify::new());
 
-    let panes_task = Arc::clone(&panes);
-    let generation_task = Arc::clone(&generation);
+    let panes_task = Arc::clone(&worker.panes);
+    let generation_task = Arc::clone(&worker.generation);
+    let attached_task = Arc::clone(&attached);
+    let marks_task = Arc::clone(&prompt_marks);
     let expiry_task = Arc::clone(&expiry_wake);
     let pacer_task = Arc::clone(&pacer_wake);
-    tokio::spawn(run_drain(in_rx, sink, move |batch| {
-        let outcome = apply_batch(&batch, &panes_task, &attached, &prompt_marks);
+    let apply = move |batch: CoalescedBatch| {
+        let outcome = apply_batch(&batch, &panes_task, &attached_task, &marks_task);
         for session in outcome.changed_sessions {
             generation_task.grid_changed(session);
         }
@@ -18471,10 +18506,115 @@ fn spawn_drain(in_rx: InboundReceiver, sink: IpcSink, shared: &Shared) {
         if outcome.frames_queued {
             pacer_task.notify_one();
         }
-    }));
+    };
+    let panes = Arc::clone(&worker.panes);
+    let generation = Arc::clone(&worker.generation);
+    let recover = move |_panicked: &[SessionId]| {
+        recover_from_batch_panic(&panes, &attached, &prompt_marks, &generation);
+    };
+    tokio::spawn(run_drain(in_rx, sink, apply, recover));
 
-    tokio::spawn(run_sync_expiry(Arc::clone(&panes), Arc::clone(&generation), expiry_wake));
-    tokio::spawn(run_frame_pacer(panes, generation, pacer_wake));
+    tokio::spawn(run_sync_expiry(worker.clone(), expiry_wake));
+    tokio::spawn(run_frame_pacer(worker, pacer_wake));
+}
+
+/// Put back what a batch that panicked may have left unusable.
+///
+/// A panic while a lock is held poisons it, and this client degrades a
+/// poisoned lock to a no-op everywhere it is taken. Left alone, the pane being
+/// parsed would stay frozen on its last frame, and a poisoned `attached` set
+/// would make every later batch resolve to no panes at all, on this thread and
+/// on the reader's. So the shared locks are cleared (the batch worker only
+/// reads `attached`; a half-recorded prompt mark is better than none ever
+/// again), and each poisoned grid is dropped so the next lookup mints a fresh
+/// one. [`run_drain`] asks the server to repaint the batch's panes.
+fn recover_from_batch_panic(
+    panes: &Mutex<PaneGrids>,
+    attached: &Mutex<HashSet<SessionId>>,
+    prompt_marks: &Mutex<PromptMarks>,
+    generation: &RedrawSignal,
+) {
+    attached.clear_poison();
+    prompt_marks.clear_poison();
+    for session_id in forget_poisoned_panes(panes) {
+        tracing::warn!(%session_id, "replaced a pane grid a batch worker panic left unusable");
+        generation.grid_changed(session_id);
+    }
+}
+
+/// Drop every poisoned grid from the registry, recovering the registry's own
+/// lock first, and name the sessions that lost theirs.
+fn forget_poisoned_panes(panes: &Mutex<PaneGrids>) -> Vec<SessionId> {
+    panes.clear_poison();
+    panes.lock().map(|mut grids| grids.forget_poisoned()).unwrap_or_default()
+}
+
+/// How many passes in a row a pacing or expiry task may lose to a panic before
+/// it stops. Each repair asks the server for a repaint, so a pane whose repaint
+/// is what panics the pass would otherwise loop at the speed of the round trip.
+const MAX_WORKER_PANICS: u32 = 3;
+
+/// What the pacing and expiry tasks need to present panes and to repair them.
+#[derive(Clone)]
+struct PaneWorker {
+    panes: Arc<Mutex<PaneGrids>>,
+    generation: Arc<RedrawSignal>,
+    sink: IpcSink,
+}
+
+impl PaneWorker {
+    /// Run one presenting pass over every pane on the blocking pool.
+    ///
+    /// Returns whether the task should keep going. A pass that panics has
+    /// poisoned the pane it was in, and a poisoned pane keeps reporting the
+    /// deadline or queued frames that woke the task, so it is always replaced
+    /// rather than left to spin a loop. While the task keeps going the pane is
+    /// also repainted from the server. The task stops only when the runtime is
+    /// going away or after more than [`MAX_WORKER_PANICS`] panics running.
+    async fn run_pass(
+        &self,
+        panics: &mut u32,
+        present: impl Fn(&PaneGrid) -> usize + Send + 'static,
+    ) -> bool {
+        let grids = Arc::clone(&self.panes);
+        let signal = Arc::clone(&self.generation);
+        let pass =
+            tokio::task::spawn_blocking(move || present_pane_frames(&grids, &signal, present));
+        match pass.await {
+            Ok(()) => {
+                *panics = 0;
+                true
+            }
+            Err(error) if error.is_panic() => {
+                *panics += 1;
+                let keep_going = *panics <= MAX_WORKER_PANICS;
+                tracing::error!(%error, keep_going, "pane presenting pass panicked");
+                self.replace_poisoned_panes(keep_going);
+                keep_going
+            }
+            Err(error) => {
+                // Cancelled: the runtime is going away, and the task with it.
+                tracing::error!(%error, "pane presenting task stopped");
+                false
+            }
+        }
+    }
+
+    /// Replace the panes a panicking pass left poisoned and, with `repaint`,
+    /// ask the server to repaint each, the way a replay that fails to decode is
+    /// repaired.
+    fn replace_poisoned_panes(&self, repaint: bool) {
+        for session_id in forget_poisoned_panes(&self.panes) {
+            self.generation.grid_changed(session_id);
+            if !repaint {
+                continue;
+            }
+            match self.sink.request_snapshot(session_id) {
+                Ok(()) => tracing::warn!(%session_id, "requested a screen snapshot after a panic"),
+                Err(error) => tracing::warn!(%session_id, %error, "panic repair request dropped"),
+            }
+        }
+    }
 }
 
 /// Applies one coalesced batch pane by pane, reporting what it owes the redraw
@@ -18524,25 +18664,15 @@ fn apply_batch(
 /// pane past [`sync_frames::OUTPUT_FRAME_CATCH_UP_THRESHOLD`] is drained through
 /// in a single pass, so a firehose is presented at the batch's own rate and only
 /// a caught-up pane is actually paced.
-async fn run_frame_pacer(
-    panes: Arc<Mutex<PaneGrids>>,
-    generation: Arc<RedrawSignal>,
-    wake: Arc<Notify>,
-) {
+async fn run_frame_pacer(worker: PaneWorker, wake: Arc<Notify>) {
+    let mut panics = 0;
     loop {
-        if !any_pane_has_frames(&panes) {
+        if !any_pane_has_frames(&worker.panes) {
             wake.notified().await;
             continue;
         }
         tokio::time::sleep(REDRAW_INTERVAL).await;
-        let grids = Arc::clone(&panes);
-        let signal = Arc::clone(&generation);
-        if let Err(error) = tokio::task::spawn_blocking(move || {
-            present_pane_frames(&grids, &signal, PaneGrid::present_next_burst);
-        })
-        .await
-        {
-            tracing::error!(%error, "terminal frame pacer stopped");
+        if !worker.run_pass(&mut panics, PaneGrid::present_next_burst).await {
             return;
         }
     }
@@ -18761,31 +18891,21 @@ fn apply_prompt_mark(
 /// expires, so an unterminated `CSI ? 2026 h` still flushes after 150 ms even
 /// while the inbound channel is idle. When nothing is buffering, it parks until
 /// the drain task arms a fresh deadline.
-async fn run_sync_expiry(
-    panes: Arc<Mutex<PaneGrids>>,
-    generation: Arc<RedrawSignal>,
-    wake: Arc<Notify>,
-) {
+async fn run_sync_expiry(worker: PaneWorker, wake: Arc<Notify>) {
+    let mut panics = 0;
     loop {
-        match next_sync_deadline(&panes) {
-            None => wake.notified().await,
-            Some(deadline) => {
-                let remaining = deadline.saturating_duration_since(Instant::now());
-                tokio::select! {
-                    () = tokio::time::sleep(remaining) => {
-                        let grids = Arc::clone(&panes);
-                        let signal = Arc::clone(&generation);
-                        if let Err(error) = tokio::task::spawn_blocking(move || {
-                            let now = Instant::now();
-                            present_pane_frames(&grids, &signal, |pane| pane.flush_expired_sync(now));
-                        }).await {
-                            tracing::error!(%error, "terminal sync expiry stopped");
-                            return;
-                        }
-                    },
-                    () = wake.notified() => {}
-                }
-            }
+        let Some(deadline) = next_sync_deadline(&worker.panes) else {
+            wake.notified().await;
+            continue;
+        };
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        tokio::select! {
+            () = tokio::time::sleep(remaining) => {}
+            () = wake.notified() => continue,
+        }
+        let now = Instant::now();
+        if !worker.run_pass(&mut panics, move |pane| pane.flush_expired_sync(now)).await {
+            return;
         }
     }
 }
@@ -26110,7 +26230,7 @@ mod tests {
             started.try_send(batch.into_iter().next().unwrap().1).unwrap();
             wait.recv_timeout(Duration::from_secs(5)).unwrap();
         };
-        let drain = tokio::spawn(run_drain(in_rx, sink.clone(), apply));
+        let drain = tokio::spawn(run_drain(in_rx, sink.clone(), apply, |_| {}));
         in_tx
             .send(InboundEvent::PaneRebuild {
                 session_id,
@@ -26137,6 +26257,111 @@ mod tests {
         drain.await.unwrap();
         drop(sink);
         assert!(writer_task.await.unwrap().is_err());
+    }
+
+    /// A pane whose parse panicked on another thread while holding the
+    /// attached set, the way a prompt-mark op holds it in [`apply_batch`].
+    fn poison_pane_and_attached(pane: &Arc<PaneGrid>, attached: &Arc<Mutex<HashSet<SessionId>>>) {
+        let (grid, held) = (Arc::clone(pane), Arc::clone(attached));
+        let died = std::thread::spawn(move || {
+            grid.with_stream(|_| {
+                let _live = held.lock().unwrap();
+                panic!("a parser bug inside one pane");
+            });
+        })
+        .join();
+        assert!(died.is_err());
+        assert!(pane.is_poisoned() && attached.is_poisoned());
+    }
+
+    // @lat: [[test#GPUI IPC Bridge#A batch that panics does not close the drain]]
+    #[test]
+    fn a_batch_panic_leaves_no_lock_or_pane_unusable() {
+        let session_id = SessionId::new();
+        let panes = Arc::new(Mutex::new(PaneGrids::new(20, 3)));
+        let marks = Arc::new(Mutex::new(PromptMarks::new()));
+        let attached = Arc::new(Mutex::new(HashSet::from([session_id])));
+        let generation = RedrawSignal::default();
+        let pane = panes.lock().unwrap().pane(session_id);
+        let batch = || {
+            ipc_bridge::coalesce([InboundEvent::PaneOutput { session_id, bytes: b"x".to_vec() }])
+        };
+
+        poison_pane_and_attached(&pane, &attached);
+        // Left alone, every later batch for every pane resolves to nothing.
+        assert!(apply_batch(&batch(), &panes, &attached, &marks).changed_sessions.is_empty());
+
+        recover_from_batch_panic(&panes, &attached, &marks, &generation);
+        assert!(!attached.is_poisoned(), "the reader thread takes this lock too");
+        assert!(panes.lock().unwrap().existing(session_id).is_none(), "the dead grid is gone");
+        assert_eq!(
+            apply_batch(&batch(), &panes, &attached, &marks).changed_sessions,
+            HashSet::from([session_id]),
+            "output reaches a fresh grid"
+        );
+    }
+
+    // @lat: [[test#GPUI IPC Bridge#A batch that panics does not close the drain]]
+    #[tokio::test]
+    async fn a_presenting_pass_that_panics_replaces_the_pane_and_keeps_running() {
+        let session_id = SessionId::new();
+        let (out_tx, mut out_rx) = outbound_channel();
+        let worker = PaneWorker {
+            panes: Arc::new(Mutex::new(PaneGrids::new(20, 3))),
+            generation: Arc::new(RedrawSignal::default()),
+            sink: IpcSink::new(out_tx),
+        };
+        let burst_the_parser_cannot_take = |pane: &PaneGrid| {
+            pane.with_stream(|_| panic!("a paced burst the parser cannot take"));
+            0
+        };
+        let mut panics = 0;
+        for strike in 1..=MAX_WORKER_PANICS {
+            drop(worker.panes.lock().unwrap().pane(session_id));
+            assert!(worker.run_pass(&mut panics, burst_the_parser_cannot_take).await);
+            assert_eq!(panics, strike);
+            // A poisoned pane would keep reporting the work that woke the task.
+            assert!(worker.panes.lock().unwrap().existing(session_id).is_none());
+            assert!(matches!(
+                out_rx.try_recv(),
+                Some(ClientMessage::RequestSnapshot { session_id: repainted })
+                    if repainted == session_id
+            ));
+        }
+
+        // One more in a row and the task gives up, as it used to on the first.
+        // The pane is still replaced, but no further repaint is requested.
+        drop(worker.panes.lock().unwrap().pane(session_id));
+        assert!(!worker.run_pass(&mut panics, burst_the_parser_cannot_take).await);
+        assert!(worker.panes.lock().unwrap().existing(session_id).is_none());
+        assert!(out_rx.try_recv().is_none());
+        // A pass that goes through clears the count.
+        assert!(worker.run_pass(&mut panics, |_| 0).await);
+        assert_eq!(panics, 0);
+    }
+
+    // @lat: [[test#GPUI IPC Bridge#A batch that panics does not close the drain]]
+    #[test]
+    fn a_panic_on_the_ipc_thread_marks_the_window_disconnected() {
+        let connected = Arc::new(AtomicBool::new(true));
+        let generation = Arc::new(RedrawSignal::default());
+        let guard = || IpcThreadGuard {
+            connected: Arc::clone(&connected),
+            generation: Arc::clone(&generation),
+        };
+
+        // A thread that returns normally leaves the flag to the supervisor.
+        drop(guard());
+        assert!(connected.load(Ordering::Acquire));
+
+        let held = guard();
+        let died = std::thread::spawn(move || {
+            let _guard = held;
+            panic!("the reader hit a bug");
+        })
+        .join();
+        assert!(died.is_err());
+        assert!(!connected.load(Ordering::Acquire));
     }
 
     #[test]

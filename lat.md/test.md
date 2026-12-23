@@ -4351,6 +4351,14 @@ The clone matters because the reader holds one handle and the GPUI view another;
 
 The count is what decides whether the reader adopts a session the server already attached or attaches it itself, so a claim that leaked or double-counted would either replay a fresh session or leave a reattached one unattached.
 
+### A batch that panics does not close the drain
+
+A batch whose apply panics is dropped, its panes are repaired and repainted, and the next batch is still applied.
+
+In [[crates/scribe-client/src/ipc_bridge.rs]], `a_batch_that_panics_costs_that_batch_not_the_drain` panics the first batch and requires the recovery hook to be told the pane, one `RequestSnapshot` for it, the queue to stay open and the following event to be applied by the same closure. `a_pane_that_panics_every_batch_stops_being_repainted` pins the bound: repaint requests stop after `MAX_PANE_REPAIRS` panics in a row, a batch that applies clears the count, and another pane in the same window is unaffected.
+
+In [[crates/scribe-client/src/main.rs]], `a_batch_panic_leaves_no_lock_or_pane_unusable` poisons a real pane and the `attached` set the way a prompt-mark op would, shows that every later batch then resolves to nothing, and requires the recovery hook to restore both so output reaches a fresh grid. `a_presenting_pass_that_panics_replaces_the_pane_and_keeps_running` covers the pacer and expiry path, including that the task still gives up after more than `MAX_WORKER_PANICS` panics running and still leaves no poisoned pane behind. `a_panic_on_the_ipc_thread_marks_the_window_disconnected` covers the thread guard.
+
 ### Named create answers take their own request
 
 A create answer or refusal that names its launch id is paired with the request that carried it; one that names nothing keeps the arrival-order pairing.
