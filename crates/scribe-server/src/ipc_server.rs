@@ -74,7 +74,9 @@ use crate::lan::trust::{
 use crate::pty_guard::PtyGuard;
 use crate::releases::{ReleaseCatalog, ReleaseFetcher};
 use crate::search_cache::{SearchSnapshotCache, SessionSearchCache, SnapshotKey};
-use crate::session_exit::{CancelWaiter, READER_JOIN_TIMEOUT, ReaderJoin, SessionExitGate};
+use crate::session_exit::{
+    CancelWaiter, PauseWaiter, READER_JOIN_TIMEOUT, ReaderJoin, ReaderPause, SessionExitGate,
+};
 use crate::session_manager::{
     ManagedSession, SessionLaunchRequest, SessionManager, SessionSlot, build_term_config,
     snapshot_term,
@@ -1398,6 +1400,10 @@ struct PtyReaderState {
     /// SIGHUP-trapping child would otherwise park this task on a `read()`
     /// that can never EOF.
     cancel: CancelWaiter,
+    /// Handoff pause arm, checked before every read and raced against it, so
+    /// a session being handed to a successor stops consuming its PTY (see
+    /// [`crate::session_exit::ReaderPause`]).
+    pause: PauseWaiter,
     ansi_processor: AnsiProcessor,
     osc_parser: VteParser,
     event_rx: tokio::sync::mpsc::UnboundedReceiver<SessionEvent>,
@@ -9370,6 +9376,7 @@ fn spawn_pty_reader(inputs: PtyReaderInputs, runtime: SessionRuntimeContext<'_>)
         child_pid: inputs.child_pid,
         pty_read: inputs.pty_read,
         cancel: exit_gate.subscribe(),
+        pause: exit_gate.subscribe_pause(),
         handles: inputs.handles,
         ansi_processor: inputs.ansi_processor,
         osc_parser: inputs.osc_parser,
@@ -12665,6 +12672,14 @@ enum PtyReadAction {
 }
 
 async fn next_pty_read_action(state: &mut PtyReaderState, buf: &mut [u8]) -> PtyReadAction {
+    // Ahead of the select, so a requested pause wins over every arm that
+    // would read the PTY or mutate the Term and image seam, the sync-timeout
+    // arm included. The arm inside the select only wakes a reader that is
+    // already waiting; this check is what stops the next read.
+    if state.pause.is_requested() {
+        return park_reader_while_paused(state).await;
+    }
+
     let Some(read_result) = select_pty_read_or_clipboard(state, buf).await else {
         return PtyReadAction::Continue;
     };
@@ -12680,16 +12695,41 @@ async fn next_pty_read_action(state: &mut PtyReaderState, buf: &mut [u8]) -> Pty
     }
 }
 
-/// Race a PTY read against the reader's cancellation signal, the optional ANSI
-/// sync-timeout sleep, and the OSC 52 [`ClipboardCommand`] channel. Returns
-/// `Some(read_result)` when the PTY produced bytes (or an error/EOF) or the
-/// reader was cancelled, and `None` when either the sync timeout fired or a
-/// clipboard command was consumed — both of those paths are "continue the
-/// outer loop" signals for [`next_pty_read_action`].
+/// Park this reader for a handoff pause: acknowledge, then issue no read until
+/// the pause is lifted or the session is cancelled.
+///
+/// Called between chunks only, so the Term, the image seam, and the framer are
+/// exactly as the last completed chunk left them for as long as the reader
+/// stays here. Nothing is consumed while parked: output the child writes waits
+/// in the kernel's PTY buffer, and queued clipboard commands wait in their
+/// channel, for whichever server reads next. A successful handoff never
+/// resumes, so this task simply ends with the process.
+///
+/// Cancellation still wins, so a close or shutdown that lands during a pause
+/// stops the reader through the ordinary exit funnel instead of waiting on a
+/// resume that may never come.
+async fn park_reader_while_paused(state: &mut PtyReaderState) -> PtyReadAction {
+    state.handles.exit_gate.set_reader_parked(true);
+    let action = tokio::select! {
+        () = state.cancel.cancelled() => PtyReadAction::End(ReaderStop::Cancelled),
+        () = state.pause.resumed() => PtyReadAction::Continue,
+    };
+    state.handles.exit_gate.set_reader_parked(false);
+    action
+}
+
+/// Race a PTY read against the reader's cancellation signal, the handoff pause
+/// request, the optional ANSI sync-timeout sleep, and the OSC 52
+/// [`ClipboardCommand`] channel. Returns `Some(read_result)` when the PTY
+/// produced bytes (or an error/EOF) or the reader was cancelled, and `None`
+/// when a pause was requested, the sync timeout fired, or a clipboard command
+/// was consumed — all "continue the outer loop" signals for
+/// [`next_pty_read_action`], which parks on a requested pause before it comes
+/// back here.
 ///
 /// Every branch is cancel-safe (`AsyncReadExt::read`,
 /// [`next_clipboard_command`], `sleep_until`, and the gate's `watch`-backed
-/// waiter), so losing a race never drops a wakeup or a byte.
+/// waiters), so losing a race never drops a wakeup or a byte.
 async fn select_pty_read_or_clipboard(
     state: &mut PtyReaderState,
     buf: &mut [u8],
@@ -12712,6 +12752,7 @@ async fn select_pty_read_or_clipboard(
                 None
             }
             () = state.cancel.cancelled() => Some(ReadResult::Cancelled),
+            () = state.pause.requested() => None,
             result = read_pty_bytes(&mut state.pty_read, buf) => Some(result),
             cmd = next_clipboard_command(&mut state.clipboard_command_rx) => {
                 handle_clipboard_command(state, cmd).await;
@@ -12721,6 +12762,7 @@ async fn select_pty_read_or_clipboard(
     } else {
         tokio::select! {
             () = state.cancel.cancelled() => Some(ReadResult::Cancelled),
+            () = state.pause.requested() => None,
             result = read_pty_bytes(&mut state.pty_read, buf) => Some(result),
             cmd = next_clipboard_command(&mut state.clipboard_command_rx) => {
                 handle_clipboard_command(state, cmd).await;
@@ -15339,8 +15381,12 @@ pub async fn serialize_live_for_handoff(
         let has_ai_state = handoff.ai_state.is_some();
         tracing::debug!(%session_id, has_ai_state, "serializing live session for handoff");
 
-        // Reads are already paused, so the seam is quiescent and this lock is
-        // uncontended: whatever the last read committed is the whole scene.
+        // A handoff parks this session's reader before it calls in here (see
+        // `pause_pty_readers_for_handoff`), so the seam is quiescent and the
+        // export matches the Term snapshot above. The crash-recovery dump
+        // shares this collector with the readers live: there the lock only
+        // keeps the export whole, and the reader may commit a chunk between
+        // the snapshot and this export.
         let seam = terminal_images.lock().await;
         handoff.image_state =
             images.session(seam.session(), &mut |definition| seam.canonical_rgba(definition));
@@ -15434,6 +15480,9 @@ pub async fn activate_pending_sessions(
 /// registry unwinds — the pre-existing shutdown behaviour, unchanged.
 ///
 /// Never call this on the handoff path; see [`defuse_for_handoff`].
+///
+/// A reader a failed or abandoned handoff left parked is stopped the same
+/// way: cancellation wins over the pause.
 pub async fn shutdown_pty_readers(live_sessions: &LiveSessionRegistry) {
     // Snapshot under a read guard and drop it before joining: a reader that
     // claimed the funnel first is still entitled to the registry write lock on
@@ -15462,14 +15511,62 @@ pub async fn shutdown_pty_readers(live_sessions: &LiveSessionRegistry) {
     }
 }
 
+/// How long a handoff waits for the PTY readers to park before it snapshots
+/// regardless.
+///
+/// A reader acknowledges on its next loop turn, so this only bites when one is
+/// wedged somewhere the pause cannot reach. Proceeding there costs that one
+/// session the output it reads after its snapshot — the behaviour every
+/// session had before the pause existed — which beats stalling the upgrade.
+pub const READER_PAUSE_TIMEOUT: std::time::Duration = READER_JOIN_TIMEOUT;
+
+/// Park every PTY reader ahead of a handoff snapshot.
+///
+/// The master fds the handoff passes share one open file description with the
+/// ones this process keeps, so a byte this process reads after a session's
+/// snapshot never reaches the successor's Term. Call this before
+/// `serialize_live_for_handoff` and hold the returned [`ReaderPause`] until the
+/// handoff's outcome is known: dropping it resumes every reader, and only
+/// `commit` — after the successor's ACK — leaves them parked.
+///
+/// The wait is bounded by `timeout`. Readers that had not parked by then are
+/// logged and the handoff proceeds without them.
+///
+/// The crash-recovery dump must not call this: its readers stay live.
+pub async fn pause_pty_readers_for_handoff(
+    live_sessions: &LiveSessionRegistry,
+    timeout: std::time::Duration,
+) -> ReaderPause {
+    // Clone the gates out and release the registry before waiting: a reader
+    // finishing its chunk may need the registry on the way to its park.
+    let gates: Vec<Arc<SessionExitGate>> = {
+        let sessions = live_sessions.read().await;
+        sessions.values().map(|session| Arc::clone(&session.handles.exit_gate)).collect()
+    };
+    let pause = ReaderPause::request(gates);
+    let unparked = pause.wait_parked(timeout).await;
+    if unparked == 0 {
+        debug!(readers = pause.len(), "PTY readers parked for handoff");
+    } else {
+        warn!(
+            unparked,
+            readers = pause.len(),
+            bound_ms = timeout.as_millis(),
+            "PTY readers did not all park for handoff — snapshotting anyway"
+        );
+    }
+    pause
+}
+
 /// Hand every live child to the incoming server on hot-reload.
 ///
 /// Deliberately outside the close protocol in [`crate::session_exit`]: these
 /// sessions are not ending. Cancelling their readers would drive the exit
 /// funnel and publish `SessionExited` for panes the new server is about to
 /// keep serving, so [`shutdown_pty_readers`] must not run on this path either.
-/// These readers die with the process while the master fds live on in the new
-/// one.
+/// The readers were parked by [`pause_pty_readers_for_handoff`] before the
+/// snapshot and stay parked: they die with the process, having read nothing
+/// the successor did not get, while the master fds live on in the new one.
 pub async fn defuse_for_handoff(live_sessions: &LiveSessionRegistry) {
     let mut sessions = live_sessions.write().await;
     for (&session_id, session) in sessions.iter_mut() {
