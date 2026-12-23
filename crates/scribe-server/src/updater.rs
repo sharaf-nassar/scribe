@@ -107,9 +107,27 @@ pub struct UpdaterHandle {
     install: tokio::sync::mpsc::Sender<()>,
     dismiss: tokio::sync::mpsc::Sender<()>,
     check: tokio::sync::mpsc::Sender<CheckReplyTx>,
+    /// The `[update]` settings the task runs on, replaced on config reload.
+    settings: tokio::sync::watch::Sender<UpdateConfig>,
 }
 
 impl UpdaterHandle {
+    /// Hand the running task the `[update]` settings of a config reload.
+    ///
+    /// Settings equal to the ones in force are not a change, so the reload of
+    /// an unrelated setting never touches the periodic schedule.
+    pub fn reconfigure(&self, config: &UpdateConfig) {
+        self.settings.send_if_modified(|current| {
+            let changed = current.enabled != config.enabled
+                || current.check_interval_secs != config.check_interval_secs
+                || current.channel != config.channel;
+            if changed {
+                *current = config.clone();
+            }
+            changed
+        });
+    }
+
     /// Signal the updater to begin downloading and installing the latest version.
     pub fn trigger(&self) {
         if self.install.try_send(()).is_err() {
@@ -176,6 +194,7 @@ struct UpdaterReceivers {
     install: tokio::sync::mpsc::Receiver<()>,
     dismiss: tokio::sync::mpsc::Receiver<()>,
     check: tokio::sync::mpsc::Receiver<CheckReplyTx>,
+    settings: tokio::sync::watch::Receiver<UpdateConfig>,
 }
 
 /// Spawn the background updater task and return a handle for IPC control.
@@ -183,27 +202,34 @@ pub fn spawn_updater(window_shares: WindowShares, config: UpdateConfig) -> Updat
     let (install_tx, install_rx) = tokio::sync::mpsc::channel(1);
     let (dismiss_tx, dismiss_rx) = tokio::sync::mpsc::channel(1);
     let (check_tx, check_rx) = tokio::sync::mpsc::channel(1);
+    let (settings_tx, settings_rx) = tokio::sync::watch::channel(config);
 
-    let receivers = UpdaterReceivers { install: install_rx, dismiss: dismiss_rx, check: check_rx };
-    tokio::spawn(run_updater_loop(window_shares, receivers, config));
+    let receivers = UpdaterReceivers {
+        install: install_rx,
+        dismiss: dismiss_rx,
+        check: check_rx,
+        settings: settings_rx,
+    };
+    tokio::spawn(run_updater_loop(window_shares, receivers));
 
-    UpdaterHandle { install: install_tx, dismiss: dismiss_tx, check: check_tx }
+    UpdaterHandle {
+        install: install_tx,
+        dismiss: dismiss_tx,
+        check: check_tx,
+        settings: settings_tx,
+    }
 }
 
 // ── Background loop ───────────────────────────────────────────────
 
-async fn run_updater_loop(
-    window_shares: WindowShares,
-    receivers: UpdaterReceivers,
-    config: UpdateConfig,
-) {
-    if !config.enabled {
+async fn run_updater_loop(window_shares: WindowShares, receivers: UpdaterReceivers) {
+    if !receivers.settings.borrow().enabled {
         info!("auto-update polling disabled by config — manual checks still allowed");
     }
 
     let http = http_client().clone();
 
-    run_updater_select_loop(window_shares, receivers, http, config).await;
+    run_updater_select_loop(window_shares, receivers, http).await;
 }
 
 /// Returns the process-wide configured `reqwest::Client` used for all
@@ -234,21 +260,35 @@ pub fn http_client() -> &'static reqwest::Client {
     })
 }
 
+/// The periodic check schedule for `config`: a first tick `INITIAL_DELAY` from
+/// now, so the loop starts immediately and manual checks are responsive even
+/// within the startup grace period, then one per configured interval.
+fn periodic_schedule(config: &UpdateConfig) -> tokio::time::Interval {
+    let check_interval = Duration::from_secs(config.check_interval_secs.max(300));
+    let first_tick = tokio::time::Instant::now() + INITIAL_DELAY;
+    tokio::time::interval_at(first_tick, check_interval)
+}
+
+/// Whether moving from `old` to `new` settings starts the periodic schedule
+/// over, as a fresh server would.
+///
+/// Turning polling on does, because the ticks that elapsed while it was off
+/// were never consumed and would otherwise all fire at once. A new interval
+/// does. A new channel alone does not: the next check simply uses it.
+fn restarts_schedule(old: &UpdateConfig, new: &UpdateConfig) -> bool {
+    (new.enabled && !old.enabled) || new.check_interval_secs != old.check_interval_secs
+}
+
 async fn run_updater_select_loop(
     window_shares: WindowShares,
     mut receivers: UpdaterReceivers,
     http: reqwest::Client,
-    config: UpdateConfig,
 ) {
     // Track which version we last notified about so dismiss works correctly.
     let dismissed: Arc<RwLock<Option<String>>> = Arc::new(RwLock::new(None));
 
-    // Periodic interval. Using `interval_at` schedules the first tick at
-    // `now + INITIAL_DELAY`, so the loop starts immediately and manual
-    // checks are responsive even within the startup grace period.
-    let check_interval = Duration::from_secs(config.check_interval_secs.max(300));
-    let first_tick = tokio::time::Instant::now() + INITIAL_DELAY;
-    let mut interval = tokio::time::interval_at(first_tick, check_interval);
+    let mut config = receivers.settings.borrow_and_update().clone();
+    let mut interval = periodic_schedule(&config);
 
     loop {
         tokio::select! {
@@ -264,6 +304,19 @@ async fn run_updater_select_loop(
             }
             Some(()) = receivers.dismiss.recv() => {
                 info!("update notification dismissed by user");
+            }
+            Ok(()) = receivers.settings.changed() => {
+                let reloaded = receivers.settings.borrow_and_update().clone();
+                if restarts_schedule(&config, &reloaded) {
+                    interval = periodic_schedule(&reloaded);
+                }
+                info!(
+                    enabled = reloaded.enabled,
+                    channel = ?reloaded.channel,
+                    check_interval_secs = reloaded.check_interval_secs,
+                    "update settings reloaded"
+                );
+                config = reloaded;
             }
         }
     }
@@ -1105,6 +1158,47 @@ mod tests {
         });
 
         assert!(stage.await.is_ok(), "the runtime stalled behind the install stage");
+    }
+
+    fn update_settings(enabled: bool, check_interval_secs: u64) -> UpdateConfig {
+        UpdateConfig { enabled, check_interval_secs, channel: UpdateChannel::Stable }
+    }
+
+    /// A reload hands the running task new `[update]` settings, and settings
+    /// equal to the ones in force are not a change, so reloading some other
+    /// setting never disturbs the schedule.
+    #[tokio::test]
+    async fn a_reload_reaches_the_updater_only_when_its_settings_changed() {
+        let (install, _install_rx) = tokio::sync::mpsc::channel(1);
+        let (dismiss, _dismiss_rx) = tokio::sync::mpsc::channel(1);
+        let (check, _check_rx) = tokio::sync::mpsc::channel(1);
+        let (settings, mut seen) = tokio::sync::watch::channel(update_settings(false, 86_400));
+        let handle = UpdaterHandle { install, dismiss, check, settings };
+
+        handle.reconfigure(&update_settings(false, 86_400));
+        assert!(!seen.has_changed().expect("sender alive"), "same settings are not a change");
+
+        handle.reconfigure(&update_settings(true, 86_400));
+        assert!(seen.has_changed().expect("sender alive"));
+        assert!(seen.borrow_and_update().enabled, "polling is back on without a restart");
+
+        let beta = UpdateConfig { channel: UpdateChannel::Beta, ..update_settings(true, 86_400) };
+        handle.reconfigure(&beta);
+        assert_eq!(seen.borrow_and_update().channel, UpdateChannel::Beta);
+    }
+
+    /// Turning polling on, or changing its interval, starts the schedule over;
+    /// turning it off or switching channel leaves the schedule alone.
+    #[test]
+    fn only_enabling_or_a_new_interval_restarts_the_schedule() {
+        let off = update_settings(false, 86_400);
+        let on = update_settings(true, 86_400);
+        assert!(restarts_schedule(&off, &on));
+        assert!(restarts_schedule(&on, &update_settings(true, 3_600)));
+        assert!(!restarts_schedule(&on, &off));
+        assert!(!restarts_schedule(&on, &on));
+        let beta = UpdateConfig { channel: UpdateChannel::Beta, ..on.clone() };
+        assert!(!restarts_schedule(&on, &beta));
     }
 
     /// A stage that dies must surface as a failed install, not take the

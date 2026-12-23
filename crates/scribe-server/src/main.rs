@@ -183,7 +183,9 @@ fn open_server_log_file() -> Option<(std::fs::File, std::path::PathBuf)> {
 async fn run_normal_server(launchd_slot: Option<LaunchdSlot>) -> Result<(), ScribeError> {
     info!("scribe-server starting (normal mode)");
 
-    let config = Arc::new(config::CurrentConfig::load()?);
+    // Never fails on the file: a `config.toml` that cannot be applied starts
+    // the server on the fail-closed fallback instead of leaving none running.
+    let config = Arc::new(config::CurrentConfig::load_at_startup());
     let cfg = config.get();
 
     // Spec 020: mirror `terminal.images.enabled` into the process-wide master
@@ -308,7 +310,11 @@ async fn run_upgrade_receiver(
 ) -> Result<(), ScribeError> {
     info!("scribe-server starting (upgrade mode)");
 
-    let config = Arc::new(config::CurrentConfig::load()?);
+    // Nothing before the handoff below may fail on the config file. A receiver
+    // that exits here never connects to the old server, the installer then
+    // cold-restarts it, and every running session is lost over a typo; so a
+    // file that cannot be applied yields the fail-closed fallback instead.
+    let config = Arc::new(config::CurrentConfig::load_at_startup());
     let cfg = config.get();
 
     // Spec 020: the successor decides its own image policy from the file it
@@ -332,12 +338,11 @@ async fn run_upgrade_receiver(
 
     // Reconstruct managers from handoff state. Each restored session starts
     // from the config this process loaded, exactly as a fresh one would.
-    let session_defaults = session_manager::SessionDefaults::from(&*cfg);
-
+    //
     // The create cap never drops a restored session: every handed-off session
     // is kept (up to `MAX_SESSIONS`), and only fresh creates wait for room.
     let session_manager = Arc::new(
-        session_manager::SessionManager::restore_with_defaults(&state, fds, session_defaults)
+        session_manager::SessionManager::restore_at_startup(&state, fds, &config)
             .with_session_cap(fd_budget::session_cap()),
     );
     // Read back from the manager rather than from the payload: the restore

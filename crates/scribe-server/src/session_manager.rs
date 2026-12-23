@@ -549,6 +549,12 @@ impl SessionManager {
         self.shell_integration_enabled.store(enabled, Ordering::Relaxed);
     }
 
+    /// Whether the next created session gets shell integration injected.
+    #[must_use]
+    pub fn shell_integration_enabled(&self) -> bool {
+        self.shell_integration_enabled.load(Ordering::Relaxed)
+    }
+
     /// Replace what the next created session starts from. Sessions that
     /// already exist are updated by the reload fan-out, not from here.
     pub fn set_session_defaults(&self, defaults: SessionDefaults) {
@@ -591,7 +597,7 @@ impl SessionManager {
         // for the shell integration script to source. Fail-safe per FR-016:
         // any error here returns `None` so the session still spawns with rc
         // defaults instead of being blocked by the keystore.
-        let integration_enabled = self.shell_integration_enabled.load(Ordering::Relaxed);
+        let integration_enabled = self.shell_integration_enabled();
         let restore_env_file = match request.env_envelope_id.as_deref() {
             Some(envelope_id) if env_persistence => {
                 prepare_restore_env_file(request.window_id, session_id, envelope_id, shell.kind)
@@ -762,6 +768,31 @@ impl SessionManager {
         defaults: SessionDefaults,
     ) -> Self {
         Self::restore_within_cap(state, fds, defaults, MAX_SESSIONS)
+    }
+
+    /// [`Self::restore_from_handoff`] for a starting server.
+    ///
+    /// Every restored session starts from the config this process loaded, at
+    /// the history depth [`crate::config::CurrentConfig::restore_scrollback_lines`]
+    /// names, which is deeper than the applied one only on the startup
+    /// fallback. Later creates start from the applied config itself, shell
+    /// integration included.
+    pub fn restore_at_startup(
+        state: &HandoffState,
+        fds: Vec<OwnedFd>,
+        config: &crate::config::CurrentConfig,
+    ) -> Self {
+        let cfg = config.get();
+        let defaults = SessionDefaults::from(&*cfg);
+        let restored = SessionDefaults {
+            scrollback_lines: usize::try_from(config.restore_scrollback_lines())
+                .unwrap_or(usize::MAX),
+            ..defaults.clone()
+        };
+        let manager = Self::restore_with_defaults(state, fds, restored);
+        manager.set_session_defaults(defaults);
+        manager.set_shell_integration_enabled(cfg.shell_integration_enabled);
+        manager
     }
 
     /// [`Self::restore_from_handoff`] against an explicit slot budget. Split
@@ -1802,6 +1833,61 @@ mod tests_session_cap {
             },
         );
         assert_eq!(prepared.defaults, reloaded);
+    }
+
+    /// An upgrade receiver that could not apply `config.toml` still takes the
+    /// handoff. Its restored sessions keep the deepest history any file could
+    /// have configured, since a restore truncates for good, and start on the
+    /// fail-closed clipboard policy; sessions created afterwards use the
+    /// fallback's ordinary depth.
+    #[tokio::test]
+    async fn a_fallback_restore_keeps_history_and_starts_sessions_fail_closed() {
+        use scribe_common::config::{ClipboardMode, MAX_SCROLLBACK_LINES};
+
+        let fallback = crate::config::ScribeConfig::fail_closed();
+        let fallback_depth = usize::try_from(fallback.scrollback_lines).expect("fits usize");
+        let max_depth = usize::try_from(MAX_SCROLLBACK_LINES).expect("fits usize");
+        let config = crate::config::CurrentConfig::at_startup(Err(ScribeError::ConfigError {
+            reason: String::from("config parse error"),
+        }));
+
+        let (state, masters, _slaves) = handoff_state(2);
+        let manager = SessionManager::restore_at_startup(&state, masters, &config);
+
+        let restored = manager.pending_session_ids().await;
+        assert_eq!(restored.len(), 2, "the handoff is taken despite the unusable file");
+        for (session_id, _) in restored {
+            let session = manager.take_session(session_id).await.expect("restored session");
+            assert_eq!(session.defaults.scrollback_lines, max_depth);
+            assert_eq!(session.defaults.clipboard_policy.write_mode, ClipboardMode::Deny);
+            assert_eq!(session.defaults.clipboard_policy.read_mode, ClipboardMode::Deny);
+        }
+        let next = manager.session_defaults();
+        assert_eq!(next.scrollback_lines, fallback_depth);
+        assert_eq!(next.clipboard_policy.write_mode, ClipboardMode::Deny);
+    }
+
+    /// With a config that loaded, a restore uses exactly what it says, shell
+    /// integration included: the upgrade path used to leave that switch on,
+    /// whatever the file said.
+    #[tokio::test]
+    async fn a_restore_applies_the_loaded_config_to_restored_and_new_sessions() {
+        let config = crate::config::CurrentConfig::new(crate::config::ScribeConfig {
+            scrollback_lines: 321,
+            shell_integration_enabled: false,
+            ..Default::default()
+        });
+
+        let (state, masters, _slaves) = handoff_state(1);
+        let manager = SessionManager::restore_at_startup(&state, masters, &config);
+
+        let expected = SessionDefaults::with_scrollback(321);
+        for (session_id, _) in manager.pending_session_ids().await {
+            let session = manager.take_session(session_id).await.expect("restored session");
+            assert_eq!(session.defaults, expected);
+        }
+        assert_eq!(manager.session_defaults(), expected);
+        assert!(!manager.shell_integration_enabled());
     }
 
     /// The cap is clamped to the slot budget and never reaches zero.

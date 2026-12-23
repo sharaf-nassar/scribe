@@ -8,7 +8,7 @@ The scribe-server is a long-running daemon that owns PTY sessions, manages works
 
 Those paths return before environment, logging, runtime, lock, socket, or PTY setup. Valid `--upgrade` and `--launchd-slot=primary|alternate` arguments keep their existing handoff and launchd startup modes.
 
-The server then initializes by loading config, creating a SessionManager and WorkspaceManager, then acquiring a singleton lock and binding the IPC socket. It acquires the singleton lock via flock on `server.lock`. The main loop uses `tokio::select!` over the IPC accept loop, handoff listener, and Ctrl+C signal.
+The server then initializes by loading config (never failing on the file — see [[server#Configuration#Startup fallback]]), creating a SessionManager and WorkspaceManager, then acquiring a singleton lock and binding the IPC socket. It acquires the singleton lock via flock on `server.lock`. The main loop uses `tokio::select!` over the IPC accept loop, handoff listener, and Ctrl+C signal.
 
 ### Local Admission
 
@@ -52,7 +52,7 @@ When launched with `--upgrade`, the server restores handoff state and received f
 
 The IPC socket is already bound by the time restoration starts — the handoff claims it before acknowledging (see [[server#Server#Handoff#Socket Takeover]]) — so clients that dial during the restore queue in the kernel backlog rather than meeting a refusal. Both startup paths hand an already-acquired listener to [[crates/scribe-server/src/main.rs#run_server_loop]], which no longer binds anything itself.
 
-It rebuilds the session and workspace managers, filtering workspace and window membership against the received live-session set so stale IDs from older servers are dropped before serving. An empty-workspace payload or any dropped sessions are logged at WARN with counts by [[crates/scribe-server/src/workspace_manager.rs#WorkspaceManager#restore_from_handoff]].
+It rebuilds the session and workspace managers, filtering workspace and window membership against the received live-session set so stale IDs from older servers are dropped before serving. Nothing before the handoff can fail on `config.toml`, and [[crates/scribe-server/src/session_manager.rs#SessionManager#restore_at_startup]] gives each restored session the loaded config (see [[server#Configuration#Startup fallback]]). An empty-workspace payload or any dropped sessions are logged at WARN with counts by [[crates/scribe-server/src/workspace_manager.rs#WorkspaceManager#restore_from_handoff]].
 
 An upgrade server has no durable stdio of its own — Debian `postinst` redirects it to a state-dir `upgrade.log`, while the macOS LaunchAgents use `/dev/null` — so `--upgrade` startup mirrors tracing into `server.log` under the app state dir via [[crates/scribe-server/src/main.rs#open_server_log_file]], rotated once to `server.log.1` when it exceeds 8 MiB.
 
@@ -1231,6 +1231,8 @@ Background update checker in  that polls GitHub releases and installs verified u
 
 After a 30-second initial delay, the updater checks on a configurable interval (from `UpdateConfig.check_interval_secs`, minimum 300 seconds) via a single `fetch_latest_release()` call to the GitHub releases API.
 
+Each applied `ConfigReloaded` hands the task the reloaded `[update]` table through [[crates/scribe-server/src/updater.rs#UpdaterHandle#reconfigure]]; equal settings are ignored, and turning polling on or changing the interval starts the schedule over as a fresh server would ([[crates/scribe-server/src/updater.rs#restarts_schedule]]).
+
 Stable channel filters out drafts and prereleases; Beta channel includes prereleases. The endpoint can be overridden via the `SCRIBE_UPDATE_API_URL` environment variable for testing. On failure, one retry is attempted after a 5-second backoff before giving up until the next cycle. Dismissed versions remain suppressed until a newer version appears.
 
 ### Manual Check
@@ -1347,9 +1349,42 @@ The config also carries the feature-013 `[remote]` table; the same reload handle
 
 [[crates/scribe-server/src/config.rs#CurrentConfig]] on `IpcServerState` is the one copy of the config the server runs on. Startup loads it; `ConfigReloaded` replaces it only when the file parses.
 
+Every setting the server keeps a copy of is re-applied by a successful reload, including `terminal.shell_integration.enabled` (new sessions) and `[update]` (the running updater task), which used to need a server restart.
+
 A failed reload keeps the last applied config and is logged, so every reader has one failure policy. Startup, [[crates/scribe-server/src/ipc_server.rs#handle_config_reloaded]], the env-persistence seed, and [[crates/scribe-server/src/ipc_server.rs#remote_supervisor]] all read it. The supervisor used to open the file itself and skip the whole reconcile when it did not parse; a network-watcher poke now re-evaluates the trusted-network gate against the applied config, so a roam off a trusted network takes LAN dormant even while `config.toml` is broken.
 
 Three reads stay outside it on purpose, each commented where it happens. [[crates/scribe-server/src/hook_ingress.rs#handle_env_changed_dispatch]] and [[crates/scribe-server/src/session_manager.rs#env_persistence_enabled]] re-read the file so that turning env persistence off stops writes before any reload arrives, and they must keep agreeing with each other. [[crates/scribe-server/src/ipc_server.rs#fallback_term_color]] uses the cached snapshot in `scribe-common` because the projection carries no theme.
+
+### Startup fallback
+
+A `config.toml` that is present but cannot be read or parsed never stops the server. [[crates/scribe-server/src/config.rs#CurrentConfig#load_at_startup]] starts it on [[crates/scribe-server/src/config.rs#ScribeConfig#fail_closed]] and keeps the error.
+
+Exiting instead was the one startup path that did so, and it cost sessions: the `--upgrade` receiver loaded config before connecting to the handoff socket, so a typo made it exit, the installer cold-restarted the healthy old server, and the replacement failed on the same file (under `Restart=on-failure` it looped while `systemctl start` reported success). A missing file is not a failure and still means the defaults.
+
+The fallback is not `Default`, which is permissive in places. Each setting through which a PTY program, a remote peer, a local agent or the network reaches something takes its most restrictive value, written out explicitly:
+
+| Setting | Fallback | Default |
+|---|---|---|
+| `terminal.clipboard.read_mode` | `deny` | `prompt` |
+| `terminal.clipboard.write_mode` | `deny` | `allow` |
+| `terminal.clipboard.focus_gate_writes` | `true` | `false` |
+| `terminal.images.enabled` | `false` | `true` |
+| `remote.enabled` | `false` | `false` |
+| `remote.lan.enabled` | `false` | `false` |
+| `remote.sharing_mode` | `single_controller` | `single_controller` |
+| `remote.control_acquisition` | `request_and_grant` | `free_claim` |
+| `remote.participant_limit` | `0` | unlimited |
+| `agent_api.{read_metadata, read_content, dispatch_action, dispatch_destructive_action, write_input}` | `deny` | `deny` |
+| `terminal.env_persistence.enabled` | `false` | `false` |
+| `github_ci.enabled` | `false` | `false` |
+| `update.enabled` (background checks) | `false` | `true` |
+| `terminal.preserve_ai_scrollback` | `true` | `true` |
+
+Workspace roots, `terminal.scrollback_lines` and shell integration keep their defaults, as do the size and timing limits beside a denied policy, which nothing reaches. One exception protects data: sessions taken over in a handoff are restored at `MAX_SCROLLBACK_LINES` ([[crates/scribe-server/src/config.rs#CurrentConfig#restore_scrollback_lines]]), because the user's real depth is unknown and a restore truncates for good; sessions created afterwards use the default depth. The two env-persistence gates that read the file themselves fail to `false` on the same error, so they agree with the fallback. Settings only the client enforces (paste confirmation, smart-selection actions) are not the server's to tighten.
+
+The failure is visible in three places. Startup logs it at `error`, which in upgrade mode also lands in the state-dir `server.log`. The error is kept on the owner ([[crates/scribe-server/src/config.rs#CurrentConfig#fallback_error]]). And while it is set, [[crates/scribe-server/src/ipc_server.rs#seed_config_fallback_notice]] paints two dim lines into every newly created session's `Term` before its shell's first output, naming the file, the first line of the error, and what is off; the creator receives them through the same one-shot replay that delivers recovered scrollback. [[crates/scribe-server/src/ipc_server.rs#config_fallback_notice]] shows only the error's first line with control characters removed, since a TOML error quotes the file. Sessions that were already running are not written to. No wire field was added: a bare `ServerMessage::Error` is not rendered by the client and marks its pending-create origin uncertain.
+
+The fallback ends at the first load that succeeds, which replaces every value above (see [[server#Configuration#Current config]]). A client's `ConfigReloaded` is the usual trigger; [[crates/scribe-server/src/ipc_server.rs#retry_config_on_fallback]] also retries before each local `CreateSession` while the fallback is in force, so a file repaired while no client was watching is picked up by the next new tab. A reload that fails meanwhile keeps the fallback and updates the stored error to the file's current problem.
 
 ### Session defaults
 
