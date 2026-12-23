@@ -1455,50 +1455,69 @@ fn oversized_state() -> Vec<u8> {
 #[test]
 fn the_state_send_survives_short_writes_to_a_slow_receiver() {
     use std::io::Read as _;
-    use std::os::fd::AsRawFd as _;
+    use std::os::fd::AsFd as _;
 
     let (ours, mut theirs) = std::os::unix::net::UnixStream::pair().unwrap();
-    // A send timeout far shorter than the receiver's stall makes the kernel
-    // return a partial count, then EAGAIN, before the rest goes through.
-    ours.set_write_timeout(Some(std::time::Duration::from_millis(10))).unwrap();
+    // Non-blocking, so the kernel takes what fits and hands back a partial
+    // count, then EAGAIN, until the receiver starts draining: the same short
+    // writes a signal or a send timeout produces on the blocking socket.
+    ours.set_nonblocking(true).unwrap();
     let state = oversized_state();
     let receiver = std::thread::spawn(move || {
         std::thread::sleep(std::time::Duration::from_millis(150));
         let mut len = [0u8; 4];
-        theirs.read_exact(&mut len).unwrap();
+        theirs.read_exact(&mut len)?;
         let mut body = vec![0u8; usize::try_from(u32::from_be_bytes(len)).unwrap()];
-        theirs.read_exact(&mut body).unwrap();
-        body
+        theirs.read_exact(&mut body)?;
+        std::io::Result::Ok(body)
     });
 
-    crate::handoff::send_state_bytes(
-        ours.as_raw_fd(),
+    let sent = crate::handoff::send_state_bytes(
+        crate::handoff::BoundedStep::new(
+            ours.as_fd(),
+            std::time::Instant::now() + std::time::Duration::from_secs(20),
+        ),
         &state,
-        std::time::Instant::now() + std::time::Duration::from_secs(20),
-    )
-    .unwrap();
+    );
+    // Closed before the join: if the send stopped short, the receiver sees
+    // the end of the stream and the test fails instead of hanging on it.
+    drop(ours);
+    let body = receiver.join().unwrap();
 
-    assert!(receiver.join().unwrap() == state, "every byte must arrive, in order");
+    sent.unwrap();
+    assert!(body.unwrap() == state, "every byte must arrive, in order");
 }
 
 // @lat: [[server#Server#Handoff#Sender Bounds]]
 #[test]
-fn a_state_send_to_a_receiver_that_stopped_reading_times_out() {
-    use std::os::fd::AsRawFd as _;
+fn a_state_send_to_a_receiver_that_stopped_reading_ends_at_its_deadline() {
+    use std::os::fd::AsFd as _;
 
     let (ours, _theirs) = std::os::unix::net::UnixStream::pair().unwrap();
-    ours.set_write_timeout(Some(std::time::Duration::from_millis(10))).unwrap();
+    // A long timeout left on the socket by an earlier step must not decide
+    // how long this one waits: each attempt is armed with what is left.
+    ours.set_write_timeout(Some(std::time::Duration::from_secs(30))).unwrap();
     let started = std::time::Instant::now();
 
     let error = crate::handoff::send_state_bytes(
-        ours.as_raw_fd(),
+        crate::handoff::BoundedStep::new(
+            ours.as_fd(),
+            started + std::time::Duration::from_millis(200),
+        ),
         &oversized_state(),
-        started + std::time::Duration::from_millis(200),
     )
     .unwrap_err();
 
     assert!(error.to_string().contains("timed out"), "unexpected error: {error}");
-    assert!(started.elapsed() < std::time::Duration::from_secs(10), "the send must be bounded");
+    assert!(
+        started.elapsed() < std::time::Duration::from_secs(5),
+        "the step must end at its deadline, not after a full socket timeout"
+    );
+    let armed = ours.write_timeout().unwrap().expect("a timeout must be armed");
+    assert!(
+        armed <= std::time::Duration::from_millis(200),
+        "the last wait was armed with {armed:?}, more than the step had left"
+    );
 }
 
 // @lat: [[server#Server#Handoff#Sender Bounds]]

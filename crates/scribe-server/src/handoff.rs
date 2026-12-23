@@ -39,7 +39,7 @@
 //! The handoff socket path is platform-specific (see `scribe_common::socket`).
 
 use std::io::{IoSlice, IoSliceMut};
-use std::os::fd::{AsFd, AsRawFd, OwnedFd, RawFd};
+use std::os::fd::{AsFd, AsRawFd, BorrowedFd, OwnedFd, RawFd};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -721,7 +721,7 @@ fn take_queued_ack(peer_fd: &OwnedFd) -> bool {
 }
 
 /// Send the payload and wait for the receiver's ACK, blocking the calling
-/// thread for at most about `timeouts.send + timeouts.ack`.
+/// thread for at most `timeouts.send + timeouts.ack`.
 ///
 /// Synchronous on purpose — see "No suspension point" on [`hand_off_to_peer`].
 /// The same property covers a signal that lands mid-call: the socket timeouts
@@ -735,42 +735,85 @@ fn exchange_with_peer(
     payload: &HandoffPayload,
     timeouts: HandoffTimeouts,
 ) -> Result<(), ScribeError> {
-    bound_peer_io(peer_fd, timeouts.ack, timeouts.send)?;
-    send_handoff_payload(peer_fd, payload, Instant::now() + timeouts.send)?;
-    receive_handoff_ack(peer_fd.as_raw_fd(), Instant::now() + timeouts.ack)
+    force_blocking_peer(peer_fd)?;
+    send_handoff_payload(BoundedStep::starting_now(peer_fd.as_fd(), timeouts.send), payload)?;
+    receive_handoff_ack(BoundedStep::starting_now(peer_fd.as_fd(), timeouts.ack))
 }
 
-/// Put an accepted peer in blocking mode with per-call timeouts.
+/// Put an accepted peer in blocking mode.
 ///
-/// The exchange is blocking I/O on the server's main task, so every call needs
-/// a bound: without one a receiver that stalls pins the main thread, and with
-/// it the IPC accept loop and both shutdown signals. Linux hands `accept` a
-/// blocking socket whatever the listener's mode; BSD and macOS copy the
-/// listener's `O_NONBLOCK`, which would turn each wait into a busy retry.
-fn bound_peer_io(peer_fd: &OwnedFd, read: Duration, write: Duration) -> Result<(), ScribeError> {
-    let peer = socket2::SockRef::from(peer_fd);
-    peer.set_nonblocking(false)
-        .and_then(|()| peer.set_read_timeout(Some(read)))
-        .and_then(|()| peer.set_write_timeout(Some(write)))
-        .map_err(|e| ScribeError::IpcError {
-            reason: format!("handoff peer socket setup failed: {e}"),
-        })
+/// The exchange is blocking I/O bounded by socket timeouts ([`bounded_io`]).
+/// Linux hands `accept` a blocking socket whatever the listener's mode; BSD
+/// and macOS copy the listener's `O_NONBLOCK`, which would turn each wait
+/// into a busy retry.
+fn force_blocking_peer(peer_fd: &OwnedFd) -> Result<(), ScribeError> {
+    socket2::SockRef::from(peer_fd).set_nonblocking(false).map_err(|e| ScribeError::IpcError {
+        reason: format!("handoff peer socket setup failed: {e}"),
+    })
 }
+
+/// One step of the exchange on the peer socket and the instant it must be
+/// over by.
+#[derive(Clone, Copy)]
+pub(crate) struct BoundedStep<'a> {
+    peer: BorrowedFd<'a>,
+    deadline: Instant,
+}
+
+impl<'a> BoundedStep<'a> {
+    pub(crate) fn new(peer: BorrowedFd<'a>, deadline: Instant) -> Self {
+        Self { peer, deadline }
+    }
+
+    fn starting_now(peer: BorrowedFd<'a>, timeout: Duration) -> Self {
+        Self::new(peer, Instant::now() + timeout)
+    }
+}
+
+/// Which socket timeout a call waits on.
+#[derive(Clone, Copy)]
+enum IoDirection {
+    Receive,
+    Send,
+}
+
+/// The shortest socket timeout ever armed. Zero would mean "wait forever".
+const MIN_SOCKET_TIMEOUT: Duration = Duration::from_millis(1);
 
 /// Run one blocking socket call of the handoff exchange until it completes,
-/// fails for good, or `deadline` passes.
+/// fails for good, or the step's deadline passes.
+///
+/// Before every attempt the socket timeout is set to what is left of the
+/// step, so the step ends at its deadline. Arming it once with the whole
+/// bound would give each retry a fresh full wait: a signal or a short write
+/// late in the step could then stretch it to nearly twice its bound.
 ///
 /// `EINTR` and the socket-timeout `EAGAIN` are retried while time remains.
 /// A socket with `SO_RCVTIMEO`/`SO_SNDTIMEO` set is never restarted after a
 /// signal handler runs, whatever `SA_RESTART` says, so without the retry any
-/// signal delivered to this thread would abort the exchange. The socket
-/// timeout only bounds one wait; `deadline` is what bounds the step.
+/// signal delivered to this thread would abort the exchange.
 fn bounded_io<T>(
+    step: BoundedStep<'_>,
+    direction: IoDirection,
     what: &str,
-    deadline: Instant,
     mut call: impl FnMut() -> std::io::Result<T>,
 ) -> Result<T, ScribeError> {
+    let timed_out = || ScribeError::IpcError { reason: format!("handoff {what} timed out") };
+    let peer = socket2::SockRef::from(&step.peer);
     loop {
+        let left = step.deadline.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            return Err(timed_out());
+        }
+        let wait = Some(left.max(MIN_SOCKET_TIMEOUT));
+        match direction {
+            IoDirection::Receive => peer.set_read_timeout(wait),
+            IoDirection::Send => peer.set_write_timeout(wait),
+        }
+        .map_err(|e| ScribeError::IpcError {
+            reason: format!("handoff {what}: setting the socket timeout failed: {e}"),
+        })?;
+
         let error = match call() {
             Ok(value) => return Ok(value),
             Err(error) => error,
@@ -784,16 +827,13 @@ fn bounded_io<T>(
                 reason: format!("handoff {what} failed: {error}"),
             });
         }
-        if Instant::now() >= deadline {
-            return Err(ScribeError::IpcError { reason: format!("handoff {what} timed out") });
-        }
     }
 }
 
 fn receive_upgrade_request(peer_fd: &OwnedFd, timeout: Duration) -> Result<(), ScribeError> {
     verify_peer_identity(peer_fd)?;
-    bound_peer_io(peer_fd, timeout, timeout)?;
-    read_upgrade_request(peer_fd.as_raw_fd(), Instant::now() + timeout)?;
+    force_blocking_peer(peer_fd)?;
+    read_upgrade_request(BoundedStep::starting_now(peer_fd.as_fd(), timeout))?;
     info!("received upgrade request from new server");
     Ok(())
 }
@@ -812,11 +852,10 @@ async fn prepare_handoff_payload(
 }
 
 fn send_handoff_payload(
-    peer_fd: &OwnedFd,
+    step: BoundedStep<'_>,
     payload: &HandoffPayload,
-    deadline: Instant,
 ) -> Result<(), ScribeError> {
-    send_state_bytes(peer_fd.as_raw_fd(), &payload.state_bytes, deadline)?;
+    send_state_bytes(step, &payload.state_bytes)?;
     info!(
         state_len = payload.state_bytes.len(),
         fd_count = payload.fds.len(),
@@ -827,13 +866,13 @@ fn send_handoff_payload(
         return Ok(());
     }
 
-    send_fds(peer_fd, &payload.fds, deadline)?;
+    send_fds(step, &payload.fds)?;
     info!(count = payload.fds.len(), "sent PTY fds via SCM_RIGHTS");
     Ok(())
 }
 
-fn receive_handoff_ack(raw_peer: RawFd, deadline: Instant) -> Result<(), ScribeError> {
-    read_ack(raw_peer, deadline)?;
+fn receive_handoff_ack(step: BoundedStep<'_>) -> Result<(), ScribeError> {
+    read_ack(step)?;
     info!("received ACK from new server — handoff complete");
     Ok(())
 }
@@ -1014,9 +1053,9 @@ fn same_executable_path(left: &Path, right: &Path) -> bool {
 }
 
 /// Read the upgrade request magic bytes from the peer.
-fn read_upgrade_request(fd: RawFd, deadline: Instant) -> Result<(), ScribeError> {
+fn read_upgrade_request(step: BoundedStep<'_>) -> Result<(), ScribeError> {
     let mut buf = [0u8; 32];
-    let bytes_read = recv_once(fd, &mut buf, "recvmsg (upgrade request)", deadline)?;
+    let bytes_read = recv_once(step, &mut buf, "recvmsg (upgrade request)")?;
 
     let received = buf.get(..bytes_read).ok_or_else(|| ScribeError::IpcError {
         reason: "upgrade request bytes out of range".to_owned(),
@@ -1030,13 +1069,9 @@ fn read_upgrade_request(fd: RawFd, deadline: Instant) -> Result<(), ScribeError>
 }
 
 /// One bounded `recvmsg` into `buf`, returning the byte count (0 at EOF).
-fn recv_once(
-    fd: RawFd,
-    buf: &mut [u8],
-    what: &str,
-    deadline: Instant,
-) -> Result<usize, ScribeError> {
-    bounded_io(what, deadline, || {
+fn recv_once(step: BoundedStep<'_>, buf: &mut [u8], what: &str) -> Result<usize, ScribeError> {
+    let fd = step.peer.as_raw_fd();
+    bounded_io(step, IoDirection::Receive, what, || {
         let mut iov = [IoSliceMut::new(buf)];
         socket::recvmsg::<()>(fd, &mut iov, None, MsgFlags::empty())
             .map(|msg| msg.bytes)
@@ -1117,17 +1152,16 @@ async fn collect_state(
 
 /// Send length-prefixed serialised state bytes over the socket.
 pub(crate) fn send_state_bytes(
-    fd: RawFd,
+    step: BoundedStep<'_>,
     state_bytes: &[u8],
-    deadline: Instant,
 ) -> Result<(), ScribeError> {
     // Send length as u32 big-endian.
     let len: u32 = state_bytes.len().try_into().map_err(|_| ScribeError::IpcError {
         reason: "handoff state too large to encode as u32 length prefix".to_owned(),
     })?;
 
-    send_all(fd, &len.to_be_bytes(), deadline)?;
-    send_all(fd, state_bytes, deadline)
+    send_all(step, &len.to_be_bytes())?;
+    send_all(step, state_bytes)
 }
 
 /// Write every byte of `bytes`, looping over short writes.
@@ -1137,10 +1171,11 @@ pub(crate) fn send_state_bytes(
 /// some bytes already queued. Treating that as done would leave the receiver
 /// waiting for state that never comes while this side moved on to the fds,
 /// with the fd marker swallowed as state — both ends stuck.
-fn send_all(fd: RawFd, bytes: &[u8], deadline: Instant) -> Result<(), ScribeError> {
+fn send_all(step: BoundedStep<'_>, bytes: &[u8]) -> Result<(), ScribeError> {
+    let fd = step.peer.as_raw_fd();
     let mut remaining = bytes;
     while !remaining.is_empty() {
-        let sent = bounded_io("sendmsg (state)", deadline, || {
+        let sent = bounded_io(step, IoDirection::Send, "sendmsg (state)", || {
             let iov = [IoSlice::new(remaining)];
             socket::sendmsg::<()>(fd, &iov, &[], MsgFlags::empty(), None)
                 .map_err(std::io::Error::from)
@@ -1153,17 +1188,12 @@ fn send_all(fd: RawFd, bytes: &[u8], deadline: Instant) -> Result<(), ScribeErro
         remaining = remaining.get(sent..).ok_or_else(|| ScribeError::IpcError {
             reason: "handoff sendmsg (state) reported more bytes than were offered".to_owned(),
         })?;
-        if !remaining.is_empty() && Instant::now() >= deadline {
-            return Err(ScribeError::IpcError {
-                reason: "handoff sendmsg (state) timed out".to_owned(),
-            });
-        }
     }
     Ok(())
 }
 
 /// Send file descriptors via `SCM_RIGHTS`.
-fn send_fds(fd: &OwnedFd, fds: &[Arc<OwnedFd>], deadline: Instant) -> Result<(), ScribeError> {
+fn send_fds(step: BoundedStep<'_>, fds: &[Arc<OwnedFd>]) -> Result<(), ScribeError> {
     if fds.len() > MAX_HANDOFF_FDS {
         return Err(ScribeError::IpcError {
             reason: format!(
@@ -1181,8 +1211,8 @@ fn send_fds(fd: &OwnedFd, fds: &[Arc<OwnedFd>], deadline: Instant) -> Result<(),
     })?;
 
     let iov = [IoSlice::new(FDS_MARKER)];
-    let sent = bounded_io("sendmsg (SCM_RIGHTS)", deadline, || {
-        unix_ancillary::cmsg_sendmsg(fd.as_fd(), &iov, &ancillary)
+    let sent = bounded_io(step, IoDirection::Send, "sendmsg (SCM_RIGHTS)", || {
+        unix_ancillary::cmsg_sendmsg(step.peer, &iov, &ancillary)
     })?;
     // The rights ride on the first byte, so anything short of the whole
     // marker would leave the receiver's stream out of step for the ACK.
@@ -1199,9 +1229,9 @@ fn send_fds(fd: &OwnedFd, fds: &[Arc<OwnedFd>], deadline: Instant) -> Result<(),
 }
 
 /// Read the ACK magic bytes from the peer.
-fn read_ack(fd: RawFd, deadline: Instant) -> Result<(), ScribeError> {
+fn read_ack(step: BoundedStep<'_>) -> Result<(), ScribeError> {
     let mut buf = [0u8; 8];
-    let bytes_read = recv_once(fd, &mut buf, "recvmsg (ACK)", deadline)?;
+    let bytes_read = recv_once(step, &mut buf, "recvmsg (ACK)")?;
 
     let received = buf
         .get(..bytes_read)
