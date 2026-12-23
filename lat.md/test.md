@@ -6688,6 +6688,10 @@ Both routes run one dial, so its copy has to say which was taken: a failed Tails
 
 A remote window shows Tailscale or Local network once the chosen route is accepted. A failed or unnamed dial has no transport label.
 
+#### A new dial forgets the last outcome
+
+Starting a dial returns its status to idle, so neither an accepted route nor an old refusal describes an attempt that has not reached its handshake.
+
 ### GPUI remote chrome
 
 Confirms  — the state the IPC reader folds every feature-013 answer into and the window renders from — derives actionable feedback, freezes and reclaims exactly once, and bounds its automation queue.
@@ -6710,6 +6714,10 @@ A `WindowTakenOver` stores its own banner headline without duplicating it in the
 
 Queued `RunAction`s drain in arrival order, and an overflow drops the oldest rather than the newest.
 
+#### A retired link keeps what is the window's
+
+Retiring a link clears the displaced state and the severance reason and nothing else: the peers, the environment and a reserved correlated action survive.
+
 ### GPUI LAN dial
 
 Confirms  — the connecting side's `LanHello` preamble and approval gate — settles on the right  and fails closed on every malformed answer.
@@ -6727,6 +6735,12 @@ A peer that answers `LanApprovalPending` first reports the waiting state exactly
 #### Malformed gate answers fail closed
 
 A refusal with no reason, a frame that is not the gate at all, and a peer that hangs up before answering all collapse to `ConnectionFailure`, so no window data is ever trusted from a connection that skipped the gate.
+
+### A redial starts from a clean connection
+
+One connection is told everything connection-scoped, then the window redials. The next handshake must find none of it.
+
+The test reads a `Welcome` granting all four send-gating capabilities, an agent-activity edge, a `WindowTakenOver` and a correlated action through the real reader. It then runs `serve_connection` up to its `Hello`. The capabilities are all off, the activity set is empty, input waits for the new `Welcome`, and the lost-control banner is gone. The queued action is still there, because the queue is the window's. See [[client#GPUI Client Spike#Session Lifecycle#Connection-scoped state]].
 
 ### Reclaim redials with takeover
 

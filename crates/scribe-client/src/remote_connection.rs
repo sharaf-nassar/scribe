@@ -14,8 +14,8 @@ use tokio::sync::{Notify, oneshot};
 use tokio::time::{Instant, sleep, timeout, timeout_at};
 
 use super::{
-    IpcSink, IpcThread, LanConnectOutcome, RemoteChrome, RemoteTarget, Shared, Transport,
-    redial_for_reclaim, remote_dial, serve_connection,
+    IpcSink, IpcThread, LanConnectOutcome, RemoteTarget, Shared, Transport, redial_for_reclaim,
+    remote_dial, serve_connection,
 };
 
 #[cfg(test)]
@@ -176,9 +176,6 @@ async fn attempt<S: AsyncRead + AsyncWrite + Unpin>(
     let run = async {
         if number > 0 {
             sleep(delay(number)).await;
-        }
-        if !first && let Ok(mut remote) = ctx.shared.remote.lock() {
-            *remote = RemoteChrome::new();
         }
         let stream = dial(&ctx.shared, target).await?;
         if !first {
