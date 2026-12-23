@@ -4013,11 +4013,7 @@ impl TerminalView {
             overlay.update(cx, |overlay, ctx| overlay.set_cursor_blink(cursor_blink, ctx));
         }
 
-        // Tell the server to re-read the same file so its own live surfaces
-        // (clipboard policy, env store, remote/share listeners) follow.
-        if let Err(error) = self.sink.config_reloaded() {
-            tracing::warn!(%error, "ConfigReloaded dropped: IPC writer closed");
-        }
+        announce_config_reload(&self.shared, &self.sink);
 
         tracing::info!(
             theme = plan.theme_changed(),
@@ -17916,6 +17912,23 @@ fn x11_fresh_window_position(cold_start: &ColdStart, bounds: Bounds<Pixels>) -> 
             logical_px_to_i32(f32::from(bounds.origin.y)),
         )
     })
+}
+
+/// Tell this machine's own server to re-read the config file this window
+/// just reapplied, so its live surfaces (clipboard policy, env store,
+/// remote/share listeners) follow.
+///
+/// A remote window says nothing. The file that changed is on this machine,
+/// and the frame would only ask the HOST to re-read its own unchanged one; a
+/// host drops it from a peer for that reason. This machine's server hears
+/// about the edit from the local windows on its own socket.
+fn announce_config_reload(shared: &Shared, sink: &IpcSink) {
+    if shared.remote_target.is_some() {
+        return;
+    }
+    if let Err(error) = sink.config_reloaded() {
+        tracing::warn!(%error, "ConfigReloaded dropped: IPC writer closed");
+    }
 }
 
 /// Strip GPUI's stateful X11 toggle from restored creation bounds.

@@ -6223,6 +6223,12 @@ Backs the `ConfigReloaded` parity row at the protocol boundary: the reload path 
 
 Driving  followed by a `KeyInput` on the same ordered writer channel, the test asserts a `ClientMessage::ConfigReloaded` is dequeued first. Ordering is the point: the server must have re-read the config before it interprets the next keystroke, otherwise a policy edit applies a keypress late.
 
+#### A remote window keeps its reload to itself
+
+A local window's reload announces `ConfigReloaded`; the same reload in a remote window puts nothing on the wire.
+
+The file that changed is on the window's own machine, so the frame could only ask the host to re-read its unchanged file, and a host drops it from a peer ([[server#Server#Updater#Updates stay on the owning machine]]). The test calls the one announcing function with and without a remote target and reads the outbound queue.
+
 ### Find overlay
 
 Covers the pure halves of : the query/reply state machine, the viewport projection of the server's absolute grid rows, and the recolouring that turns a match into painted cells.

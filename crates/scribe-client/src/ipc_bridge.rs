@@ -1581,9 +1581,10 @@ impl IpcSink {
     /// server re-reads the same file and swaps its own live surfaces (clipboard
     /// policy, env store, remote/share listeners) in the same round trip.
     ///
-    /// Emitted on every accepted reload, matching the legacy client's
-    /// unconditional `finish_config_reload` send: the server decides for itself
-    /// which of its surfaces actually changed.
+    /// Emitted on every accepted reload of a local window, matching the legacy
+    /// client's unconditional `finish_config_reload` send: the server decides
+    /// for itself which of its surfaces actually changed. A remote window does
+    /// not call this: the file is not the host's.
     ///
     /// # Errors
     /// Returns [`SinkError`] when the writer task has dropped its receiver, or
