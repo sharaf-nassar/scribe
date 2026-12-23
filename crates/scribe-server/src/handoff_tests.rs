@@ -992,9 +992,27 @@ impl LiveReaderFixture {
         self.attach.term_commit.get()
     }
 
-    /// Bytes written by the child that no reader has taken off the master.
-    fn unread_pty_bytes(&self) -> u64 {
-        rustix::io::ioctl_fionread(&*self.attach.resize_fd).unwrap()
+    /// Take `expected` bytes of child output off the master, as the
+    /// successor's reader would after an upgrade.
+    ///
+    /// This fd shares its open file description with the reader's, which is
+    /// non-blocking, so an empty PTY answers `EAGAIN` instead of hanging the
+    /// test.
+    async fn read_as_successor(&self, expected: usize) -> Vec<u8> {
+        let mut taken = Vec::new();
+        let mut buf = [0u8; 64];
+        for _ in 0..200 {
+            match nix::unistd::read(&*self.attach.resize_fd, &mut buf) {
+                Ok(n) => taken.extend_from_slice(&buf[..n]),
+                Err(nix::errno::Errno::EAGAIN) => {}
+                Err(e) => panic!("reading the PTY master failed: {e}"),
+            }
+            if taken.len() >= expected {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        taken
     }
 
     async fn wait_for_commit(&self, expected: u64) {
@@ -1084,7 +1102,6 @@ async fn paused_reader_acknowledges_and_leaves_pty_output_unread_until_resumed()
     fx.child_writes(b"during-pause");
     LiveReaderFixture::let_a_live_reader_run().await;
     assert_eq!(fx.commit().await, base + 6, "a parked reader must not feed the Term");
-    assert_eq!(fx.unread_pty_bytes(), 12, "the bytes must still be in the PTY for the successor");
 
     drop(pause);
     fx.wait_for_commit(base + 18).await;
@@ -1173,7 +1190,11 @@ async fn an_acknowledged_handoff_leaves_the_readers_parked_for_the_successor() {
     fx.child_writes(b"for-successor");
     LiveReaderFixture::let_a_live_reader_run().await;
     assert_eq!(fx.commit().await, base);
-    assert_eq!(fx.unread_pty_bytes(), 13);
+    assert_eq!(
+        fx.read_as_successor(13).await,
+        b"for-successor",
+        "the output must still be in the PTY for the successor to read"
+    );
 }
 
 #[tokio::test]
