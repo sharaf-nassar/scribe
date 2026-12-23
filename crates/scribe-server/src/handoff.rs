@@ -657,13 +657,13 @@ pub(crate) async fn hand_off_to_peer(peer_fd: &OwnedFd, sources: HandoffSources<
     // shared with the crash-recovery dump, whose readers must keep running.
     // The wait is bounded, so a reader that cannot park costs its own session
     // some output instead of stalling the upgrade.
-    let readers = crate::ipc_server::pause_pty_readers_for_handoff(
+    let mut readers = crate::ipc_server::pause_pty_readers_for_handoff(
         sources.live_sessions,
         sources.timeouts.reader_pause,
     )
     .await;
 
-    let payload = match prepare_handoff_payload(sources).await {
+    let payload = match prepare_handoff_payload(sources, &mut readers).await {
         Ok(payload) => payload,
         Err(e) => {
             warn!("handoff serialization failed: {e}");
@@ -800,14 +800,9 @@ fn receive_upgrade_request(peer_fd: &OwnedFd, timeout: Duration) -> Result<(), S
 
 async fn prepare_handoff_payload(
     sources: HandoffSources<'_>,
+    readers: &mut crate::session_exit::ReaderPause,
 ) -> Result<HandoffPayload, ScribeError> {
-    let (state, fds) = serialize_state(
-        sources.live_sessions,
-        sources.workspace_manager,
-        sources.github_ci_tracker,
-        sources.workspace_transfers,
-    )
-    .await;
+    let (state, fds) = serialize_state_for_handoff(sources, readers).await;
     // Named-map encoding (since v6) so additive `#[serde(default)]` fields on
     // the receiver are tolerated regardless of insertion position. Positional
     // `to_vec` would force append-only discipline that the codebase has not
@@ -1061,13 +1056,48 @@ pub async fn serialize_state(
     github_ci_tracker: &crate::github_ci::GithubCiTrackerHandle,
     workspace_transfers: &TransferGate,
 ) -> (HandoffState, Vec<Arc<OwnedFd>>) {
+    collect_state(live_sessions, workspace_manager, github_ci_tracker, workspace_transfers, None)
+        .await
+}
+
+/// [`serialize_state`] for the handoff itself: `readers` is extended to cover
+/// exactly the sessions that are serialized, so none of them is snapshotted
+/// with its PTY reader still running. The crash-recovery dump uses
+/// [`serialize_state`] and pauses nothing.
+pub(crate) async fn serialize_state_for_handoff(
+    sources: HandoffSources<'_>,
+    readers: &mut crate::session_exit::ReaderPause,
+) -> (HandoffState, Vec<Arc<OwnedFd>>) {
+    collect_state(
+        sources.live_sessions,
+        sources.workspace_manager,
+        sources.github_ci_tracker,
+        sources.workspace_transfers,
+        Some((readers, sources.timeouts.reader_pause)),
+    )
+    .await
+}
+
+async fn collect_state(
+    live_sessions: &LiveSessionRegistry,
+    workspace_manager: &Arc<RwLock<WorkspaceManager>>,
+    github_ci_tracker: &crate::github_ci::GithubCiTrackerHandle,
+    workspace_transfers: &TransferGate,
+    cover: Option<(&mut crate::session_exit::ReaderPause, Duration)>,
+) -> (HandoffState, Vec<Arc<OwnedFd>>) {
     // Hold the transfer gate across the whole capture (spec 029 C4): a
     // workspace transaction mutates live-session, share, and workspace
     // registries under separate guards, so a snapshot between them would carry
     // a half-moved workspace. Under the gate this snapshot is strictly pre- or
     // post-transaction state, and the ledger it serializes matches.
     let transfers = workspace_transfers.lock().await;
-    let (sessions, fds) = crate::ipc_server::serialize_live_for_handoff(live_sessions).await;
+    let (sessions, fds) = match cover {
+        Some((readers, timeout)) => {
+            crate::ipc_server::serialize_paused_live_for_handoff(live_sessions, readers, timeout)
+                .await
+        }
+        None => crate::ipc_server::serialize_live_for_handoff(live_sessions).await,
+    };
     let (workspaces, workspace_tree, windows) =
         workspace_manager.read().await.serialize_for_handoff();
 

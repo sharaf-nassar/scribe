@@ -918,13 +918,23 @@ struct LiveReaderFixture {
 
 impl LiveReaderFixture {
     async fn start() -> Self {
+        let workspaces = Arc::new(RwLock::new(WorkspaceManager::new(vec![])));
+        let registry = ipc_server::new_live_session_registry();
+        Self::start_in(registry, workspaces).await
+    }
+
+    /// Start one more live session in an existing server's registry, as a
+    /// `CreateSession` from a still-connected client would.
+    async fn start_in(
+        registry: LiveSessionRegistry,
+        workspaces: Arc<RwLock<WorkspaceManager>>,
+    ) -> Self {
         let (state, masters, mut slaves) = make_handoff_state(1);
         let session_id = state.sessions[0].session_id;
         let session_manager = Arc::new(SessionManager::restore_from_handoff(&state, masters, 100));
-        let workspaces = Arc::new(RwLock::new(WorkspaceManager::new(vec![])));
-        let registry = ipc_server::new_live_session_registry();
         let shares = ipc_server::new_window_shares();
         let git_ref_watcher = Arc::new(GitRefWatcherControl::new(false));
+        let before = registry.read().await.len();
         ipc_server::activate_pending_sessions(
             &session_manager,
             &workspaces,
@@ -933,7 +943,7 @@ impl LiveReaderFixture {
             &git_ref_watcher,
         )
         .await;
-        wait_registry_count(&registry, 1).await;
+        wait_registry_count(&registry, before + 1).await;
         let attach = registry
             .write()
             .await
@@ -1266,6 +1276,45 @@ async fn a_pause_lets_a_sequence_split_across_reads_finish_before_parking() {
     let term = fx.attach.term.lock().await;
     let rows = visible_rows(&term);
     assert_eq!(rows[0], "ab\u{2500}", "the character must be whole in the snapshot: {rows:?}");
+}
+
+// @lat: [[server#Server#Handoff#Reader Pause]]
+#[tokio::test]
+async fn a_session_created_after_the_pause_went_out_is_paused_before_its_snapshot() {
+    let first = LiveReaderFixture::start().await;
+    let ci = crate::github_ci::GithubCiTrackerHandle::default();
+    let transfers = new_transfer_gate();
+    let mut pause = ipc_server::pause_pty_readers_for_handoff(
+        &first.registry,
+        std::time::Duration::from_secs(5),
+    )
+    .await;
+    assert_eq!(pause.len(), 1);
+
+    // A create lands between the pause and the snapshot: its reader was never
+    // asked to stop, yet the snapshot is about to carry it.
+    let late =
+        LiveReaderFixture::start_in(Arc::clone(&first.registry), Arc::clone(&first.workspaces))
+            .await;
+    let base = late.commit().await;
+    assert!(!late.attach.exit_gate.is_pause_requested());
+
+    let (state, fds) =
+        crate::handoff::serialize_state_for_handoff(first.sources(&ci, &transfers), &mut pause)
+            .await;
+
+    assert_eq!(state.sessions.len(), 2);
+    assert_eq!(fds.len(), 2);
+    assert_eq!(pause.len(), 2, "the pause must cover every session the payload carries");
+    assert!(late.attach.exit_gate.is_reader_parked(), "it must be parked before its snapshot");
+    late.child_writes(b"after-snapshot");
+    LiveReaderFixture::let_a_live_reader_run().await;
+    assert_eq!(late.commit().await, base, "the late session's output belongs to the successor");
+
+    // And it shares the fate of the rest: a failed handoff resumes it too.
+    drop(pause);
+    late.wait_for_commit(base + 14).await;
+    assert!(!first.attach.exit_gate.is_pause_requested());
 }
 
 #[tokio::test]
