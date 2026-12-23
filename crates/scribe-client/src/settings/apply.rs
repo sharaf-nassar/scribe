@@ -71,7 +71,9 @@ pub(crate) fn apply_config_key(
         key if key.starts_with("remote.") => {
             apply_remote_key(config, key, value)?;
         }
-        _ => tracing::debug!(key, "unhandled settings key"),
+        // Loud rather than silent: an Ok here would save the config unchanged
+        // and let the window report an edit that did nothing as saved.
+        _ => return Err(format!("unhandled settings key: {key}")),
     }
 
     Ok(())
@@ -1028,6 +1030,22 @@ fn seed_theme_config(preset_name: &str) -> scribe_common::config::ThemeConfig {
 #[cfg(test)]
 mod tests {
     use super::{apply_config_key, canonical_color_value, workspace_root_from_value};
+
+    #[test]
+    fn rejects_a_key_no_applier_routes() {
+        let mut config = scribe_common::config::ScribeConfig::default();
+
+        let error =
+            apply_config_key(&mut config, "nonexistent.key", &serde_json::Value::Bool(true))
+                .expect_err("an unrouted key must not report success");
+        assert_eq!(error, "unhandled settings key: nonexistent.key");
+
+        // An exact-match route does not cover its siblings.
+        assert!(
+            apply_config_key(&mut config, "github_ci.unknown", &serde_json::Value::Bool(true))
+                .is_err()
+        );
+    }
 
     #[test]
     fn applies_codex_integration_toggle() {
