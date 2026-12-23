@@ -140,16 +140,6 @@ impl WindowLayout {
         self.focused_workspace = id;
     }
 
-    /// Return a reference to the focused workspace slot.
-    pub fn focused_workspace(&self) -> Option<&WorkspaceSlot> {
-        self.find_workspace(self.focused_workspace)
-    }
-
-    /// Return a mutable reference to the focused workspace slot.
-    pub fn focused_workspace_mut(&mut self) -> Option<&mut WorkspaceSlot> {
-        self.find_workspace_mut(self.focused_workspace)
-    }
-
     /// Return a mutable reference to the active tab of a specific workspace.
     pub fn active_tab_for_workspace_mut(
         &mut self,

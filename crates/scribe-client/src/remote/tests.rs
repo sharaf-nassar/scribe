@@ -245,16 +245,14 @@ fn awaiting_approval_swaps_loading_note_until_settled() {
 
 // @lat: [[test#GPUI Client Headless Suites#GPUI remote connect picker]]
 #[test]
-fn reconnect_overlay_key_and_click_actions() {
-    let mut overlay = ReconnectOverlay::reconnecting("alpha".to_owned(), 1);
+fn reconnect_overlay_key_actions() {
+    let overlay = ReconnectOverlay::reconnecting("alpha".to_owned(), 4);
     assert_eq!(overlay.key_action(PickerKey::Escape), ReconnectAction::Cancel);
-    assert_eq!(overlay.click_action(), ReconnectAction::None);
-    overlay.set_attempt(4);
+    assert_eq!(overlay.key_action(PickerKey::Enter), ReconnectAction::None);
     assert!(overlay.view().rows[0].text.contains("Attempt 4"));
 
     let settled = ReconnectOverlay::settled_unreachable("alpha".to_owned(), PeerTransport::Lan);
     assert!(settled.is_settled());
     assert_eq!(settled.key_action(PickerKey::Enter), ReconnectAction::Reconnect);
     assert_eq!(settled.key_action(PickerKey::Escape), ReconnectAction::Close);
-    assert_eq!(settled.click_action(), ReconnectAction::Reconnect);
 }

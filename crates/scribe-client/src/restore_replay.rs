@@ -109,11 +109,6 @@ pub struct RebuiltWindow {
     pub launches: VecDeque<ReplayLaunch>,
 }
 
-/// Ordered replay queue drained one launch at a time.
-pub struct ReplayState {
-    pub launches: VecDeque<ReplayLaunch>,
-}
-
 struct ReplayRebuildContext<'a> {
     layout: &'a mut WindowLayout,
     panes: &'a mut HashMap<PaneId, PaneRestore>,
@@ -277,11 +272,6 @@ pub fn replay_command_from_record(record: &LaunchRecord) -> ReplayCommand {
         }
         LaunchKind::ShellTool { tool } => ReplayCommand::Tool(*tool),
     }
-}
-
-/// Pop the next launch from the replay queue.
-pub fn next_launch(replay: &mut ReplayState) -> Option<ReplayLaunch> {
-    replay.launches.pop_front()
 }
 
 // ---------------------------------------------------------------------------

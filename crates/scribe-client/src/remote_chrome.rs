@@ -107,12 +107,6 @@ impl RemoteChrome {
         self.env = Some(env);
     }
 
-    /// This machine's own tailnet environment, once probed.
-    #[must_use]
-    pub fn env(&self) -> Option<&RemoteEnvSummary> {
-        self.env.as_ref()
-    }
-
     /// Freeze the window under a displaced banner naming the new controller.
     pub fn displace(&mut self, state: LostControlState) {
         self.displaced = Some(state);

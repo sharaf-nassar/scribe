@@ -8,9 +8,9 @@ use scribe_common::protocol::{AutomationAction, WorkspaceMoveOperation, Workspac
 use scribe_common::theme::minimal_dark;
 
 use super::{
-    CommandPaletteColors, CommandPaletteEntry, CommandPaletteEvent, CommandPaletteView,
-    PaletteAction, WorkspaceMoveTarget, base_entries, build_entries, filter_entries,
-    profile_entries, tab_move_entries, workspace_move_entries,
+    CommandPaletteColors, CommandPaletteEvent, CommandPaletteView, PaletteAction,
+    WorkspaceMoveTarget, base_entries, build_entries, filter_entries, profile_entries,
+    tab_move_entries, workspace_move_entries,
 };
 use crate::layout::FocusDirection;
 use crate::workspace_drag::swap_hint_text;
@@ -232,22 +232,4 @@ fn confirm_on_empty_filter_is_a_noop(cx: &mut TestAppContext) {
         view.confirm(cx);
     });
     assert!(log.lock().unwrap().is_empty());
-}
-
-#[gpui::test]
-fn set_entries_resets_query_and_selection(cx: &mut TestAppContext) {
-    let (view, _log) = palette(cx);
-    view.update(cx, |view, cx| {
-        view.push_str("split", cx);
-        view.next_item(cx);
-        view.set_entries(
-            vec![CommandPaletteEntry::automation("Only", AutomationAction::NewTab)],
-            cx,
-        );
-    });
-    view.read_with(cx, |view, _| {
-        assert_eq!(view.query(), "");
-        assert_eq!(view.selected_index(), 0);
-        assert_eq!(view.filtered().len(), 1);
-    });
 }

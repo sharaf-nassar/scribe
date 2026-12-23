@@ -373,21 +373,6 @@ impl RemoteConnect {
         }
     }
 
-    /// A peer delivered a `RemoteDisconnect` sever notice. Lets the picker state
-    /// the disable as fact rather than inferring it from a cold connect failure.
-    pub fn on_severed(&mut self, reason: LanRefusal) {
-        if !self.active {
-            return;
-        }
-        let label = self.peer_label();
-        match reason {
-            LanRefusal::Disabled => self.fail(vec![format!(
-                "Remote access was turned off on {label} — connection closed."
-            )]),
-            other => self.fail(refusal_lines(other, &label)),
-        }
-    }
-
     /// Route a key press into the picker, returning the intent the caller must act
     /// on. Callers invoke this only while [`Self::is_active`].
     pub fn handle_key(&mut self, key: PickerKey) -> RemoteConnectAction {
@@ -768,14 +753,6 @@ impl ReconnectOverlay {
         Self { peer, stage: ReconnectStage::Reconnecting { attempt } }
     }
 
-    /// Advance the visible attempt counter while still retrying. Ignored once
-    /// settled, so a late attempt event cannot revive the spinner.
-    pub fn set_attempt(&mut self, attempt: u32) {
-        if let ReconnectStage::Reconnecting { attempt: current } = &mut self.stage {
-            *current = attempt;
-        }
-    }
-
     /// Build the settled state after the user cancelled the auto-reconnect.
     #[must_use]
     pub fn settled_cancelled(peer: String) -> Self {
@@ -831,13 +808,6 @@ impl ReconnectOverlay {
                 _ => ReconnectAction::None,
             },
         }
-    }
-
-    /// The action a mouse click performs: a settled overlay reconnects; a retrying
-    /// one ignores it so a stray click cannot cancel.
-    #[must_use]
-    pub fn click_action(&self) -> ReconnectAction {
-        if self.is_settled() { ReconnectAction::Reconnect } else { ReconnectAction::None }
     }
 
     /// Flatten the current stage into a renderer-friendly [`PickerView`].

@@ -29,12 +29,6 @@ pub const CONTEXT_WARN_COLOR: Rgba = Rgba { r: 0.831, g: 0.627, b: 0.090, a: 1.0
 /// Danger-band color for the context-% suffix (`#c83030`).
 pub const CONTEXT_DANGER_COLOR: Rgba = Rgba { r: 0.784, g: 0.188, b: 0.188, a: 1.0 };
 
-/// Default context-usage warn threshold (percent).
-pub const CONTEXT_WARN_THRESHOLD: u8 = 70;
-
-/// Default context-usage danger threshold (percent).
-pub const CONTEXT_DANGER_THRESHOLD: u8 = 90;
-
 /// Map elapsed time since a tab-flash started to a 0.0–1.0 intensity.
 ///
 /// Returns `None` once the envelope has fully elapsed so the caller can clear

@@ -445,25 +445,6 @@ fn build_render_image(
     Ok(Arc::new(RenderImage::new(vec![Frame::new(buffer)])))
 }
 
-/// Paint one source rect through GPUI's existing bounds and content-mask APIs.
-///
-/// `paint_image` maps the whole atlas tile across `full_bounds`. Translating
-/// those bounds by the source offset and clipping to `destination` selects the
-/// requested source pixels without another upload or cached crop variant.
-pub fn paint_cropped_image(
-    window: &mut Window,
-    image: Arc<RenderImage>,
-    source_size: (u32, u32),
-    source: PixelRect,
-    destination: Bounds<Pixels>,
-) -> Result<(), GpuiImageError> {
-    paint_cropped_image_clipped(
-        window,
-        image,
-        CroppedImageGeometry { source_size, source, destination, clip: destination },
-    )
-}
-
 /// Source and destination geometry for one clipped image placement.
 #[derive(Clone, Copy)]
 pub struct CroppedImageGeometry {
