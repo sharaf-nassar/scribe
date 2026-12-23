@@ -20274,6 +20274,64 @@ where
     }
 }
 
+/// What the reader does with a frame once the remote gate has ruled on it.
+enum Gated {
+    /// Hand it to [`dispatch_server_message`].
+    Dispatch,
+    /// It was consumed or dropped here; read the next frame.
+    Next,
+    /// The connection is over.
+    End(LinkEnd),
+}
+
+/// Carry out the remote gate's ruling on one frame.
+///
+/// [`remote_connection::RemoteGate::admit`] decides; the effects it names run
+/// here because they touch the sink, the watchdog and the shared chrome, and
+/// one of them waits for the drain.
+async fn admit_remote(
+    gate: &mut remote_connection::RemoteGate,
+    ctx: &ReaderCtx,
+    watch: &remote_connection::LinkWatch,
+    message: &ServerMessage,
+    seen: remote_connection::Seen,
+) -> Result<Gated, String> {
+    use remote_connection::Admit;
+    let attached = || ctx.shared.attached.lock().is_ok_and(|ids| !ids.is_empty());
+    match gate.admit(message, seen, attached) {
+        Admit::Dispatch => {}
+        // No shell was ever acknowledged and the host still has none.
+        Admit::DispatchArmingShell => {
+            ctx.shared.initial_session.armed.store(true, Ordering::Release);
+        }
+        Admit::Skip => return Ok(Gated::Next),
+        Admit::Reply { after_drain } => {
+            if after_drain {
+                ctx.in_tx.wait_applied().await.map_err(|error| error.to_string())?;
+            }
+            watch.received_reply();
+            return Ok(Gated::Next);
+        }
+        Admit::Displaced => {
+            ctx.sink.reset_session_controls();
+            on_remote_message(ctx, message.clone());
+            watch.inventory_received();
+            return Ok(Gated::Next);
+        }
+        Admit::End(end) => {
+            match end {
+                LinkEnd::Severed(_) => on_remote_message(ctx, message.clone()),
+                // The last PTY exited while offline. Match a live last-session exit.
+                LinkEnd::SessionsGone => update_lifecycle(ctx, WindowLifecycle::on_quit_requested),
+                LinkEnd::RejoinAvailable | LinkEnd::WindowClosed => {}
+            }
+            return Ok(Gated::End(end));
+        }
+        Admit::Reject(reason) => return Err(reason.to_owned()),
+    }
+    Ok(Gated::Dispatch)
+}
+
 async fn run_reader<R>(
     mut reader: R,
     ctx: ReaderCtx,
@@ -20286,65 +20344,19 @@ where
     let mut registry = session_lifecycle::SessionRegistry::new();
     let mut first_session_list = true;
     let resuming = ctx.is_remote && ctx.shared.session_list_seen.load(Ordering::Acquire);
-    let mut occupancy = remote_connection::Occupancy::default();
-    let mut restoring = ctx.is_remote;
-    let mut displaced = false;
+    let mut gate = ctx.is_remote.then(|| remote_connection::RemoteGate::new(resuming, claim));
     loop {
         let message = next_server_message(&mut reader, ctx.is_remote).await?;
-        match &message {
-            _ if !ctx.is_remote => {}
-            ServerMessage::RemoteDisconnect { reason } => {
-                let reason = *reason;
-                on_remote_message(&ctx, message);
-                return Ok(LinkEnd::Severed(reason));
+        if let Some(gate) = gate.as_mut() {
+            let seen = remote_connection::Seen {
+                adopted: registry.adopted_window().is_some(),
+                first_session_list,
+            };
+            match admit_remote(gate, &ctx, watch, &message, seen).await? {
+                Gated::Dispatch => {}
+                Gated::Next => continue,
+                Gated::End(end) => return Ok(end),
             }
-            ServerMessage::Welcome { window_id, .. }
-                if registry.adopted_window().is_some()
-                    || claim.is_some_and(|id| id != *window_id) =>
-            {
-                return Err("unexpected remote window assignment".into());
-            }
-            ServerMessage::Welcome { .. } => {}
-            _ if registry.adopted_window().is_none() => {
-                return Err("remote application frame arrived before Welcome".into());
-            }
-            ServerMessage::WindowList { windows } => {
-                if resuming
-                    && displaced
-                    && first_session_list
-                    && let Some(window) = windows.iter().find(|row| Some(row.window_id) == claim)
-                    && occupancy.released(window)
-                {
-                    return Ok(LinkEnd::RejoinAvailable);
-                }
-                if restoring && !displaced {
-                    ctx.in_tx.wait_applied().await.map_err(|error| error.to_string())?;
-                    restoring = false;
-                }
-                watch.received_reply();
-                continue;
-            }
-            ServerMessage::WindowTakenOver { .. } => {
-                displaced = true;
-                ctx.sink.reset_session_controls();
-                on_remote_message(&ctx, message);
-                watch.inventory_received();
-                continue;
-            }
-            ServerMessage::QuitRequested | ServerMessage::WindowClosed { .. } => {}
-            _ if displaced => continue,
-            ServerMessage::SessionList { sessions, .. }
-                if resuming && first_session_list && sessions.is_empty() =>
-            {
-                if ctx.shared.attached.lock().is_ok_and(|ids| !ids.is_empty()) {
-                    // The last PTY exited while offline. Match a live last-session exit.
-                    update_lifecycle(&ctx, WindowLifecycle::on_quit_requested);
-                    return Ok(LinkEnd::SessionsGone);
-                }
-                // No shell was ever acknowledged and the host still has none.
-                ctx.shared.initial_session.armed.store(true, Ordering::Release);
-            }
-            _ => {}
         }
         let is_session_list = matches!(&message, ServerMessage::SessionList { .. });
         // The focused tab is shared state: the view moves it for `next_tab` /
