@@ -184,13 +184,18 @@ impl EnvStoreState {
     }
 
     /// Drop all in-memory state (baseline, delta, status, persist
-    /// scheduler) for `session`. Will be wired into the session-close path
-    /// once that integration lands; tests exercise it today via the lib
-    /// path. Removing the scheduler entry drops its
+    /// scheduler) for `session`. Called by the explicit close paths
+    /// (`CloseSession`, `CloseWindow`) before they delete the on-disk
+    /// envelope. Removing the scheduler entry drops its
     /// [`mpsc::UnboundedSender`], which causes the per-session
     /// [`persist_task`] to observe channel-closed on its next `recv` and
-    /// exit cleanly.
-    #[cfg(test)]
+    /// exit cleanly, so a debounce that was armed but had not fired never
+    /// writes; removing the delta makes a debounce that had already fired
+    /// skip its write. A write already in progress is not interrupted.
+    ///
+    /// A session that ends on its own (PTY EOF) is not forgotten: its
+    /// envelope is kept for cold-restart restore and a pending persist must
+    /// still flush, so its state stays until the server exits.
     pub async fn forget_session(&self, session: SessionId) {
         let mut guard = self.inner.lock().await;
         let had_baseline = guard.baselines.remove(&session).is_some();
@@ -270,8 +275,10 @@ impl EnvStoreState {
     /// (`<state_dir>/restore/env/<window_id>/<launch_id>.envz`). They must
     /// be stable for the lifetime of the session — that matches the
     /// session lifecycle: a session is bound to one `(window_id, launch_id)`
-    /// pair on attach and the binding does not change until the session
-    /// ends, at which point [`Self::forget_session`] tears down the task.
+    /// pair on attach and the binding does not change until a window
+    /// transfer rebinds it (via [`Self::drop_scheduler`]) or the session is
+    /// explicitly closed, at which point [`Self::forget_session`] tears down
+    /// the task.
     ///
     /// # Concurrency
     ///
@@ -611,5 +618,45 @@ mod tests_persist {
             guard.schedulers.is_empty(),
             "forget_session should drop the per-session scheduler"
         );
+    }
+
+    /// A session forgotten while its debounce is armed must never be
+    /// persisted: the close path deletes the on-disk envelope right after,
+    /// and a write that fired later would put it back. The persist task has
+    /// to exit instead of firing, and nothing may be left in memory for a
+    /// later tick to persist.
+    ///
+    /// The clock is paused so the armed debounce cannot fire on its own
+    /// (which would reach the real keystore); the task releasing its `Arc`
+    /// on the store is the observable proof that it exited.
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
+    async fn forgetting_a_session_stops_its_armed_persist_task() {
+        let state = Arc::new(EnvStoreState::default());
+        let session = SessionId::new();
+        let baseline = StartupBaseline {
+            vars: std::collections::BTreeMap::new(),
+            captured_at: std::time::Instant::now(),
+        };
+        state.record_baseline(session, baseline).await;
+        let change = EnvChangeEvent { added: vec![("FOO".into(), "bar".into())], removed: vec![] };
+        assert!(state.fold_event(session, change).await);
+        state.schedule_persist(session, WindowId::new(), "launch-1".to_string()).await;
+
+        // Let the task take the tick and arm its debounce.
+        tokio::task::yield_now().await;
+        assert_eq!(Arc::strong_count(&state), 2, "the persist task holds the store while armed");
+
+        state.forget_session(session).await;
+        // Give the task turns to observe the closed channel.
+        for _ in 0..8 {
+            tokio::task::yield_now().await;
+        }
+        assert_eq!(Arc::strong_count(&state), 1, "a forgotten session's persist task must exit");
+
+        let guard = state.inner.lock().await;
+        assert!(guard.baselines.is_empty(), "baseline must be dropped");
+        assert!(guard.deltas.is_empty(), "delta must be dropped");
+        assert!(guard.statuses.is_empty(), "status must be dropped");
+        assert!(guard.schedulers.is_empty(), "scheduler must be dropped");
     }
 }
