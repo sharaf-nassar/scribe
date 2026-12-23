@@ -1083,6 +1083,8 @@ The child-exit watcher's drain grace does not run while a pause is in force ([[c
 
 While the readers are parked no pane on the old server shows new output, and children that fill the kernel PTY buffer block on their writes. That lasts for the whole exchange: normally well under a second, but a receiver that stalls holds it until the send or ACK deadline gives up on it (30 s each, see [[server#Server#Handoff#Sender Bounds]]), after which the readers resume. Keystrokes still reach the children meanwhile; only their output waits.
 
+That is the price of the pause, and it is paid on failed attempts too. A stalled or failing attempt freezes every pane's output, and holds back exit notifications for children that die meanwhile, for up to about twice the reader-pause bound plus the send and ACK deadlines (roughly 64 s) before this server recovers. Before the pause existed the panes kept streaming through a stalled attempt and only the main task was held.
+
 The pause covers PTY bytes only. Resizes, hook events, and sessions created by a still-connected client after the snapshot are not held back, and the text parser's partial escape state does not travel (the settle above makes a split sequence at the boundary unlikely, not impossible). The crash-recovery dump shares the collector but never pauses.
 
 ### Defuse Strategy
