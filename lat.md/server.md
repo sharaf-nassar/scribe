@@ -36,6 +36,14 @@ Each per-variant decision about a client frame is one exhaustive match, so a new
 
 The sub-dispatchers still end in a logging arm, reached only by a frame routed to one without a handler arm. Who may type in a shared window stays in [[crates/scribe-server/src/ipc_server.rs#share_connection_may_type]], because it depends on the share's mode and the sender's identity as well as the frame; workspace and tab transfers ask [[crates/scribe-server/src/ipc_server.rs#share_connection_may_manage]] instead of building a frame to ask with.
 
+### Connection Capabilities
+
+What a connection advertised in `Hello` is one bit set in one place: [[crates/scribe-server/src/ipc_server/capabilities.rs#ConnectionCaps]], stored once on the connection's output queue.
+
+[[crates/scribe-server/src/ipc_server/capabilities.rs#ConnectionCaps#from_hello]] names every `Hello` field, so a new one does not compile until it is mapped to a [[crates/scribe-server/src/ipc_server/capabilities.rs#Cap]] or ignored. The word is atomic because output fan-out reads it inside a std lock; a window share reads the same word through its participant's writer ([[crates/scribe-server/src/ipc_server.rs#Participant#caps]]), so the bits follow the connection across a takeover and no copy can go stale. A connection that never sends `Hello` has none.
+
+Frames an older client cannot decode are downgraded or withheld in [[crates/scribe-server/src/ipc_server.rs#OutputSink#compatible_message]] as they are queued, so a sender does not check a capability first. The image-renderer capability is a feature set narrowed by the master switch, and keeps its own word on the queue.
+
 ### Upgrade Path
 
 When launched with `--upgrade`, the server restores handoff state and received file descriptors from the old instance instead of starting fresh.
@@ -474,7 +482,7 @@ On prompt resolution,  clears `outstanding_prompt`, records `(op, decision, now)
 
 Prompt resolutions and host clipboard read replies travel back into the reader task over a per-session  channel; the client message dispatcher fans `ClientMessage::ClipboardPromptResponse` and `ClipboardBridgeReadReply` onto every session attached to the window, and each reader task matches replies against its own `PromptId` issuance so stale or mis-routed responses are harmless. Reads stash the alacritty `ClipboardFormatter` keyed by request id; the formatter runs once the host clipboard text arrives (or once the user denies) and the resulting OSC 52 reply is written back to the PTY.
 
-The attach-time `clipboard_gating: bool` capability bit on `ClientMessage::Hello` and `ServerMessage::Welcome` () is recorded on the window's participant entries in  (feature 015 consolidated the former per-window gating map into the share registry). When the attached client did not advertise gating, or no client is attached, all non-Deny arms short-circuit to the headless deny path (research decision 7): writes drop, prompts deny, reads reply empty.
+The attach-time `clipboard_gating: bool` capability bit on `ClientMessage::Hello` and `ServerMessage::Welcome` () is recorded with the connection's other `Hello` capabilities ([[server#Startup#Connection Capabilities]]) and read through the window's controlling participant (feature 015 retired the former per-window gating map). When the attached client did not advertise gating, or no client is attached, all non-Deny arms short-circuit to the headless deny path (research decision 7): writes drop, prompts deny, reads reply empty.
 
 `ConfigReloaded` () now snapshots the fresh `terminal.clipboard.*` policy via the server-local  and fans a `ClipboardCommand::RefreshPolicy` to every live PTY reader;  replaces `ClipboardBurstState.policy` in place so the next OSC 52 op resolves against the new mode without a server restart (FR-010). Any prompt that was already in flight when the refresh lands keeps its original op semantics — only subsequent ops see the new policy.
 
