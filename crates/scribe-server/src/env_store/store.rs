@@ -21,6 +21,8 @@
 //!     here intentionally to keep server-only ownership of `env_store`).
 //!   * Retained on crash; deleted on clean session close, clean Scribe
 //!     quit, or feature-disable.
+//!   * `<launch_id>` is a wire string, so every path builder goes through
+//!     [`checked_launch_id`] before it touches the filesystem or keystore.
 
 use std::io;
 use std::path::{Path, PathBuf};
@@ -40,6 +42,10 @@ const PRIVATE_FILE_MODE: u32 = 0o600;
 /// Maximum attempts to create a unique private temp file before giving up.
 const TEMP_FILE_ATTEMPTS: u32 = 16;
 
+/// Longest launch id accepted as an envelope name. Minted ids are 36-char
+/// UUIDs; the slack covers hand-picked ids from tests and tooling.
+const MAX_LAUNCH_ID_LEN: usize = 64;
+
 #[derive(Debug, thiserror::Error)]
 pub enum StoreError {
     #[error("io error: {0}")]
@@ -50,6 +56,30 @@ pub enum StoreError {
     Keystore(#[from] KeystoreError),
     #[error("missing state dir (no XDG_STATE_HOME and no fallback)")]
     NoStateDir,
+    #[error("invalid launch id (expected 1..=64 characters of [A-Za-z0-9_-])")]
+    InvalidLaunchId,
+}
+
+/// Accept a launch id only if it is safe to use as one file-name component
+/// and keystore account suffix: 1..=64 ASCII letters, digits, `_` or `-`.
+///
+/// The id arrives as a bare wire string (`CreateSession::env_envelope_id`, a
+/// persisted restore snapshot), so without this an id such as `../x` or an
+/// absolute path would make `Path::join` leave the per-window directory.
+/// Every envelope sink — read, write, transfer staging, delete — runs it
+/// before any filesystem or keystore access. Minted ids
+/// ([`scribe_common::ids::new_launch_id`]) are hyphenated UUIDs and always
+/// pass.
+pub fn checked_launch_id(launch_id: &str) -> Result<&str, StoreError> {
+    let well_formed = (1..=MAX_LAUNCH_ID_LEN).contains(&launch_id.len())
+        && launch_id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-');
+    if well_formed { Ok(launch_id) } else { Err(StoreError::InvalidLaunchId) }
+}
+
+/// File name of one envelope, `<launch_id>.envz`, for a validated id. The
+/// only place the name is formatted, so no path builder can skip the check.
+fn envelope_file_name(launch_id: &str) -> Result<String, StoreError> {
+    Ok(format!("{}.envz", checked_launch_id(launch_id)?))
 }
 
 /// Returns the per-window env-envelope directory:
@@ -77,8 +107,12 @@ pub fn env_root() -> Result<PathBuf, StoreError> {
 }
 
 /// Path to one envelope: `env_dir_for(window_id).join("<launch_id>.envz")`.
+///
+/// Returns [`StoreError::InvalidLaunchId`] for an id [`checked_launch_id`]
+/// rejects, before the state directory is even resolved.
 pub fn envelope_path(window_id: WindowId, launch_id: &str) -> Result<PathBuf, StoreError> {
-    Ok(env_dir_for(window_id)?.join(format!("{launch_id}.envz")))
+    let file_name = envelope_file_name(launch_id)?;
+    Ok(env_dir_for(window_id)?.join(file_name))
 }
 
 /// Ensures the per-window envelope directory exists with 0o700 perms.
@@ -131,8 +165,10 @@ pub async fn write_envelope(
     launch_id: &str,
     delta: &TerminalEnvDelta,
 ) -> Result<(), StoreError> {
+    // Validate before `ensure_env_dir` so a rejected id creates nothing.
+    let file_name = envelope_file_name(launch_id)?;
     let dir = ensure_env_dir(window_id).await?;
-    let final_path = dir.join(format!("{launch_id}.envz"));
+    let final_path = dir.join(file_name);
     let launch_id_owned = launch_id.to_owned();
 
     // Get-or-create DEK.
@@ -172,7 +208,8 @@ pub async fn stage_envelope_transfer(
     target_window: WindowId,
     launch_id: &str,
 ) -> Result<bool, StoreError> {
-    let source_path = envelope_path(source_window, launch_id)?;
+    let file_name = envelope_file_name(launch_id)?;
+    let source_path = env_dir_for(source_window)?.join(&file_name);
     let sealed = match tokio::fs::read(&source_path).await {
         Ok(bytes) => bytes,
         Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(false),
@@ -186,7 +223,7 @@ pub async fn stage_envelope_transfer(
     }
 
     let target_dir = ensure_env_dir(target_window).await?;
-    let target_path = target_dir.join(format!("{launch_id}.envz"));
+    let target_path = target_dir.join(file_name);
     tokio::task::spawn_blocking(move || write_private_atomic_file(&target_path, &sealed))
         .await
         .map_err(|e| StoreError::Io(io::Error::other(format!("blocking panic: {e}"))))??;
@@ -360,5 +397,92 @@ mod tests {
         let target = dir.join("missing-subdir").join("launch-a.envz");
         assert!(write_private_atomic_file(&target, b"sealed-bytes").is_err());
         assert!(!target.exists(), "no partial file at the target coordinates");
+    }
+
+    /// Ids shaped to leave the per-window directory or break the file name,
+    /// plus the empty and over-long bounds.
+    fn hostile_launch_ids() -> Vec<String> {
+        let mut ids: Vec<String> =
+            ["", "../x", "a/b", "/etc/passwd", "..", ".", "a.b", "a\\b", "a b", "a\0b", "\u{e9}"]
+                .into_iter()
+                .map(str::to_owned)
+                .collect();
+        ids.push("a".repeat(MAX_LAUNCH_ID_LEN + 1));
+        ids
+    }
+
+    #[test]
+    fn minted_and_hand_picked_launch_ids_are_accepted() {
+        // The real generator every client create path uses.
+        let minted = scribe_common::ids::new_launch_id();
+        assert_eq!(checked_launch_id(&minted).expect("minted id"), minted);
+        assert_eq!(envelope_file_name(&minted).expect("minted id"), format!("{minted}.envz"));
+
+        // Ids the E2E scripts and unit tests pass by hand, and the length bound.
+        let longest = "a".repeat(MAX_LAUNCH_ID_LEN);
+        for id in ["ai-launch-smoke-envelope", "launch_A-1", "0", longest.as_str()] {
+            assert!(checked_launch_id(id).is_ok(), "{id:?} must be accepted");
+        }
+    }
+
+    #[test]
+    fn accepted_launch_id_resolves_inside_its_window_dir() {
+        let window = WindowId::new();
+        let minted = scribe_common::ids::new_launch_id();
+        // A machine with no resolvable state dir has no path to check.
+        let (Ok(dir), Ok(path)) = (env_dir_for(window), envelope_path(window, &minted)) else {
+            return;
+        };
+        assert_eq!(path.parent(), Some(dir.as_path()));
+        assert_eq!(path.file_name().and_then(|n| n.to_str()), Some(&*format!("{minted}.envz")));
+    }
+
+    #[test]
+    fn hostile_launch_ids_never_become_a_path() {
+        let window = WindowId::new();
+        for id in hostile_launch_ids() {
+            assert!(
+                matches!(checked_launch_id(&id), Err(StoreError::InvalidLaunchId)),
+                "{id:?} must be rejected"
+            );
+            assert!(
+                matches!(envelope_path(window, &id), Err(StoreError::InvalidLaunchId)),
+                "{id:?} must not resolve to a path"
+            );
+        }
+    }
+
+    /// Each sink refuses before it resolves the state dir, creates a
+    /// directory, or asks the keystore — `InvalidLaunchId` is only ever
+    /// produced by the up-front check.
+    #[tokio::test]
+    async fn every_envelope_sink_rejects_hostile_launch_ids() {
+        let window = WindowId::new();
+        let other = WindowId::new();
+        let delta = TerminalEnvDelta::default();
+        for id in hostile_launch_ids() {
+            assert!(
+                matches!(read_envelope(window, &id).await, Err(StoreError::InvalidLaunchId)),
+                "read must reject {id:?}"
+            );
+            assert!(
+                matches!(
+                    write_envelope(window, &id, &delta).await,
+                    Err(StoreError::InvalidLaunchId)
+                ),
+                "write must reject {id:?}"
+            );
+            assert!(
+                matches!(
+                    stage_envelope_transfer(window, other, &id).await,
+                    Err(StoreError::InvalidLaunchId)
+                ),
+                "transfer staging must reject {id:?}"
+            );
+            assert!(
+                matches!(delete_envelope(window, &id).await, Err(StoreError::InvalidLaunchId)),
+                "delete must reject {id:?}"
+            );
+        }
     }
 }
