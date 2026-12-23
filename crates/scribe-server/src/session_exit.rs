@@ -130,6 +130,11 @@ pub struct SessionExitGate {
     /// The reader's acknowledgement that it is parked and issuing no reads.
     /// Only the reader task writes it.
     parked: watch::Sender<bool>,
+    /// Set when a handoff gave up waiting for this reader to park and went on
+    /// to snapshot without it. From then on anything the reader takes off the
+    /// PTY is lost to the successor, so it must park the moment it can instead
+    /// of settling first. Cleared when the pause is lifted or raised afresh.
+    wait_abandoned: AtomicBool,
 }
 
 impl Default for SessionExitGate {
@@ -152,6 +157,7 @@ impl SessionExitGate {
             reader: Mutex::new(None),
             pause_tx,
             parked,
+            wait_abandoned: AtomicBool::new(false),
         }
     }
 
@@ -180,12 +186,30 @@ impl SessionExitGate {
     /// never blocks, and harmless once the reader has exited. Callers go
     /// through [`ReaderPause`], which guarantees the matching resume.
     fn request_pause(&self) {
+        // Only when the request actually goes up: a later pass over a gate
+        // that is already paused (`ReaderPause::cover` never does this, but
+        // nothing here should depend on that) must not forgive a straggler.
+        if !self.is_pause_requested() {
+            self.wait_abandoned.store(false, Ordering::Release);
+        }
         self.pause_tx.send_replace(true);
     }
 
     /// Let a paused reader read again. Idempotent and never blocks.
     fn resume(&self) {
+        self.wait_abandoned.store(false, Ordering::Release);
         self.pause_tx.send_replace(false);
+    }
+
+    /// Whether the handoff that raised the current pause has stopped waiting
+    /// for this reader and snapshotted without it.
+    ///
+    /// The reader checks this before every settle read. A straggler that
+    /// kept settling would read up to the settle cap past its own snapshot,
+    /// all of it lost, and one that came unstuck after the successor's ACK
+    /// would be reading a PTY the successor is already reading.
+    pub fn is_pause_wait_abandoned(&self) -> bool {
+        self.wait_abandoned.load(Ordering::Acquire)
     }
 
     /// Whether a pause is currently requested on this session.
@@ -488,6 +512,9 @@ async fn wait_gates_parked(gates: &[Arc<SessionExitGate>], timeout: Duration) ->
         // remaining gate is still polled once, so a reader that did park is
         // never miscounted.
         if tokio::time::timeout_at(deadline, gate.reader_quiesced()).await.is_err() {
+            // The caller snapshots without this reader from here on, so tell
+            // it to stop at the first chance rather than settle.
+            gate.wait_abandoned.store(true, Ordering::Release);
             unparked = unparked.saturating_add(1);
         }
     }
@@ -520,6 +547,27 @@ mod tests {
 
         ReaderPause::request(vec![Arc::clone(&gate)]).commit();
         assert!(gate.is_pause_requested(), "an acknowledged handoff keeps its readers parked");
+    }
+
+    #[tokio::test]
+    async fn a_reader_the_wait_gave_up_on_is_marked_until_the_pause_ends() {
+        let straggler = Arc::new(SessionExitGate::new());
+        let parked = Arc::new(SessionExitGate::new());
+        parked.set_reader_parked(true);
+
+        let pause = ReaderPause::request(vec![Arc::clone(&straggler), Arc::clone(&parked)]);
+        assert!(!straggler.is_pause_wait_abandoned(), "nobody has given up on it yet");
+        assert_eq!(pause.wait_parked(Duration::from_millis(20)).await, 1);
+
+        assert!(straggler.is_pause_wait_abandoned(), "the snapshot goes ahead without it");
+        assert!(!parked.is_pause_wait_abandoned(), "a reader that parked is not a straggler");
+
+        // A failed handoff forgives it, and the next attempt starts clean.
+        drop(pause);
+        assert!(!straggler.is_pause_wait_abandoned());
+        let again = ReaderPause::request(vec![Arc::clone(&straggler)]);
+        assert!(!straggler.is_pause_wait_abandoned());
+        drop(again);
     }
 
     #[tokio::test]
