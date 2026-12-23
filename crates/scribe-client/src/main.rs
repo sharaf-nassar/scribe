@@ -82,7 +82,7 @@ use scribe_client::keybindings::{
 };
 use scribe_client::lan::{LanChrome, LanConnectOutcome, LanEnvSummary};
 use scribe_client::lan_approval::{LanApprovalAction, LanApprovalDialog};
-use scribe_client::lan_dial::{self, LanDialer};
+use scribe_client::lan_dial::{self, LanDialErrorKind, LanDialer};
 use scribe_client::layout::{FocusDirection, PaneId, Rect, SplitDirection};
 use scribe_client::link_feedback::{
     AnnotationColors, AnnotationLayout, OpenOutcome, OpenTarget, classify_open_failure,
@@ -5120,7 +5120,9 @@ impl TerminalView {
     fn probe_picker_windows(host: String, port: u16, cx: &mut Context<Self>) -> Task<()> {
         let (pending_tx, mut pending_rx) = unbounded_channel();
         let probe = gpui_tokio::Tokio::spawn(cx, async move {
-            // Allow the host's two-minute device approval hold, but bound silent peers.
+            // An outer bound on the whole probe, wide enough for the host's
+            // two-minute approval hold. The handshake inside has the tighter
+            // preamble and approval limits a window's own dial uses.
             tokio::time::timeout(
                 Duration::from_secs(150),
                 probe_picker_windows(host, port, pending_tx),
@@ -16342,8 +16344,14 @@ fn mark_remote_picker_awaiting_approval(view: &WeakEntity<TerminalView>, app: &m
 /// A Tokio-owned picker probe result, applied only after hopping back to the
 /// foreground thread that owns the GPUI view.
 enum RemotePickerProbe {
-    Windows { host: String, port: u16, windows: Vec<WindowInfo> },
+    Windows {
+        host: String,
+        port: u16,
+        windows: Vec<WindowInfo>,
+    },
     Failure(LanConnectOutcome),
+    /// The dial never left this machine, so the peer is not at fault.
+    LocalFailure,
 }
 
 /// Fold a completed remote-picker probe into the GPUI-owned picker state.
@@ -16360,9 +16368,26 @@ fn apply_remote_picker_probe(
             RemotePickerProbe::Failure(outcome) => {
                 this.remote_connect.on_dial_outcome(outcome);
             }
+            RemotePickerProbe::LocalFailure => this.remote_connect.on_local_dial_failure(),
         }
         view_cx.notify();
     });
+}
+
+/// What the picker shows for a dial that failed before its handshake, logged
+/// here because nothing else records why.
+///
+/// The picker pins no device, so a changed identity cannot be reported to
+/// it; one that were would read as a failed connection, never as this
+/// machine's fault.
+fn picker_dial_failure(error: &lan_dial::LanDialError, host: &str, port: u16) -> RemotePickerProbe {
+    tracing::warn!(%error, %host, port, "remote picker dial failed");
+    match error.kind() {
+        LanDialErrorKind::Local => RemotePickerProbe::LocalFailure,
+        LanDialErrorKind::Unreachable | LanDialErrorKind::PeerChanged => {
+            RemotePickerProbe::Failure(LanConnectOutcome::ConnectionFailure)
+        }
+    }
 }
 
 /// Probe a peer, through mutual TLS and its approval gate, before presenting
@@ -16372,16 +16397,28 @@ async fn probe_picker_windows(
     port: u16,
     pending_tx: UnboundedSender<()>,
 ) -> RemotePickerProbe {
-    let Ok(dialer) = LanDialer::build(host.clone(), port).await else {
-        return RemotePickerProbe::Failure(LanConnectOutcome::ConnectionFailure);
+    let dialer = match LanDialer::build(host.clone(), port).await {
+        Ok(dialer) => dialer,
+        Err(error) => return picker_dial_failure(&error, &host, port),
     };
-    let Ok(mut stream) = dialer.connect().await else {
-        return RemotePickerProbe::Failure(LanConnectOutcome::ConnectionFailure);
+    let mut stream = match dialer.connect().await {
+        Ok(stream) => stream,
+        Err(error) => return picker_dial_failure(&error, &host, port),
     };
-    let outcome = lan_dial::handshake(&mut stream, lan_dial::local_device_name(), move || {
+    // The same preamble and approval bounds a window's own dial runs under.
+    let pending = Notify::new();
+    let waiting = &pending;
+    let handshake = lan_dial::handshake(&mut stream, lan_dial::local_device_name(), move || {
+        waiting.notify_one();
         _ = pending_tx.send(());
-    })
-    .await;
+    });
+    let outcome = match remote_connection::await_approval(handshake, &pending).await {
+        Ok(outcome) => outcome,
+        Err(failure) => {
+            tracing::warn!(?failure, %host, port, "remote picker handshake gave up");
+            LanConnectOutcome::ConnectionFailure
+        }
+    };
     if outcome != LanConnectOutcome::Accepted {
         return RemotePickerProbe::Failure(outcome);
     }
@@ -18177,17 +18214,8 @@ async fn dial_remote(
     tracing::info!(%host, port, ?route, "dialing a remote peer instead of the local socket");
     publish_lan_status(lan, generation, false, |chrome| chrome.begin_dial(route));
 
-    let dialer = LanDialer::build(host, port)
-        .await
-        .map_err(|error| Failure::Transport(error.to_string()))?;
-    let (mut stream, peer) =
-        dialer.connect_to_peer(target.peer.get().copied()).await.map_err(|error| {
-            if error.peer_changed() {
-                Failure::ChangedPeer
-            } else {
-                Failure::Transport(error.to_string())
-            }
-        })?;
+    let dialer = LanDialer::build(host, port).await?;
+    let (mut stream, peer) = dialer.connect_to_peer(target.peer.get().copied()).await?;
     target.peer.get_or_init(|| peer);
 
     // The gate can block on a human for as long as the peer's approval hold
@@ -23469,6 +23497,23 @@ mod tests {
         assert!(redial_for_reclaim(&backend.ipc.shared.reclaim, &mut dialling));
         assert!(!redial_for_reclaim(&backend.ipc.shared.reclaim, &mut dialling));
         assert!(!backend.ipc.shared.reclaim.load(Ordering::Acquire));
+    }
+
+    /// A dial that failed on this machine is not shown as an unreachable peer.
+    #[test]
+    fn the_picker_tells_a_local_dial_failure_from_an_unreachable_peer() {
+        use scribe_client::lan_dial::LanDialError;
+        let probe = |kind| {
+            let error = LanDialError::new(kind, "why".to_owned());
+            picker_dial_failure(&error, "192.0.2.1", 46062)
+        };
+        assert!(matches!(probe(LanDialErrorKind::Local), RemotePickerProbe::LocalFailure));
+        for peer_side in [LanDialErrorKind::Unreachable, LanDialErrorKind::PeerChanged] {
+            assert!(matches!(
+                probe(peer_side),
+                RemotePickerProbe::Failure(LanConnectOutcome::ConnectionFailure)
+            ));
+        }
     }
 
     /// Everything one connection was told, then a redial. The handshake that

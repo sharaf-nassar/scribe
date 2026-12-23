@@ -1190,7 +1190,9 @@ With `SCRIBE_LAN_DIAL` set,  reaches a peer over TCP and pinned mutual TLS inste
 
 [[crates/scribe-client/src/lan_dial.rs#LanDialer#connect_to_peer]] gives TCP and TLS five seconds each. A desktop window remembers the server's first TLS device identity in memory and checks it on later dials before sending `LanHello`. This check protects continuity within that window; there is no persistent client-side server pin store.
 
-[[crates/scribe-client/src/remote_connection.rs#await_approval]] allows ten seconds for the preamble. Only `LanApprovalPending` extends the wait, allowing 130 seconds for a decision. No window data crosses the connection before approval.
+[[crates/scribe-client/src/remote_connection.rs#await_approval]] allows ten seconds for the preamble. Only `LanApprovalPending` extends the wait, allowing 130 seconds for a decision. No window data crosses the connection before approval. The picker's window probe ([[crates/scribe-client/src/main.rs#probe_picker_windows]]) runs under the same two limits inside its 150-second outer bound; it once had only the outer bound, so a silent peer held the picker for 150 seconds.
+
+A failed dial says whose failure it was ([[crates/scribe-client/src/lan_dial.rs#LanDialErrorKind]]). `Local` means this machine's own server did not answer or supplied no usable device identity, so nothing was sent to the peer. `Unreachable` is a TCP or TLS failure, and `PeerChanged` a different device identity at the address. The picker and the recovery overlay show a local failure as this machine's ([[crates/scribe-client/src/remote.rs#RemoteConnect#on_local_dial_failure]], [[crates/scribe-client/src/remote.rs#ReconnectOverlay#settled_local]]) instead of the "it may be offline" copy, and the picker logs the dial error it used to discard. A window retries a local failure on the same budget as a lost link. The dialer is still rebuilt for every attempt, because the fetched key is never kept.
 
 `LanDialIdentity` carries private key material, so it is never stored in shared state and never logged: 's arm for one arriving out of band on the session connection logs only the presence flag.
 

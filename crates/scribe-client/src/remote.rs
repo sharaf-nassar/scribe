@@ -361,6 +361,14 @@ impl RemoteConnect {
         }
     }
 
+    /// The dial never left this machine: its own server did not supply the
+    /// device identity. Say so instead of blaming a peer nothing was sent to.
+    pub fn on_local_dial_failure(&mut self) {
+        if self.active {
+            self.fail(local_failure_lines(&self.peer_label()));
+        }
+    }
+
     /// The owning peer is holding this connection pending the user's device
     /// approval (feature 014, T019). Swap the window step's loading note for the
     /// cancelable "Waiting for approval…" overlay. Ignored once the list arrived.
@@ -768,6 +776,14 @@ impl ReconnectOverlay {
         Self { peer, stage: ReconnectStage::Settled { lines } }
     }
 
+    /// Build the settled state after this machine could not present its own
+    /// device identity, so the peer was never contacted.
+    #[must_use]
+    pub fn settled_local(peer: String) -> Self {
+        let lines = local_failure_lines(&peer);
+        Self { peer, stage: ReconnectStage::Settled { lines } }
+    }
+
     /// The address now presents a different host identity. Never follow it automatically.
     #[must_use]
     pub fn changed_peer(peer: String) -> Self {
@@ -964,6 +980,19 @@ fn connection_failure_lines(route: PeerTransport, peer: &str) -> Vec<String> {
             "Can't reach {peer} on the local network — it may be offline, asleep, or not on this network."
         ),
     }]
+}
+
+/// The copy for a dial that failed on this machine before anything was sent.
+/// The peer may be perfectly reachable, so nothing here says it is offline.
+fn local_failure_lines(peer: &str) -> Vec<String> {
+    vec![
+        format!(
+            "Couldn't start the connection to {peer}: Scribe on this machine didn't provide its device identity."
+        ),
+        String::from(
+            "Its background server may not be running, or the system keyring may be locked.",
+        ),
+    ]
 }
 
 /// Parse a manual `host` or `host:port` entry, defaulting the port to the
