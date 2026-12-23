@@ -100,7 +100,7 @@ pub(super) fn remote_access(msg: &ClientMessage) -> RemoteAccess {
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::{ClientMessage, RemoteAccess, remote_access};
     use scribe_common::agent::{AgentActionOutcome, AgentRequest};
     use scribe_common::ai_state::AiProvider;
@@ -356,8 +356,13 @@ mod tests {
         ]
     }
 
+    /// One sample of every variant, for each table that classifies them all.
+    pub(in crate::ipc_server) fn samples() -> Vec<ClientMessage> {
+        [session_samples(), workspace_samples(), window_samples(), remote_samples()].concat()
+    }
+
     /// The variant's name, as the first word of its `Debug` form.
-    fn variant_name(msg: &ClientMessage) -> String {
+    pub(in crate::ipc_server) fn variant_name(msg: &ClientMessage) -> String {
         let debug = format!("{msg:?}");
         debug.split(|c: char| !c.is_ascii_alphanumeric()).next().unwrap_or_default().to_owned()
     }
@@ -369,8 +374,7 @@ mod tests {
     // @lat: [[test#Test Harness#Server lifecycle#A remote desktop's reach is a pinned table]]
     #[test]
     fn remote_access_classifies_every_variant_as_pinned() {
-        let samples =
-            [session_samples(), workspace_samples(), window_samples(), remote_samples()].concat();
+        let samples = samples();
         let expected = |names: &[&str]| names.iter().map(|&name| name.to_owned()).collect();
 
         let local_only: BTreeSet<String> = expected(&LOCAL_ONLY);

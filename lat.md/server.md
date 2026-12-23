@@ -28,6 +28,14 @@ Both [[crates/scribe-server/src/ipc_server.rs#establish_client_window]] and [[cr
 
 The split between the two cases is not restated at each site: all three long-lived readers, including [[crates/scribe-server/src/mirror_stream.rs#serve]], take it from [[crates/scribe-common/src/framing.rs#read_frame]], whose `Frame::Undecodable` is the skippable case and whose `Err` is the closing one ([[protocol#Transport#Frame Format#Undecodable frames keep the stream aligned]]). `the_message_loop_reads_past_frames_it_cannot_decode` in [[crates/scribe-server/src/ipc_server.rs]] sends an unknown message type and a known one with an unreadable body, and requires the request behind them to be answered.
 
+### Frame Policy Tables
+
+Each per-variant decision about a client frame is one exhaustive match, so a new `ClientMessage` variant does not compile until every table has classed it.
+
+[[crates/scribe-server/src/ipc_server/message_policy.rs#route]] names the dispatcher [[crates/scribe-server/src/ipc_server.rs#dispatch_message]] hands a frame to; a frame that is only ever a first frame is logged and dropped there. [[crates/scribe-server/src/ipc_server/message_policy.rs#guard]] says what dispatch checks of the sender first: nothing, control of the window, or control plus ownership of the session the frame names, with an input generation for typed and pasted input. [[crates/scribe-server/src/ipc_server/message_policy.rs#first_frame]] says what a local connection that opens with the frame becomes: a one-shot transient action, a refusal, or a legacy claim that registers a window. [[crates/scribe-server/src/ipc_server/remote_policy.rs#remote_access]] is the fourth table.
+
+The sub-dispatchers still end in a logging arm, reached only by a frame routed to one without a handler arm. Who may type in a shared window stays in [[crates/scribe-server/src/ipc_server.rs#share_connection_may_type]], because it depends on the share's mode and the sender's identity as well as the frame; workspace and tab transfers ask [[crates/scribe-server/src/ipc_server.rs#share_connection_may_manage]] instead of building a frame to ask with.
+
 ### Upgrade Path
 
 When launched with `--upgrade`, the server restores handoff state and received file descriptors from the old instance instead of starting fresh.

@@ -1,5 +1,6 @@
 mod beads_lane;
 mod ci_replay;
+mod message_policy;
 mod mobile_control;
 mod remote_input;
 mod remote_policy;
@@ -97,6 +98,7 @@ use crate::workspace_manager::{
     TabTransferRequest, WorkspaceManager, WorkspaceMoveCandidates, WorkspaceMoveRequest,
 };
 use crate::workspace_transfer::RecordedWorkspaceMove;
+use message_policy::{FirstFrame, Guard, Route, first_frame, guard, route};
 use remote_policy::{RemoteAccess, remote_access};
 use session_handles::SessionHandles;
 
@@ -5098,45 +5100,18 @@ fn claim_local_slot(slot: Option<&mut LocalSlot>, kind: LocalSlotKind) -> bool {
 /// Session-control and protected-paste frames act on a registered window, so
 /// they can never be a connection's first frame.
 fn needs_established_window(msg: &ClientMessage) -> bool {
-    matches!(
-        msg,
-        ClientMessage::SessionControlsReady
-            | ClientMessage::ReclaimSession { .. }
-            | ClientMessage::SessionControlDecision { .. }
-            | ClientMessage::PasteInput { .. }
-    )
+    first_frame(msg) == FirstFrame::NeedsWindow
 }
 
 /// Whether a local non-`Hello` first frame is a one-shot transient action — one
 /// that answers at most one frame, registers no window, and closes — and so
 /// belongs to the [`MAX_TRANSIENT_CONNECTIONS`] pool rather than the client pool.
-/// Exactly the arms [`establish_local_first_frame`] and
-/// [`establish_local_lan_first_frame`] answer with `None`; everything else is a
-/// legacy no-`Hello` claim that registers a window and must hold a client slot.
-/// A transient arm added there but missed here is
-/// merely charged to the client pool — the pre-017 behavior, never a leak.
+/// [`first_frame`] classes every frame; these are the ones
+/// [`establish_local_first_frame`] and [`establish_local_lan_first_frame`]
+/// answer with `None`. A legacy no-`Hello` claim registers a window and must
+/// hold a client slot.
 fn is_transient_first_frame(msg: &ClientMessage) -> bool {
-    matches!(
-        msg,
-        ClientMessage::ListWindows
-            | ClientMessage::DispatchAction { .. }
-            | ClientMessage::AgentRequest(_)
-            | ClientMessage::CheckForUpdates
-            | ClientMessage::ListReleases
-            | ClientMessage::TriggerUpdate
-            | ClientMessage::HookEvent(_)
-            | ClientMessage::ListRemotePeers
-            | ClientMessage::GetRemoteEnv
-            | ClientMessage::EnvPreflight
-            | ClientMessage::ListLanPeers
-            | ClientMessage::GetLanEnv
-            | ClientMessage::GetLanDialIdentity
-            | ClientMessage::ListTrustedNetworks
-            | ClientMessage::AddCurrentNetworkTrusted
-            | ClientMessage::RemoveTrustedNetwork { .. }
-            | ClientMessage::ListTrustedDevices
-            | ClientMessage::RevokeTrustedDevice { .. }
-    )
+    first_frame(msg) == FirstFrame::Transient
 }
 
 /// Read the next client frame under an optional read bound. Remote (TCP)
@@ -5264,7 +5239,8 @@ async fn establish_local_first_frame(
 /// the remote path refuses a non-`Hello` first frame in [`establish_client_window`]
 /// and never reaches this dispatch, so no remote peer can enumerate a third
 /// machine's LAN view or read/exfiltrate its device identity. A frame that is none
-/// of these falls through to [`handle_legacy_client`] (a legacy no-`Hello` claim).
+/// of these registers a window through [`handle_legacy_client`] only when
+/// [`first_frame`] classes it as a legacy no-`Hello` claim.
 async fn establish_local_lan_first_frame(
     msg: ClientMessage,
     server: &IpcServerState,
@@ -5359,7 +5335,21 @@ async fn establish_local_lan_first_frame(
             handle_transient_revoke_trusted_device(server, device_id).await;
             None
         }
-        other => Some(handle_legacy_client(other, server, writer, attached_ids).await),
+        other => match first_frame(&other) {
+            FirstFrame::LegacyClaim => {
+                Some(handle_legacy_client(other, server, writer, attached_ids).await)
+            }
+            // `establish_client_window` serves or refuses the first three, and
+            // every transient frame has an arm here or in the caller. None of
+            // them registers a window by falling through.
+            FirstFrame::Hello
+            | FirstFrame::MirrorStream
+            | FirstFrame::Transient
+            | FirstFrame::NeedsWindow => {
+                debug!(?other, "ignored a first frame that is not a legacy claim");
+                None
+            }
+        },
     }
 }
 
@@ -6232,18 +6222,7 @@ async fn connection_may_attach(
 /// check lives in [`filter_attachable_sessions`] so it can deny per session and
 /// reply with an error.
 fn requires_window_control(msg: &ClientMessage) -> bool {
-    matches!(
-        msg,
-        ClientMessage::CreateSession { .. }
-            | ClientMessage::KeyInput { .. }
-            | ClientMessage::PasteInput { .. }
-            | ClientMessage::Resize { .. }
-            | ClientMessage::CloseSession { .. }
-            | ClientMessage::CloseWindow { .. }
-            | ClientMessage::FocusChanged { .. }
-            | ClientMessage::SearchRequest { .. }
-            | ClientMessage::SearchClosed { .. }
-    )
+    guard(msg).requires_window_control()
 }
 
 /// Feature 015 (T008, D2): the mode-aware replacement for the feature-013
@@ -6300,6 +6279,30 @@ fn share_connection_may_type(
             }
         }
     }
+}
+
+/// Whether `writer` may change the window itself rather than one of its
+/// sessions: move a workspace or a tab out of it, or rearrange it against
+/// another window. It is the rule [`share_connection_may_type`] applies to a
+/// frame it names no class for, asked without a frame: the sole controller in
+/// `SingleController`, and only a local participant in a shared window.
+fn share_connection_may_manage(share: &WindowShare, writer: &SharedWriter) -> bool {
+    match share.mode {
+        scribe_config::SharingMode::SingleController => share.is_controlled_by(writer),
+        scribe_config::SharingMode::FreeForAll => share
+            .participant_for_writer(writer)
+            .is_some_and(|participant| matches!(participant.identity, ControllerIdentity::Local)),
+    }
+}
+
+/// [`share_connection_may_manage`] for a window looked up by id.
+async fn connection_may_manage(
+    window_shares: &WindowShares,
+    window_id: WindowId,
+    writer: &SharedWriter,
+) -> bool {
+    let shares = window_shares.read().await;
+    shares.get(&window_id).is_some_and(|share| share_connection_may_manage(share, writer))
 }
 
 /// Await a connection's sever signal, or never resolve when there is none (local
@@ -6721,6 +6724,9 @@ fn apply_tab_order_from_tree(wm: &mut WorkspaceManager, tree: &WorkspaceTreeNode
 }
 
 /// The desktop side of per-session mobile control: opt-in, reclaim, decision.
+///
+/// [`route`] sends each dispatcher only its own frames, so the last arm of
+/// each is reached only by a frame routed there without a handler arm.
 async fn dispatch_session_control_message(
     msg: ClientMessage,
     context: &mut ClientDispatchContext<'_>,
@@ -6737,7 +6743,8 @@ async fn dispatch_session_control_message(
     }
 }
 
-/// Dispatch a single `ClientMessage` to the appropriate handler.
+/// Dispatch a single `ClientMessage` to the appropriate handler, as
+/// [`remote_access`], [`guard`] and [`route`] class it.
 async fn dispatch_message(mut msg: ClientMessage, context: &mut ClientDispatchContext<'_>) {
     // A remote desktop reaches only the frames `remote_access` classes as a
     // peer's; the rest act on, or reveal, this machine rather than a window.
@@ -6769,57 +6776,12 @@ async fn dispatch_message(mut msg: ClientMessage, context: &mut ClientDispatchCo
         );
         return;
     }
-    match msg {
-        msg @ (ClientMessage::CreateSession { .. }
-        | ClientMessage::KeyInput { .. }
-        | ClientMessage::PasteInput { .. }
-        | ClientMessage::CloseSession { .. }
-        | ClientMessage::Resize { .. }
-        | ClientMessage::AttachSessions { .. }
-        | ClientMessage::ConfigReloaded
-        | ClientMessage::FocusChanged { .. }
-        | ClientMessage::SearchRequest { .. }
-        | ClientMessage::SearchClosed { .. }) => {
-            dispatch_session_message(msg, context).await;
-        }
-        msg @ (ClientMessage::Subscribe { .. }
-        | ClientMessage::RequestSnapshot { .. }
-        | ClientMessage::CreateWorkspace
-        | ClientMessage::CloseWorkspace { .. }
-        | ClientMessage::MoveSession { .. }
-        | ClientMessage::ListSessions
-        | ClientMessage::RequestBeadsBoard { .. }
-        | ClientMessage::RequestBeadsIssueDetail { .. }
-        | ClientMessage::RequestBeadsEpicGraph { .. }
-        | ClientMessage::BeadsIssueWrite { .. }
-        | ClientMessage::ReportWorkspaceTree { .. }) => {
-            dispatch_workspace_message(msg, context).await;
-        }
-        msg @ (ClientMessage::CloseWindow { .. }
-        | ClientMessage::QuitAll
-        | ClientMessage::TriggerUpdate
-        | ClientMessage::DismissUpdate
-        | ClientMessage::DismissCiRun { .. }
-        | ClientMessage::SetCiRunDetailsInterest { .. }
-        | ClientMessage::CheckForUpdates
-        | ClientMessage::ListReleases
-        | ClientMessage::ListWindows
-        | ClientMessage::DispatchAction { .. }
-        | ClientMessage::ActionCompleted { .. }
-        | ClientMessage::AgentPromptResponse { .. }
-        | ClientMessage::EnvPreflight
-        | ClientMessage::TransferWorkspace { .. }
-        | ClientMessage::MoveWorkspace { .. }
-        | ClientMessage::TransferTab { .. }) => {
-            dispatch_window_message(msg, context).await;
-        }
-        msg @ (ClientMessage::ClipboardPromptResponse { .. }
-        | ClientMessage::ClipboardBridgeReadReply { .. }) => {
-            dispatch_clipboard_answer(msg, context).await;
-        }
-        ClientMessage::LanApprovalDecision { request_id, approve } => {
-            handle_lan_approval_decision(context, request_id, approve);
-        }
+    match route(&msg) {
+        Route::Session => dispatch_session_message(msg, context).await,
+        Route::Workspace => dispatch_workspace_message(msg, context).await,
+        Route::Window => dispatch_window_message(msg, context).await,
+        Route::ClipboardAnswer => dispatch_clipboard_answer(msg, context).await,
+        Route::LanApproval => dispatch_lan_approval(msg, context),
         // The connect picker enumerates peers from within its already-`Hello`ed
         // session connection (feature 013/014), so the local-only peer-list
         // queries are answered here too — not only on the pre-`Hello` transient
@@ -6827,14 +6789,12 @@ async fn dispatch_message(mut msg: ClientMessage, context: &mut ClientDispatchCo
         // enumerate this machine's tailnet/LAN view, so `remote_access` drops a
         // remote sender's above (the same guarantee the pre-`Hello` path gets
         // from `establish_client_window` refusing non-`Hello` frames).
-        msg @ (ClientMessage::ListRemotePeers | ClientMessage::ListLanPeers) => {
-            dispatch_local_query_message(msg, context).await;
+        Route::LocalQuery => dispatch_local_query_message(msg, context).await,
+        Route::Mirror => dispatch_mirror_message(msg, context).await,
+        Route::SessionControl => dispatch_session_control_message(msg, context).await,
+        Route::FirstFrameOnly => {
+            debug!(?msg, "ignored a first-frame-only message on an established connection");
         }
-        msg @ (ClientMessage::MirrorViewport { .. }
-        | ClientMessage::MirrorClose { .. }
-        | ClientMessage::MirrorScroll { .. }) => dispatch_mirror_message(msg, context).await,
-        // Per-session control frames; that dispatcher logs anything else.
-        other => dispatch_session_control_message(other, context).await,
     }
 }
 
@@ -6901,12 +6861,13 @@ async fn dispatch_local_query_message(msg: ClientMessage, context: &mut ClientDi
 /// device must never approve another device's pending connection. Correlates
 /// by `request_id` via [`PendingApprovals::resolve`]; a stale/duplicate id is a
 /// harmless no-op.
-fn handle_lan_approval_decision(
-    context: &ClientDispatchContext<'_>,
-    request_id: u64,
-    approve: bool,
-) {
-    context.server.remote_control.pending_approvals.resolve(request_id, approve);
+fn dispatch_lan_approval(msg: ClientMessage, context: &ClientDispatchContext<'_>) {
+    match msg {
+        ClientMessage::LanApprovalDecision { request_id, approve } => {
+            context.server.remote_control.pending_approvals.resolve(request_id, approve);
+        }
+        other => debug!(?other, "ignored non-approval message in the LAN approval dispatcher"),
+    }
 }
 
 /// Route a `ClipboardCommand` to the originating session's PTY reader task.
@@ -6996,14 +6957,10 @@ async fn session_message_is_authorized(
     msg: &ClientMessage,
     context: &ClientDispatchContext<'_>,
 ) -> bool {
-    let session_id = match msg {
-        ClientMessage::KeyInput { session_id, .. }
-        | ClientMessage::PasteInput { session_id, .. }
-        | ClientMessage::Resize { session_id, .. }
-        | ClientMessage::CloseSession { session_id }
-        | ClientMessage::SearchRequest { session_id, .. }
-        | ClientMessage::SearchClosed { session_id } => *session_id,
-        _ => return true,
+    let (session_id, generation) = match guard(msg) {
+        Guard::Handler | Guard::WindowControl | Guard::Focus => return true,
+        Guard::Session(session_id) => (session_id, None),
+        Guard::Input { session_id, generation } => (session_id, Some(generation)),
     };
     let allowed =
         session_owned_by_window(&context.server.workspace_manager, session_id, context.window_id)
@@ -7016,12 +6973,9 @@ async fn session_message_is_authorized(
         );
         return false;
     }
-    match msg {
-        ClientMessage::KeyInput { generation, .. }
-        | ClientMessage::PasteInput { generation, .. } => {
-            input_generation_present(*generation, context).await
-        }
-        _ => true,
+    match generation {
+        Some(generation) => input_generation_present(generation, context).await,
+        None => true,
     }
 }
 
@@ -7959,8 +7913,7 @@ async fn validate_workspace_transfer_request(
             return Err(WorkspaceTransferRefusal::TargetWindowIdCollision);
         }
     }
-    let probe = ClientMessage::TransferWorkspace { transfer_id: 0, workspace_id, target_window_id };
-    if !connection_may_type(&server.window_shares, source_window, context.writer, &probe).await {
+    if !connection_may_manage(&server.window_shares, source_window, context.writer).await {
         return Err(WorkspaceTransferRefusal::NoWindowControl);
     }
     server.workspace_manager.read().await.validate_workspace_transfer(
@@ -8015,7 +7968,6 @@ async fn commit_workspace_transfer(
 ) -> Result<TransferCommit, WorkspaceTransferRefusal> {
     let server = context.server;
     let source_window = context.window_id;
-    let probe = ClientMessage::TransferWorkspace { transfer_id: 0, workspace_id, target_window_id };
     let mut sessions = server.live_sessions.write().await;
     let shares = server.window_shares.read().await;
     let mut wm = server.workspace_manager.write().await;
@@ -8029,7 +7981,7 @@ async fn commit_workspace_transfer(
     if !capable {
         return Err(WorkspaceTransferRefusal::CapabilityAbsent);
     }
-    if !share_connection_may_type(share, context.writer, &probe) {
+    if !share_connection_may_manage(share, context.writer) {
         return Err(WorkspaceTransferRefusal::NoWindowControl);
     }
     if shares.contains_key(&target_window_id) {
@@ -8283,13 +8235,7 @@ async fn validate_tab_transfer_request(
             return Err(WorkspaceTransferRefusal::TargetWindowIdCollision);
         }
     }
-    let probe = ClientMessage::TransferTab {
-        transfer_id: 0,
-        workspace_id,
-        tab_session_id,
-        target_window_id,
-    };
-    if !connection_may_type(&server.window_shares, source_window, context.writer, &probe).await {
+    if !connection_may_manage(&server.window_shares, source_window, context.writer).await {
         return Err(WorkspaceTransferRefusal::NoWindowControl);
     }
     server.workspace_manager.read().await.validate_tab_transfer(TabTransferRequest {
@@ -8309,12 +8255,6 @@ async fn commit_tab_transfer(
 ) -> Result<TransferCommit, WorkspaceTransferRefusal> {
     let server = context.server;
     let source_window = context.window_id;
-    let probe = ClientMessage::TransferTab {
-        transfer_id: 0,
-        workspace_id,
-        tab_session_id,
-        target_window_id,
-    };
     let mut sessions = server.live_sessions.write().await;
     let shares = server.window_shares.read().await;
     let mut wm = server.workspace_manager.write().await;
@@ -8328,7 +8268,7 @@ async fn commit_tab_transfer(
     if !capable {
         return Err(WorkspaceTransferRefusal::CapabilityAbsent);
     }
-    if !share_connection_may_type(share, context.writer, &probe) {
+    if !share_connection_may_manage(share, context.writer) {
         return Err(WorkspaceTransferRefusal::NoWindowControl);
     }
     if shares.contains_key(&target_window_id) {
@@ -8406,16 +8346,6 @@ impl WorkspaceMoveCommand {
             source_window,
             workspace_id: self.workspace_id,
             target_window: self.target_window_id,
-            target_workspace_id: self.target_workspace_id,
-            operation: self.operation,
-        }
-    }
-
-    fn probe(self) -> ClientMessage {
-        ClientMessage::MoveWorkspace {
-            move_id: 0,
-            workspace_id: self.workspace_id,
-            target_window_id: self.target_window_id,
             target_workspace_id: self.target_workspace_id,
             operation: self.operation,
         }
@@ -8569,7 +8499,6 @@ fn validate_workspace_move_control(
     writer: &SharedWriter,
 ) -> Result<(), WorkspaceMoveRefusal> {
     let target_window = command.target_window_id;
-    let probe = &command.probe();
     let requires_tab_transfer = command.requires_tab_transfer(source_window);
     let Some(source) = shares.get(&source_window) else {
         return Err(WorkspaceMoveRefusal::NoSourceWindowControl);
@@ -8578,7 +8507,7 @@ fn validate_workspace_move_control(
         return Err(WorkspaceMoveRefusal::NoSourceWindowControl);
     };
     if !matches!(participant.identity, ControllerIdentity::Local)
-        || !share_connection_may_type(source, writer, probe)
+        || !share_connection_may_manage(source, writer)
     {
         return Err(WorkspaceMoveRefusal::NoSourceWindowControl);
     }
@@ -16526,6 +16455,85 @@ mod tests {
         assert!(!share_connection_may_type(solo, &remote, &create));
         resolve_window_detach(&mut registry, window_id, &remote);
         assert!(!registry.contains_key(&window_id));
+    }
+
+    /// The frames a transfer or move used to fabricate to ask for this rule,
+    /// and `CloseWindow`, which dispatch still asks it for.
+    fn window_management_frames() -> Vec<ClientMessage> {
+        let workspace_id = WorkspaceId::new();
+        let target_window_id = WindowId::new();
+        vec![
+            ClientMessage::TransferWorkspace { transfer_id: 0, workspace_id, target_window_id },
+            ClientMessage::MoveWorkspace {
+                move_id: 0,
+                workspace_id,
+                target_window_id,
+                target_workspace_id: WorkspaceId::new(),
+                operation: WorkspaceMoveOperation::Swap,
+            },
+            ClientMessage::TransferTab {
+                transfer_id: 0,
+                workspace_id,
+                tab_session_id: SessionId::new(),
+                target_window_id,
+            },
+            ClientMessage::CloseWindow { window_id: target_window_id },
+        ]
+    }
+
+    #[tokio::test]
+    async fn window_management_keeps_the_rule_of_a_frame_without_a_typing_class() {
+        let local = test_writer();
+        let remote = test_writer();
+        let outsider = test_writer();
+        let peer = |writer: &SharedWriter| {
+            Participant::new(
+                writer,
+                ControllerIdentity::Remote { device_name: "peer".to_owned() },
+                ParticipantTransport::Remote,
+                false,
+                AgentApiCapability::Unsupported,
+            )
+        };
+        let mut shared = WindowShare::new(
+            Participant::local(&local, false),
+            scribe_config::SharingMode::FreeForAll,
+            scribe_config::ControlAcquisition::FreeClaim,
+            None,
+        );
+        shared.add_participant(peer(&remote));
+        let mut shared_without_host = WindowShare::new(
+            Participant::local(&local, false),
+            scribe_config::SharingMode::FreeForAll,
+            scribe_config::ControlAcquisition::FreeClaim,
+            None,
+        );
+        shared_without_host.add_participant(peer(&remote));
+        shared_without_host.remove_participant_by_writer(&local);
+        let local_window = WindowShare::new_single_controller(Participant::local(&local, false));
+        let remote_window = WindowShare::new_single_controller(peer(&remote));
+
+        // A shared window is managed from the host only; a sole controller
+        // manages its own window, a remote one included.
+        assert!(share_connection_may_manage(&shared, &local));
+        assert!(!share_connection_may_manage(&shared, &remote));
+        assert!(!share_connection_may_manage(&shared_without_host, &remote));
+        assert!(share_connection_may_manage(&local_window, &local));
+        assert!(share_connection_may_manage(&remote_window, &remote));
+        assert!(!share_connection_may_manage(&remote_window, &local));
+
+        for share in [&shared, &shared_without_host, &local_window, &remote_window] {
+            assert_manages_as_it_types(share, &local);
+            assert_manages_as_it_types(share, &remote);
+            assert_manages_as_it_types(share, &outsider);
+        }
+    }
+
+    fn assert_manages_as_it_types(share: &WindowShare, writer: &SharedWriter) {
+        let may_manage = share_connection_may_manage(share, writer);
+        for frame in window_management_frames() {
+            assert_eq!(share_connection_may_type(share, writer, &frame), may_manage, "{frame:?}");
+        }
     }
 
     #[tokio::test]
