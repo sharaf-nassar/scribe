@@ -622,6 +622,98 @@ async fn an_approved_phone_attaches_over_tailscale_and_a_revoke_reaches_it() {
     phone.assert_severed(Transport::Tailnet, REMOTE_CONNECTION_CAP).await;
 }
 
+/// A pin the test can withdraw, standing in for the trusted-device store.
+/// It counts how often it is asked so the test can tell the host's handshake
+/// has classified the phone before the pin goes away.
+struct RevocablePhone {
+    pinned: std::sync::atomic::AtomicBool,
+    asked: std::sync::atomic::AtomicUsize,
+}
+impl crate::lan::tls::DevicePins for RevocablePhone {
+    fn is_pinned(&self, _peer: &crate::lan::tls::DeviceId) -> bool {
+        self.asked.fetch_add(1, Ordering::SeqCst);
+        self.pinned.load(Ordering::SeqCst)
+    }
+}
+
+/// A device that finished its TLS handshake while pinned and is then revoked
+/// before it sends its preamble sits in no sever registry, so the revoke
+/// cannot reach it. Admission asks the pin set again: the device is refused
+/// and holds no slot afterwards.
+// @lat: [[test#Test Harness#Mobile Session Observer]]
+#[tokio::test]
+async fn a_device_revoked_between_handshake_and_preamble_is_refused_at_admission() {
+    use rustls::pki_types::{CertificateDer, PrivatePkcs8KeyDer};
+    use scribe_remote_core::{bootstrap::PREAMBLE_LIMIT, client::generate_credential};
+    let fixture = transfer_fixture([None, None]).await;
+    let (host, phone) = (generate_credential().unwrap(), generate_credential().unwrap());
+    let phone_id =
+        crate::lan::tls::device_id_from_cert(&CertificateDer::from(phone.certificate.clone()))
+            .unwrap();
+    let pins = Arc::new(RevocablePhone { pinned: true.into(), asked: 0.into() });
+    let control = RemoteControl::new();
+    control.transport_control(Transport::Lan).enabled.store(true, Ordering::SeqCst);
+    let accept = RemoteAccept {
+        transport: Transport::Lan,
+        server: fixture.server.clone(),
+        control: Arc::clone(&control),
+        networks: Arc::clone(&control.trusted_networks),
+        lan_tls: Arc::new(LanTls::new(
+            vec![CertificateDer::from(host.certificate)],
+            PrivatePkcs8KeyDer::from(host.private_key).into(),
+            Arc::clone(&pins) as Arc<dyn crate::lan::tls::DevicePins>,
+        )),
+    };
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let worker = tokio::spawn(async move {
+        let (socket, peer) = listener.accept().await.unwrap();
+        handle_remote_client(socket, peer, accept).await;
+    });
+    let dialer = LanTls::new(
+        vec![CertificateDer::from(phone.certificate)],
+        PrivatePkcs8KeyDer::from(phone.private_key).into(),
+        Arc::new(FixturePhones),
+    );
+    let (mut stream, _) = dialer.connect(TcpStream::connect(address).await.unwrap()).await.unwrap();
+    // The dialer's handshake can finish before the host has read the phone's
+    // certificate; wait until the host has classified it as known.
+    tokio::time::timeout(std::time::Duration::from_secs(3), async {
+        while pins.asked.load(Ordering::SeqCst) == 0 {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+
+    // The revoke: the pin goes first, then whatever is registered is severed.
+    // The parked connection is not registered yet, so nothing is.
+    pins.pinned.store(false, Ordering::SeqCst);
+    assert_eq!(control.sever_device_connections(&phone_id).await, 0);
+
+    let hello = Preamble::LanHello {
+        device_name: "Scribe mobile".into(),
+        remote_protocol_version: 0,
+        session_profile: Some(Offer::v1()),
+    };
+    framing::write(&mut stream, &hello, PREAMBLE_LIMIT).await.unwrap();
+    let wait = std::time::Duration::from_secs(3);
+    let reply = tokio::time::timeout(wait, read_message::<ServerMessage, _>(&mut stream)).await;
+    assert!(matches!(
+        reply.unwrap().unwrap(),
+        ServerMessage::LanApprovalResult {
+            approved: false,
+            refusal: Some(LanRefusal::Declined),
+            ..
+        }
+    ));
+    tokio::time::timeout(wait, worker).await.unwrap().unwrap();
+    assert_eq!(pins.asked.load(Ordering::SeqCst), 2, "once at handshake, once at admission");
+    let lan = control.transport_control(Transport::Lan);
+    assert_eq!(lan.conn_limit.available_permits(), LAN_CONNECTION_CAP);
+    assert_eq!(control.sever_all_connections(Transport::Lan).await, 0);
+}
+
 pub(super) async fn response(stream: &mut DuplexStream) -> Response {
     tokio::time::timeout(std::time::Duration::from_secs(3), framing::read(stream, RESPONSE_LIMIT))
         .await
