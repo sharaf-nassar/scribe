@@ -15151,8 +15151,13 @@ async fn publish_cwd_report(
 }
 
 /// Hand an observed session CWD to Git without blocking a Tokio worker.
+///
+/// This runs on a PTY reader for every directory change, so the gate is the
+/// lock-free setting rather than the watcher's own mutex. The two differ only
+/// when the watcher could not start, and then `watch_cwd` declines on the
+/// blocking pool.
 fn observe_git_repository(git_ref_watcher: &Arc<GitRefWatcherControl>, cwd: &Path) {
-    if !git_ref_watcher.is_running() {
+    if !crate::github_ci::github_ci_enabled() {
         return;
     }
     let git_ref_watcher = Arc::clone(git_ref_watcher);

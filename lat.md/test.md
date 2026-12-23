@@ -647,6 +647,10 @@ Disabling the server-owned control drops its worker and filesystem watchers, clo
 
 The tracker receives both live transitions and takes a fresh single-consumer event receiver after the watcher restarts.
 
+#### Waiting on Git never holds the running check
+
+With the repository map held, as a rescan inside a slow `git` holds it, a queued registration, a queued sweep and a queued stop each leave `is_running` and the receiver hand-off answering at once.
+
 #### Loose refs emit pushed head
 
 A real push that advances a loose remote-tracking ref emits the canonical repository root, matching local branch-tip SHA, and configured remote's push URL.
