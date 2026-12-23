@@ -2109,6 +2109,8 @@ The dialer waits a little longer than the hold lasts (`APPROVAL_WAIT` in `crates
 
 The trusted-device and trusted-network stores are managed through local-only dispatch handlers the connecting client and Settings call on their OWN server; the GUI never touches the trust stores or the remote TLS stream directly.
 
+Both stores load fail-closed: a file that is missing is an empty store, and a file that is there but cannot be read (an I/O error, a parse error, another store version or owner) is also an empty store, so nobody is trusted. The second case is remembered. [[crates/scribe-server/src/lan/trust.rs#TrustedDevicesStore]] and [[crates/scribe-server/src/lan/network.rs#TrustedNetworksStore]] then refuse every write with their `Unreadable` error and leave the file exactly as it is, because the next approval would otherwise replace a file nobody read with a one-record document. The warning logged at load names the file; repairing it or moving it away and restarting the server restores persistence.
+
 , , , , , and  answer the  from this machine's own view — refused over any remote transport, like 013's `ListRemotePeers`. Add-current-network fingerprints the physical LAN or explains why it cannot (); revoke calls , which drops the pin and severs only that device's live connection through the `device_id` index (FR-010). The owning-side approval decision arrives as , which resolves the matching pending hold. `AddCurrentNetworkTrusted` / `RemoveTrustedNetwork` mutate through  /  and poke a reload so  re-evaluates activation (removing the current network goes dormant).
 
 ### Audit Log
