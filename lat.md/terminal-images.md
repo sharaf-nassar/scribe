@@ -1163,7 +1163,7 @@ that started in Ground would print the remainder of a half-sent APC or DCS as
 visible text.
 
 Chunk accumulation has the opposite problem — it spans many *complete* commands,
-so no raw prefix survives at all. [[crates/scribe-common/src/kitty_decode.rs#KittyTransfer#export]]
+so no raw prefix survives at all. [[crates/scribe-server/src/kitty_decode.rs#KittyTransfer#export]]
 therefore carries the normalized bytes plus the counters that bound what may
 still follow, and never the base64 text those chunks arrived as.
 
@@ -1490,12 +1490,18 @@ than independently approximating the frozen interval.
 
 Kitty direct payloads become canonical RGBA only after exact chunk, base64, transport, compression, dimension, and format validation.
 
-[[crates/scribe-common/src/kitty_decode.rs#KittyTransfer]] rejects every
+[[crates/scribe-server/src/kitty_decode.rs#KittyTransfer]] rejects every
 indirect transport before allocation, caps each 4096-byte chunk and cumulative
 chunk/encoded/decoded counts, requires exact RFC 4648 padding boundaries, and
 drops encoded bytes after each chunk. Optional RFC 1950 data uses low-level
 `flate2 1.1.9` with 4096-byte caller storage, counter-derived input/output work,
 projected-output checks, fallible growth, and no trailing compressed bytes.
+
+The normalizer is a module of the server crate, next to the seam that is its
+only caller. It needs both the shared decode budget and the PNG fork, and the
+fork itself depends on the budget crate, so it cannot live there; keeping it
+out of `scribe-common` keeps `flate2`, `base64`, and the PNG fork out of the
+CLI and hook-helper builds.
 
 Raw `f=24` and `f=32` require exact checked `s*v*channels` length before the
 canonical allocation; RGB conversion writes opaque alpha. `f=100` accepts only

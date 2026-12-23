@@ -19,6 +19,7 @@ mod handoff_tests;
 pub mod hook_ingress;
 pub mod image_sharing_probe;
 pub mod ipc_server;
+pub mod kitty_decode;
 pub mod lan;
 pub mod macos_proc;
 pub mod mirror_stream;

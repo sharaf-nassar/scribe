@@ -13,6 +13,10 @@ use std::sync::Mutex;
 use std::sync::OnceLock;
 use std::time::{Duration, Instant};
 
+use crate::kitty_decode::{
+    KittyCompression as DecodeKittyCompression, KittyDataParams, KittyFormat as DecodeKittyFormat,
+    KittyTransfer, KittyTransport,
+};
 use crate::terminal_image_handoff::{
     ExportedSessionImages, PendingKittyHandoff, SessionImageHandoff,
 };
@@ -30,10 +34,6 @@ use alacritty_terminal::grid::Dimensions as _;
 use alacritty_terminal::term::TermMode;
 use cursor_icon::CursorIcon;
 use icy_sixel_decoder::{DcsSettings, DecodeError as SixelDecodeError, decode_sixel_payload};
-use scribe_common::kitty_decode::{
-    KittyCompression as DecodeKittyCompression, KittyDataParams, KittyFormat as DecodeKittyFormat,
-    KittyTransfer, KittyTransport,
-};
 use scribe_common::terminal_images::{
     ImageBoundError, ImageLimits, TerminalImageCellClip, TerminalImageDefinition,
     TerminalImageGeneration, TerminalImageId, TerminalImageLiveMessage, TerminalImagePlacement,
@@ -2508,7 +2508,7 @@ impl SessionTerminal {
             }
         };
         let mut budget = match DecodeBudget::new(limits, &NoopHooks, &permit).map_err(|error| {
-            kitty_boundary_error(scribe_common::kitty_decode::KittyDecodeError::from(error))
+            kitty_boundary_error(crate::kitty_decode::KittyDecodeError::from(error))
         }) {
             Ok(budget) => budget,
             Err(error) => {
@@ -3243,9 +3243,7 @@ fn kitty_decode_params(command: &KittyCommand) -> Option<KittyDataParams> {
     })
 }
 
-fn kitty_boundary_error(
-    error: scribe_common::kitty_decode::KittyDecodeError,
-) -> DecodeBoundaryError {
+fn kitty_boundary_error(error: crate::kitty_decode::KittyDecodeError) -> DecodeBoundaryError {
     if let Some(storage) = error.storage {
         return DecodeBoundaryError::Storage(storage);
     }
