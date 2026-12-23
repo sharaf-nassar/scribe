@@ -1502,6 +1502,15 @@ pub struct SessionTerminal {
     /// the capability snapshot its caller read for that one read, so the
     /// staging helpers below it do not each carry the argument.
     images_enabled: bool,
+    /// A chunked Kitty transfer whose remaining chunks are being dropped.
+    ///
+    /// Payload-free. Set when a chunk announced more data but nothing is
+    /// accumulating it — the transfer was refused, failed, or began while the
+    /// capability was off — and cleared by its final chunk or by any command
+    /// that is not a bare continuation. Without it each leftover chunk would
+    /// be parsed as a command of its own, with default controls instead of
+    /// the transfer's.
+    discarding_kitty: Option<DiscardedKittyTransfer>,
 }
 
 impl SessionTerminal {
@@ -1548,6 +1557,7 @@ impl SessionTerminal {
             read_decoded: BTreeMap::new(),
             decode_session,
             images_enabled: true,
+            discarding_kitty: None,
         }
     }
 
@@ -1609,6 +1619,7 @@ impl SessionTerminal {
         let _transaction = lock_storage_transaction(&storage_budget)?;
         let checkpoint = storage_budget.checkpoint().map_err(SessionTerminalError::Storage)?;
         let kitty_existed = self.pending_kitty_decode.is_some();
+        let discarding_before = self.discarding_kitty;
         if let Some(pending) = self.pending_kitty_decode.as_mut() {
             pending.transfer.begin_transaction().map_err(|_| {
                 SessionTerminalError::Storage(GraphicsStorageRejection::InternalInvariant)
@@ -1620,9 +1631,11 @@ impl SessionTerminal {
                 result = Err(error);
             }
         } else {
+            self.discarding_kitty = discarding_before;
             self.rollback_staged_transactions(kitty_existed)?;
         }
         if result.is_err() {
+            self.discarding_kitty = discarding_before;
             storage_budget.rollback(&checkpoint).map_err(SessionTerminalError::Storage)?;
         }
         result
@@ -1839,6 +1852,10 @@ impl SessionTerminal {
         let result = self.retire_transaction(retirement);
         if result.is_err() {
             storage_budget.rollback(&checkpoint).map_err(SessionTerminalError::Storage)?;
+        } else {
+            // EOF, reset and close each end whatever stream the leftover
+            // chunks belonged to.
+            self.discarding_kitty = None;
         }
         result
     }
@@ -2482,7 +2499,51 @@ impl SessionTerminal {
         self.append_decode_failure(failure, staged)
     }
 
+    /// Stage one Kitty command, dropping the leftover chunks of a transfer
+    /// that is no longer being accumulated.
+    ///
+    /// A chunked transfer puts every control on its first chunk. Once that
+    /// transfer is gone its later chunks are still on their way, and read on
+    /// their own they are commands with default controls: no identifier, no
+    /// quiet level, a raw format with no dimensions. Each would fail and, if
+    /// it were answered, be answered at the loud default however quiet the
+    /// application asked the transfer to be. They are recorded as one failure
+    /// boundary apiece, carrying the transfer's reason and naming no image,
+    /// so none of them is ever answered: the transfer already got the one
+    /// reply it was owed, when it failed.
+    // @lat: [[terminal-images#Terminal Images#Incomplete Transfer Retirement]]
     fn stage_kitty_event(
+        &mut self,
+        range: RawByteRange,
+        command: KittyCommand,
+        staged: &mut StagedRead,
+    ) -> Result<(), SessionTerminalError> {
+        if let Some(discarded) = self.discarding_kitty.take()
+            && command.is_bare_chunk()
+        {
+            if command.chunk_state == KittyChunkState::More {
+                self.discarding_kitty = Some(discarded);
+            }
+            let reply = ReplyAddress { quiet: discarded.quiet, ..ReplyAddress::NONE };
+            return self
+                .append_decode_failure(kitty_failure(range, discarded.reason, reply), staged);
+        }
+        let more = command.chunk_state == KittyChunkState::More;
+        let quiet = self.reply_address(&command).quiet;
+        self.stage_live_kitty_event(range, command, staged)?;
+        if more && self.pending_kitty_decode.is_none() {
+            // More was announced and nothing is accumulating it.
+            let reason = if self.images_enabled {
+                TerminalImageRejectionReason::MalformedControl
+            } else {
+                TerminalImageRejectionReason::PolicyDisabled
+            };
+            self.discarding_kitty = Some(DiscardedKittyTransfer { reason, quiet });
+        }
+        Ok(())
+    }
+
+    fn stage_live_kitty_event(
         &mut self,
         range: RawByteRange,
         command: KittyCommand,
@@ -3266,6 +3327,16 @@ fn internal_storage_error() -> SessionTerminalError {
 struct SeamFailure {
     framing: GraphicsFailure,
     reason: TerminalImageRejectionReason,
+}
+
+/// What is remembered of a chunked Kitty transfer that is being dropped.
+#[derive(Clone, Copy)]
+struct DiscardedKittyTransfer {
+    /// Why nothing is accumulating the transfer, recorded on each chunk
+    /// dropped for it.
+    reason: TerminalImageRejectionReason,
+    /// The `q=` level the transfer asked for.
+    quiet: u8,
 }
 
 /// How a failed Kitty command is answered: the identifiers its reply echoes
@@ -4560,6 +4631,7 @@ mod runtime_worker_tests {
 mod policy_gate_tests {
     use std::sync::Arc;
 
+    use scribe_common::terminal_images::TerminalImageRejectionReason;
     use scribe_pty::graphics_framing::{GraphicsFailureCategory, GraphicsProtocol};
 
     use super::test_pane::Pane;
@@ -4568,6 +4640,7 @@ mod policy_gate_tests {
         SessionTerminalOutput, TerminalImageBoundary, TerminalImageProcessPolicy, decode_ceilings,
         process_pty_reader_ingress,
     };
+    use crate::terminal_image_sharing::{ImageCommitVerdict, plan_pty_replies};
 
     /// One RGB pixel, transmitted and displayed.
     const KITTY: &[u8] = b"\x1b_Ga=T,f=24,s=1,v=1,i=7;AQID\x1b\\";
@@ -4599,6 +4672,30 @@ mod policy_gate_tests {
                 } => Some((framing.protocol, framing.category)),
                 _ => None,
             })
+            .collect()
+    }
+
+    /// The exact reason of every failure boundary, in order.
+    fn reasons(commit: &SessionTerminalCommit) -> Vec<TerminalImageRejectionReason> {
+        commit
+            .outputs
+            .as_slice()
+            .iter()
+            .filter_map(|output| match output {
+                SessionTerminalOutput::Image {
+                    boundary: TerminalImageBoundary::Failure { reason, .. },
+                    ..
+                } => Some(*reason),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// What an enabled session would write back for this read.
+    fn replies(commit: &SessionTerminalCommit) -> Vec<String> {
+        plan_pty_replies(commit, true, ImageCommitVerdict::Committed(&[]))
+            .into_iter()
+            .map(|reply| String::from_utf8(reply.bytes).expect("replies are ASCII"))
             .collect()
     }
 
@@ -4646,26 +4743,89 @@ mod policy_gate_tests {
     }
 
     /// The first chunk arrived before any viewer latched, so there is no
-    /// transfer for the final chunk to complete: it fails as a malformed
-    /// command instead of defining an image from half its data.
+    /// transfer for the rest to complete. A latch landing mid-transfer — which
+    /// every upgrade produces, since restored sessions start unlatched — must
+    /// not turn each remaining chunk into a command of its own: read alone
+    /// they have no identifier and no quiet level, and a megabyte PNG is
+    /// hundreds of them.
     #[test]
-    fn a_transfer_begun_while_disabled_cannot_finish_after_a_latch() {
+    fn a_transfer_begun_while_disabled_is_dropped_whole_after_a_latch() {
         let mut pane = Pane::new(private_policy());
-        let first = pane.images.process_bytes_with_policy(FIRST_CHUNK, false).expect("framed");
-        assert_eq!(
-            failures(&first),
-            [(GraphicsProtocol::Kitty, GraphicsFailureCategory::UnsupportedProtocol)]
-        );
+        let opening = b"\x1b_Ga=T,f=24,s=3,v=1,i=7,q=2,m=1;AQID\x1b\\";
+        let first = pane.images.process_bytes_with_policy(opening, false).expect("framed");
+        assert_eq!(reasons(&first), [TerminalImageRejectionReason::PolicyDisabled]);
         drop(first);
         assert!(pane.images.validation_pending_kitty_decode_state().is_none());
 
-        let last = pane.frame(FINAL_CHUNK).expect("the final chunk frames");
+        // The viewer latches here; the application is still sending.
+        let rest = [b"\x1b_Gm=1;BAUG\x1b\\".as_slice(), FINAL_CHUNK].concat();
+        let tail = pane.frame(&rest).expect("the remaining chunks frame");
         assert_eq!(
-            failures(&last),
-            [(GraphicsProtocol::Kitty, GraphicsFailureCategory::MalformedControl)]
+            reasons(&tail),
+            [
+                TerminalImageRejectionReason::PolicyDisabled,
+                TerminalImageRejectionReason::PolicyDisabled
+            ]
         );
-        drop(pane.images.commit_mutations(&last).expect("the read commits"));
+        assert!(replies(&tail).is_empty(), "a dropped chunk was answered: {:?}", replies(&tail));
+        drop(pane.images.commit_mutations(&tail).expect("the read commits"));
         assert_eq!(pane.images.state().definition_count, 0);
+
+        // The final chunk ended the dropped transfer, so the next command is
+        // read on its own terms.
+        let next = pane.frame(KITTY).expect("a fresh command frames");
+        assert!(reasons(&next).is_empty());
+        assert_eq!(replies(&next), ["\x1b_Gi=7;OK\x1b\\"]);
+    }
+
+    /// The same leftover chunks follow a transfer an enabled session refused.
+    /// Its first chunk is answered once; the rest are dropped in silence.
+    #[test]
+    fn a_refused_transfer_is_answered_once_and_its_remaining_chunks_dropped() {
+        let mut images = PtyTerminalImageState::new(private_policy());
+        // Wider than the frozen ceiling, so the transfer is refused outright.
+        let refused = images
+            .process_bytes(b"\x1b_Ga=T,f=24,s=5000,v=1,i=7,m=1;AQID\x1b\\")
+            .expect("the first chunk frames");
+        assert_eq!(reasons(&refused), [TerminalImageRejectionReason::InvalidDimensions]);
+        assert_eq!(replies(&refused), ["\x1b_Gi=7;E2BIG\x1b\\"]);
+        drop(refused);
+
+        let rest = [b"\x1b_Gm=1;BAUG\x1b\\".as_slice(), FINAL_CHUNK].concat();
+        let tail = images.process_bytes(&rest).expect("the remaining chunks frame");
+        assert_eq!(
+            reasons(&tail),
+            [
+                TerminalImageRejectionReason::MalformedControl,
+                TerminalImageRejectionReason::MalformedControl
+            ]
+        );
+        assert!(replies(&tail).is_empty(), "a dropped chunk was answered: {:?}", replies(&tail));
+        drop(tail);
+
+        let next = images.process_bytes(KITTY).expect("a fresh command frames");
+        assert!(reasons(&next).is_empty());
+        assert_eq!(replies(&next), ["\x1b_Gi=7;OK\x1b\\"]);
+    }
+
+    /// Only bare continuation chunks are dropped. A command that spells its
+    /// own controls is a new command, whether or not the old transfer ever
+    /// sent its final chunk.
+    #[test]
+    fn a_new_command_ends_the_dropping_of_an_abandoned_transfer() {
+        let mut images = PtyTerminalImageState::new(private_policy());
+        drop(images.process_bytes_with_policy(FIRST_CHUNK, false).expect("framed"));
+
+        let next = images.process_bytes(KITTY).expect("a fresh command frames");
+        assert!(reasons(&next).is_empty());
+        assert_eq!(replies(&next), ["\x1b_Gi=7;OK\x1b\\"]);
+        drop(next);
+
+        // Nothing is being dropped any more, so a stray chunk is an ordinary
+        // malformed command.
+        let stray = images.process_bytes(FINAL_CHUNK).expect("the stray chunk frames");
+        assert_eq!(reasons(&stray), [TerminalImageRejectionReason::MalformedControl]);
+        assert!(replies(&stray).is_empty());
     }
 
     /// A transfer accepted while enabled is dropped by the first image string
