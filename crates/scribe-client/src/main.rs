@@ -21312,6 +21312,11 @@ fn on_welcome(
     }
     if let Ok(mut boards) = ctx.beads_boards.lock() {
         boards.set_flow_enabled(beads_flow);
+        // The server dropped its focused-issue bindings with the old
+        // connection and will not send their clears on this one.
+        if boards.reconnected() {
+            ctx.generation.bump();
+        }
     }
     tracing::info!(
         adopted = ?registry.adopted_window(),

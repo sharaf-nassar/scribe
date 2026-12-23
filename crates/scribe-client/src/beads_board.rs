@@ -452,6 +452,20 @@ impl BeadsBoards {
         }
     }
 
+    /// Forget every live-agent binding because the server connection was
+    /// replaced. Returns whether any was held, so the caller can repaint.
+    ///
+    /// The server drops its own bindings when the owner connection goes away
+    /// and never replays them on attach, so after a reconnect it holds none.
+    /// A binding kept here could then never be cleared: the server skips the
+    /// clear for a session it already considers unbound. A still-running
+    /// agent gets its halo back the next time it reports its issue.
+    pub fn reconnected(&mut self) -> bool {
+        let had_bindings = !self.live_issues.is_empty();
+        self.live_issues.clear();
+        had_bindings
+    }
+
     /// Issues a live session in this window is on, for the Flow renderer.
     #[must_use]
     pub fn live_issue_ids(&self) -> HashSet<String> {
@@ -5400,6 +5414,29 @@ mod tests {
         assert!(boards.set_focused_issue(second, None), "session end clears the binding");
         assert!(boards.live_issue_ids().is_empty());
         assert!(!boards.set_focused_issue(second, None), "clearing twice changes nothing");
+    }
+
+    /// The server forgets its bindings with the connection, so a reconnect has
+    /// to forget them here too or the later clear never arrives.
+    // @lat: [[client#Client#Beads Flow Layout Engine#Reading liveness from a node]]
+    #[test]
+    fn a_reconnect_drops_every_focused_issue_binding() {
+        let mut boards = BeadsBoards::default();
+        let session = SessionId::new();
+        assert!(!boards.reconnected(), "the first welcome has nothing to drop");
+
+        boards.set_focused_issue(session, Some("flow-2".into()));
+        boards.set_focused_issue(SessionId::new(), Some("flow-3".into()));
+        assert!(boards.reconnected());
+        assert!(boards.live_issue_ids().is_empty());
+
+        // The server now holds no binding for the session, so the clear it
+        // would send when the agent ends is skipped; nothing may be left for
+        // that missing frame to remove.
+        assert!(!boards.set_focused_issue(session, None));
+        // A still-running agent re-reports and gets its halo back.
+        assert!(boards.set_focused_issue(session, Some("flow-2".into())));
+        assert_eq!(boards.live_issue_ids(), HashSet::from(["flow-2".to_owned()]));
     }
 
     /// An agent moving between issues is one binding moving, never two.
