@@ -674,6 +674,32 @@ mod reply_tests {
         assert_eq!(images.state().definition_count, 0);
     }
 
+    /// A raw transmit that never says how large it is has a malformed control
+    /// set; only dimensions that were given and are too large are `E2BIG`.
+    /// An orphaned continuation chunk is the common way to get here.
+    #[test]
+    fn missing_dimensions_are_a_malformed_command_not_an_oversized_image() {
+        let mut images = session();
+        assert_eq!(
+            replies(&mut images, "\x1b_Ga=T,f=24,i=1;AQID\x1b\\"),
+            ["\x1b_Gi=1;EINVAL\x1b\\"]
+        );
+        assert_eq!(
+            replies(&mut images, "\x1b_Ga=T,f=24,s=1,i=1;AQID\x1b\\"),
+            ["\x1b_Gi=1;EINVAL\x1b\\"]
+        );
+        // A final chunk with no transfer in flight, with and without a name.
+        assert_eq!(replies(&mut images, "\x1b_Gi=1,m=0;AAAA\x1b\\"), ["\x1b_Gi=1;EINVAL\x1b\\"]);
+        assert!(replies(&mut images, "\x1b_Gm=0;AAAA\x1b\\").is_empty());
+        assert!(replies(&mut images, "\x1b_Ga=T,f=24;AQID\x1b\\").is_empty());
+        // Given and over the ceiling is still the dimension status.
+        assert_eq!(
+            replies(&mut images, "\x1b_Ga=T,f=24,s=5000,v=1,i=1;AQID\x1b\\"),
+            ["\x1b_Gi=1;E2BIG\x1b\\"]
+        );
+        assert_eq!(images.state().definition_count, 0);
+    }
+
     /// A commit that fails changes nothing, so no command in it may be told it
     /// succeeded. A failure was never going to succeed and a query changes
     /// nothing, so those two answers stand.
