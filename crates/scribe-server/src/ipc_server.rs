@@ -7654,10 +7654,11 @@ async fn beads_detail_request_root(
     workspaces.window_workspace_root(request.window_id, request.workspace_id).map(Path::to_path_buf)
 }
 
-/// Window-scoped requests, plus the three that act on this machine's app
-/// rather than on a window: quitting every client, or installing and dismissing
-/// an update. A peer controls windows, so [`remote_access`] drops those three
-/// from a remote connection before they get here.
+/// Window-scoped requests, plus those that act on this machine's app rather
+/// than on a window: quitting every client, installing or dismissing an update,
+/// checking for one, listing releases and probing the keystore. A peer controls
+/// windows, so [`remote_access`] drops those from a remote connection before
+/// they get here.
 async fn dispatch_window_message(msg: ClientMessage, context: &mut ClientDispatchContext<'_>) {
     match msg {
         ClientMessage::CloseWindow { window_id: target_window } => {
@@ -16151,6 +16152,38 @@ mod tests {
 
         assert_eq!(window, None, "the probe is a one-shot action, not a window claim");
         assert!(shares.read().await.is_empty(), "no phantom legacy window is registered");
+        let reply = read_message::<ServerMessage, _>(&mut client).await.expect("probe reply");
+        assert!(matches!(reply, ServerMessage::EnvPreflightResult { ok: true, error: None }));
+    }
+
+    #[tokio::test]
+    async fn a_peer_cannot_probe_the_hosts_keystore() {
+        ENV_PREFLIGHT_PROBE_STUBBED.with(|stubbed| stubbed.set(true));
+        let server = transfer_server_state(
+            Arc::new(RwLock::new(WorkspaceManager::new(Vec::new()))),
+            new_live_session_registry(),
+            new_window_shares(),
+        );
+        let (writer, mut client) = ci_test_writer();
+        let attached_ids = AttachedSessionIds::default();
+        let mut context = ClientDispatchContext {
+            server: &server,
+            writer: &writer,
+            attached_ids: &attached_ids,
+            window_id: WindowId::new(),
+            is_remote: true,
+        };
+
+        dispatch_message(ClientMessage::EnvPreflight, &mut context).await;
+        send_error(&writer, "sent after the peer's probe").await;
+        context.is_remote = false;
+        dispatch_message(ClientMessage::EnvPreflight, &mut context).await;
+        ENV_PREFLIGHT_PROBE_STUBBED.with(|stubbed| stubbed.set(false));
+
+        // The peer's probe was dropped unanswered, so the marker comes first
+        // and only the host's own probe has a result.
+        let marker = read_message::<ServerMessage, _>(&mut client).await.expect("marker");
+        assert!(matches!(marker, ServerMessage::Error { .. }), "{marker:?}");
         let reply = read_message::<ServerMessage, _>(&mut client).await.expect("probe reply");
         assert!(matches!(reply, ServerMessage::EnvPreflightResult { ok: true, error: None }));
     }

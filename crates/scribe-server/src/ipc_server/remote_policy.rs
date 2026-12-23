@@ -31,6 +31,11 @@ pub(super) fn remote_access(msg: &ClientMessage) -> RemoteAccess {
         ClientMessage::QuitAll
         | ClientMessage::TriggerUpdate
         | ClientMessage::DismissUpdate
+        // Its update check, release notes and keystore probe. Only this
+        // machine's settings window asks for them, on a local socket.
+        | ClientMessage::CheckForUpdates
+        | ClientMessage::ListReleases
+        | ClientMessage::EnvPreflight
         // This machine's own tailnet and LAN view, and its approval prompt.
         | ClientMessage::ListRemotePeers
         | ClientMessage::ListLanPeers
@@ -86,13 +91,10 @@ pub(super) fn remote_access(msg: &ClientMessage) -> RemoteAccess {
         | ClientMessage::CloseWindow { .. }
         | ClientMessage::DismissCiRun { .. }
         | ClientMessage::SetCiRunDetailsInterest { .. }
-        | ClientMessage::CheckForUpdates
-        | ClientMessage::ListReleases
         | ClientMessage::ListWindows
         | ClientMessage::DispatchAction { .. }
         | ClientMessage::ActionCompleted { .. }
         | ClientMessage::AgentPromptResponse { .. }
-        | ClientMessage::EnvPreflight
         | ClientMessage::TransferWorkspace { .. }
         | ClientMessage::MoveWorkspace { .. }
         | ClientMessage::TransferTab { .. } => RemoteAccess::Peer,
@@ -115,10 +117,12 @@ pub(super) mod tests {
     use std::path::PathBuf;
 
     /// The variants a remote desktop cannot have dispatched today.
-    const LOCAL_ONLY: [&str; 20] = [
+    const LOCAL_ONLY: [&str; 23] = [
         "AddCurrentNetworkTrusted",
         "AgentRequest",
+        "CheckForUpdates",
         "DismissUpdate",
+        "EnvPreflight",
         "GetLanDialIdentity",
         "GetLanEnv",
         "GetRemoteEnv",
@@ -127,6 +131,7 @@ pub(super) mod tests {
         "LanApprovalDecision",
         "LanHello",
         "ListLanPeers",
+        "ListReleases",
         "ListRemotePeers",
         "ListTrustedDevices",
         "ListTrustedNetworks",
@@ -139,12 +144,11 @@ pub(super) mod tests {
     ];
 
     /// The variants a remote desktop reaches the handler of today.
-    const PEER: [&str; 42] = [
+    const PEER: [&str; 39] = [
         "ActionCompleted",
         "AgentPromptResponse",
         "AttachSessions",
         "BeadsIssueWrite",
-        "CheckForUpdates",
         "ClipboardBridgeReadReply",
         "ClipboardPromptResponse",
         "CloseSession",
@@ -155,10 +159,8 @@ pub(super) mod tests {
         "CreateWorkspace",
         "DismissCiRun",
         "DispatchAction",
-        "EnvPreflight",
         "FocusChanged",
         "KeyInput",
-        "ListReleases",
         "ListSessions",
         "ListWindows",
         "MirrorClose",
@@ -369,6 +371,17 @@ pub(super) mod tests {
 
     fn names_classified(samples: &[ClientMessage], class: RemoteAccess) -> BTreeSet<String> {
         samples.iter().filter(|msg| remote_access(msg) == class).map(variant_name).collect()
+    }
+
+    #[test]
+    fn the_settings_windows_requests_stay_on_the_owning_machine() {
+        for request in [
+            ClientMessage::CheckForUpdates,
+            ClientMessage::ListReleases,
+            ClientMessage::EnvPreflight,
+        ] {
+            assert_eq!(remote_access(&request), RemoteAccess::LocalOnly, "{request:?}");
+        }
     }
 
     // @lat: [[test#Test Harness#Server lifecycle#A remote desktop's reach is a pinned table]]
