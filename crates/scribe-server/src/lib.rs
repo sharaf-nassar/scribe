@@ -12,6 +12,8 @@ pub mod git_ref_watcher;
 pub mod github_ci;
 pub mod handoff;
 #[cfg(test)]
+mod handoff_golden_tests;
+#[cfg(test)]
 mod handoff_tests;
 pub mod hook_ingress;
 pub mod image_sharing_probe;

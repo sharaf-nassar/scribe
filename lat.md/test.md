@@ -4987,6 +4987,16 @@ The test proves the takeover mechanism, not the absence of a gap: the rename is 
 
 Named serialization, restore, activation, and re-export preserve each session's environment window and envelope ids so the successor can delete the original envelope on clean close.
 
+### Golden payloads still decode
+
+Committed handoff payloads decode with the current types, pass the version gate, and lose no key or value when written back.
+
+[[crates/scribe-server/src/handoff_golden_tests.rs]] holds one fixture per handoff version under `crates/scribe-server/tests/fixtures/handoff/`, written once by an ignored generator from a deterministic state: fixed ids, six sessions with every optional field present and one with every optional field absent, every AI state and provider, each paused-framer state produced by driving real Kitty and Sixel bytes through the image ingress, every CI rollup, and every transfer and move outcome. The round-trip tests elsewhere encode and decode with one build, so a rename in a nested protocol, AI-state, CI or image type moves sender and receiver together; these bytes do not move.
+
+Decoding alone is not enough, because almost every handoff field is `#[serde(default)]` and a renamed one still decodes — as its default. The test therefore re-encodes what it decoded and compares the two as untyped MessagePack: a key the current types add is fine, a key or value they drop fails. Landmark tests then compare literals, restore the first session's replay into a fresh terminal, and stage each carried image state onto a fresh session.
+
+Fixtures are appended when the handoff version is bumped and never regenerated; the generator refuses to overwrite one. A failure is a wire break that needs a compat shim or a version bump. `v8.msgpack` was written by the tree that added the test rather than by the first v8 release, so it pins the encoding from that point on.
+
 ## macOS updater bundle swap
 
 Unit tests for [[crates/scribe-server/src/updater/macos_install.rs#swap_bundle_from_dmg]], the mount-and-replace step of the macOS install, driven through a fake host so the mount lifecycle and rollback ordering are proven without a DMG.
