@@ -7736,6 +7736,7 @@ async fn handle_create_session(
     let valid_target = |wm: &WorkspaceManager| {
         !context.is_remote || wm.accepts_remote_session(context.window_id, request.workspace_id)
     };
+    retry_config_on_fallback(context).await;
     // Every refusal below names the request it refuses.
     let create_launch_id = request.env_envelope_id.clone();
     if context.is_remote && !valid_target(&*context.server.workspace_manager.read().await) {
@@ -7788,6 +7789,7 @@ async fn handle_create_session(
     };
 
     let seeded_recovery = seed_recovered_scrollback(&mut session, context).await;
+    let seeded_notice = seed_config_fallback_notice(&mut session, &context.server.config).await;
 
     announce_created_session(context, session_id, request.workspace_id, &session).await;
 
@@ -7820,13 +7822,74 @@ async fn handle_create_session(
     // text-only forever and no application running in it is ever answered.
     let _ = admit_image_capable_sessions(vec![session_id], Vec::new(), context).await;
     attached_insert(context.attached_ids, session_id).await;
-    if seeded_recovery {
-        // A fresh session streams from byte zero, so the seeded history needs
+    if seeded_recovery || seeded_notice {
+        // A fresh session streams from byte zero, so the seeded content needs
         // one full replay to reach the client; the drain task sends it after
         // the queued `SessionCreated`, and live output follows it in order.
         context.writer.mark_session_replay_dirty(session_id);
-        info!(%session_id, "seeded recovered scrollback into a replayed session");
+        info!(%session_id, seeded_recovery, seeded_notice, "seeded a new session's terminal");
     }
+}
+
+/// While the server is on the config fallback, look at the file again before
+/// a local create.
+///
+/// A client asks for a reload when it sees `config.toml` change, so a file
+/// repaired while no client was watching would otherwise leave the server on
+/// the fallback until the file changed again. Retrying here means the session
+/// about to be created starts from the real config as soon as there is one,
+/// and the notice it gets otherwise always states the file's current problem.
+/// A remote peer never makes this machine re-read its file.
+async fn retry_config_on_fallback(context: &ClientDispatchContext<'_>) {
+    if !context.is_remote && context.server.config.fallback_error().is_some() {
+        Box::pin(handle_config_reloaded(context.server)).await;
+    }
+}
+
+/// How much of a config load error a terminal is shown.
+const CONFIG_NOTICE_REASON_CHARS: usize = 200;
+
+/// The lines a new session opens with while the server runs on the fail-closed
+/// config fallback, so the person at the terminal learns that `config.toml`
+/// was not applied and what that turned off.
+///
+/// Only the first line of the error is shown, with control characters
+/// removed: a TOML error goes on to quote the offending line of the file, and
+/// nothing from the file may reach a terminal as escape sequences.
+// @lat: [[server#Configuration#Startup fallback]]
+fn config_fallback_notice(load_error: &str) -> String {
+    let reason: String = load_error
+        .lines()
+        .next()
+        .unwrap_or_default()
+        .chars()
+        .filter(|c| !c.is_control())
+        .take(CONFIG_NOTICE_REASON_CHARS)
+        .collect();
+    format!(
+        "\x1b[0m\x1b[2m\u{2500}\u{2500} scribe: config.toml was not applied ({reason}) \u{2500}\u{2500}\r\n\
+         \u{2500}\u{2500} restricted settings are in effect until it loads: no OSC 52 clipboard, \
+         terminal images, remote access, agent API or update checks \u{2500}\u{2500}\x1b[22m\r\n"
+    )
+}
+
+/// Paint [`config_fallback_notice`] into a not-yet-started session's Term
+/// while the server is on the fallback; returns whether anything was painted.
+///
+/// A terminal the server just created is the one surface every client already
+/// renders, so this needs no protocol change. It runs before the reader
+/// exists, after any recovered scrollback, so the shell's first output lands
+/// below it. Sessions that were already running are left alone: writing into
+/// their screens would corrupt whatever is drawing there.
+async fn seed_config_fallback_notice(
+    session: &mut crate::session_manager::ManagedSession,
+    config: &crate::config::CurrentConfig,
+) -> bool {
+    let Some(load_error) = config.fallback_error() else { return false };
+    let notice = config_fallback_notice(&load_error);
+    let mut term_guard = session.term.lock().await;
+    session.ansi_processor.advance(&mut *term_guard, notice.as_bytes());
+    true
 }
 
 /// Take the recovered replay this launch names, if any, and seed it into the
@@ -10255,6 +10318,7 @@ async fn handle_config_reloaded(server: &IpcServerState) {
     };
 
     server.agent_api.refresh_policy(cfg.agent_api.clone());
+    server.updater_handle.reconfigure(&cfg.update);
 
     let sessions = live_sessions.read().await;
     let mut changed_windows = HashSet::new();
@@ -10370,7 +10434,8 @@ impl LiveSession {
 }
 
 /// Apply a reloaded server config to sessions. New ones: the manager's
-/// [`SessionDefaults`], of which this is the only writer after startup. Live
+/// [`SessionDefaults`] and shell-integration switch, of which this is the
+/// only writer after startup. Live
 /// ones: refresh the alacritty `TermConfig`, the scrollback cap, the
 /// AI-scrollback flag, and the OSC 52 `ClipboardPolicyConfig` snapshot
 /// (FR-010). Both from the one `cfg`, so a session created during the walk
@@ -10392,6 +10457,7 @@ async fn apply_reload_to_sessions(
     let new_scrollback = defaults.scrollback_lines;
     let term_config = build_term_config(new_scrollback);
     session_manager.set_session_defaults(defaults);
+    session_manager.set_shell_integration_enabled(cfg.shell_integration_enabled);
     let staged: Vec<ReloadTarget> = {
         let sessions = live_sessions.read().await;
         sessions.iter().map(|(&id, session)| session.stage_for_reload(id)).collect()
@@ -17369,6 +17435,96 @@ mod tests {
         );
     }
 
+    /// The text on a Term's visible grid, one string per row.
+    async fn visible_rows(
+        term: &Arc<
+            Mutex<alacritty_terminal::Term<scribe_pty::event_listener::ScribeEventListener>>,
+        >,
+    ) -> Vec<String> {
+        let snapshot = snapshot_term(&*term.lock().await);
+        snapshot
+            .cells
+            .chunks(usize::from(snapshot.cols))
+            .map(|row| row.iter().map(|cell| cell.c).collect::<String>().trim_end().to_owned())
+            .collect()
+    }
+
+    /// One not-yet-started session, as `handle_create_session` holds it
+    /// between taking it from the manager and starting it.
+    async fn unstarted_session() -> (ManagedSession, std::os::fd::OwnedFd) {
+        let pty = nix::pty::openpty(None, None).unwrap();
+        let session_id = SessionId::new();
+        let state = crate::handoff::HandoffState {
+            version: 5,
+            sessions: vec![crate::handoff::HandoffSession {
+                cols: 200,
+                rows: 10,
+                ..crate::handoff::HandoffSession::minimal(session_id, WorkspaceId::new())
+            }],
+            workspaces: vec![],
+            workspace_tree: None,
+            windows: vec![],
+            ci_windows: vec![],
+            transfer_ledger: vec![],
+        };
+        let manager = SessionManager::restore_from_handoff(&state, vec![pty.master], 100);
+        (manager.take_session(session_id).await.expect("restored session"), pty.slave)
+    }
+
+    /// While the server runs on the fail-closed fallback, a new session opens
+    /// with a line saying `config.toml` was not applied and why. Once a reload
+    /// has applied the file, new sessions open clean again.
+    #[tokio::test]
+    async fn a_new_session_says_so_while_the_server_is_on_the_config_fallback() {
+        let unusable = scribe_common::error::ScribeError::ConfigError {
+            reason: String::from("config parse error: TOML parse error at line 3, column 9"),
+        };
+        let on_fallback = crate::config::CurrentConfig::at_startup(Err(unusable));
+        let (mut warned, _warned_slave) = unstarted_session().await;
+
+        assert!(seed_config_fallback_notice(&mut warned, &on_fallback).await);
+        let painted = visible_rows(&warned.term).await;
+        assert!(
+            painted.iter().any(|row| row.contains("config.toml was not applied")
+                && row.contains("TOML parse error at line 3, column 9")),
+            "the notice names the file and the reason: {painted:?}"
+        );
+        assert!(
+            painted.iter().any(|row| row.contains("restricted settings are in effect")),
+            "the notice says what the fallback means: {painted:?}"
+        );
+
+        let applied = crate::config::CurrentConfig::new(crate::config::ScribeConfig::default());
+        let (mut clean, _clean_slave) = unstarted_session().await;
+        assert!(!seed_config_fallback_notice(&mut clean, &applied).await);
+        let blank = visible_rows(&clean.term).await;
+        assert!(blank.iter().all(String::is_empty), "nothing is painted otherwise: {blank:?}");
+    }
+
+    /// A TOML error quotes the line of the file it failed on. Only its first
+    /// line is shown, without control characters and at a bounded length, so
+    /// nothing a config file contains can reach a terminal as an escape
+    /// sequence.
+    #[test]
+    fn the_fallback_notice_shows_one_sanitized_line_of_the_error() {
+        let hostile = format!(
+            "config error: parse error at line 1\x1b]52;c;aGk=\x07 {}\n  |\n1 | \x1b[2Jtheme",
+            "x".repeat(4 * CONFIG_NOTICE_REASON_CHARS)
+        );
+        let notice = config_fallback_notice(&hostile);
+
+        assert!(notice.contains("config error: parse error at line 1]52;c;aGk= xxx"));
+        assert!(!notice.contains("theme"), "later lines of the error are dropped");
+        assert!(!notice.contains("\x1b]52"), "no escape sequence from the error survives");
+        assert!(!notice.contains('\x07'));
+        assert!(
+            notice.chars().filter(|c| *c == 'x').count() < 2 * CONFIG_NOTICE_REASON_CHARS,
+            "the reason is bounded"
+        );
+        // Its own formatting is the only escape sequence left: reset, dim on, dim off.
+        assert_eq!(notice.matches('\x1b').count(), 3);
+    }
+
     async fn install_flow_owner(
         session_id: SessionId,
         live_sessions: &LiveSessionRegistry,
@@ -21451,7 +21607,11 @@ mod tests {
                 handles(&sessions, fixture.right_session),
             )
         };
-        let mut cfg = crate::config::ScribeConfig { scrollback_lines: 7, ..Default::default() };
+        let mut cfg = crate::config::ScribeConfig {
+            scrollback_lines: 7,
+            shell_integration_enabled: false,
+            ..Default::default()
+        };
         cfg.ai_terminal.preserve_ai_scrollback = false;
 
         let held = busy_term.lock().await;
@@ -21471,6 +21631,7 @@ mod tests {
         }
         // The same reload is what the next created session starts from.
         assert_eq!(fixture.server.session_manager.session_defaults(), SessionDefaults::from(&cfg));
+        assert!(!fixture.server.session_manager.shell_integration_enabled());
     }
 
     /// Wait for a parked walk of `cwd` to return and be forgotten.

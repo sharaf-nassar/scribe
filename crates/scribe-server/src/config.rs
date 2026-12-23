@@ -1,10 +1,12 @@
 use std::path::PathBuf;
 use std::sync::{Arc, PoisonError, RwLock};
 
-use tracing::{info, warn};
+use tracing::{error, info, warn};
 
+use scribe_common::agent::AgentPolicyMode;
 use scribe_common::config::{
-    AgentApiConfig, ClipboardPolicyConfig, GithubCiConfig, MAX_SCROLLBACK_LINES, RemoteConfig,
+    AgentApiConfig, ClipboardMode, ClipboardPolicyConfig, ControlAcquisition, GithubCiConfig,
+    LanRemoteConfig, MAX_SCROLLBACK_LINES, RemoteConfig, SharingMode, TerminalEnvPersistenceConfig,
     UpdateConfig,
 };
 use scribe_common::error::ScribeError;
@@ -68,6 +70,76 @@ impl Default for ScribeConfig {
     }
 }
 
+impl ScribeConfig {
+    /// What the server runs on when `config.toml` is there but cannot be
+    /// applied at startup.
+    ///
+    /// Not [`Default`], which is the config of a user who wrote nothing and is
+    /// permissive in places (OSC 52 writes allowed, images on, update checks
+    /// on). An unreadable file may have tightened any of those, and the server
+    /// cannot tell, so every setting that lets a PTY program, a remote peer, a
+    /// local agent or the network reach something is set to its most
+    /// restrictive value, spelled out here rather than inherited so that a
+    /// later change of a default cannot loosen it. Everything else keeps its
+    /// default. The limits beside a denied policy are left alone: nothing
+    /// reaches them while the policy denies.
+    // @lat: [[server#Configuration#Startup fallback]]
+    #[must_use]
+    pub fn fail_closed() -> Self {
+        Self {
+            // A PTY program may neither read nor set the host clipboard.
+            clipboard_policy: ClipboardPolicyConfig {
+                read_mode: ClipboardMode::Deny,
+                write_mode: ClipboardMode::Deny,
+                focus_gate_writes: true,
+                ..ClipboardPolicyConfig::default()
+            },
+            // No image data from a PTY program is parsed, decoded or kept.
+            images_enabled: false,
+            // No listener on the tailnet or the LAN. The sharing options only
+            // matter to a remote peer, and are the strict ones regardless.
+            remote: RemoteConfig {
+                enabled: false,
+                lan: LanRemoteConfig { enabled: false, ..LanRemoteConfig::default() },
+                sharing_mode: SharingMode::SingleController,
+                control_acquisition: ControlAcquisition::RequestAndGrant,
+                participant_limit: Some(0),
+                ..RemoteConfig::default()
+            },
+            // The local agent surface reads nothing, runs nothing, types nothing.
+            agent_api: AgentApiConfig {
+                read_metadata: AgentPolicyMode::Deny,
+                read_content: AgentPolicyMode::Deny,
+                dispatch_action: AgentPolicyMode::Deny,
+                dispatch_destructive_action: AgentPolicyMode::Deny,
+                write_input: AgentPolicyMode::Deny,
+                ..AgentApiConfig::default()
+            },
+            // Shell environments are not captured or written to disk.
+            env_persistence: TerminalEnvPersistenceConfig { enabled: false },
+            // Nothing is sent to GitHub unasked: no CI polling, and no
+            // background release checks. A check the user clicks still runs.
+            github_ci: GithubCiConfig { enabled: false },
+            update: UpdateConfig { enabled: false, ..UpdateConfig::default() },
+            // Already the protective value: an AI tool cannot erase history.
+            ai_terminal: AiTerminalConfig { preserve_ai_scrollback: true },
+            // Not trust boundaries: workspace roots, scrollback depth and
+            // shell integration keep their defaults.
+            ..Self::default()
+        }
+    }
+}
+
+/// The applied config, and why it is not the file when it is not.
+struct Applied {
+    config: Arc<ScribeConfig>,
+    /// `Some` while the server runs on [`ScribeConfig::fail_closed`] because
+    /// the file could not be applied at startup: the load error, kept current
+    /// by each reload that fails the same way. Cleared by the first reload
+    /// that succeeds.
+    fallback_error: Option<String>,
+}
+
 /// The config the server is running on, held in one place.
 ///
 /// Startup loads it once and every `ConfigReloaded` replaces it, but only
@@ -76,6 +148,13 @@ impl Default for ScribeConfig {
 /// server running on" has one answer and one failure policy, instead of each
 /// reader opening `config.toml` and inventing its own fallback.
 ///
+/// Startup never fails on the file. A server that exits over a typo cannot
+/// take a handoff, so the next package upgrade would end every running
+/// session, and under `Restart=on-failure` it would not come back either. A
+/// file that cannot be applied starts the server on
+/// [`ScribeConfig::fail_closed`] instead, with the error kept here until a
+/// reload succeeds.
+///
 /// Three readers deliberately stay outside it, each documented where it
 /// reads: the `EnvChanged` ingress gate and the spawn-time env-persistence
 /// gate, which re-read the file so that turning the feature off stops writes
@@ -83,31 +162,84 @@ impl Default for ScribeConfig {
 /// the resolved theme that this projection does not carry.
 // @lat: [[server#Configuration#Current config]]
 pub struct CurrentConfig {
-    applied: RwLock<Arc<ScribeConfig>>,
+    applied: RwLock<Applied>,
 }
 
 impl CurrentConfig {
     /// Own an already-built config.
     #[must_use]
     pub fn new(config: ScribeConfig) -> Self {
-        Self { applied: RwLock::new(Arc::new(config)) }
+        Self { applied: RwLock::new(Applied { config: Arc::new(config), fallback_error: None }) }
     }
 
-    /// Read `config.toml` for a starting server.
-    pub fn load() -> Result<Self, ScribeError> {
-        Ok(Self::new(project_config(scribe_common::config::load_config()?)))
+    /// Read `config.toml` for a starting server. Never fails: see the type's
+    /// own documentation for why a bad file must not stop the server.
+    #[must_use]
+    pub fn load_at_startup() -> Self {
+        Self::at_startup(scribe_common::config::load_config())
+    }
+
+    /// [`Self::load_at_startup`] over an already-attempted load.
+    ///
+    /// A missing file is not a failure (the loader answers it with the
+    /// defaults); only a file that is there and cannot be read or parsed
+    /// lands on the fallback.
+    pub(crate) fn at_startup(
+        loaded: Result<scribe_common::config::ScribeConfig, ScribeError>,
+    ) -> Self {
+        match loaded {
+            Ok(full) => Self::new(project_config(full)),
+            Err(load_error) => {
+                error!(
+                    error = %load_error,
+                    "config.toml could not be applied; starting on the fail-closed fallback \
+                     (OSC 52 clipboard, terminal images, remote and LAN access, the agent \
+                     API, GitHub CI tracking, env persistence and background update checks \
+                     are off) until a reload succeeds"
+                );
+                Self {
+                    applied: RwLock::new(Applied {
+                        config: Arc::new(ScribeConfig::fail_closed()),
+                        fallback_error: Some(load_error.to_string()),
+                    }),
+                }
+            }
+        }
     }
 
     /// The config last applied.
     #[must_use]
     pub fn get(&self) -> Arc<ScribeConfig> {
-        Arc::clone(&self.applied.read().unwrap_or_else(PoisonError::into_inner))
+        Arc::clone(&self.applied.read().unwrap_or_else(PoisonError::into_inner).config)
+    }
+
+    /// Why the server is running on the fail-closed fallback, if it is.
+    #[must_use]
+    pub fn fallback_error(&self) -> Option<String> {
+        self.applied.read().unwrap_or_else(PoisonError::into_inner).fallback_error.clone()
+    }
+
+    /// The history depth sessions taken over in a handoff are restored at.
+    ///
+    /// Normally the applied depth. On the fallback the user's real depth is
+    /// unknown and a restore truncates for good, so it is the documented
+    /// maximum: whatever the file says once it loads can only trim down to
+    /// what the user asked for.
+    #[must_use]
+    pub fn restore_scrollback_lines(&self) -> u32 {
+        let applied = self.applied.read().unwrap_or_else(PoisonError::into_inner);
+        if applied.fallback_error.is_some() {
+            MAX_SCROLLBACK_LINES
+        } else {
+            applied.config.scrollback_lines
+        }
     }
 
     /// Re-read `config.toml` and make it the applied config.
     ///
-    /// On failure nothing changes and the error is returned for the caller to
-    /// log: the server keeps running on what it last applied.
+    /// On failure the applied config does not change and the error is returned
+    /// for the caller to log: the server keeps running on what it last
+    /// applied, which after a failed startup is still the fallback.
     pub fn reload(&self) -> Result<Arc<ScribeConfig>, ScribeError> {
         self.replace_with(scribe_common::config::load_config())
     }
@@ -118,9 +250,22 @@ impl CurrentConfig {
         &self,
         loaded: Result<scribe_common::config::ScribeConfig, ScribeError>,
     ) -> Result<Arc<ScribeConfig>, ScribeError> {
-        let config = Arc::new(project_config(loaded?));
-        *self.applied.write().unwrap_or_else(PoisonError::into_inner) = Arc::clone(&config);
-        Ok(config)
+        match loaded {
+            Ok(full) => {
+                let config = Arc::new(project_config(full));
+                *self.applied.write().unwrap_or_else(PoisonError::into_inner) =
+                    Applied { config: Arc::clone(&config), fallback_error: None };
+                Ok(config)
+            }
+            Err(load_error) => {
+                let mut applied = self.applied.write().unwrap_or_else(PoisonError::into_inner);
+                if let Some(reason) = applied.fallback_error.as_mut() {
+                    // Still on the fallback: say what is wrong with the file now.
+                    *reason = load_error.to_string();
+                }
+                Err(load_error)
+            }
+        }
     }
 }
 
@@ -213,6 +358,188 @@ mod tests {
             .replace_with(parsed("[terminal]\nscrollback_lines = 17\n"))
             .expect("the repaired file is applied");
         assert_eq!(current.get().scrollback_lines, 17);
+    }
+
+    /// Every setting through which a PTY program, a remote peer, a local agent
+    /// or the network reaches something, at its most restrictive value.
+    fn assert_fail_closed(cfg: &ScribeConfig) {
+        use scribe_common::config::{ClipboardMode, ControlAcquisition, SharingMode};
+
+        assert_eq!(cfg.clipboard_policy.read_mode, ClipboardMode::Deny);
+        assert_eq!(cfg.clipboard_policy.write_mode, ClipboardMode::Deny);
+        assert!(cfg.clipboard_policy.focus_gate_writes);
+        assert!(!cfg.images_enabled);
+        assert!(!cfg.remote.enabled);
+        assert!(!cfg.remote.lan.enabled);
+        assert_eq!(cfg.remote.sharing_mode, SharingMode::SingleController);
+        assert_eq!(cfg.remote.control_acquisition, ControlAcquisition::RequestAndGrant);
+        assert_eq!(cfg.remote.participant_limit, Some(0));
+        assert_eq!(cfg.agent_api.read_metadata, AgentPolicyMode::Deny);
+        assert_eq!(cfg.agent_api.read_content, AgentPolicyMode::Deny);
+        assert_eq!(cfg.agent_api.dispatch_action, AgentPolicyMode::Deny);
+        assert_eq!(cfg.agent_api.dispatch_destructive_action, AgentPolicyMode::Deny);
+        assert_eq!(cfg.agent_api.write_input, AgentPolicyMode::Deny);
+        assert!(!cfg.env_persistence.enabled);
+        assert!(!cfg.github_ci.enabled);
+        assert!(!cfg.update.enabled);
+        assert!(cfg.ai_terminal.preserve_ai_scrollback);
+    }
+
+    /// Everything that is on, allowed or open in some valid file. The fallback
+    /// has to differ from each of these, and a reload of this file has to
+    /// bring each of them back.
+    const PERMISSIVE: &str = r#"
+[terminal]
+scrollback_lines = 50000
+preserve_ai_scrollback = false
+
+[terminal.shell_integration]
+enabled = false
+
+[terminal.clipboard]
+read_mode = "allow"
+write_mode = "allow"
+
+[terminal.images]
+enabled = true
+
+[terminal.env_persistence]
+enabled = true
+
+[github_ci]
+enabled = true
+
+[agent_api]
+read_metadata = "allow"
+read_content = "prompt"
+dispatch_action = "allow"
+dispatch_destructive_action = "prompt"
+write_input = "allow"
+
+[update]
+enabled = true
+channel = "beta"
+
+[remote]
+enabled = true
+sharing_mode = "free_for_all"
+control_acquisition = "free_claim"
+participant_limit = 4
+
+[remote.lan]
+enabled = true
+"#;
+
+    /// A file that is there and cannot be applied does not stop the server.
+    /// It starts on the fail-closed fallback, with the reason kept, whether
+    /// the file is broken TOML, holds a value this build does not know, or
+    /// cannot be read at all.
+    #[test]
+    fn an_unusable_file_starts_the_server_on_the_fail_closed_fallback() {
+        let unusable = [
+            parsed("[terminal\nscrollback_lines = 5\n"),
+            parsed("[remote]\nsharing_mode = \"a_mode_from_another_build\"\n"),
+            parsed("[terminal.clipboard]\nwrite_mode = \"denny\"\n"),
+            Err(ScribeError::ConfigError {
+                reason: String::from("failed to read config.toml: Permission denied"),
+            }),
+        ];
+        for loaded in unusable {
+            let expected_reason = loaded.as_ref().err().map(ToString::to_string);
+            let current = CurrentConfig::at_startup(loaded);
+
+            assert_fail_closed(&current.get());
+            assert_eq!(current.fallback_error(), expected_reason);
+            assert!(current.fallback_error().is_some());
+        }
+    }
+
+    /// The settings that are not trust boundaries keep their defaults on the
+    /// fallback, except that sessions taken over in a handoff are restored at
+    /// the deepest history any file could have asked for.
+    #[test]
+    fn the_fallback_leaves_non_boundary_settings_at_their_defaults() {
+        let current = CurrentConfig::at_startup(parsed("not toml at all ="));
+        let fallback = current.get();
+        let default = ScribeConfig::default();
+
+        assert_eq!(fallback.scrollback_lines, default.scrollback_lines);
+        assert_eq!(fallback.workspace_roots, default.workspace_roots);
+        assert_eq!(fallback.shell_integration_enabled, default.shell_integration_enabled);
+        assert_eq!(current.restore_scrollback_lines(), scribe_common::config::MAX_SCROLLBACK_LINES);
+    }
+
+    /// A missing or empty file is the defaults, not the fallback: nothing
+    /// failed, so nothing is tightened and no reason is recorded.
+    #[test]
+    fn a_file_that_loads_is_applied_as_written() {
+        let current = CurrentConfig::at_startup(parsed(""));
+        assert!(current.fallback_error().is_none());
+        assert_eq!(
+            current.get().clipboard_policy,
+            scribe_common::config::ClipboardPolicyConfig::default()
+        );
+        assert!(current.get().images_enabled);
+
+        let written = CurrentConfig::at_startup(parsed(PERMISSIVE));
+        assert!(written.fallback_error().is_none());
+        assert_eq!(written.restore_scrollback_lines(), 50_000);
+    }
+
+    /// The fallback is not sticky. A reload that still fails keeps it and
+    /// reports the file's current problem; the first reload that parses
+    /// replaces every fallback value with what the file says.
+    #[test]
+    fn a_valid_file_after_a_fallback_replaces_it_with_the_real_config() {
+        use scribe_common::config::{
+            ClipboardMode, ControlAcquisition, SharingMode, UpdateChannel,
+        };
+
+        let current = CurrentConfig::at_startup(parsed("[terminal\n"));
+        let first_reason = current.fallback_error().expect("on the fallback");
+
+        let still_broken = current.replace_with(parsed("[update]\nchannel = \"nightly\"\n"));
+        assert!(still_broken.is_err());
+        assert_fail_closed(&current.get());
+        let second_reason = current.fallback_error().expect("still on the fallback");
+        assert_ne!(second_reason, first_reason, "the reason follows the file");
+
+        let applied = current.replace_with(parsed(PERMISSIVE)).expect("the repaired file loads");
+        assert!(current.fallback_error().is_none());
+        assert_eq!(current.restore_scrollback_lines(), 50_000);
+        for cfg in [applied, current.get()] {
+            assert_eq!(cfg.scrollback_lines, 50_000);
+            assert!(!cfg.shell_integration_enabled);
+            assert!(!cfg.ai_terminal.preserve_ai_scrollback);
+            assert_eq!(cfg.clipboard_policy.read_mode, ClipboardMode::Allow);
+            assert_eq!(cfg.clipboard_policy.write_mode, ClipboardMode::Allow);
+            assert!(!cfg.clipboard_policy.focus_gate_writes);
+            assert!(cfg.images_enabled);
+            assert!(cfg.env_persistence.enabled);
+            assert!(cfg.github_ci.enabled);
+            assert_eq!(cfg.agent_api.read_metadata, AgentPolicyMode::Allow);
+            assert_eq!(cfg.agent_api.read_content, AgentPolicyMode::Prompt);
+            assert_eq!(cfg.agent_api.dispatch_action, AgentPolicyMode::Allow);
+            assert_eq!(cfg.agent_api.dispatch_destructive_action, AgentPolicyMode::Prompt);
+            assert_eq!(cfg.agent_api.write_input, AgentPolicyMode::Allow);
+            assert!(cfg.update.enabled);
+            assert_eq!(cfg.update.channel, UpdateChannel::Beta);
+            assert!(cfg.remote.enabled);
+            assert!(cfg.remote.lan.enabled);
+            assert_eq!(cfg.remote.sharing_mode, SharingMode::FreeForAll);
+            assert_eq!(cfg.remote.control_acquisition, ControlAcquisition::FreeClaim);
+            assert_eq!(cfg.remote.participant_limit, Some(4));
+        }
+    }
+
+    /// A reload that fails while a real config is applied records no fallback
+    /// reason: the server is still running what the user last gave it.
+    #[test]
+    fn a_failed_reload_of_a_real_config_is_not_a_fallback() {
+        let current = CurrentConfig::at_startup(parsed(PERMISSIVE));
+        assert!(current.replace_with(parsed("[terminal\n")).is_err());
+        assert!(current.fallback_error().is_none());
+        assert!(current.get().images_enabled, "the last applied config stays");
     }
 
     #[test]
