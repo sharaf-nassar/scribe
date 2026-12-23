@@ -929,6 +929,9 @@ struct PtyReaderState {
     /// a session being handed to a successor stops consuming its PTY (see
     /// [`crate::session_exit::ReaderPause`]).
     pause: PauseWaiter,
+    /// When the settle that precedes a park must end; `None` while no pause
+    /// is in progress. See [`settle_then_park`].
+    pause_settle_until: Option<tokio::time::Instant>,
     ansi_processor: AnsiProcessor,
     osc_parser: VteParser,
     event_rx: tokio::sync::mpsc::UnboundedReceiver<SessionEvent>,
@@ -8080,6 +8083,7 @@ fn spawn_pty_reader(inputs: PtyReaderInputs, runtime: SessionRuntimeContext<'_>)
         pty_read: inputs.pty_read,
         cancel: exit_gate.subscribe(),
         pause: exit_gate.subscribe_pause(),
+        pause_settle_until: None,
         handles: inputs.handles,
         ansi_processor: inputs.ansi_processor,
         osc_parser: inputs.osc_parser,
@@ -11353,15 +11357,20 @@ async fn next_pty_read_action(state: &mut PtyReaderState, buf: &mut [u8]) -> Pty
     // Ahead of the select, so a requested pause wins over every arm that
     // would read the PTY or mutate the Term and image seam, the sync-timeout
     // arm included. The arm inside the select only wakes a reader that is
-    // already waiting; this check is what stops the next read.
+    // already waiting; this check is what takes the reader out of it.
     if state.pause.is_requested() {
-        return park_reader_while_paused(state).await;
+        return settle_then_park(state, buf).await;
     }
+    state.pause_settle_until = None;
 
     let Some(read_result) = select_pty_read_or_clipboard(state, buf).await else {
         return PtyReadAction::Continue;
     };
+    read_action(state, read_result)
+}
 
+/// What the reader loop does with one finished read.
+fn read_action(state: &PtyReaderState, read_result: ReadResult) -> PtyReadAction {
     match read_result {
         ReadResult::Data(n) => PtyReadAction::Data(n),
         ReadResult::Eof => PtyReadAction::End(ReaderStop::Eof),
@@ -11373,27 +11382,113 @@ async fn next_pty_read_action(state: &mut PtyReaderState, buf: &mut [u8]) -> Pty
     }
 }
 
-/// Park this reader for a handoff pause: acknowledge, then issue no read until
-/// the pause is lifted or the session is cancelled.
+/// How long a reader asked to pause waits for output that is already on its
+/// way before it decides the stream has gone quiet.
+const PAUSE_SETTLE_QUIET_GAP: std::time::Duration = std::time::Duration::from_millis(5);
+
+/// The most time a reader spends settling before it parks regardless. Well
+/// inside [`READER_PAUSE_TIMEOUT`], so settling never looks like a wedge.
+const PAUSE_SETTLE_MAX: std::time::Duration = std::time::Duration::from_millis(100);
+
+/// Bring this reader to rest for a handoff pause: take the output that is
+/// already arriving, apply what a synchronized update is holding back, then
+/// park without issuing another read until the pause lifts or the session is
+/// cancelled.
 ///
-/// Called between chunks only, so the Term, the image seam, and the framer are
-/// exactly as the last completed chunk left them for as long as the reader
-/// stays here. Nothing is consumed while parked: output the child writes waits
-/// in the kernel's PTY buffer, and queued clipboard commands wait in their
-/// channel, for whichever server reads next. A successful handoff never
-/// resumes, so this task simply ends with the process.
+/// # Why the reader does not park the instant it is asked
 ///
-/// Cancellation still wins, so a close or shutdown that lands during a pause
-/// stops the reader through the ordinary exit funnel instead of waiting on a
-/// resume that may never come.
-async fn park_reader_while_paused(state: &mut PtyReaderState) -> PtyReadAction {
+/// Everything this process has read must be in the Term the handoff
+/// snapshots, because the successor only ever sees what is still in the
+/// kernel. Three places can hold consumed bytes back from the Term:
+///
+/// * **A read boundary inside a sequence.** The kernel hands output over in
+///   pieces, so a chunk can end inside a UTF-8 character or an escape
+///   sequence. The first part then sits in the text parser, or in a PTY
+///   filter's partial match (`Ed3Filter`, `ClaudePickerTruncationFilter`),
+///   and none of that state crosses a handoff. The reader therefore keeps
+///   reading while output is still arriving and parks at the first gap of
+///   [`PAUSE_SETTLE_QUIET_GAP`]: a program writes a sequence whole, so a gap
+///   between its writes is a boundary between sequences.
+/// * **A synchronized update (DEC 2026).** The ANSI processor buffers a whole
+///   frame, up to megabytes, until its end marker or a 150 ms timeout. A
+///   parked reader never reaches that timeout, so the buffer is flushed here
+///   exactly as the timeout would have flushed it. The successor then draws
+///   the rest of the frame as it arrives instead of losing its beginning.
+/// * **A filter's held prefix that never completed.** Deliberately left held.
+///   Flushing it would feed the Term and every client the first half of an
+///   escape sequence, and on a failed handoff it would let through the very
+///   sequence the filter exists to drop once the rest arrived. It can only
+///   remain when output never paused for the whole of [`PAUSE_SETTLE_MAX`],
+///   or the program itself stopped mid-sequence; those bytes are lost to the
+///   successor together with the parser's own partial state.
+///
+/// Settling runs one read at a time through the ordinary loop: a chunk goes
+/// back to `pty_reader_task` to be processed like any other and the reader
+/// returns here, so the acknowledgement always follows the last byte applied.
+///
+/// # Parked
+///
+/// Nothing is consumed while parked: output the child writes waits in the
+/// kernel's PTY buffer, and queued clipboard commands wait in their channel,
+/// for whichever server reads next. A successful handoff never resumes, so
+/// this task simply ends with the process. Cancellation still wins, so a
+/// close or shutdown that lands during a pause stops the reader through the
+/// ordinary exit funnel instead of waiting on a resume that may never come.
+async fn settle_then_park(state: &mut PtyReaderState, buf: &mut [u8]) -> PtyReadAction {
+    let now = tokio::time::Instant::now();
+    let settle_until = *state.pause_settle_until.get_or_insert(now + PAUSE_SETTLE_MAX);
+    let settle_left = settle_until.saturating_duration_since(now);
+    if !settle_left.is_zero() {
+        let quiet_gap = settle_left.min(PAUSE_SETTLE_QUIET_GAP);
+        let read = tokio::select! {
+            () = state.cancel.cancelled() => return PtyReadAction::End(ReaderStop::Cancelled),
+            () = state.pause.resumed() => return PtyReadAction::Continue,
+            read = tokio::time::timeout(quiet_gap, read_pty_bytes(&mut state.pty_read, buf)) => read,
+        };
+        if let Ok(read_result) = read {
+            return read_action(state, read_result);
+        }
+    }
+
+    if state.ansi_processor.sync_timeout().sync_timeout().is_some() {
+        flush_pending_sync_update(state).await;
+    }
+
     state.handles.exit_gate.set_reader_parked(true);
     let action = tokio::select! {
         () = state.cancel.cancelled() => PtyReadAction::End(ReaderStop::Cancelled),
         () = state.pause.resumed() => PtyReadAction::Continue,
     };
     state.handles.exit_gate.set_reader_parked(false);
+    state.pause_settle_until = None;
     action
+}
+
+/// Apply the bytes a synchronized update is still buffering and leave sync
+/// mode, as the update's own timeout does.
+///
+/// Shared by the sync-timeout arm of the read select and by
+/// [`settle_then_park`], which must not park with consumed bytes still
+/// outside the Term.
+async fn flush_pending_sync_update(state: &mut PtyReaderState) {
+    let images_handle = Arc::clone(&state.handles.terminal_images);
+    let mut images = images_handle.lock().await;
+    let span =
+        stop_term_sync(&state.handles.term, &images.grid_observer(), &mut state.ansi_processor)
+            .await;
+    state.handles.search_cache.invalidate();
+    state.handles.term_commit.advance(1);
+    crate::state_dump::mark_dirty();
+    publish_grid_span(
+        state.session_id,
+        &mut images,
+        &span,
+        &state.handles.client_writer,
+        &state.handles.image_sharing,
+    );
+    images.set_presentation_pending(false);
+    drop(images);
+    maybe_capture_preserved_ai_scrollback_baseline(state).await;
 }
 
 /// Race a PTY read against the reader's cancellation signal, the handoff pause
@@ -11402,8 +11497,8 @@ async fn park_reader_while_paused(state: &mut PtyReaderState) -> PtyReadAction {
 /// produced bytes (or an error/EOF) or the reader was cancelled, and `None`
 /// when a pause was requested, the sync timeout fired, or a clipboard command
 /// was consumed — all "continue the outer loop" signals for
-/// [`next_pty_read_action`], which parks on a requested pause before it comes
-/// back here.
+/// [`next_pty_read_action`], which settles and parks on a requested pause
+/// before it comes back here.
 ///
 /// Every branch is cancel-safe (`AsyncReadExt::read`,
 /// [`next_clipboard_command`], `sleep_until`, and the gate's `watch`-backed
@@ -11417,16 +11512,7 @@ async fn select_pty_read_or_clipboard(
         tokio::pin!(sleep);
         tokio::select! {
             () = &mut sleep => {
-                let images_handle = Arc::clone(&state.handles.terminal_images);
-                let mut images = images_handle.lock().await;
-                let span = stop_term_sync(&state.handles.term, &images.grid_observer(), &mut state.ansi_processor).await;
-                state.handles.search_cache.invalidate();
-                state.handles.term_commit.advance(1);
-                crate::state_dump::mark_dirty();
-                publish_grid_span(state.session_id, &mut images, &span, &state.handles.client_writer, &state.handles.image_sharing);
-                images.set_presentation_pending(false);
-                drop(images);
-                maybe_capture_preserved_ai_scrollback_baseline(state).await;
+                flush_pending_sync_update(state).await;
                 None
             }
             () = state.cancel.cancelled() => Some(ReadResult::Cancelled),
