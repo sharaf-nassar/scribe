@@ -460,7 +460,7 @@ User keystrokes travel from the client through IPC to the server, which writes t
 
 Keyboard-originated input is marked so the server can clear persisted attention states before the next reconnect or handoff snapshot.
 
-With session controls negotiated, [[crates/scribe-client/src/ipc_bridge.rs#IpcSink#atomic_paste]] sends up to 4 MiB in one `PasteInput`. The server checks the generation and owns the bracketed-paste transaction. Older hosts receive `KeyInput` chunks of at most 4 KiB. [[server#Remote Control#Remote input scheduling]] keeps remote keys, pastes and focus reports ordered per session so one blocked PTY does not stop other panes.
+With session controls negotiated, [[crates/scribe-client/src/ipc_bridge.rs#IpcSink#atomic_paste]] sends up to 4 MiB in one `PasteInput`. The server checks the generation and owns the bracketed-paste transaction. Older hosts receive `KeyInput` chunks of at most 4 KiB. [[server#Sessions#Input lanes]] keep keys, pastes and focus reports ordered per session so one blocked PTY does not stop other panes.
 
 ### Read Path
 

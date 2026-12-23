@@ -280,6 +280,20 @@ Shell integration can also emit OSC 1337 `ScribeContext` metadata describing whe
 
 Terminal query callbacks share that same reader-task path. Clipboard loads, text-area-size reports, device-status replies, and dynamic colour queries are written back to the PTY from the live session state; colour queries fall back to the configured Scribe theme so foreground/background-sensitive TUIs see the real palette.
 
+### Input lanes
+
+Every connection queues keys, pastes and focus reports per session in [[crates/scribe-server/src/ipc_server/input_lanes.rs#Pending]] and reads on. A PTY whose program stopped reading holds only that session's lane.
+
+The loop used to await each local write before it read the next frame. A paste larger than the PTY holds, into a pane running a build or `sleep`, parked the window's only connection: no input reached other panes, no `Resize` or `CloseSession` was served, and a client that quit left its window registered until the program read or died. Remote connections had lanes first; local ones now use the same ones.
+
+Only the head of a session's lane runs, so a session's input stays in the order it was sent. The loop polls the lanes before it dispatches the next frame, so input the PTY takes at once is still written ahead of the frame behind it. Input that has to wait is overtaken: a `Resize` or a `CloseSession` for the stuck pane is served while its paste waits. Input for the stuck pane itself, a Ctrl+C included, stays in order behind that paste. Every job races its session's exit gate, so closing a session discards what was queued for it.
+
+What a full lane, a failed write and a disconnect do depends on the [[crates/scribe-server/src/ipc_server/input_lanes.rs#Sender]]. A local window is never disconnected for typing into a busy program. Each of its sessions admits 1024 jobs and 8 MiB of paste text, counting the one running. Input beyond that is discarded whole and the window receives one `Error`. The lane then takes nothing until it has emptied, so the program sees everything up to a single gap and never a command with its middle missing. Other sessions are unaffected. A failed write is logged and the lane moves on.
+
+When a local connection ends, input it had already sent gets [[crates/scribe-server/src/ipc_server/input_lanes.rs#LOCAL_DRAIN_GRACE]] to reach its PTYs. That is immediate unless a program is not reading, so a script that types and hangs up is still heard. After the grace a paste that had started finishes on its own and input that had not started is discarded. A remote connection follows [[server#Remote Control#Remote input scheduling]] instead.
+
+Every desktop key, paste and focus write runs one transaction, [[crates/scribe-server/src/ipc_server/pty_input.rs#write]], whether its frame waited in a lane or was dispatched directly. It takes the session's input barrier and then the PTY writer, asks the caller and the input authority again before the first byte, and holds the barrier to the last one. Cancelling the session's exit gate ends it at any point. Mobile and agent input take the same two locks in the same order under their own deadlines.
+
 ### Detach and Reattach
 
 Client disconnection clears the client writer, while PTY EOF removes that session from live and ownership state before reconnect or handoff.
@@ -2220,11 +2234,9 @@ When a sleeping laptop loses its connection, [[crates/scribe-server/src/ipc_serv
 
 ### Remote input scheduling
 
-[[crates/scribe-server/src/ipc_server/remote_input.rs#Pending]] keeps remote keys, paste and focus events ordered per session. A stalled PTY does not block other panes or the window's link probes.
+A remote desktop's [[server#Sessions#Input lanes]] are exact or the connection ends, where a local window's lose only what does not fit. A stalled PTY does not block other panes or the window's link probes.
 
 The connection admits at most 1024 input jobs and 8 MiB of paste text, counting active jobs. Overflow closes the stream instead of dropping a command prefix. Before starting a write the server checks attachment and ownership, then rechecks control and generation on each writable attempt. No window registry lock spans a blocked write. Disconnect cancels unstarted jobs. An already started transaction retains its handoff guard through the final byte, including a bracketed paste's end marker, unless the session ends. Input never retries on another connection.
-
-Every desktop key, paste and focus write runs one transaction, [[crates/scribe-server/src/ipc_server/pty_input.rs#write]], whether its frame waited in a lane or was dispatched directly. It takes the session's input barrier and then the PTY writer, asks the caller and the input authority again before the first byte, and holds the barrier to the last one. Cancelling the session's exit gate ends it at any point. Mobile and agent input take the same two locks in the same order under their own deadlines.
 
 ### Disable and Sever
 
