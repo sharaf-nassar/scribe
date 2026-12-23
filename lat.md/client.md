@@ -4414,6 +4414,8 @@ Each connection reports how it ended as a [[crates/scribe-client/src/remote_conn
 
 A failed first launch and a last terminal exiting while disconnected are different cases. If no terminal was acknowledged and the new inventory is still empty, the initial shell can start. If previously attached sessions are all gone, the window exits as it would after a live last-session exit. A retired stream loses its clipboard jobs, consent prompts and capability state. The next stream must receive `Welcome` before dispatching application work.
 
+[[crates/scribe-client/src/remote_connection.rs#RemoteGate]] holds those admission rules for a remote host's frames. [[crates/scribe-client/src/remote_connection.rs#RemoteGate#admit]] only rules on a frame ([[crates/scribe-client/src/remote_connection.rs#Admit]]): dispatch it, dispatch it and arm the first shell, drop it, acknowledge a probe reply with or without waiting for the drain, raise the lost-control banner, end the connection, or reject the stream. [[crates/scribe-client/src/main.rs#admit_remote]] carries the ruling out, so the rules are tested as a table without a stream. The local socket has no gate.
+
 [[crates/scribe-client/src/remote_connection.rs#LinkWatch]] gives the initial inventory a fixed 20 seconds. It then queues `ListWindows` behind the attach requests. The reply shares the replay stream. [[crates/scribe-client/src/remote_connection.rs#ProgressReader]] records incoming bytes, including partial frames. Each probe has both a silence budget and a total limit. Traffic can extend the wait, but cannot substitute for `WindowList`.
 
 | Probe | Silence budget | Total limit |

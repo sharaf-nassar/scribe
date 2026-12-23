@@ -240,27 +240,50 @@ async fn welcome(server: &mut DuplexStream, window: WindowId, initial: bool) {
         read_message::<ClientMessage, _>(server).await.unwrap(),
         ClientMessage::ListSessions
     ));
-    write_message(
-        server,
-        &ServerMessage::Welcome {
-            window_id: window,
-            other_windows: vec![],
-            participant_id: Some(1),
-            clipboard_gating: true,
-            terminal_images: scribe_common::terminal_images::TerminalImageCapabilities::default(),
-            session_controls: false,
-            beads_detail: false,
-            beads_write: false,
-            beads_flow: false,
-            pi_provider: false,
-            agent_api: false,
-            workspace_transfer: false,
-            workspace_move: false,
-            tab_transfer: false,
-        },
-    )
-    .await
-    .unwrap();
+    write_message(server, &welcome_frame(window)).await.unwrap();
+}
+
+fn welcome_frame(window: WindowId) -> ServerMessage {
+    ServerMessage::Welcome {
+        window_id: window,
+        other_windows: vec![],
+        participant_id: Some(1),
+        clipboard_gating: true,
+        terminal_images: scribe_common::terminal_images::TerminalImageCapabilities::default(),
+        session_controls: false,
+        beads_detail: false,
+        beads_write: false,
+        beads_flow: false,
+        pi_provider: false,
+        agent_api: false,
+        workspace_transfer: false,
+        workspace_move: false,
+        tab_transfer: false,
+    }
+}
+
+fn window_row(window: WindowId, connected: bool, participant_count: usize) -> WindowInfo {
+    WindowInfo {
+        window_id: window,
+        session_count: 1,
+        connected,
+        workspace_names: vec![],
+        controller: None,
+        participants: vec![],
+        mode: None,
+        participant_count,
+    }
+}
+
+fn taken_over() -> ServerMessage {
+    ServerMessage::WindowTakenOver {
+        device_name: "workstation".into(),
+        login_name: scribe_common::protocol::LegacyLogin,
+    }
+}
+
+fn inventory_of(sessions: Vec<SessionInfo>) -> ServerMessage {
+    ServerMessage::SessionList { sessions, workspaces: vec![], workspace_tree: None }
 }
 
 /// Answer the handshake with one session and read up to the first probe,
@@ -339,29 +362,12 @@ async fn retry_of_an_unacknowledged_first_shell_uses_the_new_inventory() {
 
 async fn stale_owner_released(server: &mut DuplexStream, window: WindowId) {
     welcome(server, window, false).await;
-    write_message(
-        server,
-        &ServerMessage::WindowTakenOver {
-            device_name: "workstation".into(),
-            login_name: scribe_common::protocol::LegacyLogin,
-        },
-    )
-    .await
-    .unwrap();
+    write_message(server, &taken_over()).await.unwrap();
     assert!(matches!(
         read_message::<ClientMessage, _>(server).await.unwrap(),
         ClientMessage::ListWindows
     ));
-    let row = WindowInfo {
-        window_id: window,
-        session_count: 1,
-        connected: false,
-        workspace_names: vec![],
-        controller: None,
-        participants: vec![],
-        mode: None,
-        participant_count: 0,
-    };
+    let row = window_row(window, false, 0);
     write_message(server, &ServerMessage::WindowList { windows: vec![row] }).await.unwrap();
 }
 
@@ -475,4 +481,129 @@ async fn a_window_released_before_the_link_was_usable_is_rejoined_without_a_seco
     })
     .await
     .expect("the released window was not rejoined");
+}
+
+const BEFORE_WELCOME: Seen = Seen { adopted: false, first_session_list: true };
+const ADOPTED: Seen = Seen { adopted: true, first_session_list: true };
+const LISTED: Seen = Seen { adopted: true, first_session_list: false };
+
+/// Rule on `message` where the gate must not ask about attached terminals.
+fn rule(gate: &mut RemoteGate, message: &ServerMessage, seen: Seen) -> Admit {
+    gate.admit(message, seen, || panic!("only an empty first inventory asks what was attached"))
+}
+
+#[test]
+fn nothing_reaches_the_dispatcher_before_one_matching_welcome() {
+    let window = WindowId::new();
+    let bell = ServerMessage::Bell { session_id: scribe_common::ids::SessionId::new() };
+    let mut gate = RemoteGate::new(false, Some(window));
+    for early in [&bell, &inventory_of(vec![]), &taken_over(), &ServerMessage::QuitRequested] {
+        assert_eq!(
+            rule(&mut gate, early, BEFORE_WELCOME),
+            Admit::Reject("remote application frame arrived before Welcome")
+        );
+    }
+    // A sever is honoured at any point: it is the host saying why it hung up.
+    let sever = ServerMessage::RemoteDisconnect { reason: LanRefusal::Disabled };
+    assert_eq!(
+        rule(&mut gate, &sever, BEFORE_WELCOME),
+        Admit::End(LinkEnd::Severed(LanRefusal::Disabled))
+    );
+    assert_eq!(
+        rule(&mut gate, &sever, ADOPTED),
+        Admit::End(LinkEnd::Severed(LanRefusal::Disabled))
+    );
+
+    let refused = Admit::Reject("unexpected remote window assignment");
+    assert_eq!(rule(&mut gate, &welcome_frame(WindowId::new()), BEFORE_WELCOME), refused);
+    assert_eq!(rule(&mut gate, &welcome_frame(window), BEFORE_WELCOME), Admit::Dispatch);
+    assert_eq!(rule(&mut gate, &welcome_frame(window), ADOPTED), refused, "a second Welcome");
+    // A fresh window claims nothing, so the host may assign any id, once.
+    let mut fresh = RemoteGate::new(false, None);
+    assert_eq!(rule(&mut fresh, &welcome_frame(WindowId::new()), BEFORE_WELCOME), Admit::Dispatch);
+    assert_eq!(rule(&mut gate, &bell, ADOPTED), Admit::Dispatch);
+}
+
+#[test]
+fn only_the_first_probe_reply_of_an_owned_window_waits_for_the_drain() {
+    let window = WindowId::new();
+    let reply = ServerMessage::WindowList { windows: vec![window_row(window, true, 1)] };
+    let mut gate = RemoteGate::new(true, Some(window));
+    assert_eq!(rule(&mut gate, &reply, ADOPTED), Admit::Reply { after_drain: true });
+    assert_eq!(rule(&mut gate, &reply, LISTED), Admit::Reply { after_drain: false });
+
+    // A displaced connection restored nothing, so it never waits.
+    let mut displaced = RemoteGate::new(false, Some(window));
+    assert_eq!(rule(&mut displaced, &taken_over(), ADOPTED), Admit::Displaced);
+    assert_eq!(rule(&mut displaced, &reply, ADOPTED), Admit::Reply { after_drain: false });
+}
+
+#[test]
+fn an_empty_first_inventory_on_a_redial_ends_or_restarts_the_window() {
+    let window = WindowId::new();
+    let empty = inventory_of(vec![]);
+    let one = inventory_of(vec![listed_session(scribe_common::ids::SessionId::new(), None)]);
+
+    // Terminals were attached and are all gone: the window quits.
+    let mut gate = RemoteGate::new(true, Some(window));
+    assert_eq!(gate.admit(&empty, ADOPTED, || true), Admit::End(LinkEnd::SessionsGone));
+    // No terminal was ever acknowledged: the first shell may start.
+    assert_eq!(gate.admit(&empty, ADOPTED, || false), Admit::DispatchArmingShell);
+    // Every other inventory is ordinary and asks nothing.
+    assert_eq!(rule(&mut gate, &one, ADOPTED), Admit::Dispatch);
+    assert_eq!(rule(&mut gate, &empty, LISTED), Admit::Dispatch);
+    let mut first_dial = RemoteGate::new(false, Some(window));
+    assert_eq!(rule(&mut first_dial, &empty, ADOPTED), Admit::Dispatch);
+}
+
+#[test]
+fn a_displaced_connection_passes_only_what_lets_the_window_leave() {
+    let window = WindowId::new();
+    let bell = ServerMessage::Bell { session_id: scribe_common::ids::SessionId::new() };
+    let mut gate = RemoteGate::new(true, Some(window));
+    assert_eq!(rule(&mut gate, &bell, ADOPTED), Admit::Dispatch);
+    assert_eq!(rule(&mut gate, &taken_over(), ADOPTED), Admit::Displaced);
+    for dropped in [&bell, &inventory_of(vec![])] {
+        assert_eq!(rule(&mut gate, dropped, ADOPTED), Admit::Skip);
+    }
+    let closed = ServerMessage::WindowClosed { window_id: window };
+    for kept in [&ServerMessage::QuitRequested, &closed] {
+        assert_eq!(rule(&mut gate, kept, ADOPTED), Admit::Dispatch);
+    }
+    assert_eq!(rule(&mut gate, &taken_over(), ADOPTED), Admit::Displaced);
+}
+
+#[test]
+fn a_displaced_redial_ends_when_its_window_is_released() {
+    let window = WindowId::new();
+    let list = |connected, count| ServerMessage::WindowList {
+        windows: vec![window_row(WindowId::new(), false, 0), window_row(window, connected, count)],
+    };
+    let rejoin = Admit::End(LinkEnd::RejoinAvailable);
+    let waiting = Admit::Reply { after_drain: false };
+
+    // Free on the first list: the case that used to settle on "Can't reach".
+    let mut gate = RemoteGate::new(true, Some(window));
+    assert_eq!(rule(&mut gate, &taken_over(), ADOPTED), Admit::Displaced);
+    assert_eq!(rule(&mut gate, &list(false, 0), ADOPTED), rejoin);
+
+    // Still occupied, then one participant fewer: the stale seat was dropped.
+    let mut occupied = RemoteGate::new(true, Some(window));
+    assert_eq!(rule(&mut occupied, &taken_over(), ADOPTED), Admit::Displaced);
+    assert_eq!(rule(&mut occupied, &list(true, 2), ADOPTED), waiting);
+    assert_eq!(rule(&mut occupied, &list(true, 2), ADOPTED), waiting);
+    assert_eq!(rule(&mut occupied, &list(true, 1), ADOPTED), rejoin);
+
+    // Not a redial, not displaced, or a list that does not name the window:
+    // each is an ordinary probe reply.
+    let mut first_dial = RemoteGate::new(false, Some(window));
+    assert_eq!(rule(&mut first_dial, &taken_over(), ADOPTED), Admit::Displaced);
+    assert_eq!(rule(&mut first_dial, &list(false, 0), ADOPTED), waiting);
+    let mut owned = RemoteGate::new(true, Some(window));
+    assert_eq!(rule(&mut owned, &list(false, 0), ADOPTED), Admit::Reply { after_drain: true });
+    let mut unnamed = RemoteGate::new(true, Some(window));
+    assert_eq!(rule(&mut unnamed, &taken_over(), ADOPTED), Admit::Displaced);
+    let elsewhere =
+        ServerMessage::WindowList { windows: vec![window_row(WindowId::new(), false, 0)] };
+    assert_eq!(rule(&mut unnamed, &elsewhere, ADOPTED), waiting);
 }

@@ -9,7 +9,8 @@ use std::time::{Duration, SystemTime};
 
 use scribe_client::lan_dial::{LanDialError, LanDialErrorKind};
 use scribe_client::remote::{PickerKey, PickerView, ReconnectAction, ReconnectOverlay};
-use scribe_common::protocol::{LanRefusal, WindowInfo};
+use scribe_common::ids::WindowId;
+use scribe_common::protocol::{LanRefusal, ServerMessage, WindowInfo};
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::sync::{Notify, oneshot};
 use tokio::time::{Instant, sleep, timeout, timeout_at};
@@ -326,9 +327,128 @@ fn log_attempt_end(result: &Result<LinkEnd, Failure>, attempt: u32) {
 pub struct Occupancy(Option<usize>);
 
 impl Occupancy {
-    pub(super) fn released(&mut self, window: &WindowInfo) -> bool {
+    fn released(&mut self, window: &WindowInfo) -> bool {
         let previous = self.0.replace(window.participant_count);
         !window.connected || previous.is_some_and(|count| window.participant_count < count)
+    }
+}
+
+/// What the reader has already seen on this connection, as the gate needs it.
+#[derive(Debug, Clone, Copy)]
+pub struct Seen {
+    /// `Welcome` has assigned this connection its window.
+    pub adopted: bool,
+    /// No `SessionList` has been dispatched on this connection yet.
+    pub first_session_list: bool,
+}
+
+/// The gate's ruling on one frame from a remote host.
+///
+/// The gate only decides. Every effect a ruling implies is carried out by the
+/// reader, which is what lets the rules be tested without a stream.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Admit {
+    /// Hand the frame to the dispatcher.
+    Dispatch,
+    /// Dispatch it, and let the window ask for its first shell: none was ever
+    /// acknowledged and the host's inventory is still empty.
+    DispatchArmingShell,
+    /// Drop it. A displaced connection is no longer the window's.
+    Skip,
+    /// A probe reply for the watchdog. The first one of a window being
+    /// restored is acknowledged only `after_drain`: once the replayed output
+    /// has been applied.
+    Reply { after_drain: bool },
+    /// Another controller holds the window: raise the banner, and tell the
+    /// watchdog this is all the inventory there will be.
+    Displaced,
+    /// The connection is over for this reason.
+    End(LinkEnd),
+    /// The host broke the protocol; the stream cannot be trusted further.
+    Reject(&'static str),
+}
+
+/// The admission rules for frames from a remote host, in the order they
+/// apply. Nothing reaches the dispatcher before `Welcome`, a second or
+/// mismatched `Welcome` is refused, and a displaced connection passes only
+/// what lets the window leave.
+pub struct RemoteGate {
+    /// This window has seen a session list before, so this is a redial.
+    resuming: bool,
+    standing: Standing,
+    occupancy: Occupancy,
+    claim: Option<WindowId>,
+}
+
+/// Where this connection stands with the window it claimed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Standing {
+    /// The window is this connection's, and its first probe reply has not
+    /// yet waited for the restored output.
+    Restoring,
+    /// The window is this connection's and has been restored.
+    Live,
+    /// Another controller holds the window. Nothing on this connection
+    /// undoes that; only a new one can claim it.
+    Displaced,
+}
+
+impl RemoteGate {
+    pub(super) fn new(resuming: bool, claim: Option<WindowId>) -> Self {
+        Self { resuming, standing: Standing::Restoring, occupancy: Occupancy::default(), claim }
+    }
+
+    /// Rule on one frame. `attached` says whether this window had terminals
+    /// attached; it is asked only for an empty first inventory on a redial.
+    pub(super) fn admit(
+        &mut self,
+        message: &ServerMessage,
+        seen: Seen,
+        attached: impl FnOnce() -> bool,
+    ) -> Admit {
+        match message {
+            ServerMessage::RemoteDisconnect { reason } => Admit::End(LinkEnd::Severed(*reason)),
+            ServerMessage::Welcome { window_id, .. }
+                if seen.adopted || self.claim.is_some_and(|id| id != *window_id) =>
+            {
+                Admit::Reject("unexpected remote window assignment")
+            }
+            ServerMessage::Welcome { .. } => Admit::Dispatch,
+            _ if !seen.adopted => Admit::Reject("remote application frame arrived before Welcome"),
+            ServerMessage::WindowList { windows } => self.probe_reply(windows, seen),
+            ServerMessage::WindowTakenOver { .. } => {
+                self.standing = Standing::Displaced;
+                Admit::Displaced
+            }
+            ServerMessage::QuitRequested | ServerMessage::WindowClosed { .. } => Admit::Dispatch,
+            _ if self.standing == Standing::Displaced => Admit::Skip,
+            ServerMessage::SessionList { sessions, .. }
+                if self.resuming && seen.first_session_list && sessions.is_empty() =>
+            {
+                if attached() {
+                    Admit::End(LinkEnd::SessionsGone)
+                } else {
+                    Admit::DispatchArmingShell
+                }
+            }
+            _ => Admit::Dispatch,
+        }
+    }
+
+    fn probe_reply(&mut self, windows: &[WindowInfo], seen: Seen) -> Admit {
+        if self.resuming
+            && self.standing == Standing::Displaced
+            && seen.first_session_list
+            && let Some(window) = windows.iter().find(|row| Some(row.window_id) == self.claim)
+            && self.occupancy.released(window)
+        {
+            return Admit::End(LinkEnd::RejoinAvailable);
+        }
+        let after_drain = self.standing == Standing::Restoring;
+        if after_drain {
+            self.standing = Standing::Live;
+        }
+        Admit::Reply { after_drain }
     }
 }
 
