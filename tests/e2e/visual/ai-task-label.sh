@@ -1,5 +1,6 @@
 #!/bin/bash
 [ "${SCRIBE_E2E_SANDBOX:-0}" = "1" ] || { echo "FATAL: this script only runs inside the scribe e2e container (use just e2e-func / e2e-visual)." >&2; exit 99; }
+# e2e-timeout: 180
 # Visual E2E: an AI provider's task label is the fallback tab label, while a
 # native OSC 0 title owns the tab until the application resets it.
 #

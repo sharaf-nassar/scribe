@@ -51,6 +51,13 @@ repos:
         files: ^(third_party/gpui-retained/|Cargo\.toml$|tools/check-gpui-fork\.sh$)
         pass_filenames: false
 
+      - id: e2e-rig
+        name: E2E scripts, recipes and mapping agree on each rig
+        entry: tools/check-e2e-rig.py
+        language: system
+        files: ^(justfile|docker/entrypoint-(func|visual)\.sh|tests/e2e/.*\.sh|tools/(check-e2e-rig\.py|e2e-docker-args\.sh))$
+        pass_filenames: false
+
       - id: cargo-fmt
         name: cargo fmt
         entry: cargo fmt --all -- --check

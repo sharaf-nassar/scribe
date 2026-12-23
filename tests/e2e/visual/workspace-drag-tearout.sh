@@ -1,6 +1,8 @@
 #!/bin/bash
 [ "${SCRIBE_E2E_SANDBOX:-0}" = "1" ] || { echo "FATAL: this script only runs inside the scribe visual e2e container." >&2; exit 99; }
 # e2e-timeout: 420
+# e2e-env: SCRIBE_SHARE_TAP=1
+# e2e-env: SCRIBE_SHARE_TAP_SESSION_CREATED_DELAY_MS=1200
 set -euo pipefail
 
 . /tests/visual/tab-geometry-common.bash

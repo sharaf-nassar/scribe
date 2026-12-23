@@ -1,5 +1,8 @@
 #!/bin/bash
 [ "${SCRIBE_E2E_SANDBOX:-0}" = "1" ] || { echo "FATAL: this script only runs inside the scribe e2e container (use just e2e-func / e2e-visual)." >&2; exit 99; }
+# e2e-timeout: 180
+# e2e-env: SCRIBE_SHARED_PANE=1
+# e2e-env: SCRIBE_SHARE_TAP=1
 # Scripted + visual E2E: the three zoom chords in the running GPUI client.
 #
 # `zoom.rs` is pure arithmetic over an integer point delta, so a `#[gpui::test]`

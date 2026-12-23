@@ -1,5 +1,8 @@
 #!/bin/bash
 [ "${SCRIBE_E2E_SANDBOX:-0}" = "1" ] || { echo "FATAL: this script only runs inside the scribe e2e container (use just e2e-func / e2e-visual)." >&2; exit 99; }
+# e2e-timeout: 240
+# e2e-env: SCRIBE_IME=1
+# e2e-env: SCRIBE_SHARED_PANE=1
 # Scripted E2E: IME composition in the GPUI client, driven by a real input
 # method (ibus + the table-driven CangJie3 engine) over XIM.
 #

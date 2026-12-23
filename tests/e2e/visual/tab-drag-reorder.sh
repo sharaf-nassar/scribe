@@ -1,5 +1,7 @@
 #!/bin/bash
 [ "${SCRIBE_E2E_SANDBOX:-0}" = "1" ] || { echo "FATAL: this script only runs inside the scribe e2e container (use just e2e-func / e2e-visual)." >&2; exit 99; }
+# e2e-timeout: 300
+# e2e-env: SCRIBE_SHARE_TAP=1
 # Scripted E2E: dragging a tab inside its own region reorders the strip and
 # makes that new order durable.
 #
@@ -14,8 +16,9 @@
 # what a drag changes and exactly what a restart later replays; a screenshot
 # only shows tab titles, which are identical shells here.
 #
-# Requires: visual container with SCRIBE_SHARE_TAP=1 and SCRIBE_SHARED_PANE=1;
-# xdotool, python3.
+# Requires: the wire tap declared in the header above; xdotool, python3. (This
+# line used to name the shared-pane rig as well, but the script's recipe never
+# passed it and nothing below talks to the harness session.)
 set -e
 
 . /tests/visual/tab-geometry-common.bash

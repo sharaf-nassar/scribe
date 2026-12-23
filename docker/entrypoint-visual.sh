@@ -7,11 +7,57 @@ export SCRIBE_E2E_SANDBOX=1
 # overlays.sh, dialogs.sh, terminal-links.sh and x11-focus-guard.sh drive them.
 export SCRIBE_VISUAL_TEST_SEAMS=1
 
+# >>> declared rig
+# (This block is the same in entrypoint-func.sh and entrypoint-visual.sh;
+# tools/check-e2e-rig.py fails when the two copies differ.)
+#
+# A test script declares the rig it needs in its own header comments, so every
+# way of running it selects the same rig: its named recipe, the generic one, an
+# aggregate, or a runner outside Docker.
+#
+#   # e2e-timeout: <seconds>   the script's time budget (read further down)
+#   # e2e-env: NAME=VALUE      exported before anything below reads it;
+#                              repeatable
+#   # e2e-config: <file>       SCRIBE_EXTRA_CONFIG, read from <file> relative to
+#                              the script's own directory
+#   # e2e-docker: <arguments>  `docker run` arguments the rig needs (a
+#                              capability, an extra mount). Not applied here:
+#                              the script's own recipe passes them, and the
+#                              generic recipes refuse to run it without them
+#   # e2e-optional: NAME       the script reads NAME but also runs without it;
+#                              only tools/check-e2e-rig.py reads this
+#
+# A value the caller passed wins over a declaration, so a recipe can still vary
+# one knob (the HiDPI recipes do). A variable that merely holds a default the
+# image bakes in (E2E_IMAGE_DEFAULTS) does not count as passed.
+E2E_IMAGE_DEFAULTS="SCRIBE_DISABLE_ANIMATIONS=1"
+apply_declared_rig() {
+    local script="$1" line name value config
+    [ -r "$script" ] || return 0
+    while IFS= read -r line; do
+        line="${line%"${line##*[![:space:]]}"}"
+        name="${line%%=*}"
+        value="${line#*=}"
+        [[ "$line" == *=* && "$name" =~ ^[A-Za-z_][A-Za-z0-9_]*$ ]] || continue
+        if [ -z "${!name+set}" ] || [[ " $E2E_IMAGE_DEFAULTS " == *" $name=${!name} "* ]]; then
+            export "$name=$value"
+        fi
+    done < <(sed -n 's/^# e2e-env:[[:space:]]*//p' "$script")
+    config=$(sed -n 's/^# e2e-config:[[:space:]]*//p' "$script")
+    config="${config%%$'\n'*}"
+    config="${config%"${config##*[![:space:]]}"}"
+    if [ -n "$config" ] && [ -z "${SCRIBE_EXTRA_CONFIG+set}" ]; then
+        SCRIBE_EXTRA_CONFIG=$(cat "$(dirname "$script")/$config")
+        export SCRIBE_EXTRA_CONFIG
+    fi
+}
+apply_declared_rig "${1:-}"
+# <<< declared rig
+
 RESOLUTION="${RESOLUTION:-1920x1080}"
 VISUAL_APP="${SCRIBE_VISUAL_APP:-client}"
-# A long corpus declares its own budget with a `# e2e-timeout: <seconds>` line,
-# so `just e2e-visual <script>` runs it correctly without a bespoke recipe per
-# script. An explicit TEST_TIMEOUT from the caller still wins.
+# The script's declared budget (see "declared rig" above). An explicit
+# TEST_TIMEOUT from the caller still wins.
 DECLARED_TIMEOUT=$(sed -n 's/^# e2e-timeout: *\([0-9][0-9]*\).*/\1/p' "${1:-/dev/null}" 2>/dev/null | head -1 || true)
 TEST_TIMEOUT="${TEST_TIMEOUT:-${DECLARED_TIMEOUT:-60}}"
 TEST_HOME="${TEST_HOME:-/tmp/scribe-visual-home}"
@@ -326,6 +372,10 @@ start_share_tap() {
     SHARE_WIRE_RECORD="${SHARE_WIRE_RECORD:-/output/share-wire.jsonl}"
     SHARE_TAP_CONTROL="$UID_DIR/share-tap.sock"
     export SHARE_WIRE_RECORD SHARE_TAP_CONTROL
+    # The tap appends, and /output is the caller's persistent ./test-output:
+    # without this a script that reads the first frame of a kind, or scans the
+    # whole record, can pass or fail on a previous run's frames.
+    : >"$SHARE_WIRE_RECORD"
     scribe-test share-tap \
         --listen "$UID_DIR/server.sock" \
         --upstream "$UID_DIR/server-upstream.sock" \
@@ -428,6 +478,10 @@ export RUST_LOG="${RUST_LOG:-scribe_server=info,scribe_client=info}"
 export SCRIBE_TEST_SERVER_LOG=/output/server.log
 export SCRIBE_SERVER_LOG=/output/server.log
 : >"$SCRIBE_SERVER_LOG"
+# A wire record left by an earlier run must not outlive it. `start_share_tap`
+# recreates the file when this run has a tap; without one, a script that reads
+# the record fails on its absence instead of passing on stale frames.
+rm -f "${SHARE_WIRE_RECORD:-/output/share-wire.jsonl}"
 
 # Config is assembled BEFORE the server starts, because both processes read the
 # same file and only one of them re-reads it: the client picks its keys up at

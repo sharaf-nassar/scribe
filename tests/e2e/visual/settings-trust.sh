@@ -1,5 +1,11 @@
 #!/bin/bash
 [ "${SCRIBE_E2E_SANDBOX:-0}" = "1" ] || { echo "FATAL: this script only runs inside the scribe e2e container (use just e2e-func / e2e-visual)." >&2; exit 99; }
+# e2e-timeout: 180
+# e2e-env: SCRIBE_VISUAL_APP=settings
+# e2e-env: SCRIBE_SHARE_TAP=1
+# e2e-env: SCRIBE_SEED_TRUST=1
+# e2e-env: SCRIBE_SEED_LAN_IFACE=1
+# e2e-docker: --cap-add NET_ADMIN
 # Visual + scripted E2E test: the grouped navigation, search, trusted-device,
 # trusted-network, and env-preflight surfaces of the redesigned GPUI settings
 # window.

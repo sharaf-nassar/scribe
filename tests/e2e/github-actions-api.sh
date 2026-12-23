@@ -1,5 +1,6 @@
 #!/bin/bash
 [ "${SCRIBE_E2E_SANDBOX:-0}" = "1" ] || { echo "FATAL: this script only runs inside the scribe e2e container (use just e2e-func / e2e-visual)." >&2; exit 99; }
+# e2e-env: SCRIBE_GITHUB_API_URL=http://127.0.0.1:8098
 set -euo pipefail
 
 PORT=8098

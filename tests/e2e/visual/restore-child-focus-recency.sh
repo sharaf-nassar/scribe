@@ -1,6 +1,7 @@
 #!/bin/bash
 [ "${SCRIBE_E2E_SANDBOX:-0}" = "1" ] || { echo "FATAL: Docker E2E only" >&2; exit 99; }
 # e2e-timeout: 300
+# e2e-env: RUST_LOG=scribe_server=info,scribe_client=debug
 # X11 oracle for focus handoff between the singleton owner and one real
 # cold-restore child. No wire tap: this case restarts the disposable server.
 set -e

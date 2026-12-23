@@ -90,3 +90,24 @@ and that `test-output/` artifacts belong to this run — an unexpected message t
 or an unfamiliar session id in the wire tap means the record is stale. A phase
 that asserts pixels while its message claims attachment will happily pass on the
 wrong pane.
+
+## Update: the rig now travels with the script
+
+Both causes above have been removed at the source.
+
+Each script declares its rig in header comments (`# e2e-timeout:`,
+`# e2e-env: NAME=VALUE`, `# e2e-config: <file>`), and the image entrypoints
+apply them before anything else reads the environment. `just e2e-visual
+mouse-reporting.sh` therefore starts the shared pane and the wire tap exactly as
+`just e2e-visual-mouse-reporting` does; the named recipes are one-line wrappers.
+The few scripts that need something docker itself must grant (a capability, an
+extra mount) declare it with `# e2e-docker:`, and the generic recipes refuse to
+run those instead of running them with the wrong rig.
+
+The visual entrypoint deletes a leftover `share-wire.jsonl` on every start and
+truncates it when it starts the tap, so the record can only hold this run's
+frames.
+
+`just e2e-rig-check` verifies headers, recipes and the aggregate's mapping
+against each other without a container; `just e2e-rig-check --list` shows what
+each script will run with.
