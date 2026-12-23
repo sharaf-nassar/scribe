@@ -214,6 +214,16 @@ The local IPC supervisor redials an upgraded server without restarting the GPUI 
 
 [[crates/scribe-client/src/main.rs#supervise_connection]] retains one window's IPC queues across a local server handoff, redials with bounded backoff, and sends `Hello` plus `ListSessions` before queued UI traffic. A successful connection resets the backoff from at most 2 s to 100 ms. [[crates/scribe-client/src/main.rs#on_session_list]] rebuilds the registry, workspace metadata and tab strip, then reattaches retained panes. [[client#Remote Control#Reconnect State Machine|Remote desktops]] have a separate retry policy because a network interruption can change which machine answers.
 
+#### Frames from a newer server
+
+The reader skips a frame whose message type this build has no name for, instead of ending the connection on it. Every other undecodable frame still ends the connection.
+
+A window is a process that outlives a server upgrade. One frame the old build could not decode used to end [[crates/scribe-client/src/main.rs#run_reader]]; the supervisor redialled within 100 ms, the server replayed the same state, and when the frame was part of that state the window reconnected without end. The server has skipped undecodable frames since it was first hit by the same problem; [[crates/scribe-client/src/main.rs#next_server_message]] is the client's narrower version.
+
+It is narrower because the reader pairs some replies with requests by arrival order and waits on others. Dropping a `SessionCreated` or a `SessionList` whose body failed to decode would leave the window connected but silently out of step, which is worse than a visible reconnect. So a frame is skipped only when all of these hold: it was read whole ([[protocol#Transport#Frame Format#Undecodable frames keep the stream aligned]]); the link is the local socket, since a remote link is exact-version and an undecodable frame there is a protocol fault; and its `type` names no message this build knows, which therefore cannot be the answer to anything this build asked. A known type with an unreadable body, a frame with no type, and more than `MAX_CONSECUTIVE_SKIPPED_FRAMES` (64) skipped in a row end the connection as before. Each skip is counted in `UNDECODABLE_SERVER_FRAMES` and logged as a warning naming the type and telling the user to restart the window.
+
+This only helps builds from now on, and only for message types added later. A known message whose shape changed still needs a capability bit or a writer-side shim such as [[crates/scribe-common/src/protocol.rs#LegacyLogin]]. `the_reader_skips_a_message_type_it_has_no_name_for`, `the_reader_still_ends_the_connection_on_a_frame_it_must_not_skip`, `the_reader_gives_up_on_a_stream_of_nothing_but_unknown_messages` and `a_connection_outlives_a_message_from_a_newer_server` in [[crates/scribe-client/src/main.rs]] pin each clause; the last runs the production reader.
+
 #### Created and exited transitions
 
 `SessionCreated` registers a pane in arrival order without duplicating re-announcements, and `SessionExited` retires it and reports whether it was tracked.
