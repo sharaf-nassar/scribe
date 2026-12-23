@@ -51,6 +51,7 @@ enum Want {
     ChangedPeer,
     Refused(LanRefusal),
     Unreachable,
+    Local,
 }
 
 fn decision(target: &RemoteTarget, want: Want) -> String {
@@ -63,6 +64,7 @@ fn decision(target: &RemoteTarget, want: Want) -> String {
         Want::ChangedPeer => ReconnectOverlay::changed_peer(peer()),
         Want::Refused(reason) => ReconnectOverlay::settled_refused(peer(), reason),
         Want::Unreachable => ReconnectOverlay::settled_unreachable(peer(), target.route),
+        Want::Local => ReconnectOverlay::settled_local(peer()),
     };
     overlay.view().subtitle.unwrap()
 }
@@ -119,6 +121,11 @@ fn the_next_step_follows_from_how_the_attempt_ended() {
         (lost(), Some(false), true, 0, Want::Retry),
         (lost(), Some(false), false, 0, Want::Unreachable),
         (lost(), Some(false), true, MAX_RETRIES, Want::Unreachable),
+        // A dial this machine could not start retries like a lost link, and
+        // settles on copy that does not blame the peer.
+        (Err(Failure::Local("no identity".into())), Some(false), true, 0, Want::Retry),
+        (Err(Failure::Local("no identity".into())), Some(false), false, 0, Want::Local),
+        (Err(Failure::Local("no identity".into())), Some(false), true, MAX_RETRIES, Want::Local),
         // The user's cancel and a changed host are final whatever came before.
         (Err(Failure::Cancelled), Some(false), true, 1, Want::Cancelled),
         (Err(Failure::ChangedPeer), Some(false), true, 1, Want::ChangedPeer),
@@ -145,6 +152,15 @@ fn the_next_step_follows_from_how_the_attempt_ended() {
             "{result:?}, reclaim {reclaim:?}, established {established}, attempt {attempt}"
         );
     }
+}
+
+#[test]
+fn a_failed_dial_is_classed_by_whose_failure_it_was() {
+    let failure = |kind| Failure::from(LanDialError::new(kind, "why".to_owned()));
+    assert!(matches!(failure(LanDialErrorKind::Local), Failure::Local(why) if why == "why"));
+    assert!(matches!(failure(LanDialErrorKind::Unreachable), Failure::Transport(_)));
+    assert!(matches!(failure(LanDialErrorKind::PeerChanged), Failure::ChangedPeer));
+    assert_ne!(decision(&target(), Want::Local), decision(&target(), Want::Unreachable));
 }
 
 #[tokio::test]

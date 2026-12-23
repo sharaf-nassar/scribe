@@ -7,6 +7,7 @@ use std::sync::{
 };
 use std::time::{Duration, SystemTime};
 
+use scribe_client::lan_dial::{LanDialError, LanDialErrorKind};
 use scribe_client::remote::{PickerKey, PickerView, ReconnectAction, ReconnectOverlay};
 use scribe_common::protocol::{LanRefusal, WindowInfo};
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
@@ -52,9 +53,23 @@ pub enum LinkEnd {
 #[derive(Debug)]
 pub enum Failure {
     Transport(String),
+    /// This machine could not present its own device identity, so the peer
+    /// was never contacted. Retried like a lost link, described as ours.
+    Local(String),
     Refused(LanRefusal),
     ChangedPeer,
     Cancelled,
+}
+
+/// The one mapping from a failed dial to what the supervisor does about it.
+impl From<LanDialError> for Failure {
+    fn from(error: LanDialError) -> Self {
+        match error.kind() {
+            LanDialErrorKind::Local => Self::Local(error.to_string()),
+            LanDialErrorKind::Unreachable => Self::Transport(error.to_string()),
+            LanDialErrorKind::PeerChanged => Self::ChangedPeer,
+        }
+    }
 }
 
 /// Only a real approval hold gets the host's full two-minute decision budget.
@@ -155,9 +170,14 @@ fn settled(
         Failure::Refused(reason) if reason != LanRefusal::Busy => {
             Some(ReconnectOverlay::settled_refused(peer(), reason))
         }
-        Failure::Refused(_) | Failure::Transport(_) if established && attempt < MAX_RETRIES => None,
+        Failure::Refused(_) | Failure::Transport(_) | Failure::Local(_)
+            if established && attempt < MAX_RETRIES =>
+        {
+            None
+        }
         Failure::Refused(reason) => Some(ReconnectOverlay::settled_refused(peer(), reason)),
         Failure::Transport(_) => Some(ReconnectOverlay::settled_unreachable(peer(), target.route)),
+        Failure::Local(_) => Some(ReconnectOverlay::settled_local(peer())),
     }
 }
 
@@ -288,6 +308,9 @@ fn log_attempt_end(result: &Result<LinkEnd, Failure>, attempt: u32) {
     match result {
         Err(Failure::Transport(error)) => {
             tracing::warn!(%error, attempt, "remote connection failed");
+        }
+        Err(Failure::Local(error)) => {
+            tracing::warn!(%error, attempt, "this machine could not start the remote dial");
         }
         Ok(LinkEnd::RejoinAvailable) => {
             tracing::info!(attempt, "remote window was released; claiming it again");

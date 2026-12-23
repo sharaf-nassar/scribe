@@ -4,7 +4,7 @@ use scribe_common::framing::{read_message, write_message};
 use scribe_common::protocol::{ClientMessage, LanRefusal, REMOTE_PROTOCOL_VERSION, ServerMessage};
 use tokio::io::duplex;
 
-use super::{DeviceId, check_peer_identity, handshake};
+use super::{DeviceId, LanDialErrorKind, check_peer_identity, handshake};
 use crate::remote::LanConnectOutcome;
 
 #[test]
@@ -17,7 +17,7 @@ fn check_peer_identity_rejects_a_changed_expected_device() {
     assert!(check_peer_identity(address, Some(original), original).is_ok());
     let error = check_peer_identity(address, Some(original), replacement)
         .expect_err("a changed server identity must be rejected");
-    assert!(error.peer_changed());
+    assert_eq!(error.kind(), LanDialErrorKind::PeerChanged);
 }
 
 /// Read the client's preamble off the peer end and assert it is the `LanHello`
