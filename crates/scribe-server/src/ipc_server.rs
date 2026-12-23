@@ -15,8 +15,6 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 
-use nix::sys::signal::{Signal, kill};
-use nix::unistd::Pid;
 use scribe_pty::claude_picker_filter::ClaudePickerTruncationFilter;
 use scribe_pty::ed3_filter::Ed3Filter;
 use scribe_pty::lf_crlf_filter::LfCrlfFilter;
@@ -56,7 +54,7 @@ use scribe_pty::metadata::MetadataEvent;
 use scribe_pty::osc_interceptor::OscInterceptor;
 
 use crate::beads_board::{BeadsBoardCache, DetailLoadResult, load_issue_detail};
-use crate::child_identity::{IdentityCheck, check_child_identity};
+use crate::child_identity::hang_up_inherited_child;
 use crate::child_watch::{ChildExit, ChildExitWatcher};
 use crate::git_ref_watcher::GitRefWatcherControl;
 use crate::github_ci::{DetailInterest, GithubCiTrackerHandle};
@@ -9923,20 +9921,7 @@ fn signal_if_handoff_session(session_id: SessionId, session: &LiveSession) {
     if session.pty.is_some() {
         return; // `PtyGuard::teardown` will send SIGHUP off-worker.
     }
-    let pid = session.child_pid.cast_signed();
-    let identity = check_child_identity(session.child_pid, session.child_identity);
-    if !identity.may_signal() {
-        if identity == IdentityCheck::Recycled {
-            warn!(%session_id, pid, "skipping SIGHUP: PID now names a different process");
-        } else {
-            info!(%session_id, pid, ?identity, "skipping SIGHUP: child identity unproven");
-        }
-        return;
-    }
-    info!(%session_id, pid, "sending SIGHUP to handoff-restored session");
-    if let Err(err) = kill(Pid::from_raw(pid), Signal::SIGHUP) {
-        warn!(%session_id, pid, %err, "failed to send SIGHUP to child");
-    }
+    hang_up_inherited_child(session_id, session.child_pid, session.child_identity);
 }
 
 /// Close a session and clean up, following the take-then-release-then-join
@@ -17891,7 +17876,7 @@ mod tests {
             transfer_ledger: vec![],
         };
 
-        let manager = SessionManager::restore_from_handoff(&state, vec![pty.master], 100).unwrap();
+        let manager = SessionManager::restore_from_handoff(&state, vec![pty.master], 100);
         let workspaces = Arc::new(RwLock::new(WorkspaceManager::new(vec![])));
         let live_sessions = new_live_session_registry();
         let shares = new_window_shares();
@@ -19913,8 +19898,7 @@ mod tests {
         ]);
         configure(&mut handoff.state.sessions);
         let workspace_manager = Arc::new(RwLock::new(transfer_manager(source_window, left, right)));
-        let manager =
-            SessionManager::restore_from_handoff(&handoff.state, handoff.masters, 100).unwrap();
+        let manager = SessionManager::restore_from_handoff(&handoff.state, handoff.masters, 100);
         let live_sessions = new_live_session_registry();
         let shares = new_window_shares();
         activate_pending_sessions(
@@ -20265,8 +20249,7 @@ mod tests {
             &sessions,
         )));
         let session_manager =
-            SessionManager::restore_from_handoff(&handoff.state, handoff.masters, 100)
-                .expect("restore move fixture");
+            SessionManager::restore_from_handoff(&handoff.state, handoff.masters, 100);
         let live_sessions = new_live_session_registry();
         let shares = new_window_shares();
         activate_pending_sessions(
@@ -20963,8 +20946,7 @@ mod tests {
         }
         wm.set_window_tree(source_window, transfer_leaf(workspace, tabs.to_vec()));
         let workspace_manager = Arc::new(RwLock::new(wm));
-        let manager =
-            SessionManager::restore_from_handoff(&handoff.state, handoff.masters, 100).unwrap();
+        let manager = SessionManager::restore_from_handoff(&handoff.state, handoff.masters, 100);
         let live_sessions = new_live_session_registry();
         let shares = new_window_shares();
         activate_pending_sessions(

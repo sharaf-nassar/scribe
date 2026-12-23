@@ -993,6 +993,8 @@ Maximum handoff state size is 256 MiB. Maximum file descriptors transferred is 1
 
 Restore is bounded by the live-session cap as well: [[crates/scribe-server/src/session_manager.rs#SessionManager#restore_from_handoff]] admits at most 256 sessions and logs the excess, so a corrupt or hostile payload cannot start the successor already over budget even though the fd limit is four times higher.
 
+Restore is also best-effort per session, because it runs after the ACK that tells the predecessor to exit: failing as a whole would discard every handed-off session. A session whose master fd cannot be duplicated or registered with the reactor is logged, its child is hung up through the identity-checked [[crates/scribe-server/src/child_identity.rs#hang_up_inherited_child]], and it is skipped; the rest are kept and the workspace tree is rebuilt from the surviving set. A partial restore logs the restored and offered counts at error level.
+
 Typical v5 compressed payloads are in the low tens of megabytes even for many sessions at the default `scrollback_lines = 10_000`, since the ANSI replay + zstd combination is roughly 20-100x denser than the v4 per-cell MessagePack encoding.
 
 Those are limits on the payload as it arrives. Inflation is bounded separately and per session: one replay may expand to at most [[crates/scribe-common/src/screen_replay.rs#MAX_REPLAY_INFLATED_BYTES|64 MiB]], matching [[crates/scribe-common/src/framing.rs#MAX_MESSAGE_SIZE|the IPC frame limit]] on the grounds that a replay too large to have crossed one frame has no legitimate consumer. The 256 MiB handoff figure caps the compressed state for the whole process, so it cannot serve as the per-session post-inflate bound.

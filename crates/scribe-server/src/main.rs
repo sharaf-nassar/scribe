@@ -327,7 +327,7 @@ async fn run_upgrade_receiver(
     let scrollback = usize::try_from(cfg.scrollback_lines).unwrap_or(usize::MAX);
 
     let session_manager =
-        Arc::new(session_manager::SessionManager::restore_from_handoff(&state, fds, scrollback)?);
+        Arc::new(session_manager::SessionManager::restore_from_handoff(&state, fds, scrollback));
     // Read back from the manager rather than from the payload: the restore
     // admits at most `MAX_SESSIONS` sessions, and a workspace tree that still
     // named a refused one would advertise a session nothing can attach to.

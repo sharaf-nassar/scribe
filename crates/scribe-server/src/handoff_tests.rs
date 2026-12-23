@@ -314,7 +314,7 @@ async fn restore_from_handoff_populates_session_manager() {
     state.sessions[0].icon_title = Some(String::from("icon"));
     let expected_id = state.sessions[0].session_id;
 
-    let sm = SessionManager::restore_from_handoff(&state, masters, 100).unwrap();
+    let sm = SessionManager::restore_from_handoff(&state, masters, 100);
 
     let pending = sm.pending_session_ids().await;
     assert_eq!(pending.len(), 1, "restored session should be pending");
@@ -335,7 +335,7 @@ async fn activate_moves_sessions_to_live_registry() {
     let (state, masters, _slaves) = make_handoff_state(2);
     let expected_ids: Vec<SessionId> = state.sessions.iter().map(|s| s.session_id).collect();
 
-    let sm = Arc::new(SessionManager::restore_from_handoff(&state, masters, 100).unwrap());
+    let sm = Arc::new(SessionManager::restore_from_handoff(&state, masters, 100));
     let wm = Arc::new(RwLock::new(WorkspaceManager::new(vec![])));
     let registry = ipc_server::new_live_session_registry();
 
@@ -366,7 +366,7 @@ async fn serialize_live_returns_activated_sessions() {
     state.sessions[0].ai_launch_origin = Some(true);
     let expected_id = state.sessions[0].session_id;
 
-    let sm = Arc::new(SessionManager::restore_from_handoff(&state, masters, 100).unwrap());
+    let sm = Arc::new(SessionManager::restore_from_handoff(&state, masters, 100));
     let wm = Arc::new(RwLock::new(WorkspaceManager::new(vec![])));
     let registry = ipc_server::new_live_session_registry();
 
@@ -410,7 +410,7 @@ async fn environment_identity_survives_handoff_restore_and_reexport() {
 
     let bytes = rmp_serde::to_vec_named(&state).unwrap();
     let decoded: HandoffState = rmp_serde::from_slice(&bytes).unwrap();
-    let sm = Arc::new(SessionManager::restore_from_handoff(&decoded, masters, 100).unwrap());
+    let sm = Arc::new(SessionManager::restore_from_handoff(&decoded, masters, 100));
     let wm = Arc::new(RwLock::new(WorkspaceManager::new(vec![])));
     let registry = ipc_server::new_live_session_registry();
     let shares = ipc_server::new_window_shares();
@@ -435,7 +435,7 @@ async fn replayless_handoff_session_restores_blank_and_ignores_the_legacy_snapsh
     assert!(state.sessions[0].snapshot.is_some());
     assert!(state.sessions[0].session_replay.is_none());
 
-    let sm = SessionManager::restore_from_handoff(&state, masters, 100).unwrap();
+    let sm = SessionManager::restore_from_handoff(&state, masters, 100);
     let restored = sm.take_session(session_id).await.expect("a replay-less session is kept");
 
     // What an attaching client is sent is the Term's own (blank) state.
@@ -460,7 +460,7 @@ async fn restore_from_handoff_v5_replay_populates_term_durably() {
     let (state, masters, _slaves) = make_v5_state(&src);
     let session_id = state.sessions[0].session_id;
 
-    let sm = SessionManager::restore_from_handoff(&state, masters, 100).unwrap();
+    let sm = SessionManager::restore_from_handoff(&state, masters, 100);
 
     // The Term carries the restored state; nothing is parked for first attach.
     let restored = sm.take_session(session_id).await.expect("restored session");
@@ -483,7 +483,7 @@ async fn restore_from_handoff_v5_restored_term_survives_multiple_snapshots() {
     let (state, masters, _slaves) = make_v5_state(&src);
     let session_id = state.sessions[0].session_id;
 
-    let sm = SessionManager::restore_from_handoff(&state, masters, 100).unwrap();
+    let sm = SessionManager::restore_from_handoff(&state, masters, 100);
     let restored = sm.take_session(session_id).await.expect("restored session");
 
     let first = {
@@ -672,7 +672,7 @@ async fn handoff_restores_cwd_authority_from_current_and_prior_senders() {
         let id = session.session_id;
         let bytes = rmp_serde::to_vec_named(&state).unwrap();
         let decoded: HandoffState = rmp_serde::from_slice(&bytes).unwrap();
-        let manager = SessionManager::restore_from_handoff(&decoded, masters, 100).unwrap();
+        let manager = SessionManager::restore_from_handoff(&decoded, masters, 100);
         let restored = manager.take_session(id).await.unwrap();
         assert_eq!(restored.cwd.as_deref(), Some(std::path::Path::new("/work/nested")));
         assert_eq!(restored.cwd_reported, reported.unwrap_or(true));
@@ -707,7 +707,7 @@ async fn handoff_ai_launch_origin_round_trips_and_restores_independently_of_hint
         let bytes = rmp_serde::to_vec_named(&state).unwrap();
         let restored: HandoffState = rmp_serde::from_slice(&bytes).unwrap();
         assert_eq!(restored.sessions[0].ai_launch_origin, origin);
-        let manager = SessionManager::restore_from_handoff(&restored, masters, 100).unwrap();
+        let manager = SessionManager::restore_from_handoff(&restored, masters, 100);
         assert_eq!(manager.take_session(session_id).await.unwrap().ai_launch_origin, origin);
     }
 }

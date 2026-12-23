@@ -663,11 +663,17 @@ impl SessionManager {
     /// corrupt or hostile sender: the excess is refused rather than admitted,
     /// which also keeps a handoff peer from allocating up to `MAX_FDS`
     /// terminals' worth of state in this process.
+    ///
+    /// Restore is best-effort per session. It runs after the ACK that tells
+    /// the predecessor to exit, so failing as a whole would lose every
+    /// session; a session whose fd cannot be duplicated or registered is
+    /// logged, its child hung up, and skipped, and the rest are kept. Callers
+    /// read the surviving set back through [`Self::pending_session_ids`].
     pub fn restore_from_handoff(
         state: &HandoffState,
         fds: Vec<OwnedFd>,
         scrollback: usize,
-    ) -> Result<Self, ScribeError> {
+    ) -> Self {
         Self::restore_within_cap(state, fds, scrollback, MAX_SESSIONS)
     }
 
@@ -679,7 +685,7 @@ impl SessionManager {
         fds: Vec<OwnedFd>,
         scrollback: usize,
         cap: usize,
-    ) -> Result<Self, ScribeError> {
+    ) -> Self {
         // shell_integration_enabled defaults to true; callers may override via
         // set_shell_integration_enabled after construction.
         let mut sessions_map = HashMap::new();
@@ -714,20 +720,25 @@ impl SessionManager {
 
             apply_handoff_content(handoff_session, &mut term, scrollback);
 
-            // Wrap the received fd for async I/O.
-            let resize_fd =
-                dup_master_cloexec(&owned_fd).map_err(|e| ScribeError::PtySpawnFailed {
-                    reason: format!(
-                        "failed to duplicate restored PTY master fd for {}: {e}",
-                        handoff_session.session_id
-                    ),
-                })?;
-            let pty_fd = AsyncPtyFd::new(owned_fd).map_err(|e| ScribeError::PtySpawnFailed {
-                reason: format!(
-                    "AsyncPtyFd::new failed during restore for {}: {e}",
-                    handoff_session.session_id
-                ),
-            })?;
+            // Wrap the received fd for async I/O. The predecessor has already
+            // exited on our ACK, so a descriptor that cannot be wrapped costs
+            // this one session, never the whole restore.
+            let session_id = handoff_session.session_id;
+            let (pty_fd, resize_fd) = match wrap_restored_master(session_id, owned_fd) {
+                Ok(wrapped) => wrapped,
+                Err(error) => {
+                    tracing::error!(%session_id, %error, "dropping unrestorable handoff session");
+                    // Its master is closed now, but copies inherited by other
+                    // processes can keep the PTY open, so the hangup is
+                    // explicit instead of left to the kernel.
+                    crate::child_identity::hang_up_inherited_child(
+                        session_id,
+                        handoff_session.child_pid,
+                        handoff_session.child_identity,
+                    );
+                    continue;
+                }
+            };
 
             // Create parsers.
             let ansi_processor = AnsiProcessor::new();
@@ -759,13 +770,37 @@ impl SessionManager {
             sessions_map.insert(handoff_session.session_id, managed);
         }
 
-        Ok(Self {
+        let restored = sessions_map.len();
+        if restored < state.sessions.len() {
+            tracing::error!(
+                restored,
+                offered = state.sessions.len(),
+                "handoff restore was partial; the missing sessions were not carried over"
+            );
+        }
+
+        Self {
             sessions: Arc::new(tokio::sync::RwLock::new(sessions_map)),
             slots,
             scrollback_lines: AtomicUsize::new(scrollback),
             shell_integration_enabled: std::sync::atomic::AtomicBool::new(true),
-        })
+        }
     }
+}
+
+/// Wrap one received PTY master for a restored session: the reader's async fd
+/// plus the close-on-exec duplicate kept for resizes.
+fn wrap_restored_master(
+    session_id: SessionId,
+    owned_fd: OwnedFd,
+) -> Result<(AsyncPtyFd, OwnedFd), ScribeError> {
+    let resize_fd = dup_master_cloexec(&owned_fd).map_err(|e| ScribeError::PtySpawnFailed {
+        reason: format!("failed to duplicate restored PTY master fd for {session_id}: {e}"),
+    })?;
+    let pty_fd = AsyncPtyFd::new(owned_fd).map_err(|e| ScribeError::PtySpawnFailed {
+        reason: format!("AsyncPtyFd::new failed during restore for {session_id}: {e}"),
+    })?;
+    Ok((pty_fd, resize_fd))
 }
 
 /// Populate a freshly-restored `Term` with the pre-handoff content.
@@ -1575,7 +1610,7 @@ mod tests_session_cap {
     async fn handoff_restored_sessions_occupy_cap_slots() {
         const RESTORED: usize = 3;
         let (state, masters, _slaves) = handoff_state(RESTORED);
-        let manager = SessionManager::restore_from_handoff(&state, masters, 100).unwrap();
+        let manager = SessionManager::restore_from_handoff(&state, masters, 100);
         assert_eq!(manager.pending_session_ids().await.len(), RESTORED);
 
         // Bound, not discarded: a dropped `SessionSlot` returns its permit, so
@@ -1596,10 +1631,34 @@ mod tests_session_cap {
     #[tokio::test]
     async fn over_cap_handoff_payload_is_truncated_at_the_cap() {
         let (state, masters, _slaves) = handoff_state(4);
-        let manager = SessionManager::restore_within_cap(&state, masters, 100, 2).unwrap();
+        let manager = SessionManager::restore_within_cap(&state, masters, 100, 2);
 
         assert_eq!(manager.pending_session_ids().await.len(), 2);
         assert!(manager.reserve_session_slot().is_err(), "truncated restore must fill the cap");
+    }
+
+    /// One unusable descriptor must cost one session, not all of them: restore
+    /// runs after the predecessor has exited, so an error here used to discard
+    /// every handed-off session. A regular file stands in for the bad
+    /// descriptor because epoll refuses to register one (`EPERM`); kqueue
+    /// accepts it, hence the Linux gate.
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn restore_skips_a_session_whose_fd_cannot_be_registered() {
+        let (state, mut masters, _slaves) = handoff_state(3);
+        let exe = std::env::current_exe().expect("current exe");
+        masters[1] = std::fs::File::open(exe).expect("open a regular file").into();
+
+        let manager = SessionManager::restore_within_cap(&state, masters, 100, 3);
+
+        let restored: std::collections::HashSet<SessionId> =
+            manager.pending_session_ids().await.into_iter().map(|(id, _)| id).collect();
+        let expected = [state.sessions[0].session_id, state.sessions[2].session_id];
+        assert_eq!(restored, expected.into(), "the sessions around the bad fd must survive");
+
+        // The skipped session's slot went back to the budget.
+        let _held = manager.reserve_session_slot().expect("the skipped session frees its slot");
+        assert!(manager.reserve_session_slot().is_err(), "restored sessions still hold theirs");
     }
 
     fn is_cloexec(fd: &OwnedFd) -> bool {
@@ -1627,7 +1686,7 @@ mod tests_session_cap {
     #[tokio::test]
     async fn handoff_restored_resize_fd_is_close_on_exec() {
         let (state, masters, _slaves) = handoff_state(2);
-        let manager = SessionManager::restore_from_handoff(&state, masters, 100).unwrap();
+        let manager = SessionManager::restore_from_handoff(&state, masters, 100);
 
         for handoff_session in &state.sessions {
             let session =
