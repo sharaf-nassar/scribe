@@ -8,6 +8,7 @@ pub mod child_watch;
 pub mod clipboard_state;
 pub mod config;
 pub mod env_store;
+pub mod fd_budget;
 pub mod git_ref_watcher;
 pub mod github_ci;
 pub mod handoff;

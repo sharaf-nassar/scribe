@@ -13,9 +13,9 @@ use scribe_common::macos_launchd::{self, LaunchdSlot};
 use scribe_common::socket::server_socket_path;
 
 use scribe_server::{
-    agent_api, beads_board, config, env_store, git_ref_watcher, github_ci, handoff, ipc_server,
-    releases, session_manager, state_dump, terminal_image_sharing, updater, workspace_manager,
-    workspace_transfer,
+    agent_api, beads_board, config, env_store, fd_budget, git_ref_watcher, github_ci, handoff,
+    ipc_server, releases, session_manager, state_dump, terminal_image_sharing, updater,
+    workspace_manager, workspace_transfer,
 };
 
 /// How long process exit waits on outstanding blocking work before it
@@ -123,6 +123,11 @@ fn main() -> Result<(), ScribeError> {
         }
     }
 
+    // Before any session can exist: lift the open-file soft limit to what the
+    // session cap needs and log the budget. The managers size their cap from
+    // whatever limit this leaves the process with.
+    fd_budget::raise_nofile_limit_for_sessions();
+
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()
@@ -199,7 +204,8 @@ async fn run_normal_server(launchd_slot: Option<LaunchdSlot>) -> Result<(), Scri
     let session_manager = {
         let sm = session_manager::SessionManager::with_scrollback(
             usize::try_from(cfg.scrollback_lines).unwrap_or(usize::MAX),
-        );
+        )
+        .with_session_cap(fd_budget::session_cap());
         sm.set_shell_integration_enabled(cfg.shell_integration_enabled);
         Arc::new(sm)
     };
@@ -326,8 +332,12 @@ async fn run_upgrade_receiver(
     // Reconstruct managers from handoff state.
     let scrollback = usize::try_from(cfg.scrollback_lines).unwrap_or(usize::MAX);
 
-    let session_manager =
-        Arc::new(session_manager::SessionManager::restore_from_handoff(&state, fds, scrollback));
+    // The create cap never drops a restored session: every handed-off session
+    // is kept (up to `MAX_SESSIONS`), and only fresh creates wait for room.
+    let session_manager = Arc::new(
+        session_manager::SessionManager::restore_from_handoff(&state, fds, scrollback)
+            .with_session_cap(fd_budget::session_cap()),
+    );
     // Read back from the manager rather than from the payload: the restore
     // admits at most `MAX_SESSIONS` sessions, and a workspace tree that still
     // named a refused one would advertise a session nothing can attach to.

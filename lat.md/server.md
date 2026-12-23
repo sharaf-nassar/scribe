@@ -132,7 +132,7 @@ Each PTY session is represented by a  during creation and a LiveSession during a
 
 ### Session Creation
 
-The SessionManager creates sessions through alacritty_terminal's PTY spawner, wrapping the master fd in an  for epoll-driven async I/O. A maximum of 256 concurrent sessions is enforced.
+The SessionManager creates sessions through alacritty_terminal's PTY spawner, wrapping the master fd in an  for epoll-driven async I/O. A maximum of 256 concurrent sessions is enforced; fresh creates stop at 253 or lower, per [[server#Server#Sessions#Session Creation#Open-file budget]].
 
 [[crates/scribe-server/src/ipc_server.rs#handle_create_session]] carries optional structured AI launch intent into [[crates/scribe-server/src/session_manager.rs#SessionLaunchRequest]]. The server owns argv construction and takes the provider hint from the structured field; the client never builds a command string.
 
@@ -167,6 +167,18 @@ After normalization, [[crates/scribe-server/src/session_manager.rs#ResolvedShell
 Typed tool identity follows the same retention spine as AI hints: `PreparedSessionLaunch` → `ManagedSession` → `LiveSession`, then `SessionInfo` for warm client reconstruction and `HandoffSession` for server replacement. The handoff field is additive with `#[serde(default)]`; restore chooses AI metadata first, then `ShellTool`, then shell, matching client reconstruction.
 
 That cap is a semaphore, not a map length. [[crates/scribe-server/src/session_manager.rs#SessionManager#create_session]] takes a [[crates/scribe-server/src/session_manager.rs#SessionSlot]] permit before it spawns the PTY, and the permit rides on the session into its LiveSession registry entry, so a slot is returned exactly when the session is dropped on a close path — the SessionManager's own map is only a staging area and its length never counted anything. Because the take is a single non-blocking `try_acquire`, a burst of concurrent creates admits exactly the number of free slots and every loser gets the typed `SessionLimitReached` variant of [[crates/scribe-common/src/error.rs#ScribeError]] immediately instead of queueing behind an unrelated session's close. Handoff-restored sessions take slots the same way, so a hot reload cannot restart the budget from zero.
+
+#### Open-file budget
+
+The session cap is backed by descriptors: at startup the server raises its soft `RLIMIT_NOFILE` to what the cap needs, then sizes the cap for fresh creates from the limit it ends up with.
+
+A fresh session holds about six descriptors (the `Pty` master, both ends of its SIGCHLD pipe, the reader's clone, the resize duplicate, and a pidfd on Linux), so 256 sessions need roughly 1,800 against default soft limits of 1024 under a systemd user unit and 256 under launchd. Exhaustion did not surface as a refused create but as `EMFILE` wherever the next descriptor was needed. [[crates/scribe-server/src/fd_budget.rs#raise_nofile_limit_for_sessions]] lifts the soft limit to [[crates/scribe-server/src/fd_budget.rs#wanted_soft_limit]] (a 256-descriptor reserve plus six per session), never past the hard limit and never downward, and logs the resulting budget. [[crates/scribe-server/src/fd_budget.rs#session_cap]] then derives the cap from the actual limit, so where the hard limit is too low the next create gets the typed `SessionLimitReached` carrying the effective limit.
+
+The raise stops at what the cap needs instead of going to the hard limit because shells inherit it: the PTY spawner has no hook to reset limits in the child, so `ulimit -n` in a Scribe terminal reports the raised value (about 1.8k). That is a deliberate trade for a cap that holds.
+
+The cap for creates is also at most 253 ([[crates/scribe-server/src/handoff.rs#MAX_HANDOFF_FDS]]): the handoff passes every PTY fd in one `SCM_RIGHTS` message and Linux refuses more than 253 per message, so a 254th session could never be upgraded hot. [[crates/scribe-server/src/session_manager.rs#SessionManager#with_session_cap]] applies the cap to creates only. Restored sessions are kept whatever the cap, because refusing a running session would end it; they count as live, so creates wait until the total is back under it.
+
+[[crates/scribe-server/src/session_manager.rs#PreparedSessionLaunch#into_managed_session]] wraps the spawned `Pty` in its [[crates/scribe-server/src/pty_guard.rs#PtyGuard|PtyGuard]] before the first descriptor allocation that can fail, so running out of fds mid-create tears the child down off-worker instead of blocking a runtime worker in `waitpid`.
 
 Environment variables are set to TERM=xterm-256color, COLORTERM=truecolor, and TERM_PROGRAM=Scribe on top of the server process environment. On macOS, launchd starts the server with only `/usr/bin:/bin:/usr/sbin:/sbin`, so [[crates/scribe-server/src/session_manager.rs#build_pty_options]] floors every session's PATH through [[crates/scribe-server/src/session_manager.rs#path_with_macos_baseline]]: both Homebrew prefixes (`/opt/homebrew/bin` for Apple Silicon, `/usr/local/bin` for Intel) are prepended when absent — matching `brew shellenv` ordering — and the system directories appended; non-empty inherited entries keep their order, while empty entries (POSIX implicit-cwd, e.g. `::` or a leading/trailing `:`) are deliberately dropped as a safety measure. This single funnel covers plain, AI, and SSH-local sessions, so shells without login-profile emulation (fish, nushell, PowerShell) still get a Homebrew-capable baseline; it is one of three PATH layers, alongside the launchd plist `EnvironmentVariables` and the bash/zsh in-shell login-profile emulation. Scribe deliberately spawns non-login shells (bash integration rides `--rcfile`, which login bash ignores) and emulates login sourcing inside the integration scripts instead of capturing a login-shell environment up front. On Linux,  refreshes the user systemd manager's GUI session variables before starting the service so new PTY sessions inherit working clipboard/display access. Packaged user services are enabled under `graphical-session.target`, not `default.target`, so display-manager autostart waits until DISPLAY/XAUTHORITY are available.
 
@@ -1035,9 +1047,11 @@ Reading the observed token at signal time narrows the reuse window to the gap be
 
 ### Size Limits
 
-Maximum handoff state size is 256 MiB. Maximum file descriptors transferred is 1024. Both sides verify peer UID, and Linux/macOS senders validate the peer process before sending sensitive state.
+Maximum handoff state size is 256 MiB, and one handoff carries at most 253 PTY file descriptors. Both sides verify peer UID, and Linux/macOS senders validate the peer process before sending sensitive state.
 
-Restore is bounded by the live-session cap as well: [[crates/scribe-server/src/session_manager.rs#SessionManager#restore_from_handoff]] admits at most 256 sessions and logs the excess, so a corrupt or hostile payload cannot start the successor already over budget even though the fd limit is four times higher.
+The sender passes every fd in a single `SCM_RIGHTS` message, which Linux caps at 253, so the session cap for creates is held at or below that ([[crates/scribe-server/src/handoff.rs#MAX_HANDOFF_FDS]]). The receiver separately bounds the declared fd count at 1024 as a sanity check on an untrusted number.
+
+Restore is bounded by the live-session cap as well: [[crates/scribe-server/src/session_manager.rs#SessionManager#restore_from_handoff]] admits at most 256 sessions and logs the excess, so a corrupt or hostile payload cannot start the successor already over budget even though the receiver's fd count bound is four times higher.
 
 Restore is also best-effort per session, because it runs after the ACK that tells the predecessor to exit: failing as a whole would discard every handed-off session. A session whose master fd cannot be duplicated or registered with the reactor is logged, its child is hung up through the identity-checked [[crates/scribe-server/src/child_identity.rs#hang_up_inherited_child]], and it is skipped; the rest are kept and the workspace tree is rebuilt from the surviving set. A partial restore logs the restored and offered counts at error level.
 

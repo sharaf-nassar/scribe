@@ -36,6 +36,11 @@ use crate::pty_guard::PtyGuard;
 use crate::shell_integration::{self, ShellKind};
 
 /// Maximum number of live PTY sessions across all clients.
+///
+/// The ceiling, not always the effective cap: the server sizes the cap for
+/// fresh creates to what its open-file limit and one handoff can carry (see
+/// [`crate::fd_budget`]) and installs it with
+/// [`SessionManager::with_session_cap`].
 pub const MAX_SESSIONS: usize = 256;
 
 /// Default terminal columns.
@@ -401,7 +406,13 @@ impl PreparedSessionLaunch {
         // it has just been forked and nothing has reaped it, so the PID cannot
         // yet name anything else (spec 017 US7-2).
         let child_identity = crate::child_identity::read_child_identity(child_pid);
-        let master_file = pty.file().try_clone().map_err(|e| ScribeError::PtySpawnFailed {
+        let cloned_master = pty.file().try_clone();
+        // Guard the `Pty` before the first step that can fail. Every `?` below
+        // is a descriptor allocation, which is exactly what fails when the
+        // process is out of fds, and a bare `Pty` dropped on that path would
+        // SIGHUP and then block in `waitpid` on this runtime worker.
+        let pty = PtyGuard::new(pty);
+        let master_file = cloned_master.map_err(|e| ScribeError::PtySpawnFailed {
             reason: format!("failed to clone PTY master fd: {e}"),
         })?;
         let master_fd: OwnedFd = master_file.into();
@@ -430,7 +441,7 @@ impl PreparedSessionLaunch {
             event_rx: self.event_rx,
             workspace_id: self.workspace_id,
             shell_name: self.shell_name,
-            pty: Some(PtyGuard::new(pty)),
+            pty: Some(pty),
             title: None,
             icon_title: None,
             task_label: None,
@@ -463,6 +474,16 @@ pub struct SessionManager {
     /// because a permit is taken with a single non-blocking `try_acquire`, a
     /// burst of concurrent creates admits exactly the number of free slots.
     slots: Arc<tokio::sync::Semaphore>,
+    /// How many permits `slots` was created with.
+    slot_total: usize,
+    /// The most live sessions a fresh create may bring the server to; at most
+    /// `slot_total`. Lower when the process's open-file limit cannot back the
+    /// full budget (see [`crate::fd_budget`]). Restored sessions are admitted
+    /// against `slot_total` alone, since they already exist.
+    create_cap: usize,
+    /// Serialises the `create_cap` check with the permit take, so a burst of
+    /// creates under a lowered cap still admits exactly the free slots.
+    admission: std::sync::Mutex<()>,
     /// Scrollback lines used when creating new sessions.
     scrollback_lines: AtomicUsize,
     /// Whether shell integration env injection is enabled.
@@ -482,9 +503,31 @@ impl SessionManager {
         Self {
             sessions: Arc::new(tokio::sync::RwLock::new(HashMap::new())),
             slots: Arc::new(tokio::sync::Semaphore::new(MAX_SESSIONS)),
+            slot_total: MAX_SESSIONS,
+            create_cap: MAX_SESSIONS,
+            admission: std::sync::Mutex::new(()),
             scrollback_lines: AtomicUsize::new(scrollback_lines),
             shell_integration_enabled: std::sync::atomic::AtomicBool::new(true),
         }
+    }
+
+    /// Limit fresh creates to `cap` live sessions, clamped to between one and
+    /// the manager's slot budget.
+    ///
+    /// Only creates are held to it. Sessions restored from a handoff stay
+    /// whatever the cap, because refusing a session that is already running
+    /// would end it; they still count as live, so no create is admitted until
+    /// the total is back under the cap.
+    #[must_use]
+    pub fn with_session_cap(mut self, cap: usize) -> Self {
+        self.create_cap = cap.clamp(1, self.slot_total.max(1));
+        self
+    }
+
+    /// The most live sessions a fresh create may bring the server to.
+    #[must_use]
+    pub fn session_cap(&self) -> usize {
+        self.create_cap
     }
 
     /// Enable or disable shell integration env injection for new sessions.
@@ -551,20 +594,30 @@ impl SessionManager {
         Ok(session_id)
     }
 
-    /// Claim one of the [`MAX_SESSIONS`] slots, or refuse immediately.
+    /// Claim one of the session slots, or refuse immediately.
     ///
     /// `try_acquire_owned` makes the test and the take a single atomic step,
     /// which is the whole point: N concurrent creates admit exactly the number
     /// of free slots and every loser gets [`ScribeError::SessionLimitReached`]
     /// straight away instead of parking until some unrelated session closes.
+    ///
+    /// The cap for creates can sit below the slot budget, so the live count is
+    /// checked first, under `admission`: creates are serialised against each
+    /// other for that one comparison, and a close racing it only frees a slot.
     fn reserve_session_slot(&self) -> Result<SessionSlot, ScribeError> {
+        let refuse = || {
+            tracing::warn!(max = self.create_cap, "session limit reached, refusing create");
+            ScribeError::SessionLimitReached { limit: self.create_cap }
+        };
+        let _admission = self.admission.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let live = self.slot_total.saturating_sub(self.slots.available_permits());
+        if live >= self.create_cap {
+            return Err(refuse());
+        }
         Arc::clone(&self.slots)
             .try_acquire_owned()
             .map(|permit| SessionSlot { _permit: permit })
-            .map_err(|_| {
-                tracing::warn!(max = MAX_SESSIONS, "session limit reached, refusing create");
-                ScribeError::SessionLimitReached { limit: MAX_SESSIONS }
-            })
+            .map_err(|_| refuse())
     }
 
     fn prepare_session_launch(
@@ -782,6 +835,9 @@ impl SessionManager {
         Self {
             sessions: Arc::new(tokio::sync::RwLock::new(sessions_map)),
             slots,
+            slot_total: cap,
+            create_cap: cap,
+            admission: std::sync::Mutex::new(()),
             scrollback_lines: AtomicUsize::new(scrollback),
             shell_integration_enabled: std::sync::atomic::AtomicBool::new(true),
         }
@@ -1622,6 +1678,77 @@ mod tests_session_cap {
             manager.reserve_session_slot().is_err(),
             "restored sessions must count against the cap"
         );
+    }
+
+    /// A cap below the slot budget, as installed when the open-file limit
+    /// cannot back every slot: creates stop at it with the typed error naming
+    /// it, and a closed session hands its place straight back.
+    #[tokio::test]
+    async fn a_lowered_session_cap_refuses_creates_with_the_typed_limit() {
+        let manager = SessionManager::with_scrollback(100).with_session_cap(3);
+        assert_eq!(manager.session_cap(), 3);
+
+        let mut held: Vec<_> =
+            (0..3).map(|_| manager.reserve_session_slot().expect("slot below the cap")).collect();
+        assert!(matches!(
+            manager.reserve_session_slot(),
+            Err(ScribeError::SessionLimitReached { limit: 3 })
+        ));
+
+        held.pop();
+        manager.reserve_session_slot().expect("slot freed by the ended session");
+    }
+
+    /// The lowered cap keeps the exactness the full budget has: a storm of
+    /// simultaneous creates admits exactly the cap, never one more.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+    async fn concurrent_creates_stop_exactly_at_a_lowered_session_cap() {
+        const CAP: usize = 7;
+        let manager = Arc::new(SessionManager::with_scrollback(100).with_session_cap(CAP));
+        let storm = 64;
+        let barrier = Arc::new(tokio::sync::Barrier::new(storm));
+
+        let tasks: Vec<_> = (0..storm)
+            .map(|_| spawn_reservation(Arc::clone(&manager), Arc::clone(&barrier)))
+            .collect();
+        let mut outcomes = Vec::with_capacity(storm);
+        for task in tasks {
+            outcomes.push(task.await.expect("reservation task"));
+        }
+
+        let admitted = outcomes.iter().filter(|outcome| outcome.is_ok()).count();
+        assert_eq!(admitted, CAP);
+    }
+
+    /// A handoff that carries more sessions than the successor's create cap
+    /// keeps every one of them — they are already running — and only fresh
+    /// creates wait until the live count is back under the cap.
+    #[tokio::test]
+    async fn restored_sessions_survive_a_lower_create_cap_and_still_count_against_it() {
+        let (state, masters, _slaves) = handoff_state(3);
+        let manager =
+            SessionManager::restore_from_handoff(&state, masters, 100).with_session_cap(2);
+        let restored = manager.pending_session_ids().await;
+        assert_eq!(restored.len(), 3, "a lower create cap must not drop a live session");
+        assert!(manager.reserve_session_slot().is_err(), "no create while over the cap");
+
+        // Two of the three end: one live session, one place under the cap.
+        for (session_id, _) in restored.into_iter().take(2) {
+            drop(manager.take_session(session_id).await);
+        }
+        let _slot = manager.reserve_session_slot().expect("slot under the cap");
+        assert!(manager.reserve_session_slot().is_err());
+    }
+
+    /// The cap is clamped to the slot budget and never reaches zero.
+    #[test]
+    fn the_session_cap_is_clamped_to_the_slot_budget() {
+        assert_eq!(SessionManager::with_scrollback(100).session_cap(), MAX_SESSIONS);
+        assert_eq!(
+            SessionManager::with_scrollback(100).with_session_cap(usize::MAX).session_cap(),
+            MAX_SESSIONS
+        );
+        assert_eq!(SessionManager::with_scrollback(100).with_session_cap(0).session_cap(), 1);
     }
 
     /// A handoff payload claiming more sessions than the budget is truncated

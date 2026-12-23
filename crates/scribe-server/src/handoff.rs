@@ -161,8 +161,19 @@ const ACK: &[u8] = b"ACK";
 /// from making us allocate unbounded memory.
 const MAX_STATE_SIZE: u32 = 256 * 1024 * 1024;
 
-/// Maximum number of PTY fds we support in a single handoff.
+/// Maximum number of PTY fds the receiver accepts in a single handoff. A
+/// sanity bound on an untrusted count, looser than what a sender can actually
+/// transmit; see [`MAX_HANDOFF_FDS`].
 const MAX_FDS: usize = 1024;
+
+/// The most PTY fds one handoff can carry.
+///
+/// The sender passes every fd in a single `SCM_RIGHTS` message, and Linux
+/// refuses a message with more than `SCM_MAX_FD` (253) descriptors with
+/// `EINVAL`. A server holding more sessions than this could never be upgraded
+/// hot, so the session cap is held at or below it
+/// ([`crate::fd_budget::session_cap_ceiling`]).
+pub const MAX_HANDOFF_FDS: usize = 253;
 
 /// How long the sender waits for a connected peer's upgrade request.
 ///
@@ -1038,6 +1049,15 @@ fn send_all(fd: RawFd, bytes: &[u8], deadline: Instant) -> Result<(), ScribeErro
 
 /// Send file descriptors via `SCM_RIGHTS`.
 fn send_fds(fd: &OwnedFd, fds: &[Arc<OwnedFd>], deadline: Instant) -> Result<(), ScribeError> {
+    if fds.len() > MAX_HANDOFF_FDS {
+        return Err(ScribeError::IpcError {
+            reason: format!(
+                "handoff carries {} PTY fds, more than one SCM_RIGHTS message holds \
+                 ({MAX_HANDOFF_FDS})",
+                fds.len()
+            ),
+        });
+    }
     let borrowed: Vec<_> = fds.iter().map(|owned_fd| owned_fd.as_fd()).collect();
     let mut ancillary_buf = vec![0u8; SocketAncillary::buffer_size_for_rights(borrowed.len())];
     let mut ancillary = SocketAncillary::new(&mut ancillary_buf);
