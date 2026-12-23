@@ -17,8 +17,11 @@ const _lost = Failure(
 
 const _tick = Duration(milliseconds: 50);
 
-DisplayFrame _screen(String line, {ControlState control = viewing}) =>
-    frameOf([line], columns: 24, rows: 4, control: control);
+DisplayFrame _screen(
+  String line, {
+  ControlState control = viewing,
+  int history = 0,
+}) => frameOf([line], columns: 24, rows: 4, control: control, history: history);
 
 /// A link to [host] with its first session open and its screen showing.
 Future<Connection> _opened(FakeHost host) async {
@@ -93,6 +96,68 @@ void main() {
     await tester.pump(const Duration(milliseconds: 550));
     expect(host.dials, 3);
     link.dispose();
+  });
+
+  testWidgets('scrolling the last screen while a redial waits does not call '
+      'the redial off', (tester) async {
+    final first = FakeRemote(
+      rows: sampleSessions,
+      screen: _screen('before', history: 40),
+    );
+    final second = FakeRemote(rows: sampleSessions, screen: _screen('after'));
+    final host = FakeHost()..answers.addAll([first, second]);
+    final link = await _opened(host);
+
+    first.failing['frame'] = _lost;
+    await tester.pump(_tick);
+    expect(link.retrying, isTrue);
+    // The screen left up is the last one received, and it still scrolls.
+    link.scrollTo(3);
+    expect(link.offset, 3);
+    await tester.pump(const Duration(milliseconds: 500));
+    expect(host.dials, 2);
+    expect(link.retrying, isFalse);
+    expect(link.online, isTrue);
+    link.dispose();
+  });
+
+  testWidgets('a waiting redial is called off by leaving, by the background '
+      'and by the user redialling', (tester) async {
+    Future<(Connection, FakeHost)> waiting() async {
+      final remote = FakeRemote(rows: sampleSessions, screen: _screen('ready'));
+      final host = FakeHost()..answers.add(remote);
+      final link = await _opened(host);
+      remote.failing['frame'] = _lost;
+      await tester.pump(_tick);
+      expect(link.retrying, isTrue);
+      return (link, host);
+    }
+
+    final (left, leftHost) = await waiting();
+    left.leaveHost();
+    expect(left.retrying, isFalse);
+    await tester.pump(const Duration(minutes: 1));
+    expect(leftHost.dials, 1);
+    left.dispose();
+
+    final (hidden, hiddenHost) = await waiting();
+    hidden.didChangeAppLifecycleState(AppLifecycleState.paused);
+    expect(hidden.retrying, isFalse);
+    await tester.pump(const Duration(minutes: 1));
+    expect(hiddenHost.dials, 1);
+    hidden.dispose();
+
+    // The user's own redial is the only one made, and its failure is theirs
+    // to see: it starts the count again and waits half a second.
+    final (redialled, redialledHost) = await waiting();
+    await redialled.reconnect();
+    expect(redialledHost.dials, 2);
+    expect(redialled.retrying, isTrue);
+    await tester.pump(const Duration(milliseconds: 499));
+    expect(redialledHost.dials, 2);
+    await tester.pump(const Duration(milliseconds: 1));
+    expect(redialledHost.dials, 3);
+    redialled.dispose();
   });
 
   testWidgets('a session that ended while the link was away is reported and '

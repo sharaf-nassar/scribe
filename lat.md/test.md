@@ -330,6 +330,8 @@ reopened; a first dial that fails, and a link ended by a refusal, to redial
 nothing; a refused request that leaves the link up to keep it; control that
 ends to drop unsent strokes and latched modifiers; and input cut off mid-send
 or left unconfirmed to leave a warning the reconnect keeps, never sent again.
+Scrolling the screen left up while a redial waits must not call the redial
+off; leaving the computer, the background and the user's own redial must.
 
 The driver passes `--no-uninstall` to `flutter test` and `--keep-app-running`
 to `flutter drive`, because both otherwise uninstall the app when they finish

@@ -145,7 +145,11 @@ class Connection extends ChangeNotifier with WidgetsBindingObserver {
   int _retries = 0;
   Dial? _dial;
   RemoteSession? _remote;
+  // The next read of the open session's screen, and nothing else.
   Timer? _timer;
+  // The wait before a dropped link is redialled. It is a handle of its own:
+  // the screen left up while it runs still scrolls, which re-reads the screen.
+  Timer? _retryTimer;
   Timer? _listTimer;
   Timer? _projectTimer;
   bool _boardOpen = false;
@@ -193,6 +197,7 @@ class Connection extends ChangeNotifier with WidgetsBindingObserver {
     _locked = 0;
     _generation++;
     _timer?.cancel();
+    _retryTimer?.cancel();
     _listTimer?.cancel();
     _projectTimer?.cancel();
     _retrying = false;
@@ -930,6 +935,8 @@ class Connection extends ChangeNotifier with WidgetsBindingObserver {
   }
 
   void _pollNow() {
+    // With no link there is nothing to read, and nothing of this to cancel.
+    if (_remote == null) return;
     _timer?.cancel();
     unawaited(_poll(_generation));
   }
@@ -953,7 +960,7 @@ class Connection extends ChangeNotifier with WidgetsBindingObserver {
     }
     final delay = Duration(milliseconds: 500 * (1 << _retries++));
     _set(() => _retrying = true);
-    _timer = Timer(delay, () {
+    _retryTimer = Timer(delay, () {
       _retrying = false;
       if (!_disposed && _foreground && host != null) {
         unawaited(connect(host!, resume: true));

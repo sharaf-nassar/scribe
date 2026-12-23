@@ -4073,6 +4073,9 @@ A computer's refusal is shown as a sentence
 showed the single word the computer sends.
 Backgrounding cancels an in-flight dial and closes the observer. Foreground
 reconnect uses bounded backoff and returns only to viewing, never window takeover.
+The wait before a redial is a timer of its own and not the one that paces
+screen reads: the last screen stays up and still scrolls while it runs, and
+scrolling re-reads the screen, which once called the redial off.
 One frame request is outstanding at a time, and unchanged Rust frames and control
 state do not cross the UI boundary or trigger a repaint. Control operations ignore
 older viewport callbacks and force the next frame across the cache boundary.
