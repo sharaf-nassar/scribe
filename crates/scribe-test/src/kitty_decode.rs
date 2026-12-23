@@ -10,16 +10,16 @@ use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
 use flate2::Compression;
 use flate2::write::ZlibEncoder;
-use scribe_common::kitty_decode::{
-    KittyCompression, KittyDataParams, KittyDecodeError, KittyFormat, KittyTransfer,
-    KittyTransport, NormalizedKittyImage,
-};
 use scribe_common::terminal_images::{ImageLimits, TerminalImageRejectionReason};
 use scribe_image_decode::{
     AllocationDenied, BudgetError, DecodeBudget, DecodeHooks, DecodeLimits, DecodeStorageError,
     NoopHooks,
 };
 use scribe_png_decoder::{PngLimits, decode_png};
+use scribe_server::kitty_decode::{
+    KittyCompression, KittyDataParams, KittyDecodeError, KittyFormat, KittyTransfer,
+    KittyTransport, NormalizedKittyImage,
+};
 use serde::Deserialize;
 use serde_json::json;
 

@@ -23,7 +23,7 @@
 //! scene rather than a truncated one. The successor then shows that session
 //! with no images instead of half a scene, and its text is untouched.
 
-use scribe_common::kitty_decode::KittyTransferState;
+use crate::kitty_decode::KittyTransferState;
 use scribe_common::terminal_images::{
     TerminalImageGeneration, TerminalImageReplayMessage, TerminalOutputSequence, TerminalScreenKind,
 };

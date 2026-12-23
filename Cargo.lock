@@ -6082,17 +6082,13 @@ dependencies = [
 name = "scribe-common"
 version = "0.0.0-dev"
 dependencies = [
- "base64",
  "block2 0.6.2",
  "dirs",
- "flate2",
  "nix 0.31.2",
  "objc2 0.6.4",
  "objc2-foundation 0.3.2",
  "objc2-service-management",
  "rmp-serde",
- "scribe-image-decode",
- "scribe-png-decoder",
  "scribe-remote-core",
  "serde",
  "thiserror 2.0.18",
@@ -6162,9 +6158,11 @@ version = "0.0.0-dev"
 dependencies = [
  "alacritty_terminal 0.26.0-rc1",
  "ammonia",
+ "base64",
  "chacha20poly1305",
  "cursor-icon",
  "dirs",
+ "flate2",
  "futures-util",
  "icy-sixel-decoder",
  "keyring",
@@ -6184,6 +6182,7 @@ dependencies = [
  "rustls",
  "scribe-common",
  "scribe-image-decode",
+ "scribe-png-decoder",
  "scribe-pty",
  "scribe-remote-core",
  "semver",

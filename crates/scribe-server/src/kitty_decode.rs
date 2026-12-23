@@ -3,13 +3,12 @@
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
 use flate2::{Decompress, FlushDecompress, Status};
+use scribe_common::terminal_images::{ImageLimitName, ImageLimits, TerminalImageRejectionReason};
 use scribe_image_decode::{
     BudgetError, DecodeAllocationClass, DecodeBudget, DecodeBuffer, DecodeStats, DecodeStorageError,
 };
 use scribe_png_decoder::{PngError, PngLimits, decode_png};
 use serde::{Deserialize, Serialize};
-
-use crate::terminal_images::{ImageLimitName, ImageLimits, TerminalImageRejectionReason};
 
 /// Kitty payload formats accepted by terminal-images v1.
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
