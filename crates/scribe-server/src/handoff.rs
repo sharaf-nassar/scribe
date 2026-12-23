@@ -191,12 +191,16 @@ const HANDOFF_SEND_TIMEOUT: Duration = Duration::from_secs(30);
 ///
 /// Deliberately as patient as the Debian hot-reload watchdog
 /// (`HOT_RELOAD_READY_TIMEOUT_SECS`), which gives up on the same receiver
-/// after the same thirty seconds and cold-restarts. The receiver renames its
-/// listener over the live IPC socket path just before it sends the ACK, so a
-/// sender that stopped waiting sooner than anything else would have could
-/// turn a slow but successful takeover into a stranded socket path: the
-/// receiver's ACK would hit a closed socket after the rename. Normally the
-/// ACK arrives in well under a second.
+/// after the same thirty seconds and cold-restarts. Normally the ACK arrives
+/// in well under a second.
+///
+/// Giving up is made safe on both ends, because the receiver renames its
+/// listener over the live IPC socket path just before it sends the ACK. The
+/// sender shuts the socket down the moment it stops waiting and takes an ACK
+/// that had already arrived as success ([`peer_acknowledged_after_all`]); the
+/// receiver checks for that hang-up before it renames ([`sender_hung_up`]).
+/// A receiver that stalls past this bound therefore aborts with the old
+/// server's socket untouched instead of stranding it.
 const HANDOFF_ACK_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// How long the listener waits before retrying an `accept` that failed for a
@@ -499,6 +503,10 @@ pub(crate) async fn wait_for_successful_handoff(
         if done {
             return Ok(());
         }
+        // Closed before the await below, not at the end of this turn: while
+        // the socket is open the kernel still accepts a late ACK, and a
+        // receiver whose ACK was accepted believes it has taken over.
+        drop(peer_fd);
         // Failed handoff: this server keeps serving, so transfers may run
         // again — the state snapshotted above is stale and discarded. The
         // PTY readers were already resumed when the attempt dropped its
@@ -664,14 +672,52 @@ pub(crate) async fn hand_off_to_peer(peer_fd: &OwnedFd, sources: HandoffSources<
     };
 
     if let Err(e) = exchange_with_peer(peer_fd, &payload, sources.timeouts) {
-        warn!("handoff not completed (transfer failed, or no ACK: version mismatch?): {e}");
-        return false;
+        // Still no suspension point: the readers stay parked until the door
+        // is shut on the peer and it is certain no ACK got through.
+        if !peer_acknowledged_after_all(peer_fd) {
+            warn!("handoff not completed (transfer failed, or no ACK: version mismatch?): {e}");
+            return false;
+        }
+        warn!("handoff ACK arrived as the wait gave up ({e}); completing the handoff");
     }
 
     // Acknowledged: the successor reads these PTYs from here on, so the
     // readers stay parked for what is left of this process.
     readers.commit();
     true
+}
+
+/// Give up on a peer without leaving the outcome ambiguous: shut the socket
+/// down so no later ACK can be accepted, and report whether one had already
+/// arrived.
+///
+/// The ACK is the commit point, and the receiver acts on its own `send`
+/// succeeding: it then waits for this server's lock and takes the sessions
+/// over. So an ACK the kernel accepted must count even if the wait for it
+/// had just timed out, and after this returns `false` the receiver must be
+/// unable to send one. Looking before and after the shutdown covers both
+/// platforms: Linux keeps queued bytes readable across a shutdown, so the
+/// second look catches an ACK that landed between the first look and the
+/// shutdown; BSD and macOS discard them, where the first look is all there
+/// is and the two calls are adjacent.
+///
+/// Once shut down, the receiver's `send` fails, and its hang-up check before
+/// the socket takeover ([`sender_hung_up`]) sees the end of stream.
+pub(crate) fn peer_acknowledged_after_all(peer_fd: &OwnedFd) -> bool {
+    if take_queued_ack(peer_fd) {
+        return true;
+    }
+    if let Err(e) = socket::shutdown(peer_fd.as_raw_fd(), socket::Shutdown::Both) {
+        debug!("handoff peer shutdown failed (already gone?): {e}");
+    }
+    take_queued_ack(peer_fd)
+}
+
+/// Read an ACK that is already queued on `peer_fd`, without waiting.
+fn take_queued_ack(peer_fd: &OwnedFd) -> bool {
+    let mut buf = [0u8; 8];
+    socket::recv(peer_fd.as_raw_fd(), &mut buf, MsgFlags::MSG_DONTWAIT)
+        .is_ok_and(|received| buf.get(..received) == Some(ACK))
 }
 
 /// Send the payload and wait for the receiver's ACK, blocking the calling
@@ -1228,6 +1274,19 @@ pub fn receive_handoff() -> Result<ReceivedHandoff, ScribeError> {
     // path, which is the far likelier failure. Closing it outright means
     // teaching the old server to rebind and swap the listener inside
     // `run_server_loop`'s select — worth doing only if this is ever observed.
+    //
+    // The old server bounds its wait for the ACK. If this process stalled past
+    // that bound it has already resumed serving and hung up, and renaming over
+    // its socket now would strand it behind a path that names a listener about
+    // to die on a failed ACK. Look first and leave the socket alone. The same
+    // two-syscall window remains between this look and the ACK.
+    if sender_hung_up(fd) {
+        return Err(ScribeError::IpcError {
+            reason: "the old server gave up on this handoff before the socket takeover; \
+                     its socket is left in place"
+                .to_owned(),
+        });
+    }
     let (_lock, listener) = crate::ipc_server::acquire_server_socket(&server_socket_path(), true)?;
 
     // Send ACK.
@@ -1240,6 +1299,22 @@ pub fn receive_handoff() -> Result<ReceivedHandoff, ScribeError> {
     let lock = Some(crate::ipc_server::acquire_server_lock()?);
 
     Ok((state, fds, lock, listener))
+}
+
+/// Whether the old server has closed or shut down its end of the handoff
+/// socket, checked without blocking or consuming anything.
+///
+/// The old server sends nothing after the fds, so the only things a peek can
+/// find are "nothing yet" (`EAGAIN`: still waiting for the ACK) and the end of
+/// the stream. Any other error also counts as gone: when in doubt the
+/// takeover is abandoned, which leaves the old server serving.
+pub(crate) fn sender_hung_up(fd: RawFd) -> bool {
+    let mut probe = [0u8; 1];
+    match socket::recv(fd, &mut probe, MsgFlags::MSG_PEEK | MsgFlags::MSG_DONTWAIT) {
+        Ok(0) => true,
+        Ok(_) | Err(nix::errno::Errno::EAGAIN | nix::errno::Errno::EINTR) => false,
+        Err(_) => true,
+    }
 }
 
 /// Send the upgrade request magic bytes.
