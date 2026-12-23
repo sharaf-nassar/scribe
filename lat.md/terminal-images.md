@@ -454,6 +454,19 @@ to the transaction checkpoint. Attempt telemetry stays monotonic, preserving
 proof that reservation preceded each allocator or reconcile stage without
 publishing a rejected peak.
 
+That gate is process-wide, and a session holds it across framing and any decode
+its read completes, so panes still wait their turn behind one pane's decode.
+They no longer take a runtime worker with them while they wait or decode. The
+PTY reader calls the seam straight from an async task, so
+[[crates/scribe-server/src/terminal_image_state.rs#lock_storage_transaction]]
+takes an uncontended gate directly and waits for a contended one through
+[[crates/scribe-server/src/terminal_image_state.rs#run_blocking]], and the
+final Kitty decode and the Sixel decode run through the same helper. On a
+multi-thread tokio runtime it hands the worker's queue to another thread
+first; on a plain thread or a current-thread runtime, where that is impossible
+and `block_in_place` panics, it runs the work inline. The gate covers exactly
+the span it did before, so the rollback rule above is untouched.
+
 Counters expose requested current/peak, observed current/peak, reservation and
 allocator attempts, successful pre-allocation reservations, and
 observed-capacity reconciliations. An immutable validation observer forces
