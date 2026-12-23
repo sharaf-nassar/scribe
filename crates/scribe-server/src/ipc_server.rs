@@ -7381,7 +7381,7 @@ async fn handle_request_beads_issue_detail(
         }
         Err(error) => {
             tracing::warn!(root = %project_root.display(), %issue_id, %error, "Beads issue-detail query failed");
-            ServerMessage::Error { message: error }
+            ServerMessage::Error { message: error, create_launch_id: None }
         }
     };
     send_project_read(
@@ -8957,6 +8957,9 @@ async fn announce_created_session(
         workspace_id,
         shell_name: session.shell_name.clone(),
         ai_launch_origin: session.ai_launch_origin,
+        // The session keeps the id its request named, so this is that
+        // request's echo: only this genuine create answer carries one.
+        create_launch_id: session.env_envelope_id.clone(),
     };
     send_message(context.writer, &created).await;
     let info = {
@@ -8991,8 +8994,11 @@ async fn handle_create_session(
     let valid_target = |wm: &WorkspaceManager| {
         !context.is_remote || wm.accepts_remote_session(context.window_id, request.workspace_id)
     };
+    // Every refusal below names the request it refuses.
+    let create_launch_id = request.env_envelope_id.clone();
     if context.is_remote && !valid_target(&*context.server.workspace_manager.read().await) {
-        send_error(context.writer, "cannot create a session in another window").await;
+        let reason = "cannot create a session in another window";
+        refuse_create(context.writer, create_launch_id, reason).await;
         return;
     }
     let session_id = match context
@@ -9012,7 +9018,8 @@ async fn handle_create_session(
     {
         Ok(id) => id,
         Err(e) => {
-            send_error(context.writer, &format!("failed to create session: {e}")).await;
+            let reason = format!("failed to create session: {e}");
+            refuse_create(context.writer, create_launch_id, &reason).await;
             return;
         }
     };
@@ -9025,7 +9032,8 @@ async fn handle_create_session(
         if !valid_target(&wm) {
             drop(wm);
             drop(context.server.session_manager.take_session(session_id).await);
-            send_error(context.writer, "workspace moved during session creation").await;
+            let reason = "workspace moved during session creation";
+            refuse_create(context.writer, create_launch_id, reason).await;
             return;
         }
         wm.add_session(request.workspace_id, session_id, request.split_direction);
@@ -9033,7 +9041,7 @@ async fn handle_create_session(
     }
 
     let Some(mut session) = context.server.session_manager.take_session(session_id).await else {
-        send_error(context.writer, "session vanished after creation").await;
+        refuse_create(context.writer, create_launch_id, "session vanished after creation").await;
         return;
     };
 
@@ -12584,7 +12592,19 @@ pub fn finish_sink_attach(
 
 /// Send an error message to the client.
 async fn send_error(writer: &SharedWriter, message: &str) {
-    let msg = ServerMessage::Error { message: message.to_owned() };
+    let msg = ServerMessage::Error { message: message.to_owned(), create_launch_id: None };
+    send_message(writer, &msg).await;
+}
+
+/// Refuse one `CreateSession`, naming the request so its sender can retire it.
+///
+/// A bare [`send_error`] cannot say which request failed, and the client pairs
+/// its creates with their answers; the echoed id keeps one refusal from
+/// shifting every later pairing. `None` (a request that named no id, or a
+/// remote connection whose id was cleared) is the plain error older clients
+/// already receive.
+async fn refuse_create(writer: &SharedWriter, create_launch_id: Option<String>, message: &str) {
+    let msg = ServerMessage::Error { message: message.to_owned(), create_launch_id };
     send_message(writer, &msg).await;
 }
 
@@ -15814,7 +15834,10 @@ mod tests {
         });
         queue.frames.push_back(OutFrame::Keep {
             bytes: OUTPUT_QUEUE_TOTAL_BYTES + 1,
-            msg: ServerMessage::Error { message: String::from("oversized image replay") },
+            msg: ServerMessage::Error {
+                message: String::from("oversized image replay"),
+                create_launch_id: None,
+            },
         });
         queue.queued_pty_bytes = 8;
         queue.queued_total_bytes = OUTPUT_QUEUE_TOTAL_BYTES + 9;
@@ -15833,7 +15856,10 @@ mod tests {
         let mut queue = empty_output_queue();
         queue.frames.push_back(OutFrame::Keep {
             bytes: OUTPUT_QUEUE_TOTAL_BYTES + 1,
-            msg: ServerMessage::Error { message: String::from("oversized image replay") },
+            msg: ServerMessage::Error {
+                message: String::from("oversized image replay"),
+                create_launch_id: None,
+            },
         });
         queue.queued_total_bytes = OUTPUT_QUEUE_TOTAL_BYTES + 1;
 
@@ -16466,6 +16492,129 @@ mod tests {
             dispatch_message(ClientMessage::CloseSession { session_id }, &mut ctx).await;
         }
         assert!(attached_ids.lock().await.is_empty());
+    }
+
+    /// Read frames until `wanted` picks one out, bounded so a missing reply
+    /// fails the test instead of hanging it.
+    async fn next_frame_matching<T>(
+        reader: &mut tokio::net::UnixStream,
+        wanted: impl Fn(ServerMessage) -> Option<T>,
+    ) -> T {
+        tokio::time::timeout(std::time::Duration::from_secs(10), find_frame(reader, wanted))
+            .await
+            .expect("the server never sent the expected frame")
+    }
+
+    async fn find_frame<T>(
+        reader: &mut tokio::net::UnixStream,
+        wanted: impl Fn(ServerMessage) -> Option<T>,
+    ) -> T {
+        loop {
+            let frame: ServerMessage = read_message(reader).await.expect("server frame");
+            if let Some(found) = wanted(frame) {
+                return found;
+            }
+        }
+    }
+
+    fn create_naming(launch_id: Option<&str>, program: &str) -> ClientMessage {
+        ClientMessage::CreateSession {
+            workspace_id: WorkspaceId::new(),
+            split_direction: None,
+            cwd: None,
+            size: Some(viewport(80, 24)),
+            command: Some(vec![program.to_owned()]),
+            ai_launch: None,
+            shell_tool: None,
+            env_envelope_id: launch_id.map(str::to_owned),
+        }
+    }
+
+    /// The client pairs each `CreateSession` with its answer. Both the answer
+    /// and a refusal echo the launch id the request named, so one refused
+    /// create cannot shift every later pairing; the `AttachSessions`
+    /// acknowledgement and a request that named no id echo nothing, which is
+    /// the frame older clients already decode.
+    // @lat: [[protocol#Server Messages#Session Events#Create answers name their request]]
+    #[tokio::test]
+    async fn a_create_answer_and_a_create_refusal_name_the_request_they_answer() {
+        let (socket, mut reader) = unix_stream_pair();
+        let writer = test_shared_writer(socket);
+        let window_id = WindowId::new();
+        let participant = Participant::local(&writer, false);
+        let attached_ids = Arc::clone(&participant.attached_ids);
+        let shares = new_window_shares();
+        shares.write().await.insert(
+            window_id,
+            WindowShare::new(
+                participant,
+                scribe_config::SharingMode::FreeForAll,
+                scribe_config::ControlAcquisition::FreeClaim,
+                None,
+            ),
+        );
+        let server = transfer_server_state(
+            Arc::new(RwLock::new(WorkspaceManager::new(Vec::new()))),
+            new_live_session_registry(),
+            shares,
+        );
+        let mut ctx = ClientDispatchContext {
+            server: &server,
+            writer: &writer,
+            attached_ids: &attached_ids,
+            window_id,
+            is_remote: false,
+        };
+        let created = |frame| match frame {
+            ServerMessage::SessionCreated { session_id, create_launch_id, .. } => {
+                Some((session_id, create_launch_id))
+            }
+            _ => None,
+        };
+
+        // A refusal names its request, and so does the answer that follows it.
+        dispatch_message(
+            create_naming(Some("launch-refused"), "/nonexistent/scribe-refused-create"),
+            &mut ctx,
+        )
+        .await;
+        let refused = next_frame_matching(&mut reader, |frame| match frame {
+            ServerMessage::Error { message, create_launch_id } => Some((message, create_launch_id)),
+            _ => None,
+        })
+        .await;
+        assert!(refused.0.starts_with("failed to create session"), "{}", refused.0);
+        assert_eq!(refused.1.as_deref(), Some("launch-refused"));
+
+        dispatch_message(create_naming(Some("launch-kept"), "/bin/cat"), &mut ctx).await;
+        let (kept, kept_echo) = next_frame_matching(&mut reader, created).await;
+        assert_eq!(kept_echo.as_deref(), Some("launch-kept"));
+
+        // A request that named no id is answered exactly as before.
+        dispatch_message(create_naming(None, "/bin/cat"), &mut ctx).await;
+        let (unnamed, unnamed_echo) = next_frame_matching(&mut reader, created).await;
+        assert_ne!(unnamed, kept);
+        assert_eq!(unnamed_echo, None);
+
+        // The attach acknowledgement reuses the variant but answers no create,
+        // even for a session that was created under a launch id.
+        dispatch_message(
+            ClientMessage::AttachSessions {
+                session_ids: vec![kept],
+                dimensions: vec![viewport(80, 24)],
+            },
+            &mut ctx,
+        )
+        .await;
+        let (attached, attach_echo) = next_frame_matching(&mut reader, created).await;
+        assert_eq!(attached, kept);
+        assert_eq!(attach_echo, None, "an attach acknowledgement must not claim a create");
+
+        let live = server.workspace_manager.read().await.sessions_for_window(window_id);
+        assert_eq!(live.len(), 2, "the refused create must leave no session behind");
+        for session_id in live {
+            dispatch_message(ClientMessage::CloseSession { session_id }, &mut ctx).await;
+        }
     }
 
     /// An explicit close takes the session's env-store state with it. The
@@ -19415,7 +19564,7 @@ mod tests {
 
         let response: ServerMessage = read_message(&mut request_client).await.unwrap();
         assert!(
-            matches!(response, ServerMessage::Error { message } if message.contains("window not connected"))
+            matches!(response, ServerMessage::Error { message, .. } if message.contains("window not connected"))
         );
     }
 

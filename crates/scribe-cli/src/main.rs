@@ -697,7 +697,7 @@ async fn interactive_passthrough() -> Result<(), ScribeError> {
 
     let session_id = match response {
         ServerMessage::SessionCreated { session_id, .. } => session_id,
-        ServerMessage::Error { message } => {
+        ServerMessage::Error { message, .. } => {
             return Err(ScribeError::ProtocolError { reason: format!("server error: {message}") });
         }
         other => {
@@ -730,7 +730,7 @@ async fn wait_for_windows(
         let msg: ServerMessage = read_message(&mut stream).await?;
         match msg {
             ServerMessage::WindowList { windows } => return Ok(windows),
-            ServerMessage::Error { message } => {
+            ServerMessage::Error { message, .. } => {
                 return Err(ScribeError::ProtocolError {
                     reason: format!("server error: {message}"),
                 });
@@ -793,7 +793,7 @@ async fn run_action_command(
 fn parse_dispatch_response(msg: ServerMessage) -> Result<WindowId, ScribeError> {
     match msg {
         ServerMessage::ActionDispatched { window_id } => Ok(window_id),
-        ServerMessage::Error { message } => {
+        ServerMessage::Error { message, .. } => {
             Err(ScribeError::ProtocolError { reason: format!("server error: {message}") })
         }
         other => {
@@ -900,6 +900,7 @@ mod tests {
     fn dispatch_response_returns_server_error() {
         let err = parse_dispatch_response(ServerMessage::Error {
             message: String::from("not connected"),
+            create_launch_id: None,
         })
         .unwrap_err();
         assert!(matches!(err, ScribeError::ProtocolError { .. }));

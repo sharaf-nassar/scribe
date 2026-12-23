@@ -928,7 +928,7 @@ fn dispatch_notice_message(msg: ServerMessage) {
         ServerMessage::Bell { session_id } => {
             debug!(%session_id, "bell");
         }
-        ServerMessage::Error { message } => {
+        ServerMessage::Error { message, .. } => {
             error!(%message, "server error");
         }
         ServerMessage::SessionList { .. } => {

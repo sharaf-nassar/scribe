@@ -307,6 +307,8 @@ async fn send_attach_replay(
             workspace_id: entry.workspace_id,
             shell_name: entry.shell_name.clone(),
             ai_launch_origin: entry.ai_launch_origin,
+            // An attach acknowledgement answers no `CreateSession`.
+            create_launch_id: None,
         },
     )
     .await;
@@ -466,11 +468,13 @@ mod tests {
             workspace_id: got_ws,
             shell_name,
             ai_launch_origin,
+            create_launch_id,
         } = msg1
         else {
             panic!("expected SessionCreated, got {msg1:?}");
         };
         assert_eq!(ai_launch_origin, Some(true));
+        assert_eq!(create_launch_id, None, "an attach acknowledgement answers no create");
         assert_eq!(got_id, session_id);
         assert_eq!(got_ws, workspace_id);
         assert_eq!(shell_name, "zsh");

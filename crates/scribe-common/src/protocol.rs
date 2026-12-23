@@ -1535,6 +1535,15 @@ pub enum ServerMessage {
         /// Original typed AI launch, independent of observed provider state.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         ai_launch_origin: Option<bool>,
+        /// Which `CreateSession` this answers: the `env_envelope_id` that
+        /// request carried, echoed so its sender matches the answer by name
+        /// instead of by arrival order. Only the genuine create answer carries
+        /// it. The `AttachSessions` acknowledgement, a request that named no
+        /// id and every remote connection (whose id the server clears) leave
+        /// it out, and so does an older server; the client then falls back to
+        /// arrival order.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        create_launch_id: Option<String>,
     },
     SessionExited {
         session_id: SessionId,
@@ -1555,6 +1564,12 @@ pub enum ServerMessage {
     },
     Error {
         message: String,
+        /// Set only when this refuses a `CreateSession`: the `env_envelope_id`
+        /// that request carried, so its sender retires exactly that request.
+        /// Absent on every other error, on a refusal of a request that named
+        /// no id, on remote connections and from an older server.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        create_launch_id: Option<String>,
     },
     /// Git branch for the session's CWD (None if not in a git repo).
     GitBranch {
@@ -4794,6 +4809,7 @@ mod tests {
                 workspace_id,
                 shell_name: "bash".into(),
                 ai_launch_origin: origin,
+                create_launch_id: None,
             };
             let bytes = rmp_serde::to_vec_named(&message).unwrap();
             assert!(
@@ -4808,6 +4824,73 @@ mod tests {
                 rmp_serde::from_slice(&rmp_serde::to_vec_named(&info).unwrap()).unwrap();
             assert_eq!(roundtrip.ai_launch_origin, origin);
         }
+    }
+
+    // @lat: [[protocol#Server Messages#Session Events#Create answers name their request]]
+    #[test]
+    fn create_launch_id_echo_is_additive_in_both_directions() {
+        #[derive(Serialize, Deserialize)]
+        #[serde(tag = "type")]
+        enum OldServerMessage {
+            SessionCreated { session_id: SessionId, workspace_id: WorkspaceId, shell_name: String },
+            Error { message: String },
+        }
+        let session_id = SessionId::new();
+        let workspace_id = WorkspaceId::new();
+        let old_created = OldServerMessage::SessionCreated {
+            session_id,
+            workspace_id,
+            shell_name: "bash".into(),
+        };
+        let old_error = OldServerMessage::Error { message: "failed to create session".into() };
+        let old_created_bytes = rmp_serde::to_vec_named(&old_created).unwrap();
+        let old_error_bytes = rmp_serde::to_vec_named(&old_error).unwrap();
+
+        // Old server, new client: the absent key decodes as "names no request".
+        assert!(matches!(
+            rmp_serde::from_slice::<ServerMessage>(&old_created_bytes).unwrap(),
+            ServerMessage::SessionCreated { create_launch_id: None, .. }
+        ));
+        assert!(matches!(
+            rmp_serde::from_slice::<ServerMessage>(&old_error_bytes).unwrap(),
+            ServerMessage::Error { create_launch_id: None, .. }
+        ));
+
+        // A frame that names no request is byte-identical to the old encoding,
+        // so the attach acknowledgement and every other error are unchanged.
+        let created = |create_launch_id: Option<&str>| ServerMessage::SessionCreated {
+            session_id,
+            workspace_id,
+            shell_name: "bash".into(),
+            ai_launch_origin: None,
+            create_launch_id: create_launch_id.map(str::to_owned),
+        };
+        let error = |create_launch_id: Option<&str>| ServerMessage::Error {
+            message: "failed to create session".into(),
+            create_launch_id: create_launch_id.map(str::to_owned),
+        };
+        assert_eq!(rmp_serde::to_vec_named(&created(None)).unwrap(), old_created_bytes);
+        assert_eq!(rmp_serde::to_vec_named(&error(None)).unwrap(), old_error_bytes);
+
+        // New server, old client: the extra key is skipped and the rest decodes.
+        let named_created = rmp_serde::to_vec_named(&created(Some("launch-7"))).unwrap();
+        let named_error = rmp_serde::to_vec_named(&error(Some("launch-7"))).unwrap();
+        assert!(matches!(
+            rmp_serde::from_slice::<OldServerMessage>(&named_created).unwrap(),
+            OldServerMessage::SessionCreated { session_id: found, .. } if found == session_id
+        ));
+        assert!(matches!(
+            rmp_serde::from_slice::<OldServerMessage>(&named_error).unwrap(),
+            OldServerMessage::Error { message } if message == "failed to create session"
+        ));
+        assert!(matches!(
+            rmp_serde::from_slice::<ServerMessage>(&named_created).unwrap(),
+            ServerMessage::SessionCreated { create_launch_id: Some(id), .. } if id == "launch-7"
+        ));
+        assert!(matches!(
+            rmp_serde::from_slice::<ServerMessage>(&named_error).unwrap(),
+            ServerMessage::Error { create_launch_id: Some(id), .. } if id == "launch-7"
+        ));
     }
 
     fn sample_release() -> Release {

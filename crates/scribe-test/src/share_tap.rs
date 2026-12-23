@@ -262,7 +262,7 @@ mod tests {
             protocol_version: 1,
             state: scribe_common::protocol::BeadsBoardState::NotDetected,
         };
-        let other = ServerMessage::Error { message: "kept".to_owned() };
+        let other = ServerMessage::Error { message: "kept".to_owned(), create_launch_id: None };
         assert!(drops_server_frame(Some(OsStr::new("1")), &board));
         assert!(!drops_server_frame(Some(OsStr::new("1")), &other));
         assert!(!drops_server_frame(None, &board), "off by default");
@@ -273,6 +273,7 @@ mod tests {
     fn only_session_created_frames_take_the_configured_delay() {
         let created = ServerMessage::SessionCreated {
             ai_launch_origin: None,
+            create_launch_id: None,
             session_id: SessionId::new(),
             workspace_id: WorkspaceId::new(),
             shell_name: "bash".to_owned(),
@@ -285,7 +286,7 @@ mod tests {
         assert_eq!(
             session_created_delay(
                 Some(OsStr::new("1250")),
-                &ServerMessage::Error { message: "not delayed".to_owned() }
+                &ServerMessage::Error { message: "not delayed".to_owned(), create_launch_id: None }
             ),
             Duration::ZERO
         );
