@@ -1,0 +1,98 @@
+model = "gpt-5"
+
+[[hooks.Stop]]
+
+[[hooks.Stop.hooks]]
+type = "command"
+command = "say done"
+
+[features]
+hooks = true
+
+[[hooks.PreToolUse]]
+
+[[hooks.PreToolUse.hooks]]
+type = "command"
+command = "\"@PREFIX@/ai-hook-codex.sh\" tool_processing"
+
+[[hooks.PermissionRequest]]
+
+[[hooks.PermissionRequest.hooks]]
+type = "command"
+command = "\"@PREFIX@/ai-hook-codex.sh\" permission_request"
+
+[[hooks.PostToolUse]]
+
+[[hooks.PostToolUse.hooks]]
+type = "command"
+command = "\"@PREFIX@/ai-hook-codex.sh\" tool_processing"
+
+[[hooks.PostToolUse]]
+
+[[hooks.PostToolUse.hooks]]
+type = "command"
+command = "\"@PREFIX@/ai-hook-codex.sh\" context"
+timeout = 10
+
+[[hooks.SessionStart]]
+matcher = "startup|resume|clear"
+
+[[hooks.SessionStart.hooks]]
+type = "command"
+command = "\"@PREFIX@/ai-hook-codex.sh\" session_start"
+
+[[hooks.UserPromptSubmit]]
+
+[[hooks.UserPromptSubmit.hooks]]
+type = "command"
+command = "\"@PREFIX@/ai-hook-codex.sh\" user_prompt_submit"
+
+[[hooks.Stop]]
+
+[[hooks.Stop.hooks]]
+type = "command"
+command = "\"@PREFIX@/ai-hook-codex.sh\" stop"
+timeout = 30
+
+[[hooks.Stop]]
+
+[[hooks.Stop.hooks]]
+type = "command"
+command = "\"@PREFIX@/ai-hook-codex.sh\" context"
+timeout = 10
+
+[hooks.state."@HOME@/.codex/config.toml:pre_tool_use:0:0"]
+enabled = false
+trusted_hash = "sha256:2266ea6bba2f1e8ad6383488924b35c841e9757462f20f3e5003d41211878c94"
+
+[hooks.state."@HOME@/.codex/config.toml:permission_request:0:0"]
+enabled = true
+trusted_hash = "sha256:9ab1560a45dab3001d7240fcba05a88ff7531d273d1dff9d00ce4f548d244a4e"
+
+[hooks.state."@HOME@/.codex/config.toml:post_tool_use:0:0"]
+enabled = true
+trusted_hash = "sha256:8c29bbb2d0cb861cdeb63f1f31e24c568900662e8c8370dfef1efe77b44af22c"
+
+[hooks.state."@HOME@/.codex/config.toml:post_tool_use:1:0"]
+enabled = true
+trusted_hash = "sha256:5a41f37cde090190bfa8fe1386d372ec9dece8fd4ce735d16f3da05f3875d38f"
+
+[hooks.state."@HOME@/.codex/config.toml:session_start:0:0"]
+enabled = true
+trusted_hash = "sha256:c33c930793b50c3ceaaf81de68678cc2e8f78ece08730dc1b4e794a14f92fc3e"
+
+[hooks.state."@HOME@/.codex/config.toml:user_prompt_submit:0:0"]
+enabled = true
+trusted_hash = "sha256:b6c1ce0d7b89be717c06d86904208f288e0ec27ecb77f0fa81b079b3ef6e447a"
+
+[hooks.state."@HOME@/.codex/config.toml:stop:1:0"]
+enabled = true
+trusted_hash = "sha256:b1b68ce9cabe77f531a05edb995ab5f43e326b4f2ac473c113796c981e2923d2"
+
+[hooks.state."@HOME@/.codex/config.toml:stop:2:0"]
+enabled = true
+trusted_hash = "sha256:c2cd0479d8b1a1e0aee8e01292cc963ca9e444fcf7518e4f62105d0f48334b93"
+
+[hooks.state."@HOME@/.codex/config.toml:stop:0:0"]
+enabled = true
+trusted_hash = "sha256:db6d1036b16c90c1bf11c92a851449cc3aa08ead98a7a29a5667e36c0b8f8d6b"

@@ -1,0 +1,5 @@
+model = "gpt-5"
+features = { web_search = true, hooks = false, codex_hooks = true, label = "a, b } c" }  # one line
+
+[tui]
+notifications = true

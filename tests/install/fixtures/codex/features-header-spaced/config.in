@@ -1,0 +1,8 @@
+model = "gpt-5"
+
+  [ "features" ]
+  web_search = true
+  codex_hooks = true
+
+[tui]
+notifications = true

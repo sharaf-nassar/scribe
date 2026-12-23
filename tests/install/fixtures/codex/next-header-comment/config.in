@@ -1,0 +1,9 @@
+[features]
+web_search = true
+
+[mcp_servers.docs]   # a table that happens to use the same key names
+hooks = "keep me"
+codex_hooks = "and me"
+
+  [tui]  
+notifications = true

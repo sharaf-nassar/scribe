@@ -138,6 +138,15 @@ import hashlib
 import json
 import os
 import re
+import sys
+
+try:
+    import tomllib
+except ImportError:
+    # Python older than 3.11 (Ubuntu 22.04, the macOS system python): the
+    # parse-back guard in config_edit_problem is inactive there, and
+    # tests/install/fixtures/codex is what pins the edits below.
+    tomllib = None
 
 hooks_path = os.path.expanduser("~/.codex/hooks.json")
 config_path = os.path.expanduser("~/.codex/config.toml")
@@ -145,23 +154,304 @@ config_path = os.path.expanduser("~/.codex/config.toml")
 original_config_text = read_text(config_path)
 original_hooks_text = read_text(hooks_path)
 
+BARE_KEY = re.compile(r"[A-Za-z0-9_-]+")
+
+
+class ConfigEditRefused(Exception):
+    """config.toml is spelled in a way this installer cannot edit safely."""
+
+
+def find_unquoted(text, targets, start=0):
+    """Index of the first character of `targets` outside a TOML string, or -1."""
+    quote = None
+    idx = start
+    while idx < len(text):
+        char = text[idx]
+        if quote == '"' and char == "\\":
+            idx += 2
+            continue
+        if quote is not None:
+            if char == quote:
+                quote = None
+        elif char in "\"'":
+            quote = char
+        elif char in targets:
+            return idx
+        idx += 1
+    return -1
+
+
+def parse_key_path(text):
+    """Split a TOML key such as `a . "b.c" . d` into a tuple of its parts.
+
+    Returns None when the text is not one well-formed (dotted) key.
+    """
+    parts = []
+    idx = 0
+    while True:
+        while idx < len(text) and text[idx] in " \t":
+            idx += 1
+        if idx >= len(text):
+            return None
+        if text[idx] == '"':
+            end = idx + 1
+            while end < len(text) and text[end] != '"':
+                end += 2 if text[end] == "\\" else 1
+            if end >= len(text):
+                return None
+            try:
+                parts.append(json.loads(text[idx:end + 1]))
+            except ValueError:
+                return None
+            idx = end + 1
+        elif text[idx] == "'":
+            end = text.find("'", idx + 1)
+            if end == -1:
+                return None
+            parts.append(text[idx + 1:end])
+            idx = end + 1
+        else:
+            match = BARE_KEY.match(text, idx)
+            if match is None:
+                return None
+            parts.append(match.group())
+            idx = match.end()
+        while idx < len(text) and text[idx] in " \t":
+            idx += 1
+        if idx >= len(text):
+            return tuple(parts)
+        if text[idx] != ".":
+            return None
+        idx += 1
+
+
+def section_header(line):
+    """Return (is_array, key_parts) for a table header line, else None.
+
+    Every header test in this script goes through here, so each one accepts
+    the spellings TOML does: indentation, spaces inside the brackets, quoted
+    key parts and a trailing comment.
+    """
+    stripped = strip_toml_comment(line).strip()
+    if stripped.startswith("[[") and stripped.endswith("]]"):
+        is_array, inner = True, stripped[2:-2]
+    elif stripped.startswith("[") and stripped.endswith("]"):
+        is_array, inner = False, stripped[1:-1]
+    else:
+        return None
+    parts = parse_key_path(inner)
+    if parts is None:
+        return None
+    return is_array, parts
+
+
+def any_section_header(line):
+    """True for anything shaped like a table header, readable or not.
+
+    Deliberately looser than section_header: this decides where a table
+    ends, and a header this script cannot name must still end the table
+    before it rather than be swallowed into it.
+    """
+    stripped = strip_toml_comment(line).strip()
+    return stripped.startswith("[") and stripped.endswith("]")
+
+
+def split_key_value(line):
+    """Return (key_parts, value_text) for a `key = value` line, else None."""
+    body = strip_toml_comment(line)
+    equals = find_unquoted(body, "=")
+    if equals == -1:
+        return None
+    key = parse_key_path(body[:equals])
+    if key is None:
+        return None
+    return key, body[equals + 1:]
+
+
+def split_inline_table(text):
+    """Split `{ a = 1, b = [2, 3] } tail` into (entries, tail).
+
+    Returns None when the text does not start with an inline table that
+    closes on the same line.
+    """
+    body = text.lstrip()
+    if not body.startswith("{"):
+        return None
+    entries = []
+    depth = 0
+    start = 1
+    idx = 0
+    while True:
+        idx = find_unquoted(body, "{}[],", idx)
+        if idx == -1:
+            return None
+        char = body[idx]
+        if char in "{[":
+            depth += 1
+        elif char in "}]":
+            depth -= 1
+            if depth == 0:
+                last = body[start:idx].strip()
+                if last:
+                    entries.append(last)
+                return entries, body[idx + 1:]
+        elif depth == 1:
+            entries.append(body[start:idx].strip())
+            start = idx + 1
+        idx += 1
+
+
+def edit_inline_features(line):
+    """Apply hooks = true inside a root-level `features = { ... }` line."""
+    equals = find_unquoted(line, "=")
+    parsed = split_inline_table(line[equals + 1:])
+    if parsed is None:
+        raise ConfigEditRefused("`features` is not an inline table that closes on its own line")
+    entries, tail = parsed
+    kept = []
+    has_hooks = False
+    dropped_alias = False
+    changed = False
+    for entry in entries:
+        pair = split_key_value(entry)
+        if pair is None:
+            raise ConfigEditRefused("the inline `features` table could not be read")
+        key, value = pair
+        if key == ("codex_hooks",):
+            dropped_alias = True
+            changed = True
+            continue
+        if key == ("hooks",):
+            has_hooks = True
+            if value.strip() != "true":
+                entry = "hooks = true"
+                changed = True
+        kept.append(entry)
+    if not has_hooks:
+        kept.append("hooks = true")
+        changed = True
+    if not changed:
+        return line, False
+    return f"{line[:equals + 1]} {{ {', '.join(kept)} }}{tail}", dropped_alias
+
+
+def root_defines_features(lines):
+    for line in lines:
+        pair = split_key_value(line)
+        if pair is not None and pair[0][:1] == ("features",):
+            return True
+    return False
+
+
+def edit_root_features(lines):
+    """Apply hooks = true to root-level `features.x = ...` / `features = {...}`."""
+    output = []
+    has_hooks = False
+    dropped_alias = False
+    insert_at = None
+    for line in lines:
+        pair = split_key_value(line)
+        key = pair[0] if pair is not None else ()
+        if key == ("features",):
+            has_hooks = True
+            line, dropped = edit_inline_features(line)
+            dropped_alias = dropped_alias or dropped
+        elif key == ("features", "codex_hooks"):
+            dropped_alias = True
+            insert_at = len(output)
+            continue
+        elif key[:1] == ("features",):
+            if key == ("features", "hooks"):
+                has_hooks = True
+                if pair[1].strip() != "true":
+                    line = "features.hooks = true"
+            insert_at = len(output) + 1
+        output.append(line)
+    if not has_hooks:
+        output.insert(insert_at, "features.hooks = true")
+    return output, dropped_alias
+
+
+def edit_features_table(body):
+    """Apply hooks = true to the lines between `[features]` and the next header."""
+    output = []
+    has_hooks = False
+    dropped_alias = False
+    for line in body:
+        pair = split_key_value(line)
+        key = pair[0] if pair is not None else ()
+        if key == ("codex_hooks",):
+            dropped_alias = True
+            continue
+        if key == ("hooks",):
+            has_hooks = True
+            if pair[1].strip() != "true":
+                line = "hooks = true"
+        output.append(line)
+    if not has_hooks:
+        # After the table's last setting, not after the blank lines and
+        # comments that lead into the next table.
+        at = len(output)
+        while at > 0 and not strip_toml_comment(output[at - 1]).strip():
+            at -= 1
+        output.insert(at, "hooks = true")
+    return output, dropped_alias
+
+
+def features_tables(lines):
+    """(start, end) line ranges of every `[features]` table, header included."""
+    headers = [idx for idx, line in enumerate(lines) if any_section_header(line)]
+    ranges = []
+    for position, idx in enumerate(headers):
+        if section_header(lines[idx]) == (False, ("features",)):
+            end = headers[position + 1] if position + 1 < len(headers) else len(lines)
+            ranges.append((idx, end))
+    root_end = headers[0] if headers else len(lines)
+    return ranges, root_end
+
+
+def drop_appended_features_tables(lines):
+    """Remove the duplicate table earlier versions of this script appended.
+
+    They matched only a bare `[features]` line, so any other legal spelling
+    of the table got a second `[features]` / `hooks = true` block appended,
+    which TOML rejects. A later table holding nothing but that one setting
+    is that block; anything else is the user's and stays.
+    """
+    ranges, root_end = features_tables(lines)
+    definitions = len(ranges) + (1 if root_defines_features(lines[:root_end]) else 0)
+    if definitions < 2:
+        return lines
+    keep_first = not root_defines_features(lines[:root_end])
+    for position, (start, end) in reversed(list(enumerate(ranges))):
+        if keep_first and position == 0:
+            continue
+        settings = [line.strip() for line in lines[start + 1:end] if line.strip()]
+        if settings == ["hooks = true"]:
+            lines = lines[:start] + lines[end:]
+    return lines
+
 
 def enable_hooks_feature(text):
-    """Return (text, dropped_alias) with [features].hooks = true applied."""
-    lines = text.splitlines()
+    """Return (text, dropped_alias) with features.hooks = true applied.
 
-    features_start = None
-    features_end = len(lines)
-    for idx, line in enumerate(lines):
-        if line.strip() == "[features]":
-            features_start = idx
-            for next_idx in range(idx + 1, len(lines)):
-                if lines[next_idx].startswith("[") and lines[next_idx].endswith("]"):
-                    features_end = next_idx
-                    break
-            break
+    The features table may be spelled as a `[features]` header (with any
+    whitespace, quoting or trailing comment TOML allows), as root-level
+    `features.x = ...` dotted keys, or as a root-level inline table. Each is
+    edited where it stands; appending a `[features]` table next to one of
+    the other spellings would define the table twice.
+    """
+    lines = drop_appended_features_tables(text.splitlines())
+    ranges, root_end = features_tables(lines)
 
-    if features_start is None:
+    if root_defines_features(lines[:root_end]):
+        root, dropped_alias = edit_root_features(lines[:root_end])
+        lines = root + lines[root_end:]
+    elif ranges:
+        start, end = ranges[0]
+        body, dropped_alias = edit_features_table(lines[start + 1:end])
+        lines = lines[:start + 1] + body + lines[end:]
+    else:
         if text and not text.endswith("\n"):
             text += "\n"
         if text:
@@ -170,25 +460,67 @@ def enable_hooks_feature(text):
         text += "hooks = true\n"
         return text, False
 
-    hooks_replaced = False
-    removed_codex_hooks = False
-    next_lines = lines[:features_start + 1]
-    for line in lines[features_start + 1:features_end]:
-        key = line.split("=", 1)[0].strip()
-        if key == "hooks":
-            next_lines.append("hooks = true")
-            hooks_replaced = True
-        elif key == "codex_hooks":
-            removed_codex_hooks = True
-        else:
-            next_lines.append(line)
-    if not hooks_replaced:
-        next_lines.append("hooks = true")
-    lines = next_lines + lines[features_end:]
     text = "\n".join(lines)
     if lines:
         text += "\n"
-    return text, removed_codex_hooks
+    return text, dropped_alias
+
+
+def user_owned_settings(document):
+    """The parts of a parsed config.toml this installer must never change."""
+    features = document.get("features")
+    rest = {key: value for key, value in document.items() if key not in ("features", "hooks")}
+    rest["features"] = {
+        key: value
+        for key, value in (features.items() if isinstance(features, dict) else ())
+        if key not in ("hooks", "codex_hooks")
+    }
+    return rest
+
+
+def canonical(value):
+    if isinstance(value, dict):
+        return "{" + ",".join(
+            f"{json.dumps(key)}:{canonical(item)}" for key, item in sorted(value.items())
+        ) + "}"
+    if isinstance(value, list):
+        return "[" + ",".join(canonical(item) for item in value) + "]"
+    return repr(value)
+
+
+def config_edit_problem(original_text, new_text):
+    """Why new_text must not replace original_text, or None when it may.
+
+    The edits in this script are line-oriented, so the result is parsed back
+    before it is written. A file tomllib already rejects is exempt: it is
+    edited as before rather than turning every later install into a failure.
+    """
+    if tomllib is None:
+        return None
+    try:
+        original = tomllib.loads(original_text or "")
+    except ValueError:
+        return None
+    try:
+        updated = tomllib.loads(new_text)
+    except ValueError as error:
+        return f"the edited file would no longer be valid TOML ({error})"
+    features = updated.get("features")
+    if not isinstance(features, dict) or features.get("hooks") is not True:
+        return "the edit would not leave `hooks = true` under [features]"
+    if canonical(user_owned_settings(original)) != canonical(user_owned_settings(updated)):
+        return "the edit would change settings outside [features] and [hooks]"
+    return None
+
+
+def refuse_config_edit(reason):
+    print(f"  Left {config_path} untouched: {reason}.", file=sys.stderr)
+    print(
+        "  Scribe's Codex hooks were not installed. Spell the table as a plain "
+        "`[features]` section, then re-run: setup-codex-hooks.sh",
+        file=sys.stderr,
+    )
+    sys.exit(1)
 
 
 def report(path, written):
@@ -240,6 +572,7 @@ HOOK_EVENT_LABELS = {
     "UserPromptSubmit": "user_prompt_submit",
     "Stop": "stop",
 }
+HOOK_EVENT_ORDER = {HOOK_EVENT_LABELS[event]: index for index, event in enumerate(HOOK_EVENTS)}
 MATCHER_EVENTS = {
     "PreToolUse",
     "PermissionRequest",
@@ -322,26 +655,33 @@ def parse_hooks_json(text):
 
 
 def inline_hooks_present(text):
-    events = "|".join(re.escape(event) for event in HOOK_EVENTS)
-    pattern = re.compile(rf"^\s*\[\[hooks\.({events})(?:\.hooks)?\]\]\s*$", re.MULTILINE)
-    return bool(pattern.search(text))
+    return any(hook_table_header(line) is not None for line in text.splitlines())
 
 
-def hook_group_header(line):
-    stripped = line.strip()
-    for event in HOOK_EVENTS:
-        if stripped == f"[[hooks.{event}]]":
-            return event
+def hook_table_header(line):
+    """Return (event, is_handler) for `[[hooks.<Event>]]` / `[[hooks.<Event>.hooks]]`."""
+    header = section_header(line)
+    if header is None or not header[0]:
+        return None
+    parts = header[1]
+    if len(parts) < 2 or parts[0] != "hooks" or parts[1] not in HOOK_EVENTS:
+        return None
+    if len(parts) == 2:
+        return parts[1], False
+    if parts[2:] == ("hooks",):
+        return parts[1], True
     return None
 
 
+def hook_group_header(line):
+    header = hook_table_header(line)
+    if header is None or header[1]:
+        return None
+    return header[0]
+
+
 def hook_handler_header(line, event):
-    return line.strip() == f"[[hooks.{event}.hooks]]"
-
-
-def any_section_header(line):
-    stripped = line.strip()
-    return stripped.startswith("[") and stripped.endswith("]")
+    return hook_table_header(line) == (event, True)
 
 
 def strip_scribe_inline_hooks(text):
@@ -633,19 +973,14 @@ def prior_trust_entries_for(source_path, hooks_by_event, existing_state, base_in
     return trust_entries
 
 
-def decode_toml_key(raw):
-    if raw.startswith('"'):
-        return json.loads(raw)
-    if raw.startswith("'"):
-        return raw[1:-1]
-    return None
-
-
 def hook_state_key(line):
-    match = re.match(r"""\s*\[hooks\.state\.((?:"(?:\\.|[^"\\])*")|(?:'[^']*'))\]\s*$""", line)
-    if not match:
+    header = section_header(line)
+    if header is None or header[0]:
         return None
-    return decode_toml_key(match.group(1))
+    parts = header[1]
+    if len(parts) != 3 or parts[:2] != ("hooks", "state"):
+        return None
+    return parts[2]
 
 
 def parse_bool_value(value):
@@ -757,7 +1092,15 @@ def update_hook_trust_state(text, trust_entries, stale_keys=None):
     return append_hook_state_entries(text, trust_entries, existing_state)
 
 
-config_text, removed_codex_hooks = enable_hooks_feature(original_config_text or "")
+def trust_entry_position(entry):
+    label, group_index, hook_index = entry[0].rsplit(":", 3)[1:]
+    return (HOOK_EVENT_ORDER[label], int(group_index), int(hook_index))
+
+
+try:
+    config_text, removed_codex_hooks = enable_hooks_feature(original_config_text or "")
+except ConfigEditRefused as refusal:
+    refuse_config_edit(str(refusal))
 
 if inline_hooks_present(config_text):
     hooks_json_config = parse_hooks_json(original_hooks_text)
@@ -783,8 +1126,15 @@ if inline_hooks_present(config_text):
     trust_entries = []
     trust_entries.extend(prior_trust_entries_for(config_path, existing_inline_by_event, existing_state))
     trust_entries.extend(prior_trust_entries_for(config_path, migrated_by_event, existing_state, migrated_base_indices))
+    # A hook migrated out of hooks.json lands behind the inline groups of its
+    # event. Writing the carried-over entries in the order the next run will
+    # read them back makes this run a fixpoint instead of the next one.
+    trust_entries.sort(key=trust_entry_position)
     trust_entries.extend(scribe_trust_entries_for(config_path, scribe_by_event, scribe_base_indices))
     config_text = update_hook_trust_state(config_text, trust_entries, stale_scribe_keys)
+    problem = config_edit_problem(original_config_text, config_text)
+    if problem is not None:
+        refuse_config_edit(problem)
     config_written = write_text_if_changed(config_path, config_text, original_config_text)
 
     removed_hooks_json = original_hooks_text is not None
@@ -809,13 +1159,18 @@ else:
 
     config["hooks"] = hooks
     hooks_text = json.dumps(config, indent=2) + "\n"
-    hooks_written = write_text_if_changed(hooks_path, hooks_text, original_hooks_text)
 
     existing_state = collect_hook_state(config_text)
     trust_entries = []
     trust_entries.extend(prior_trust_entries_for(hooks_path, hooks, existing_state))
     trust_entries.extend(scribe_trust_entries_for(hooks_path, hooks))
     config_text = update_hook_trust_state(config_text, trust_entries, stale_scribe_keys)
+    # Checked before either file is written, so a refusal leaves hooks.json
+    # and config.toml exactly as they were.
+    problem = config_edit_problem(original_config_text, config_text)
+    if problem is not None:
+        refuse_config_edit(problem)
+    hooks_written = write_text_if_changed(hooks_path, hooks_text, original_hooks_text)
     config_written = write_text_if_changed(config_path, config_text, original_config_text)
 
     print("  Enabled [features].hooks = true")

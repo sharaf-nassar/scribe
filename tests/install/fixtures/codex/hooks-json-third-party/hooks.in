@@ -1,0 +1,16 @@
+{
+  "version": 1,
+  "hooks": {
+    "Stop": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "/opt/tools/notify-done.sh",
+            "timeout": 5
+          }
+        ]
+      }
+    ]
+  }
+}

@@ -1,0 +1,44 @@
+# My Codex settings. Hand-edited; keep the comments.
+model = "gpt-5"   # default model
+approval_policy = "on-request"
+
+[features]
+# Deprecated spelling an older Codex wrote.
+web_search = true
+hooks = true
+
+# Per-project trust.
+[projects."/home/me/src/app"]
+trust_level = "trusted"
+
+[hooks.state."@HOME@/.codex/hooks.json:stop:1:0"]
+enabled = true
+trusted_hash = "sha256:93bda06bf8f9a06170470ebfeb361c6bae51d279c9558e3f4f9cc2fc69cd3ebe"
+
+[hooks.state."@HOME@/.codex/hooks.json:pre_tool_use:0:0"]
+enabled = true
+trusted_hash = "sha256:@SCRIBE@"
+
+[hooks.state."@HOME@/.codex/hooks.json:permission_request:0:0"]
+enabled = true
+trusted_hash = "sha256:@SCRIBE@"
+
+[hooks.state."@HOME@/.codex/hooks.json:post_tool_use:0:0"]
+enabled = true
+trusted_hash = "sha256:@SCRIBE@"
+
+[hooks.state."@HOME@/.codex/hooks.json:session_start:0:0"]
+enabled = true
+trusted_hash = "sha256:@SCRIBE@"
+
+[hooks.state."@HOME@/.codex/hooks.json:session_end:0:0"]
+enabled = true
+trusted_hash = "sha256:@SCRIBE@"
+
+[hooks.state."@HOME@/.codex/hooks.json:user_prompt_submit:0:0"]
+enabled = true
+trusted_hash = "sha256:@SCRIBE@"
+
+[hooks.state."@HOME@/.codex/hooks.json:stop:0:0"]
+enabled = true
+trusted_hash = "sha256:@SCRIBE@"
