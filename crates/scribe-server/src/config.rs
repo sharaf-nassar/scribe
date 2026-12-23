@@ -3,12 +3,10 @@ use std::path::PathBuf;
 use tracing::{info, warn};
 
 use scribe_common::config::{
-    AgentApiConfig, ClipboardPolicyConfig, GithubCiConfig, RemoteConfig, UpdateConfig,
+    AgentApiConfig, ClipboardPolicyConfig, GithubCiConfig, MAX_SCROLLBACK_LINES, RemoteConfig,
+    UpdateConfig,
 };
 use scribe_common::error::ScribeError;
-
-/// Maximum allowed scrollback lines to prevent excessive memory use.
-const MAX_SCROLLBACK_LINES: u32 = 100_000;
 
 pub struct AiTerminalConfig {
     pub preserve_ai_scrollback: bool,

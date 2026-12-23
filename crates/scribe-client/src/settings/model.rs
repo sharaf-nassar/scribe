@@ -345,7 +345,11 @@ fn ai_controls() -> Vec<Control> {
 
 fn terminal_controls() -> Vec<Control> {
     vec![
-        stepper("terminal.scrollback_lines", "Scrollback lines", (0.0, 1_000_000.0, 1000.0, 0)),
+        stepper(
+            "terminal.scrollback_lines",
+            "Scrollback lines",
+            (0.0, f64::from(scribe_common::config::MAX_SCROLLBACK_LINES), 1000.0, 0),
+        ),
         toggle("terminal.copy_on_select", "Copy on select"),
         toggle("terminal.claude_copy_cleanup", "AI copy cleanup"),
         toggle("terminal.natural_scroll", "Natural scroll"),

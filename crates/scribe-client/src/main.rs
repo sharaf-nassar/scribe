@@ -3353,6 +3353,13 @@ impl TerminalView {
         crate::terminal_element::set_retained_gpu_bases(
             config.config().config.appearance.retained_gpu_bases,
         );
+        // Before the first pane is minted in the common case, and applied to
+        // any the reader already minted otherwise.
+        apply_scrollback_capacity(
+            &shared.panes,
+            &shared.prompt_marks,
+            &config.config().config.terminal,
+        );
         shared.process_shutdown.register_view();
         let bounds_observer = Self::start_geometry_tracking(window, cx);
         let activation_observer = cx.observe_window_activation(window, TerminalView::on_activation);
@@ -3882,6 +3889,7 @@ impl TerminalView {
         // Status-bar stat selection and the prompt-bar toggles are cheap to swap
         // and have no plan flag.
         let terminal = &self.config.config().config.terminal;
+        apply_scrollback_capacity(&self.shared.panes, &self.shared.prompt_marks, terminal);
         self.stats_config = terminal.status_bar_stats.clone();
         self.context_thresholds = terminal.ai_session.context_thresholds.clone();
         self.prompt_bar = terminal.prompt_bar.clone();
@@ -18530,6 +18538,43 @@ fn apply_pane_op(
     }
 }
 
+/// Size every pane's display ring to the configured `terminal.scrollback_lines`.
+///
+/// The server builds each session's grid with that capacity and re-applies it
+/// to live sessions on a config reload, so the display grids have to follow or
+/// the two rings disagree about how much history exists: a deeper server ring
+/// holds find matches the client cannot scroll to, and a shallower one makes
+/// the client show rows that vanish at the next rebuild. The value is clamped
+/// to the same maximum the server clamps to.
+///
+/// A no-op when the capacity is unchanged. Otherwise it is recorded for panes
+/// minted later and applied to every live one; a shrink that drops rows shifts
+/// that pane's absolute-row anchors exactly as a server-driven trim does.
+fn apply_scrollback_capacity(
+    panes: &Mutex<PaneGrids>,
+    prompt_marks: &Arc<Mutex<PromptMarks>>,
+    terminal: &scribe_common::config::TerminalConfig,
+) {
+    let capped = terminal.scrollback_lines.min(scribe_common::config::MAX_SCROLLBACK_LINES);
+    let lines = usize::try_from(capped).unwrap_or(usize::MAX);
+    let live = {
+        let Ok(mut grids) = panes.lock() else {
+            tracing::warn!("pane grid mutex poisoned; dropping a scrollback capacity change");
+            return;
+        };
+        if !grids.set_scrollback_lines(lines) {
+            return;
+        }
+        grids.entries()
+    };
+    for (session, pane) in live {
+        pane.with_stream(|stream| {
+            let dropped = stream.terminal.set_scrollback_lines(lines);
+            apply_trim_scrollback(prompt_marks, session, dropped, lines, &stream.terminal)
+        });
+    }
+}
+
 /// Shift a pane's absolute-row anchors past the scrollback rows the trim just
 /// dropped, returning whether the pane needs a redraw.
 ///
@@ -25240,6 +25285,59 @@ mod tests {
             marks.lock().unwrap().marks(session_id).last().unwrap().status,
             session_lifecycle::CommandStatus::Failure
         );
+    }
+
+    // @lat: [[test#GPUI Terminal Viewport#The display ring follows the configured scrollback]]
+    #[gpui::test]
+    fn configured_scrollback_reaches_new_and_live_panes(_cx: &mut gpui::TestAppContext) {
+        let numbered = |count: usize| {
+            (1..=count).map(|row| format!("l{row:02}")).collect::<Vec<_>>().join("\r\n")
+        };
+        let panes = Mutex::new(PaneGrids::new(20, 3));
+        let prompt_marks = Arc::new(Mutex::new(PromptMarks::default()));
+        let configured = |scrollback_lines: u32| scribe_common::config::TerminalConfig {
+            scrollback_lines,
+            ..Default::default()
+        };
+
+        // A pane minted after the window read its config keeps that many rows.
+        apply_scrollback_capacity(&panes, &prompt_marks, &configured(6));
+        let session = SessionId::new();
+        let pane = panes.lock().unwrap().pane(session);
+        pane.with_terminal(|terminal| terminal.feed_output(numbered(12).as_bytes()));
+        assert_eq!(pane.frame().unwrap().metrics.history_size, 6);
+
+        // A reload that shrinks the ring drops the live pane's oldest rows and
+        // shifts its absolute-row marks, as a server-driven trim would.
+        prompt_marks.lock().unwrap().record(
+            session,
+            PromptMarkKind::PromptStart,
+            None,
+            session_lifecycle::PromptAnchor {
+                history: 5,
+                screen_lines: 3,
+                cursor_row: 0,
+                cursor_col: 0,
+            },
+        );
+        apply_scrollback_capacity(&panes, &prompt_marks, &configured(2));
+        assert_eq!(pane.frame().unwrap().metrics.history_size, 2);
+        assert_eq!(
+            prompt_marks
+                .lock()
+                .unwrap()
+                .marks(session)
+                .iter()
+                .map(|m| m.abs_pos)
+                .collect::<Vec<_>>(),
+            [1]
+        );
+
+        // A reload that grows it lets later output fill the larger ring, and a
+        // value above the shared maximum is clamped to it rather than refused.
+        apply_scrollback_capacity(&panes, &prompt_marks, &configured(u32::MAX));
+        pane.with_terminal(|terminal| terminal.feed_output(numbered(40).as_bytes()));
+        assert!(pane.frame().unwrap().metrics.history_size > 6);
     }
 
     #[gpui::test]

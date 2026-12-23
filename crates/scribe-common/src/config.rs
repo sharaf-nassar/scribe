@@ -1235,6 +1235,13 @@ fn default_scrollback_lines() -> u32 {
     10_000
 }
 
+/// Largest `terminal.scrollback_lines` any grid is built with, to bound memory.
+///
+/// The server's session grids, the client's display grids, and the settings
+/// control all clamp to this one number, so a saved value can never mean a
+/// different history depth on each side.
+pub const MAX_SCROLLBACK_LINES: u32 = 100_000;
+
 fn default_indicator_height() -> f32 {
     2.0
 }
