@@ -186,9 +186,9 @@ impl PreservedAiScrollback {
 /// operations under a std mutex and never awaits, so no output path can block on
 /// a consumer.
 ///
-/// The `Mutex` in [`SharedWriter`] is the connection's ownership token, not an
-/// I/O lock: its critical section is one non-blocking enqueue, never an await on
-/// the socket.
+/// Every method takes `&self` and none awaits, so a [`SharedWriter`] is a plain
+/// `Arc` of this: a frame can be queued from inside any lock. The `Arc`'s
+/// pointer is the connection's identity, compared with `Arc::ptr_eq`.
 pub struct ClientSink(OutputSink);
 
 impl ClientSink {
@@ -197,11 +197,17 @@ impl ClientSink {
         Self(sink)
     }
 
-    /// Clone the lock-free enqueue handle so a session's attached-sink set can
-    /// fan output out without ever taking this connection's mutex (and therefore
-    /// without holding the per-session set's lock across an await).
+    /// Clone the lock-free enqueue handle, for a holder that needs the queue
+    /// itself rather than this connection's identity.
     pub(crate) fn queue(&self) -> OutputSink {
         self.0.clone()
+    }
+
+    /// Hand one `ServerMessage` to this connection's bounded output queue.
+    /// Never blocks on the socket: overflow is absorbed inside the queue, so
+    /// this returns `false` only when the connection is already closed.
+    pub(crate) fn send(&self, msg: &ServerMessage) -> bool {
+        self.0.enqueue(msg)
     }
 
     /// Ask the drain task to send this session a fresh full `SessionReplay`.
@@ -216,7 +222,7 @@ impl ClientSink {
 }
 
 /// Shared writer half of a client connection.
-pub type SharedWriter = Arc<Mutex<ClientSink>>;
+pub type SharedWriter = Arc<ClientSink>;
 
 /// Delivery state of one attached sink for one session — the buffering sink
 /// state machine that closes the attach snapshot/install gap.
@@ -600,7 +606,7 @@ where
     W: tokio::io::AsyncWrite + Unpin + Send + 'static,
 {
     let (sink, _drain) = spawn_output_queue(write_half, new_live_session_registry());
-    Arc::new(Mutex::new(ClientSink::new(sink)))
+    Arc::new(ClientSink::new(sink))
 }
 
 /// Monotonic per-session cursor over output the shared `Term` has consumed.
@@ -4105,7 +4111,7 @@ async fn handle_remote_client(stream: TcpStream, peer_addr: SocketAddr, accept: 
     }
     let (sink, drain_task) =
         spawn_output_queue(write_half, Arc::clone(&accept.server.live_sessions));
-    let writer: SharedWriter = Arc::new(Mutex::new(ClientSink::new(sink.clone())));
+    let writer: SharedWriter = Arc::new(ClientSink::new(sink.clone()));
     let ctx = RemoteContext {
         node_name: device_name,
         audit: RemoteAudit { transport, device_id_short: short_device_id(&peer.device_id) },
@@ -4479,7 +4485,7 @@ async fn push_lan_approval_request(
 async fn push_lan_approval_dismiss(server: &IpcServerState, request_id: u64) {
     let msg = ServerMessage::LanApprovalDismiss { request_id };
     for writer in &local_window_writers(server).await {
-        if writer.lock().await.queue().supports_lan_approval_dismiss() {
+        if writer.queue().supports_lan_approval_dismiss() {
             send_message(writer, &msg).await;
         }
     }
@@ -4542,20 +4548,16 @@ where
     rmp_serde::from_slice(&buf).map_err(Into::into)
 }
 
-/// Best-effort, time-bounded final `ServerMessage::RemoteDisconnect` sent to a
-/// remote client the server is severing on disable (T023). The socket closes
-/// immediately afterward whether or not this frame lands; a wedged link is capped
-/// by [`REMOTE_SEVER_NOTICE_TIMEOUT`] so the 2-second disable budget holds. A lost
+/// Best-effort final `ServerMessage::RemoteDisconnect` queued for a remote
+/// client the server is severing on disable (T023). Queueing never waits on the
+/// link; the socket closes afterward whether or not this frame lands, because
+/// [`shutdown_output_queue`] caps a wedged link's drain at
+/// [`REMOTE_SEVER_NOTICE_TIMEOUT`] so the 2-second disable budget holds. A lost
 /// notice is contract-safe: the client falls back to the reconnect path and the
 /// vanished listener yields the combined connection-failure copy.
-async fn send_remote_disconnect(writer: &SharedWriter, reason: LanRefusal) {
+fn send_remote_disconnect(writer: &SharedWriter, reason: LanRefusal) {
     let msg = ServerMessage::RemoteDisconnect { reason };
-    if tokio::time::timeout(REMOTE_SEVER_NOTICE_TIMEOUT, try_send_message(writer, &msg))
-        .await
-        .is_err()
-    {
-        debug!("best-effort RemoteDisconnect send timed out during sever");
-    }
+    let _ = try_send_message(writer, &msg);
 }
 
 /// The advisory singleton lock, held for the server's whole life.
@@ -4744,7 +4746,7 @@ async fn handle_client(
 ) {
     let (reader, write_half) = tokio::io::split(stream);
     let (sink, drain_task) = spawn_output_queue(write_half, Arc::clone(&server.live_sessions));
-    let writer: SharedWriter = Arc::new(Mutex::new(ClientSink::new(sink.clone())));
+    let writer: SharedWriter = Arc::new(ClientSink::new(sink.clone()));
     serve_connection(reader, writer, server, None, Some(&mut slot)).await;
     // Flush whatever is still queued, stop the drain task, close the socket.
     shutdown_output_queue(&sink, drain_task).await;
@@ -4830,17 +4832,17 @@ async fn serve_connection<R>(
 ///
 /// The handle rather than the connection mutex, because the image fan-out runs
 /// inside the per-session sink lock where nothing may await.
-async fn record_image_capabilities(
+fn record_image_capabilities(
     writer: &SharedWriter,
     advertised: TerminalImageCapabilities,
 ) -> TerminalImageCapabilities {
     let images = effective_connection_subset(advertised, images_master_enabled());
-    writer.lock().await.queue().set_image_capabilities(images);
+    writer.queue().set_image_capabilities(images);
     images
 }
 
-async fn record_pi_provider_capability(writer: &SharedWriter, supported: bool) {
-    writer.lock().await.queue().set_pi_provider_capability(supported);
+fn record_pi_provider_capability(writer: &SharedWriter, supported: bool) {
+    writer.queue().set_pi_provider_capability(supported);
 }
 
 /// Tear a served connection down after its message loop returns: on a sever, send
@@ -4857,7 +4859,7 @@ async fn finish_served_connection(
 ) {
     let severed = matches!(exit, LoopExit::Severed);
     if severed {
-        send_remote_disconnect(conn.writer, LanRefusal::Disabled).await;
+        send_remote_disconnect(conn.writer, LanRefusal::Disabled);
     }
 
     detach_client_window(window_id, conn.server, conn.attached_ids, conn.writer, severed).await;
@@ -4909,13 +4911,11 @@ async fn claim_hello_window(
     if !claim_local_slot(local, LocalSlotKind::Client) {
         return None;
     }
-    record_pi_provider_capability(conn.writer, pi_provider).await;
-    {
-        let writer = conn.writer.lock().await;
-        writer.queue().0.binary_output.store(binary_output, Ordering::Relaxed);
-        writer.queue().set_ai_background_wait_capability(ai_background_wait);
-        writer.queue().set_lan_approval_dismiss_capability(lan_approval_dismiss);
-    }
+    record_pi_provider_capability(conn.writer, pi_provider);
+    let queue = conn.writer.queue();
+    queue.0.binary_output.store(binary_output, Ordering::Relaxed);
+    queue.set_ai_background_wait_capability(ai_background_wait);
+    queue.set_lan_approval_dismiss_capability(lan_approval_dismiss);
     let claim = HelloClaim {
         requested_window_id: window_id,
         clipboard_gating,
@@ -4927,7 +4927,7 @@ async fn claim_hello_window(
             ClaimIntent::Plain
         },
         controller,
-        terminal_images: record_image_capabilities(conn.writer, terminal_images).await,
+        terminal_images: record_image_capabilities(conn.writer, terminal_images),
         ci_run_bar,
         agent_api: agent_api.into(),
         workspace_transfer: workspace_transfer.into(),
@@ -5711,7 +5711,7 @@ async fn handle_client_hello(
                 (beads_detail, beads_write, beads_detail),
                 claim.agent_api == AgentApiCapability::Supported,
             );
-            let queue = writer.lock().await.queue();
+            let queue = writer.queue();
             queue.enqueue(&welcome);
             if let Some(participant) = server
                 .window_shares
@@ -5790,7 +5790,7 @@ async fn handle_legacy_client(
     // holds a single local participant with gating off — byte-identical to the
     // pre-015 `connected_clients` + `window_controllers` inserts.
     let mut participant = Participant::local(writer, false);
-    participant.cwd_queue = Some(writer.lock().await.queue());
+    participant.cwd_queue = Some(writer.queue());
     participant.attached_ids = Arc::clone(attached_ids);
     server
         .window_shares
@@ -6321,7 +6321,7 @@ where
     // peer's slot is reclaimed; local reads stay untimed (the pre-Hello bound
     // applies only to the first frame).
     let idle_timeout = is_remote.then_some(REMOTE_IDLE_READ_TIMEOUT);
-    let output = conn.writer.lock().await.queue();
+    let output = conn.writer.queue();
     let mut inputs = remote_input::Pending::default();
     let mut beads = beads_lane::Lane::default();
     loop {
@@ -7236,7 +7236,7 @@ async fn handle_report_workspace_tree(
 }
 
 /// Topology changes can rename a region without any new PTY output. The name
-/// may change again while acquiring a writer, so check it at enqueue time.
+/// may change again before a connection is served, so check it at enqueue time.
 async fn publish_workspace_names(
     shares: &WindowShares,
     workspace_manager: &Arc<RwLock<WorkspaceManager>>,
@@ -7246,7 +7246,7 @@ async fn publish_workspace_names(
     let writers =
         shares.read().await.get(&window).map(WindowShare::all_writers).unwrap_or_default();
     for writer in writers {
-        let queue = writer.lock().await.queue();
+        let queue = writer.queue();
         let workspaces = workspace_manager.read().await;
         for message in &messages {
             if let ServerMessage::WorkspaceNamed { workspace_id, project_root, .. } = message
@@ -7519,7 +7519,7 @@ async fn send_beads_write_result(
     project_root: Option<PathBuf>,
     result: BeadsIssueWriteResult,
 ) {
-    let queue = context.writer.lock().await.queue();
+    let queue = context.writer.queue();
     let shares = context.server.window_shares.read().await;
     if beads_detail_connection_available(
         shares.get(&context.window_id),
@@ -7544,7 +7544,7 @@ async fn send_project_read(
     writer: &SharedWriter,
     message: &ServerMessage,
 ) {
-    let queue = writer.lock().await.queue();
+    let queue = writer.queue();
     let wm = workspace_manager.read().await;
     if wm.window_workspace_root(window, workspace) == Some(root) {
         queue.enqueue(message);
@@ -9064,7 +9064,7 @@ async fn handle_create_session(
         // A fresh session streams from byte zero, so the seeded history needs
         // one full replay to reach the client; the drain task sends it after
         // the queued `SessionCreated`, and live output follows it in order.
-        context.writer.lock().await.mark_session_replay_dirty(session_id);
+        context.writer.mark_session_replay_dirty(session_id);
         info!(%session_id, "seeded recovered scrollback into a replayed session");
     }
 }
@@ -9158,10 +9158,10 @@ pub async fn inject_recovered_replay(
 ///
 /// The initial sink starts `Live`: a freshly created session has no history to
 /// replay, so there is no snapshot for its output to race.
-async fn initial_client_writer(writer: Option<&SharedWriter>) -> ClientWriter {
+fn initial_client_writer(writer: Option<&SharedWriter>) -> ClientWriter {
     let mut sinks = AttachedSinks::default();
     if let Some(writer) = writer {
-        let queue = writer.lock().await.queue();
+        let queue = writer.queue();
         sinks.set_sole(Arc::clone(writer), queue);
     }
     Arc::new(std::sync::Mutex::new(sinks))
@@ -9192,7 +9192,7 @@ async fn start_session(
     let (terminal_images, terminal_grid_observer) =
         new_session_image_seam(session_id, cell_width, cell_height, image_state.as_deref());
     let handles =
-        SessionHandles::new(pty_write, resize_fd, term, terminal_images, initial_attachment).await;
+        SessionHandles::new(pty_write, resize_fd, term, terminal_images, initial_attachment);
     let (clipboard_command_tx, clipboard_command_rx) = new_clipboard_command_channel();
     let live = LiveSession {
         handles: handles.clone(),
@@ -10851,7 +10851,7 @@ async fn handle_list_sessions(
     window_id: WindowId,
     is_remote: bool,
 ) {
-    let queue = writer.lock().await.queue();
+    let queue = writer.queue();
     let mut sessions = live_sessions.read().await;
     let mut wm = workspace_manager.read().await;
     let mut ids = listed_session_ids(&sessions, &wm, window_id);
@@ -11415,7 +11415,7 @@ async fn admit_image_capable_sessions(
     if session_ids.is_empty() {
         return (session_ids, dimensions);
     }
-    let viewer = context.writer.lock().await.queue().image_capabilities();
+    let viewer = context.writer.queue().image_capabilities();
     let include_dimensions = !dimensions.is_empty();
     let mut allowed_ids = Vec::with_capacity(session_ids.len());
     let mut allowed_dimensions = Vec::with_capacity(dimensions.len());
@@ -11875,7 +11875,7 @@ async fn handle_dispatch_action(
         return;
     };
 
-    if !try_send_message(&target_writer, &ServerMessage::RunAction { action }).await {
+    if !try_send_message(&target_writer, &ServerMessage::RunAction { action }) {
         send_error(writer, &format!("failed to dispatch action to {target_window_id}")).await;
         return;
     }
@@ -11959,7 +11959,7 @@ async fn handle_transient_dispatch_action(
         send_error(writer, &format!("window not connected: {target_window_id}")).await;
         return;
     };
-    if !try_send_message(&target_writer, &ServerMessage::RunAction { action }).await {
+    if !try_send_message(&target_writer, &ServerMessage::RunAction { action }) {
         send_error(writer, &format!("failed to dispatch action to {target_window_id}")).await;
         return;
     }
@@ -12027,7 +12027,7 @@ async fn run_agent_action(
             action_client_key(&target_writer),
             action,
             AGENT_ACTION_COMPLETION_TIMEOUT,
-            |message| async move { try_send_message(&target_writer, &message).await },
+            |message| async move { try_send_message(&target_writer, &message) },
         )
         .await
 }
@@ -12074,7 +12074,7 @@ async fn handle_env_preflight(writer: &SharedWriter) {
 
 /// Send a `ServerMessage` to the client, logging errors.
 pub async fn send_message(writer: &SharedWriter, msg: &ServerMessage) {
-    let _ = try_send_message(writer, msg).await;
+    let _ = try_send_message(writer, msg);
 }
 
 /// Select one owning-machine client that advertised agent prompt support.
@@ -12456,8 +12456,8 @@ async fn send_agent_api_message(
 /// Hand one `ServerMessage` to a connection's bounded output queue. Never blocks
 /// on the socket: overflow is absorbed inside the queue, so this returns `false`
 /// only when the connection is already closed.
-async fn try_send_message(writer: &SharedWriter, msg: &ServerMessage) -> bool {
-    writer.lock().await.0.enqueue(msg)
+fn try_send_message(writer: &SharedWriter, msg: &ServerMessage) -> bool {
+    writer.send(msg)
 }
 
 fn action_client_key(writer: &SharedWriter) -> usize {
@@ -12531,15 +12531,12 @@ fn quota_exceeded_image_replay(records: &[ServerMessage]) -> Vec<ServerMessage> 
 
 /// Install an attaching connection's sink on a session in the buffering state,
 /// before its replay snapshot is taken (see [`AttachedSinks::begin_attach`]).
-///
-/// The connection's enqueue handle is resolved before the per-session set is
-/// locked, so the only `.await` here happens outside that critical section.
 pub async fn begin_sink_attach(
     client_writer: &ClientWriter,
     writer: &SharedWriter,
     additive: bool,
 ) {
-    let queue = writer.lock().await.queue();
+    let queue = writer.queue();
     lock_sinks(client_writer).begin_attach(writer, queue, additive);
 }
 
@@ -16162,7 +16159,7 @@ mod tests {
         assert!(session.task_label.is_none());
         assert!(session.prompt_state.is_none());
 
-        writer.lock().await.queue().set_pi_provider_capability(true);
+        writer.queue().set_pi_provider_capability(true);
         send_message(
             &writer,
             &ServerMessage::AiStateChanged {
@@ -16187,7 +16184,7 @@ mod tests {
         let (_server_read, server_write) = tokio::io::split(server);
         let (mut client_read, _client_write) = tokio::io::split(client);
         let writer = test_shared_writer(server_write);
-        writer.lock().await.queue().set_pi_provider_capability(true);
+        writer.queue().set_pi_provider_capability(true);
         let session_id = SessionId::new();
         let waiting =
             AiProcessState::new_with_provider(AiProvider::Pi, AiState::WaitingForBackground);
@@ -16233,7 +16230,7 @@ mod tests {
         let list_frame = read_message(&mut client_read).await.expect("list frame");
         assert_eq!(received_state(list_frame), AiState::Processing);
 
-        writer.lock().await.queue().set_ai_background_wait_capability(true);
+        writer.queue().set_ai_background_wait_capability(true);
         send_message(&writer, &live).await;
         let capable_frame = read_message(&mut client_read).await.expect("capable frame");
         assert_eq!(received_state(capable_frame), AiState::WaitingForBackground);
@@ -16272,7 +16269,7 @@ mod tests {
             "an old client must not receive Pi task-label or prompt events"
         );
 
-        writer.lock().await.queue().set_pi_provider_capability(true);
+        writer.queue().set_pi_provider_capability(true);
         send_message(
             &writer,
             &ServerMessage::TaskLabelChanged {
@@ -16604,10 +16601,9 @@ mod tests {
                     if workspace_id == workspace && issue_id == "issue" && project_root == guard));
         }
 
-        let held = writer.lock().await;
         let pending = write(workspace, Some(root.clone()));
         tokio::pin!(pending);
-        assert!(futures_util::poll!(&mut pending).is_pending());
+        let held = park_beads_write_before_its_result(&server, pending.as_mut()).await;
         server.workspace_manager.write().await.on_cwd_changed(session, &other);
         drop(held);
         pending.await;
@@ -16615,18 +16611,43 @@ mod tests {
             ServerMessage::BeadsIssueWriteResult { project_root: Some(path),
                 result: BeadsIssueWriteResult::Failed { .. }, .. } if path == root));
 
-        let displaced = writer.lock().await;
         let second_write = write(workspace, Some(other));
         tokio::pin!(second_write);
-        assert!(futures_util::poll!(&mut second_write).is_pending());
+        let mut displaced =
+            park_beads_write_before_its_result(&server, second_write.as_mut()).await;
         let (replacement, mut replacement_client) = ci_test_writer();
-        server.window_shares.write().await.insert(window_id, ci_share(&replacement, false));
+        displaced.insert(window_id, ci_share(&replacement, false));
         drop(displaced);
         second_write.await;
         for (sink, reader) in [(&writer, &mut client), (&replacement, &mut replacement_client)] {
             send_message(sink, &ServerMessage::QuitRequested).await;
             assert!(matches!(next_frame(reader, "sentinel").await, ServerMessage::QuitRequested));
         }
+    }
+
+    /// Run a Beads write up to the point where it sends its result and hold it
+    /// there, by returning the window-share write guard it is waiting behind.
+    ///
+    /// The handler checks the request under one share read guard and sends the
+    /// result under a second. A writer queued while it holds the first is
+    /// granted the lock when that guard drops, and tokio's `RwLock` is fair, so
+    /// the handler's second read waits behind it. Holding the workspace manager
+    /// is what keeps the handler inside its first guard long enough to queue.
+    async fn park_beads_write_before_its_result<'a, F>(
+        server: &'a IpcServerState,
+        mut write: std::pin::Pin<&mut F>,
+    ) -> tokio::sync::RwLockWriteGuard<'a, HashMap<WindowId, WindowShare>>
+    where
+        F: std::future::Future<Output = ()>,
+    {
+        let workspaces = server.workspace_manager.write().await;
+        assert!(futures_util::poll!(write.as_mut()).is_pending());
+        let shares = server.window_shares.write();
+        tokio::pin!(shares);
+        assert!(futures_util::poll!(shares.as_mut()).is_pending());
+        drop(workspaces);
+        assert!(futures_util::poll!(write.as_mut()).is_pending());
+        shares.await
     }
 
     /// A Beads request that waits on `bd` must not hold the frames behind it:
@@ -16655,9 +16676,9 @@ mod tests {
         assert!(futures_util::poll!(&mut serving).is_pending());
 
         // A write without the shown root is refused without reaching `bd`, and
-        // the refusal needs the connection's sink. Holding the sink therefore
-        // stalls the request the way a slow `bd` would.
-        let held = writer.lock().await;
+        // the handler reads the window's share before it refuses. Holding the
+        // share registry therefore stalls the request the way a slow `bd` would.
+        let held = server.window_shares.write().await;
         for issue_id in ["first", "second"] {
             let write = ClientMessage::BeadsIssueWrite {
                 workspace_id,
@@ -16774,10 +16795,8 @@ mod tests {
     fn ci_share(writer: &SharedWriter, capable: bool) -> WindowShare {
         let mut participant = Participant::local(writer, false);
         if capable {
-            participant.ci = Some(ci_replay::CiSubscription::new(
-                SharedCiViews::default(),
-                writer.try_lock().unwrap().queue(),
-            ));
+            participant.ci =
+                Some(ci_replay::CiSubscription::new(SharedCiViews::default(), writer.queue()));
         }
         WindowShare::new_single_controller(participant)
     }
@@ -17702,7 +17721,7 @@ mod tests {
     }
 
     /// Drive one buffering sink and read back what actually reached its socket.
-    async fn buffered_attach_frames(
+    fn buffered_attach_frames(
         emitted: &[(Option<u64>, ServerMessage)],
         snapshot_commit: u64,
     ) -> (AttachedSinks, SharedWriter, tokio::io::ReadHalf<tokio::net::UnixStream>) {
@@ -17710,7 +17729,7 @@ mod tests {
         let (_server_read, server_write) = tokio::io::split(server);
         let (client_read, _client_write) = tokio::io::split(client);
         let writer = test_shared_writer(server_write);
-        let queue = writer.lock().await.queue();
+        let queue = writer.queue();
 
         let mut sinks = AttachedSinks::default();
         sinks.begin_attach(&writer, queue, false);
@@ -17738,7 +17757,7 @@ mod tests {
             (Some(30), pty_frame(session_id, "after")),
             (Some(30), ServerMessage::ScrollBottom { session_id }),
         ];
-        let (mut sinks, _writer, mut client_read) = buffered_attach_frames(&emitted, 20).await;
+        let (mut sinks, _writer, mut client_read) = buffered_attach_frames(&emitted, 20);
 
         // Everything at or below the snapshot's cursor is already in the replay.
         let first = read_message::<ServerMessage, _>(&mut client_read).await.unwrap();
@@ -17769,7 +17788,7 @@ mod tests {
     #[tokio::test]
     async fn overflow_resync_preserves_the_final_echo_only_for_the_stalled_sink() {
         let queue = bare_output_sink();
-        let writer = Arc::new(Mutex::new(ClientSink::new(queue.clone())));
+        let writer = Arc::new(ClientSink::new(queue.clone()));
         let (id, sessions, _slaves) = live_session_with_sink(80, 24, &writer).await;
         let (term, sinks) = {
             let registry = sessions.read().await;
@@ -17779,7 +17798,7 @@ mod tests {
             )
         };
         let other = bare_output_sink();
-        let peer = Arc::new(Mutex::new(ClientSink::new(other.clone())));
+        let peer = Arc::new(ClientSink::new(other.clone()));
         lock_sinks(&sinks).begin_attach(&peer, other.clone(), true);
         lock_sinks(&sinks).finish_attach(&peer, 0, id);
         queue.mark_dirty(id);
@@ -17847,7 +17866,7 @@ mod tests {
             (Some(30), pty_frame(session_id, "shed-too")),
             (None, ServerMessage::SessionExited { session_id, exit_code: Some(0), signal: None }),
         ];
-        let (mut sinks, _writer, mut client_read) = buffered_attach_frames(&emitted, 0).await;
+        let (mut sinks, _writer, mut client_read) = buffered_attach_frames(&emitted, 0);
         let exit = read_message::<ServerMessage, _>(&mut client_read).await.unwrap();
         assert!(matches!(exit, ServerMessage::SessionExited { .. }));
 
@@ -17869,7 +17888,7 @@ mod tests {
         let (_server_read, server_write) = tokio::io::split(server);
         let (mut client_read, _client_write) = tokio::io::split(client);
         let writer = test_shared_writer(server_write);
-        let queue = writer.lock().await.queue();
+        let queue = writer.queue();
 
         let mut sinks = AttachedSinks::default();
         sinks.begin_attach(&writer, queue, false);
@@ -18043,7 +18062,7 @@ mod tests {
             tokio::time::sleep(std::time::Duration::from_millis(10)).await;
         }
 
-        let queue = writer.lock().await.queue();
+        let queue = writer.queue();
         {
             let sessions = live_sessions.read().await;
             let session = sessions.get(&session_id).expect("session reached the live registry");
@@ -19630,7 +19649,7 @@ mod tests {
         let live_sessions = new_live_session_registry();
         let window_shares = new_window_shares();
         let workspace_manager = Arc::new(RwLock::new(WorkspaceManager::new(Vec::new())));
-        let client_writer = initial_client_writer(None).await;
+        let client_writer = initial_client_writer(None);
         let attachment: SessionAttachment = Arc::new(Mutex::new(None));
 
         finalize_session_exit(
@@ -20022,7 +20041,7 @@ mod tests {
         session_ids: &[SessionId],
     ) -> AttachedSessionIds {
         let attached_ids: AttachedSessionIds = Arc::new(Mutex::new(HashSet::new()));
-        let queue = writer.lock().await.queue();
+        let queue = writer.queue();
         let live = live_sessions.read().await;
         for &session_id in session_ids {
             if let Some(session) = live.get(&session_id) {
@@ -20152,10 +20171,10 @@ mod tests {
         let (other, mut bystander) = ci_test_writer();
         let (joining, mut before_welcome) = ci_test_writer();
         let mut viewer_participant = Participant::local(&viewer, false);
-        viewer_participant.cwd_queue = Some(viewer.lock().await.queue());
+        viewer_participant.cwd_queue = Some(viewer.queue());
         let mut other_participant = Participant::local(&other, false);
-        other_participant.cwd_queue = Some(other.lock().await.queue());
-        let owner_queue = fixture.writer.lock().await.queue();
+        other_participant.cwd_queue = Some(other.queue());
+        let owner_queue = fixture.writer.queue();
         {
             let mut shares = server.window_shares.write().await;
             let share = shares.get_mut(&fixture.source_window).unwrap();
@@ -20564,7 +20583,7 @@ mod tests {
             share.add_participant(viewer);
         }
         drop(shares);
-        let queue = writer.lock().await.queue();
+        let queue = writer.queue();
         let live = fixture.server.live_sessions.read().await;
         for session_id in [fixture.left_session, fixture.right_session] {
             let mut sinks = lock_sinks(&live[&session_id].handles.client_writer);
@@ -21454,7 +21473,7 @@ mod tests {
             share.mode = scribe_config::SharingMode::FreeForAll;
             share.control = ControlState::FreeForAll;
         }
-        let queue = writer.lock().await.queue();
+        let queue = writer.queue();
         let live = fixture.server.live_sessions.read().await;
         for &session_id in session_ids {
             let mut sinks = lock_sinks(&live[&session_id].handles.client_writer);

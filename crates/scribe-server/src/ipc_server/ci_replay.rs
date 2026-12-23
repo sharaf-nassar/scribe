@@ -96,7 +96,7 @@ impl CiSubscription {
 /// Use the same lock order for initial replay, changes of root and live
 /// updates: views, shares, workspace manager. Enqueue never waits on I/O.
 pub(super) async fn attach(server: &IpcServerState, window: WindowId, writer: &SharedWriter) {
-    let queue = writer.lock().await.queue();
+    let queue = writer.queue();
     let views = server.ci_views.read().await;
     let mut shares = server.window_shares.write().await;
     let Some(participant) =

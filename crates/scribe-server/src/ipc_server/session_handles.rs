@@ -68,7 +68,7 @@ pub struct SessionHandles {
 
 impl SessionHandles {
     /// Wrap the parts a session already owns and create the rest.
-    pub(super) async fn new(
+    pub(super) fn new(
         pty_write: WriteHalf<scribe_pty::async_fd::AsyncPtyFd>,
         resize_fd: OwnedFd,
         term: Arc<Mutex<alacritty_terminal::Term<scribe_pty::event_listener::ScribeEventListener>>>,
@@ -78,7 +78,7 @@ impl SessionHandles {
         // Seed the session's attached-sink set with the initial client (if any) so
         // the reader task keeps running detached when empty. A single sink here is
         // byte-identical to the pre-015 `Some(writer)` slot.
-        let client_writer = initial_client_writer(initial_attachment.writer).await;
+        let client_writer = initial_client_writer(initial_attachment.writer);
         let (preserve_ai_scrollback, scrollback_lines) = load_shared_scrollback_state();
         Self {
             pty_write: Arc::new(Mutex::new(pty_write)),
