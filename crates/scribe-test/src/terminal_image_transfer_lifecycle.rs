@@ -183,7 +183,7 @@ fn failures(commit: &SessionTerminalCommit) -> Vec<(&'static str, &'static str, 
         .filter_map(|output| match output {
             SessionTerminalOutput::Image {
                 sequence,
-                boundary: TerminalImageBoundary::Failure(failure),
+                boundary: TerminalImageBoundary::Failure { framing: failure, .. },
                 ..
             } => {
                 Some((category_name(failure.category), protocol_name(failure.protocol), sequence.0))
