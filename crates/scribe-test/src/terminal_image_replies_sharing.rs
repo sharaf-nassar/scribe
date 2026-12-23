@@ -324,8 +324,11 @@ fn verify_reply_order(fixtures: &Path) -> Result<ReplyEvidence, String> {
 /// `q=1` a success-only suppressor, so an error must still be answered there;
 /// only `q=2` silences it. A `q=` value that is not a defined level cannot be
 /// honored at all, and its failure stays loud.
+///
+/// The command names its image, because a reply answers only a command that
+/// did, and the error echoes that identifier exactly as a success would.
 fn verify_failure_quiet() -> Result<FailureQuietEvidence, String> {
-    let rejected = |quiet: &str| format!("\u{1b}_Ga=T,t=f,q={quiet};\u{1b}\\").into_bytes();
+    let rejected = |quiet: &str| format!("\u{1b}_Ga=T,t=f,i=31,q={quiet};\u{1b}\\").into_bytes();
 
     let mut codes = Vec::new();
     let mut counts = Vec::new();
@@ -336,7 +339,7 @@ fn verify_failure_quiet() -> Result<FailureQuietEvidence, String> {
         for reply in &planned {
             let text = String::from_utf8_lossy(&reply.bytes).into_owned();
             let code = text
-                .strip_prefix("\u{1b}_G;")
+                .strip_prefix("\u{1b}_Gi=31;")
                 .and_then(|rest| rest.strip_suffix("\u{1b}\\"))
                 .ok_or_else(|| {
                     format!("q={quiet} failure reply is not an APC G error: {text:?}")

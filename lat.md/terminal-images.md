@@ -805,11 +805,28 @@ controls of a body that framed to its terminator, and the seam propagates the
 transfer's first-chunk level to decode-time and truncation failures, because a
 continuation chunk may omit every control.
 
-A failure whose quiet level was never readable — malformed framing, a string
-that never terminated, a `q=` operand that is not a defined level — carries `0`
-and still replies. Silence has to be requested in a sequence we could actually
-read, otherwise a hostile stream could mute its own diagnostics by malforming
-them.
+A failure whose quiet level was never readable — a `q=` operand that is not a
+defined level, for instance — carries `0` and still replies. Silence has to be
+requested in a sequence we could actually read, otherwise a stream could mute
+its own diagnostics by malforming them.
+
+Every reply answers a command that named its image, and only such a command.
+[[crates/scribe-server/src/terminal_image_sharing.rs#kitty_error_reply]] builds
+every error the way a success is built: it echoes `i`, and `p` when present, so
+an application matching replies by identifier sees one shape for `OK` and for
+each status, whether the command was rejected by canonical validation or failed
+while framing or decoding. A command without `i=` is never answered, on success
+or on failure. Replies are written into the application's input, and a program
+that never asked for one — an anonymous `a=T` from an image viewer, a
+continuation chunk — would read an unexpected reply as keystrokes; Kitty itself
+stays silent there too.
+
+The identifiers travel the same way the quiet level does. For a command the
+parser rejected the framer reads a well-formed `i=` and `p=` straight from the
+controls, wherever they sit relative to the control that failed, and for a
+chunked transfer the seam carries the first chunk's identifiers to every later
+failure. A string that never framed to its terminator names nothing and is
+therefore not answered.
 
 [[crates/scribe-server/src/ipc_server.rs#publish_image_commit]] commits canonical
 image mutations and then plans replies from the result, both while ingress

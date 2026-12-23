@@ -379,6 +379,13 @@ pub struct GraphicsFailure {
     /// far enough to have one. Such a failure still replies: silence must be
     /// requested, never inferred from a stream we could not read.
     pub quiet: u8,
+    /// The `i=` the failing Kitty command spelled, when it was readable.
+    ///
+    /// A Kitty reply answers a command that named its image and echoes that
+    /// identifier back, so a failure without one owes the application nothing.
+    pub image_id: Option<u32>,
+    /// The `p=` the failing Kitty command spelled, echoed beside `image_id`.
+    pub placement_id: Option<u32>,
 }
 
 impl GraphicsFailure {
@@ -387,7 +394,15 @@ impl GraphicsFailure {
         protocol: GraphicsProtocol,
         category: GraphicsFailureCategory,
     ) -> Self {
-        Self { range, protocol, category, limit: None, quiet: 0 }
+        Self {
+            range,
+            protocol,
+            category,
+            limit: None,
+            quiet: 0,
+            image_id: None,
+            placement_id: None,
+        }
     }
 }
 
@@ -1881,10 +1896,11 @@ impl GraphicsFramer {
 
         match active.kind {
             ActiveKind::Kitty => {
-                // Read the quiet level before the parse consumes the body: a
-                // control that fails to parse must not cost the command the
-                // `q=` operand it did spell correctly.
-                let quiet = kitty_quiet_hint(active.body.as_slice());
+                // Read the reply addressing before the parse consumes the
+                // body: a control that fails to parse must not cost the
+                // command the `q=`, `i=` and `p=` operands it did spell
+                // correctly.
+                let reply = KittyReplyHint::read(active.body.as_slice());
                 let body = active.body.into_payload();
                 match parse_kitty(body) {
                     Ok(command) => output.event(GraphicsEvent::Kitty { range, command })?,
@@ -1894,18 +1910,23 @@ impl GraphicsFramer {
                             protocol,
                             category,
                             limit,
-                            quiet,
+                            quiet: reply.quiet,
+                            image_id: reply.image_id,
+                            placement_id: reply.placement_id,
                         }))?;
                     }
                 }
             }
             ActiveKind::UnsupportedKittyC1 => {
+                let reply = KittyReplyHint::read(active.body.as_slice());
                 output.event(GraphicsEvent::Failure(GraphicsFailure {
                     range,
                     protocol,
                     category: GraphicsFailureCategory::UnsupportedProtocol,
                     limit: None,
-                    quiet: kitty_quiet_hint(active.body.as_slice()),
+                    quiet: reply.quiet,
+                    image_id: reply.image_id,
+                    placement_id: reply.placement_id,
                 }))?;
             }
             ActiveKind::Sixel { parameters, .. } => match parameters {
@@ -1941,28 +1962,46 @@ impl GraphicsFramer {
             category,
             limit,
             // This string broke while it was still being framed, so its body is
-            // not a control string we ever read; it gets the loud default.
+            // not a control string we ever read; it gets the loud default and
+            // names no image.
             quiet: 0,
+            image_id: None,
+            placement_id: None,
         }
     }
 }
 
-/// Best-effort `q=` level from a Kitty body that framed all the way to its
-/// terminator.
+/// Best-effort reply addressing from a Kitty body that framed all the way to
+/// its terminator but whose controls did not all parse.
 ///
-/// Returns `0` unless the controls carry one well-formed `q=` operand, which is
-/// what keeps a stream from silencing its own errors by never spelling a quiet
-/// level it could be held to. Scanning independently of the control loop also
-/// means a `q=2` is honored whether it precedes or follows the control that
-/// actually failed.
-fn kitty_quiet_hint(body: &[u8]) -> u8 {
-    let controls = body.split(|byte| *byte == b';').next().unwrap_or_default();
-    controls
-        .split(|byte| *byte == b',')
-        .filter_map(|pair| split_at_byte(pair, b'='))
-        .find(|(key, _)| *key == b"q")
-        .and_then(|(_, value)| parse_quiet(value).ok())
-        .unwrap_or(0)
+/// `quiet` is `0` unless the controls carry one well-formed `q=` operand, which
+/// is what keeps a stream from silencing its own errors by never spelling a
+/// quiet level it could be held to. The identifiers are `None` unless spelled
+/// as a well-formed `i=` or `p=`. Scanning independently of the control loop
+/// means each operand is honored whether it precedes or follows the control
+/// that actually failed.
+struct KittyReplyHint {
+    quiet: u8,
+    image_id: Option<u32>,
+    placement_id: Option<u32>,
+}
+
+impl KittyReplyHint {
+    fn read(body: &[u8]) -> Self {
+        let controls = body.split(|byte| *byte == b';').next().unwrap_or_default();
+        let operand = |key: &[u8]| {
+            controls
+                .split(|byte| *byte == b',')
+                .filter_map(|pair| split_at_byte(pair, b'='))
+                .find(|(spelled, _)| *spelled == key)
+                .map(|(_, value)| value)
+        };
+        Self {
+            quiet: operand(b"q").and_then(|value| parse_quiet(value).ok()).unwrap_or(0),
+            image_id: operand(b"i").and_then(|value| parse_nonzero_u32(value).ok()),
+            placement_id: operand(b"p").and_then(|value| parse_nonzero_u32(value).ok()),
+        }
+    }
 }
 
 fn charge_kitty_payload(active: &mut ActiveString, byte: u8) -> bool {
@@ -2450,5 +2489,35 @@ mod tests {
                 if failure.category == GraphicsFailureCategory::MalformedControl
                     && failure.limit.is_none()
         ));
+    }
+
+    /// The reply addressing of one Kitty command the parser rejected.
+    fn rejected_kitty(controls: &str) -> (Option<u32>, Option<u32>, u8) {
+        let budget = GraphicsStorageBudget::new(
+            StorageProcess::new(u64::MAX),
+            u64::MAX,
+            0,
+            StorageValidation::default(),
+        );
+        let mut framer = GraphicsFramer::with_storage_budget(4096, budget);
+        let events = framer
+            .push(format!("\x1b_G{controls};\x1b\\").as_bytes())
+            .expect("event output allocation");
+        let [GraphicsEvent::Failure(failure)] = events.as_slice() else {
+            panic!("{controls} was not rejected: {:?}", events.as_slice());
+        };
+        (failure.image_id, failure.placement_id, failure.quiet)
+    }
+
+    /// A command that fails to parse keeps the `i=`, `p=` and `q=` it spelled
+    /// correctly, wherever they sit relative to the control that failed, so
+    /// its error can be addressed the way a success would have been.
+    #[test]
+    fn a_rejected_kitty_command_keeps_its_readable_reply_addressing() {
+        assert_eq!(rejected_kitty("a=T,t=f,i=5,p=2,q=1"), (Some(5), Some(2), 1));
+        assert_eq!(rejected_kitty("i=5,a=T,t=f"), (Some(5), None, 0));
+        assert_eq!(rejected_kitty("a=T,t=f"), (None, None, 0));
+        // Zero is "no identifier" and a non-number names nothing.
+        assert_eq!(rejected_kitty("a=T,t=f,i=0,p=x"), (None, None, 0));
     }
 }
