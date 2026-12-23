@@ -91,9 +91,9 @@ use crate::terminal_image_sharing::{
     images_master_enabled, plan_pty_replies, set_images_master_enabled,
 };
 use crate::terminal_image_state::{
-    ObservedTerminalGridSpan, ProductionTerminalFeed, PtyTerminalImageState, SessionTerminalCommit,
-    SessionTerminalError, SessionTerminalOutput, TerminalGridObserverHandle, TerminalImageBoundary,
-    TerminalImageProcessPolicy, feed_terminal_image_result_production,
+    ObservedTerminalGridSpan, ProductionTerminalFeed, PtyReaderIngress, PtyTerminalImageState,
+    SessionTerminalCommit, SessionTerminalError, SessionTerminalOutput, TerminalGridObserverHandle,
+    TerminalImageBoundary, TerminalImageProcessPolicy, feed_terminal_image_result_production,
     flush_terminal_observed_production, observe_terminal_resize, process_pty_reader_ingress,
 };
 use crate::updater::UpdaterHandle;
@@ -11713,8 +11713,14 @@ async fn process_pty_chunk(state: &mut PtyReaderState, bytes: &[u8]) {
     let term_commit = &state.handles.term_commit;
     let search_cache = &state.handles.search_cache;
     let ansi_processor = &mut state.ansi_processor;
+    // One capability snapshot covers the whole read: what decides whether its
+    // images are decoded also decides whether they are published and answered.
+    let capability = *lock_image_sharing(&state.handles.image_sharing);
     let image_result = process_pty_reader_ingress(
-        &mut images,
+        PtyReaderIngress {
+            terminal_images: &mut images,
+            images_enabled: capability.images_enabled(),
+        },
         effective.as_ref(),
         |delivered_bytes| {
             // Step 1: Fast path — forward filtered bytes to the UI client.
@@ -11741,9 +11747,10 @@ async fn process_pty_chunk(state: &mut PtyReaderState, bytes: &[u8]) {
     .await;
     // Publish canonical mutations before releasing the same lock used by
     // viewport capture. No reader can pair this text with the previous scene.
-    let replies = image_result
-        .as_ref()
-        .map_or_else(|_| Vec::new(), |commit| publish_image_commit(state, &mut images, commit));
+    let replies = image_result.as_ref().map_or_else(
+        |_| Vec::new(),
+        |commit| publish_image_commit(state, &mut images, commit, capability),
+    );
     images.set_presentation_pending(state.ansi_processor.sync_timeout().sync_timeout().is_some());
     drop(images);
 
@@ -11775,15 +11782,17 @@ async fn process_pty_chunk(state: &mut PtyReaderState, bytes: &[u8]) {
 /// Commit and publish while ingress still holds the image lock, then return
 /// ordered PTY replies for delivery after releasing that lock. An unlatched or
 /// disabled session neither publishes records nor answers discovery probes.
+///
+/// `capability` is the snapshot the read was framed under, so a latch or a
+/// master-switch write landing mid-read cannot publish images the read
+/// refused to decode, or withhold ones it decoded.
 fn publish_image_commit(
     state: &mut PtyReaderState,
     images: &mut PtyTerminalImageState,
     commit: &SessionTerminalCommit,
+    capability: SessionImageSharing,
 ) -> Vec<PtyImageReply> {
-    let (enabled, required) = {
-        let sharing = lock_image_sharing(&state.handles.image_sharing);
-        (sharing.images_enabled(), sharing.effective())
-    };
+    let (enabled, required) = (capability.images_enabled(), capability.effective());
     let replies = plan_pty_replies(commit, enabled);
     if !enabled {
         return replies;

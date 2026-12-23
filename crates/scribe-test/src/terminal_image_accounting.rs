@@ -26,7 +26,7 @@ use scribe_pty::graphics_framing::{
 use scribe_server::session_manager::build_term_config;
 use scribe_server::terminal_image_state::{
     ImageStorageClassCounters, ImageStorageCounters, ImageStorageDigests, ImageStorageOwnership,
-    ProductionTerminalFeed, PtyReaderIngressRejection, PtyTerminalImageState,
+    ProductionTerminalFeed, PtyReaderIngress, PtyReaderIngressRejection, PtyTerminalImageState,
     SessionTerminalCommit, SessionTerminalError, SessionTerminalOutput, SessionTerminalState,
     StorageAllocationClass, StorageLedgerOperation, StorageLedgerScope,
     StorageLedgerValidationFault, StorageSnapshotValidationFault, TerminalImageBoundary,
@@ -3617,7 +3617,7 @@ async fn route(
     bytes: Vec<u8>,
 ) -> Result<SessionTerminalCommit, String> {
     process_pty_reader_ingress(
-        session,
+        PtyReaderIngress { terminal_images: session, images_enabled: true },
         bytes,
         |_| {},
         |_observer, _bytes, image_result| async move { (image_result, None) },
@@ -3637,7 +3637,7 @@ async fn route_observed(
     let rejection_sink = Rc::clone(&client);
     let term_sink = Rc::clone(&term);
     let result = process_pty_reader_ingress(
-        session,
+        PtyReaderIngress { terminal_images: session, images_enabled: true },
         bytes,
         move |bytes| client_sink.borrow_mut().observe(bytes),
         move |observer, bytes, mut image_result| async move {

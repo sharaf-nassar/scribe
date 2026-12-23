@@ -1460,6 +1460,12 @@ pub struct SessionTerminal {
     /// claimed.
     read_decoded: BTreeMap<TerminalOutputSequence, Arc<DecodeBuffer>>,
     decode_session: DecodeSessionId,
+    /// Whether the read being processed may decode and retain images.
+    ///
+    /// Not session state: [`Self::process_bytes_with_policy`] writes it from
+    /// the capability snapshot its caller read for that one read, so the
+    /// staging helpers below it do not each carry the argument.
+    images_enabled: bool,
 }
 
 impl SessionTerminal {
@@ -1505,6 +1511,7 @@ impl SessionTerminal {
             canonical_rgba: BTreeMap::new(),
             read_decoded: BTreeMap::new(),
             decode_session,
+            images_enabled: true,
         }
     }
 
@@ -1537,10 +1544,31 @@ impl SessionTerminal {
     }
 
     /// Consume one PTY read and return raw/image boundaries without fanout.
+    ///
+    /// Decodes every completed image, which is right only for a session whose
+    /// image capability is live. A caller that owns a capability latch uses
+    /// [`Self::process_bytes_with_policy`].
     pub fn process_bytes(
         &mut self,
         bytes: &[u8],
     ) -> Result<SessionTerminalCommit, SessionTerminalError> {
+        self.process_bytes_with_policy(bytes, true)
+    }
+
+    /// Consume one PTY read under the capability its caller read for it.
+    ///
+    /// `images_enabled` is the session's master switch and latch as one
+    /// snapshot. While it is off the framer still runs, so byte offsets, cuts
+    /// and the split between text and control strings stay exact, but nothing
+    /// is admitted, decoded, or retained: each completed image string becomes
+    /// a payload-free `policy_disabled` failure boundary instead.
+    // @lat: [[terminal-images#Terminal Images#Image Master Switch]]
+    pub fn process_bytes_with_policy(
+        &mut self,
+        bytes: &[u8],
+        images_enabled: bool,
+    ) -> Result<SessionTerminalCommit, SessionTerminalError> {
+        self.images_enabled = images_enabled;
         let storage_budget = Arc::clone(&self.storage_budget);
         let _transaction = lock_storage_transaction(&storage_budget)?;
         let checkpoint = storage_budget.checkpoint().map_err(SessionTerminalError::Storage)?;
@@ -2361,12 +2389,37 @@ impl SessionTerminal {
         Ok(())
     }
 
+    /// Record one image string that completed while the capability was off.
+    ///
+    /// Nothing is prepared, admitted, or decoded for it. A Kitty transfer the
+    /// session accepted before the capability went away cannot finish either,
+    /// so its buffered chunks are released here rather than kept waiting for
+    /// a final chunk that would now be refused.
+    // @lat: [[terminal-images#Terminal Images#Image Master Switch]]
+    fn stage_policy_disabled(
+        &mut self,
+        failure: GraphicsFailure,
+        staged: &mut StagedRead,
+    ) -> Result<(), SessionTerminalError> {
+        if failure.protocol == GraphicsProtocol::Kitty
+            && let Some(pending) = self.pending_kitty_decode.take()
+        {
+            staged.completed_kitty_transfer = Some(pending);
+        }
+        self.append_decode_failure(failure, staged)
+    }
+
     fn stage_kitty_event(
         &mut self,
         range: RawByteRange,
         command: KittyCommand,
         staged: &mut StagedRead,
     ) -> Result<(), SessionTerminalError> {
+        if !self.images_enabled {
+            let category = rejection_category(TerminalImageRejectionReason::PolicyDisabled);
+            let failure = kitty_failure(range, category, self.transfer_quiet(&command));
+            return self.stage_policy_disabled(failure, staged);
+        }
         match self.prepare_kitty_transfer(range, &command, staged)? {
             KittyTransferPreparation::Ready => {}
             KittyTransferPreparation::Passthrough => {
@@ -2617,6 +2670,10 @@ impl SessionTerminal {
         command: SixelCommand,
         staged: &mut StagedRead,
     ) -> Result<(), SessionTerminalError> {
+        if !self.images_enabled {
+            let category = rejection_category(TerminalImageRejectionReason::PolicyDisabled);
+            return self.stage_policy_disabled(sixel_failure(range, category), staged);
+        }
         let body = OwnedImageStorage::from_slices(
             &self.storage_budget,
             StorageAllocationClass::CanonicalSixel,
@@ -3231,12 +3288,22 @@ impl PtyTerminalImageState {
         self.terminal.decode_session()
     }
 
-    /// Frame one effective PTY read through the integrated session seam.
+    /// Frame one effective PTY read through the integrated session seam, with
+    /// the image capability live.
     pub fn process_bytes(
         &mut self,
         bytes: &[u8],
     ) -> Result<SessionTerminalCommit, SessionTerminalError> {
         self.terminal.process_bytes(bytes)
+    }
+
+    /// Frame one effective PTY read under the capability snapshot read for it.
+    pub fn process_bytes_with_policy(
+        &mut self,
+        bytes: &[u8],
+        images_enabled: bool,
+    ) -> Result<SessionTerminalCommit, SessionTerminalError> {
+        self.terminal.process_bytes_with_policy(bytes, images_enabled)
     }
 
     /// Retire incomplete transfers on EOF, reset, or close.
@@ -3808,8 +3875,17 @@ pub struct PtyReaderIngressRejection {
     pub image_sequence: TerminalOutputSequence,
 }
 
+/// The seam one PTY read enters, with the capability that read runs under.
+pub struct PtyReaderIngress<'a> {
+    pub terminal_images: &'a mut PtyTerminalImageState,
+    /// The session's master switch and latch, read once for this read. The
+    /// same snapshot must decide whether the read is published and answered,
+    /// so a read is never decoded under one answer and published under another.
+    pub images_enabled: bool,
+}
+
 pub async fn process_pty_reader_ingress<Bytes, Deliver, Feed, FeedFuture, Reject>(
-    terminal_images: &mut PtyTerminalImageState,
+    ingress: PtyReaderIngress<'_>,
     bytes: Bytes,
     deliver: Deliver,
     feed: Feed,
@@ -3831,7 +3907,9 @@ where
     >,
     Reject: FnOnce(PtyReaderIngressRejection),
 {
-    let image_result = terminal_images.terminal.process_bytes(bytes.as_ref());
+    let PtyReaderIngress { terminal_images, images_enabled } = ingress;
+    let image_result =
+        terminal_images.terminal.process_bytes_with_policy(bytes.as_ref(), images_enabled);
     let observer = terminal_images.grid_observer();
     deliver(bytes.as_ref());
     let (image_result, span) = feed(observer, bytes, image_result).await;
@@ -4271,5 +4349,166 @@ mod runtime_worker_tests {
         let commit = pane.process_bytes(SIXEL).expect("the read waits, then decodes");
         assert_eq!(commit.through_sequence.0, 1);
         holder.join().expect("the other pane exits");
+    }
+}
+
+/// With the master switch off or no capable viewer latched, image strings are
+/// framed but never decoded or retained.
+#[cfg(test)]
+mod policy_gate_tests {
+    use std::sync::Arc;
+
+    use scribe_pty::graphics_framing::{GraphicsFailureCategory, GraphicsProtocol};
+
+    use super::test_pane::Pane;
+    use super::{
+        ImageLimits, PtyReaderIngress, PtyTerminalImageState, SessionTerminalCommit,
+        SessionTerminalOutput, TerminalImageBoundary, TerminalImageProcessPolicy, decode_ceilings,
+        process_pty_reader_ingress,
+    };
+
+    /// One RGB pixel, transmitted and displayed.
+    const KITTY: &[u8] = b"\x1b_Ga=T,f=24,s=1,v=1,i=7;AQID\x1b\\";
+    const SIXEL: &[u8] = b"\x1bPq~\x1b\\";
+    /// A two-pixel RGB transfer split across two chunks.
+    const FIRST_CHUNK: &[u8] = b"\x1b_Ga=T,f=24,s=2,v=1,i=7,m=1;AQID\x1b\\";
+    const FINAL_CHUNK: &[u8] = b"\x1b_Gm=0;BAUG\x1b\\";
+
+    /// A policy with its own scheduler, so admissions other tests make cannot
+    /// move the counters this module reads.
+    fn private_policy() -> Arc<TerminalImageProcessPolicy> {
+        TerminalImageProcessPolicy::with_decode_ceilings_for_validation(decode_ceilings(
+            ImageLimits::V1,
+        ))
+    }
+
+    /// The category and protocol of every failure boundary, in order.
+    fn failures(
+        commit: &SessionTerminalCommit,
+    ) -> Vec<(GraphicsProtocol, GraphicsFailureCategory)> {
+        commit
+            .outputs
+            .as_slice()
+            .iter()
+            .filter_map(|output| match output {
+                SessionTerminalOutput::Image {
+                    boundary: TerminalImageBoundary::Failure(failure),
+                    ..
+                } => Some((failure.protocol, failure.category)),
+                _ => None,
+            })
+            .collect()
+    }
+
+    fn raw_text(commit: &SessionTerminalCommit) -> Vec<u8> {
+        commit
+            .outputs
+            .as_slice()
+            .iter()
+            .filter_map(|output| match output {
+                SessionTerminalOutput::Raw(raw) => Some(raw.as_slice()),
+                SessionTerminalOutput::Image { .. } => None,
+            })
+            .flatten()
+            .copied()
+            .collect()
+    }
+
+    #[test]
+    fn a_disabled_session_frames_images_without_decoding_or_retaining_them() {
+        let policy = private_policy();
+        let mut images = PtyTerminalImageState::new(Arc::clone(&policy));
+        let before = images.storage_counters().expect("ledger is healthy").0.requested_current;
+
+        let read = [b"ab".as_slice(), KITTY, b"cd", SIXEL, b"ef"].concat();
+        let commit =
+            images.process_bytes_with_policy(&read, false).expect("a disabled read still frames");
+
+        // Text keeps its place around the image strings, which never reach it.
+        assert_eq!(raw_text(&commit), b"abcdef");
+        assert_eq!(
+            failures(&commit),
+            [
+                (GraphicsProtocol::Kitty, GraphicsFailureCategory::UnsupportedProtocol),
+                (GraphicsProtocol::Sixel, GraphicsFailureCategory::UnsupportedProtocol),
+            ]
+        );
+        assert_eq!(commit.outputs.as_slice().len(), 5, "an image boundary was decoded");
+        drop(commit);
+
+        assert!(!images.holds_image_resources());
+        let after = images.storage_counters().expect("ledger is healthy").0.requested_current;
+        assert_eq!(after, before, "a disabled read left bytes charged");
+        let scheduler = policy.decode_scheduler().metrics().expect("scheduler is healthy");
+        assert_eq!(scheduler.issued, 0, "a disabled read asked the scheduler to decode");
+    }
+
+    /// The first chunk arrived before any viewer latched, so there is no
+    /// transfer for the final chunk to complete: it fails as a malformed
+    /// command instead of defining an image from half its data.
+    #[test]
+    fn a_transfer_begun_while_disabled_cannot_finish_after_a_latch() {
+        let mut pane = Pane::new(private_policy());
+        let first = pane.images.process_bytes_with_policy(FIRST_CHUNK, false).expect("framed");
+        assert_eq!(
+            failures(&first),
+            [(GraphicsProtocol::Kitty, GraphicsFailureCategory::UnsupportedProtocol)]
+        );
+        drop(first);
+        assert!(pane.images.validation_pending_kitty_decode_state().is_none());
+
+        let last = pane.frame(FINAL_CHUNK).expect("the final chunk frames");
+        assert_eq!(
+            failures(&last),
+            [(GraphicsProtocol::Kitty, GraphicsFailureCategory::MalformedControl)]
+        );
+        drop(pane.images.commit_mutations(&last).expect("the read commits"));
+        assert_eq!(pane.images.state().definition_count, 0);
+    }
+
+    /// A transfer accepted while enabled is dropped by the first image string
+    /// that arrives after the capability went away, not kept until a final
+    /// chunk that would be refused anyway.
+    #[test]
+    fn disabling_mid_transfer_releases_the_chunks_already_buffered() {
+        let mut images = PtyTerminalImageState::new(private_policy());
+        drop(images.process_bytes(FIRST_CHUNK).expect("the first chunk is accepted"));
+        assert!(images.validation_pending_kitty_decode_state().is_some());
+        assert!(images.holds_image_resources());
+
+        let disabled = images.process_bytes_with_policy(FINAL_CHUNK, false).expect("framed");
+        assert_eq!(
+            failures(&disabled),
+            [(GraphicsProtocol::Kitty, GraphicsFailureCategory::UnsupportedProtocol)]
+        );
+        drop(disabled);
+        assert!(images.validation_pending_kitty_decode_state().is_none());
+        assert!(!images.holds_image_resources());
+    }
+
+    /// The shared ingress path hands its caller's snapshot to the seam, so the
+    /// production reader cannot decode under one answer and publish under
+    /// another.
+    #[tokio::test]
+    async fn ingress_frames_under_the_snapshot_it_was_given() {
+        let policy = private_policy();
+        let mut images = PtyTerminalImageState::new(Arc::clone(&policy));
+        let mut delivered = Vec::new();
+        let commit = process_pty_reader_ingress(
+            PtyReaderIngress { terminal_images: &mut images, images_enabled: false },
+            KITTY,
+            |bytes| delivered.extend_from_slice(bytes),
+            |_observer, _bytes, result| std::future::ready((result, None)),
+            |_rejection| {},
+        )
+        .await
+        .expect("a disabled read still frames");
+
+        assert_eq!(delivered, KITTY, "the client did not get the read unchanged");
+        assert_eq!(
+            failures(&commit),
+            [(GraphicsProtocol::Kitty, GraphicsFailureCategory::UnsupportedProtocol)]
+        );
+        assert_eq!(policy.decode_scheduler().metrics().expect("healthy").issued, 0);
     }
 }

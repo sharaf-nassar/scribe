@@ -8,8 +8,9 @@ use std::sync::Arc;
 use scribe_common::terminal_images::{ImageLimits, TerminalOutputSequence, TerminalScreenKind};
 use scribe_pty::graphics_framing::{GraphicsFailureCategory, GraphicsProtocol, SixelMode};
 use scribe_server::terminal_image_state::{
-    PtyTerminalImageState, SessionTerminalCommit, SessionTerminalError, SessionTerminalOutput,
-    TerminalImageBoundary, TerminalImageProcessPolicy, process_pty_reader_ingress,
+    PtyReaderIngress, PtyTerminalImageState, SessionTerminalCommit, SessionTerminalError,
+    SessionTerminalOutput, TerminalImageBoundary, TerminalImageProcessPolicy,
+    process_pty_reader_ingress,
 };
 use serde::Serialize;
 
@@ -164,7 +165,7 @@ async fn route_chunk(
     let client = Rc::clone(client);
     let term = Rc::clone(term);
     process_pty_reader_ingress(
-        session,
+        PtyReaderIngress { terminal_images: session, images_enabled: true },
         bytes,
         move |bytes| {
             client.borrow_mut().observe(bytes);
