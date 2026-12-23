@@ -2323,6 +2323,14 @@ The helper's `--event=mirror_stream` mode, driven as the Pi extension drives it,
 
 `scribe-hook-helper --provider=pi --event=mirror_stream` opens one connection whose first frame is `MirrorStreamAttach` for `SCRIBE_SESSION_ID`, writes the server's `MirrorViewport` and `MirrorScroll` to stdout as the JSON lines `{"cols","rows"}` and `{"scroll"}` while ignoring other server traffic, turns each `{"cols","rows","frame"}` line on stdin into a `MirrorFrame` carrying that grid and the frame's bytes, and exits 0 silently when its stdin closes ([[server#Tab Mirror Streams#A stream and its viewer are paired per session]]).
 
+### Shipped adapters speak the helper's vocabulary
+
+Every failure on the hook channel is exit 0 with no output, so each spelling a shipped script can send is checked against what the helper and the PTY parser accept.
+
+`crates/scribe-hook-helper/tests/adapters.rs` runs `sh dist/ai-hook-{claude,codex}.sh <event>` against the built helper with a hook document on stdin, a sandboxed `HOME`, `XDG_RUNTIME_DIR` and `XDG_CACHE_HOME`, and a listening socket, then compares the decoded `HookEvent` sequence for every event name the two installers register plus the two pre-consolidation Codex names. It requires `python3`, repeats the Codex cases with a failing `python3` shim to pin the field-free fallback, checks that a non-null `subagent` delivers nothing, and fails when an installer registers an adapter event with no case. Each run must also exit 0 with empty stdout and stderr.
+
+The helper's unit tests scan `dist/` for literal `--event=`, `--provider=` and `--state=` values and scan `dist/pi-extension.ts` for its `EventName` union and state literals; each must parse. `crates/scribe-pty/src/metadata.rs` does the same for every `1337;<payload>` literal under `dist/shell-integration/`, which must produce a metadata event.
+
 ## Pi Provider Compatibility
 
 Unit and transport tests pin Pi's shared provider boundary and every mixed-version fallback before provider-specific lifecycle installation is involved.
@@ -2428,6 +2436,13 @@ Two assertions run across every event the whole run produced, not per case: the
 argv is always exactly `--provider=pi`, a lowercase `--event=` drawn from the
 eight known names, and `--payload-stdin` with parseable JSON behind it; and no
 payload ever carries `permission_prompt`, the state Pi cannot observe.
+
+A third replays every distinct recorded invocation through the real
+`scribe-hook-helper` when one is built (`SCRIBE_REAL_HOOK_HELPER`, else the
+workspace's `target/debug` or `target/release` binary) and requires each to put
+a frame on a listening socket, since that is the only place a rejected event
+shows. With no binary the replay is skipped with a notice, or fails under
+`SCRIBE_REQUIRE_REAL_HOOK_HELPER=1`.
 
 ### Startup and duplicate guard
 

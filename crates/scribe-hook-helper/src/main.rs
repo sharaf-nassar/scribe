@@ -780,6 +780,69 @@ mod tests {
         );
     }
 
+    /// `--state=` is how the Claude adapter spells every state it reports.
+    /// A value `parse_ai_state` rejects drops the transition silently.
+    #[test]
+    fn shipped_scripts_use_known_state_tokens() {
+        let states = shipped_flag_values("state");
+        let mut distinct: Vec<&str> = states.iter().map(|(_, token)| token.as_str()).collect();
+        distinct.sort_unstable();
+        distinct.dedup();
+        assert!(distinct.len() >= 4, "expected the shipped --state literals, got {states:?}");
+        for (file, token) in &states {
+            assert!(
+                parse_ai_state(token).is_ok(),
+                "{file} passes --state={token}, which the helper rejects"
+            );
+        }
+    }
+
+    /// Double-quoted literals in `text` that directly follow `prefix`.
+    fn quoted_after<'a>(text: &'a str, prefix: &'a str) -> impl Iterator<Item = &'a str> + 'a {
+        text.match_indices(prefix).filter_map(move |(idx, _)| {
+            let rest = text.get(idx + prefix.len()..)?;
+            rest.split_once('"').map(|(literal, _)| literal)
+        })
+    }
+
+    /// The Pi extension passes `--event=${event}` and carries its state in
+    /// the stdin document, so neither is a `--flag=value` literal the scans
+    /// above can see. Its `EventName` union and its state literals are the
+    /// spellings that reach the helper.
+    #[test]
+    fn pi_extension_uses_parseable_event_and_state_tokens() {
+        use clap::ValueEnum;
+
+        let path =
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../dist/pi-extension.ts");
+        let text = std::fs::read_to_string(&path).expect("read the Pi extension");
+
+        let (_, after_union) = text.split_once("type EventName =").expect("EventName union");
+        let (union, _) = after_union.split_once(';').expect("end of the EventName union");
+        let events: Vec<&str> = quoted_after(union, "| \"").collect();
+        assert!(events.len() >= 8, "expected the EventName members, got {events:?}");
+        for token in &events {
+            assert!(
+                EventKind::from_str(token, false).is_ok(),
+                "pi-extension.ts can pass --event={token}, which the helper rejects"
+            );
+        }
+
+        // `state: "…"` object literals, plus the wait states the extension
+        // returns as bare strings before putting them in a payload.
+        let mut states: Vec<&str> = quoted_after(&text, "state: \"").collect();
+        states.extend(text.match_indices("\"waiting_for_").filter_map(|(idx, _)| {
+            text.get(idx + 1..)?.split_once('"').map(|(literal, _)| literal)
+        }));
+        assert!(states.len() >= 6, "expected the Pi state literals, got {states:?}");
+        for token in &states {
+            assert!(
+                parse_ai_state(token).is_ok(),
+                "pi-extension.ts reports state {token:?}, which the helper rejects"
+            );
+        }
+    }
+
     #[test]
     fn shipped_scripts_use_known_provider_ids() {
         let providers = shipped_flag_values("provider");
