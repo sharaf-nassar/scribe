@@ -192,6 +192,26 @@ impl SessionExitGate {
         *self.pause_tx.borrow()
     }
 
+    /// Resolve once no pause is requested on this session, immediately if
+    /// none is. Never resolves for a pause that was committed.
+    pub async fn pause_lifted(&self) {
+        let mut rx = self.pause_tx.subscribe();
+        // `Err` needs the sender gone, which the caller's own hold on the gate
+        // rules out; resolve either way rather than waiting on nothing.
+        let _lifted = rx.wait_for(|flag| !*flag).await.is_ok();
+    }
+
+    /// Resolve once a pause is requested on this session, immediately if one
+    /// already is.
+    pub async fn pause_raised(&self) {
+        let mut rx = self.pause_tx.subscribe();
+        // The same impossible `Err` pends here: nothing can raise a pause on
+        // a gate without a sender.
+        if rx.wait_for(|flag| *flag).await.is_err() {
+            std::future::pending::<()>().await;
+        }
+    }
+
     /// Record whether the reader task is parked. Called only by the reader:
     /// `true` once it has stopped issuing reads for a requested pause, `false`
     /// as it leaves the park.

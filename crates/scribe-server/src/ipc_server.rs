@@ -8122,6 +8122,38 @@ fn spawn_pty_reader(inputs: PtyReaderInputs, runtime: SessionRuntimeContext<'_>)
 /// the exit late there beats the old behavior of never reporting it.
 const CHILD_EXIT_DRAIN_GRACE: std::time::Duration = std::time::Duration::from_secs(2);
 
+/// Give a dead child's reader [`CHILD_EXIT_DRAIN_GRACE`] to finish draining
+/// the PTY. Returns whether it finished.
+///
+/// The grace only runs while the reader is free to read. A handoff parks the
+/// readers, and a parked reader drains nothing: counting that time would let
+/// the grace expire against it, and if the handoff then failed the session
+/// would be finalized with its last output still unread. So a pause in
+/// progress is waited out first, and one that starts mid-grace restarts the
+/// grace once it lifts.
+///
+/// A handoff that commits never lifts its pause, so this never returns and the
+/// watcher never finalizes. That is the intended outcome, not a leak: the
+/// successor owns the session now, reads the tail this server left in the
+/// PTY, and reports the exit itself when its reader reaches the end of the
+/// stream. This server publishing `SessionExited` on its way out would retire
+/// a pane the successor is still about to paint.
+async fn wait_for_reader_drain(gate: &SessionExitGate) -> bool {
+    loop {
+        gate.pause_lifted().await;
+        tokio::select! {
+            () = gate.reader_finished() => return true,
+            () = gate.pause_raised() => {}
+            () = tokio::time::sleep(CHILD_EXIT_DRAIN_GRACE) => {
+                // Both can be ready on the same poll; the pause wins.
+                if !gate.is_pause_requested() {
+                    return false;
+                }
+            }
+        }
+    }
+}
+
 /// Watch a fresh session's child and publish its real exit status
 /// (spec 017 US1-2).
 ///
@@ -8156,10 +8188,7 @@ fn spawn_child_exit_watcher(
         // Let the reader finish draining first: the child's death and its last
         // write are independent wakeups, and emitting the exit ahead of the
         // tail output would retire the pane before the client painted it.
-        if tokio::time::timeout(CHILD_EXIT_DRAIN_GRACE, handles.exit_gate.reader_finished())
-            .await
-            .is_err()
-        {
+        if !wait_for_reader_drain(&handles.exit_gate).await {
             debug!(
                 %session_id,
                 "PTY still open after the child exited — publishing the exit without a full drain"
@@ -21194,6 +21223,51 @@ mod tests {
             .expect("the released walk returns");
         let recovered = bounded_git_walk(&parked, dead, HEALTHY, |_| Some("main".to_owned())).await;
         assert_eq!(recovered.as_deref(), Some("main"));
+    }
+
+    /// With no handoff in sight the drain wait is exactly the grace it always
+    /// was, and a reader that finishes ends it at once.
+    #[tokio::test(start_paused = true)]
+    async fn the_child_exit_drain_grace_is_unchanged_without_a_pause() {
+        let gate = SessionExitGate::new();
+        let started = tokio::time::Instant::now();
+        assert!(!wait_for_reader_drain(&gate).await, "a reader that never finishes times out");
+        assert_eq!(started.elapsed(), CHILD_EXIT_DRAIN_GRACE);
+
+        gate.mark_reader_done();
+        let drained_at = tokio::time::Instant::now();
+        assert!(wait_for_reader_drain(&gate).await);
+        assert_eq!(drained_at.elapsed(), std::time::Duration::ZERO);
+    }
+
+    /// A parked reader drains nothing, so the grace must not run out against
+    /// it: a failed handoff would otherwise finalize the session with its
+    /// last output unread. A pause that commits is never lifted, so the
+    /// watcher never finalizes a session the successor owns.
+    // @lat: [[server#Server#Handoff#Reader Pause]]
+    #[tokio::test(start_paused = true)]
+    async fn the_child_exit_drain_grace_does_not_run_while_readers_are_paused() {
+        let gate = Arc::new(SessionExitGate::new());
+        let pause = crate::session_exit::ReaderPause::request(vec![Arc::clone(&gate)]);
+        let mut drain = std::pin::pin!(wait_for_reader_drain(&gate));
+
+        tokio::time::advance(CHILD_EXIT_DRAIN_GRACE * 10).await;
+        assert!(futures_util::poll!(&mut drain).is_pending(), "the grace ran against a pause");
+
+        // The handoff failed: the reader gets a whole grace from here, not
+        // what the paused stretch left of one.
+        drop(pause);
+        assert!(futures_util::poll!(&mut drain).is_pending());
+        tokio::time::advance(CHILD_EXIT_DRAIN_GRACE * 9 / 10).await;
+        assert!(futures_util::poll!(&mut drain).is_pending(), "the grace must restart in full");
+
+        // A second attempt begins mid-grace and then commits.
+        crate::session_exit::ReaderPause::request(vec![Arc::clone(&gate)]).commit();
+        tokio::time::advance(CHILD_EXIT_DRAIN_GRACE * 10).await;
+        assert!(
+            futures_util::poll!(&mut drain).is_pending(),
+            "a committed handoff must never let this server finalize the session"
+        );
     }
 
     /// A failed `accept` must park the accept loop for the backoff, not hand
