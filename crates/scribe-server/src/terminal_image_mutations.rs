@@ -102,6 +102,22 @@ struct CanonicalPlacement {
 /// Exact protocol identity of one placement, scoped to its owning screen.
 type PlacementKey = (TerminalScreenKind, TerminalImageId, TerminalPlacementId);
 
+/// First identifier the server hands an image the application did not name.
+///
+/// Kitty's `i=` is 32 bits wide, so everything from here up is out of reach of
+/// any command an application can send.
+const FIRST_ASSIGNED_IMAGE_ID: u64 = 1 << 32;
+
+/// Whether the server chose this identifier because the application named none.
+///
+/// No supported command can name such an image again: it can be neither placed
+/// a second time nor deleted by identifier, so its definition is only worth
+/// keeping while a placement still shows it.
+#[must_use]
+pub const fn is_server_assigned(image_id: TerminalImageId) -> bool {
+    image_id.0 >= FIRST_ASSIGNED_IMAGE_ID
+}
+
 /// Where a restored canonical state picks its counters back up.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct CanonicalRestoreCursor {
@@ -158,7 +174,7 @@ impl CanonicalImageState {
             tick: 0,
             // Server-assigned identifiers start above the Kitty `i=` range so
             // they can never collide with an application-chosen identifier.
-            next_assigned_image_id: u64::from(u32::MAX) + 1,
+            next_assigned_image_id: FIRST_ASSIGNED_IMAGE_ID,
         }
     }
 
@@ -267,6 +283,13 @@ impl CanonicalImageState {
             KittyAction::Query => Ok(()),
             KittyAction::Transmit | KittyAction::TransmitDisplay => {
                 let Some(decoded) = decoded else { return Ok(()) };
+                // A transmit that neither names its image nor displays it can
+                // never be shown: nothing could place it later. It was decoded
+                // and validated like any other; retaining it would only charge
+                // the session for pixels no command can reach.
+                if command.image_id.is_none() && command.action == KittyAction::Transmit {
+                    return Ok(());
+                }
                 let image_id =
                     command.image_id.map_or(TerminalImageId(self.next_assigned_image_id), |id| {
                         TerminalImageId(u64::from(id))
@@ -475,6 +498,41 @@ impl CanonicalImageState {
             image_id: key.1,
             placement_id: key.2,
             reason,
+        })?;
+        self.free_unreachable_definition(key.1, reason == PlacementRemoval::Evicted, out)
+    }
+
+    /// Free a server-assigned definition once no placement shows it.
+    ///
+    /// Every path that drops a placement funnels through
+    /// [`Self::remove_placement`], so this is the one place an image the
+    /// application cannot name stops being retained. The definition is removed
+    /// before the record is logged, and every other free site only logs a
+    /// definition it actually removed, so each image is freed exactly once.
+    /// An image the application named is left alone: it can still be placed
+    /// again, and only an explicit data-freeing delete, a reset, or a session
+    /// ceiling ends it.
+    fn free_unreachable_definition(
+        &mut self,
+        image_id: TerminalImageId,
+        evicted: bool,
+        out: &mut MutationLog,
+    ) -> MutationResult {
+        if !is_server_assigned(image_id) || self.is_placed(image_id) {
+            return Ok(());
+        }
+        if self.definitions.remove(&image_id).is_none() {
+            return Ok(());
+        }
+        out.push(CanonicalImageMutation::FreeImage { image_id, evicted })
+    }
+
+    /// Whether any placement on either screen still references `image_id`.
+    fn is_placed(&self, image_id: TerminalImageId) -> bool {
+        [TerminalScreenKind::Primary, TerminalScreenKind::Alternate].into_iter().any(|screen| {
+            let first = (screen, image_id, TerminalPlacementId(u64::MIN));
+            let last = (screen, image_id, TerminalPlacementId(u64::MAX));
+            self.placements.range(first..=last).next().is_some()
         })
     }
 
@@ -604,8 +662,11 @@ impl CanonicalImageState {
             for key in doomed {
                 self.remove_placement(key, PlacementRemoval::Evicted, out)?;
             }
-            self.definitions.remove(&image_id);
-            out.push(CanonicalImageMutation::FreeImage { image_id, evicted: true })?;
+            // Removing the last placement of a server-assigned image already
+            // freed and logged it, so only a definition still held is logged.
+            if self.definitions.remove(&image_id).is_some() {
+                out.push(CanonicalImageMutation::FreeImage { image_id, evicted: true })?;
+            }
         }
         Ok(())
     }
@@ -767,5 +828,162 @@ pub fn kitty_delete(command: &KittyCommand) -> TerminalImageDelete {
         placement_id: command.placement_id.map(|id| TerminalPlacementId(u64::from(id))),
         coordinate,
         free_image_data,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use scribe_image_decode::{DecodeStorage, StorageProcess, StorageValidation};
+
+    use super::*;
+
+    const SCREEN: TerminalImageCellClip =
+        TerminalImageCellClip { top: 0, left: 0, bottom: 10, right: 40 };
+
+    fn log() -> MutationLog {
+        let budget = DecodeStorage::new(
+            StorageProcess::new(u64::MAX),
+            u64::MAX,
+            0,
+            StorageValidation::default(),
+        );
+        MutationLog::new(budget).expect("an unlimited ledger admits the log")
+    }
+
+    fn state(max_images: u32, max_placements: u32) -> CanonicalImageState {
+        CanonicalImageState::new(ImageLimits {
+            max_images_per_session: max_images,
+            max_placements_per_session: max_placements,
+            ..ImageLimits::V1
+        })
+    }
+
+    fn context(screen: TerminalScreenKind, row: i32) -> MutationContext {
+        MutationContext {
+            screen,
+            cursor_row: row,
+            cursor_column: 0,
+            cell_width_pixels: 8,
+            cell_height_pixels: 16,
+        }
+    }
+
+    /// Place one single-cell Sixel and return the identifier it was assigned.
+    fn sixel(state: &mut CanonicalImageState, screen: TerminalScreenKind, row: i32) -> u64 {
+        let assigned = state.next_assigned_image_id();
+        let decoded = DecodedImageMeta { width: 8, height: 16, has_alpha: false };
+        state.apply_sixel(decoded, context(screen, row), &mut log()).expect("sixel commits");
+        assigned
+    }
+
+    /// Every `FreeImage` a log recorded, in order.
+    fn frees(log: &MutationLog) -> Vec<(u64, bool)> {
+        log.as_slice()
+            .iter()
+            .filter_map(|mutation| match mutation {
+                CanonicalImageMutation::FreeImage { image_id, evicted } => {
+                    Some((image_id.0, *evicted))
+                }
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// A Sixel has no identifier an application could place again, so the
+    /// scroll that carries its only placement away frees the image with it.
+    #[test]
+    fn a_scrolled_out_sixel_frees_its_definition_exactly_once() {
+        let mut state = state(128, 1024);
+        let image = sixel(&mut state, TerminalScreenKind::Primary, 0);
+        assert!(is_server_assigned(TerminalImageId(image)));
+
+        let mut out = log();
+        state.scroll(TerminalScreenKind::Primary, SCREEN, 1, &mut out).expect("scroll commits");
+
+        assert!(matches!(
+            out.as_slice(),
+            [
+                CanonicalImageMutation::RemovePlacement {
+                    image_id,
+                    reason: PlacementRemoval::GridEffect,
+                    ..
+                },
+                CanonicalImageMutation::FreeImage { image_id: freed, evicted: false },
+            ] if image_id.0 == image && freed.0 == image
+        ));
+        assert_eq!((state.definition_count(), state.placement_count()), (0, 0));
+    }
+
+    #[test]
+    fn an_erase_and_a_screen_clear_free_only_the_sixels_they_removed() {
+        let mut state = state(128, 1024);
+        let erased = sixel(&mut state, TerminalScreenKind::Primary, 0);
+        let kept = sixel(&mut state, TerminalScreenKind::Primary, 5);
+        let alternate = sixel(&mut state, TerminalScreenKind::Alternate, 0);
+
+        let mut erase = log();
+        let first_row = TerminalImageCellClip { top: 0, left: 0, bottom: 1, right: 40 };
+        state.erase_cells(TerminalScreenKind::Primary, first_row, &mut erase).expect("erase");
+        assert_eq!(frees(&erase), [(erased, false)]);
+
+        // Clearing the alternate screen must not reach an image whose only
+        // placement lives on the primary screen.
+        let mut clear = log();
+        state.clear_screen(TerminalScreenKind::Alternate, &mut clear).expect("clear");
+        assert_eq!(frees(&clear), [(alternate, false)]);
+        assert_eq!(state.definition_ids(), BTreeSet::from([TerminalImageId(kept)]));
+    }
+
+    /// The definition ceiling removes the oldest image's placement first; that
+    /// removal already frees an assigned image, so the eviction itself must
+    /// not log a second record for it.
+    #[test]
+    fn definition_eviction_logs_one_free_for_an_assigned_image() {
+        let mut state = state(2, 1024);
+        let oldest = sixel(&mut state, TerminalScreenKind::Primary, 0);
+        let _second = sixel(&mut state, TerminalScreenKind::Primary, 1);
+
+        let mut out = log();
+        let decoded = DecodedImageMeta { width: 8, height: 16, has_alpha: false };
+        state
+            .apply_sixel(decoded, context(TerminalScreenKind::Primary, 2), &mut out)
+            .expect("the third sixel evicts the first");
+
+        assert_eq!(frees(&out), [(oldest, true)]);
+        assert!(matches!(
+            out.as_slice().first(),
+            Some(CanonicalImageMutation::RemovePlacement { reason: PlacementRemoval::Evicted, .. })
+        ));
+        assert_eq!((state.definition_count(), state.placement_count()), (2, 2));
+    }
+
+    /// An image evicted through the placement ceiling is still an eviction, so
+    /// its free record says so.
+    #[test]
+    fn placement_eviction_frees_an_assigned_image_as_evicted() {
+        let mut state = state(128, 1);
+        let oldest = sixel(&mut state, TerminalScreenKind::Primary, 0);
+
+        let mut out = log();
+        let decoded = DecodedImageMeta { width: 8, height: 16, has_alpha: false };
+        state
+            .apply_sixel(decoded, context(TerminalScreenKind::Primary, 1), &mut out)
+            .expect("the second sixel evicts the first placement");
+
+        assert_eq!(frees(&out), [(oldest, true)]);
+        assert_eq!((state.definition_count(), state.placement_count()), (1, 1));
+    }
+
+    #[test]
+    fn a_reset_frees_each_assigned_image_exactly_once() {
+        let mut state = state(128, 1024);
+        let first = sixel(&mut state, TerminalScreenKind::Primary, 0);
+        let second = sixel(&mut state, TerminalScreenKind::Alternate, 0);
+
+        let mut out = log();
+        state.reset(&mut out).expect("reset commits");
+
+        assert_eq!(frees(&out), [(first, false), (second, false)]);
+        assert_eq!((state.definition_count(), state.placement_count()), (0, 0));
     }
 }
