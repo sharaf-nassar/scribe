@@ -393,6 +393,16 @@ struct ServerLoopConfig {
     restored_transfer_ledger: Vec<workspace_transfer::TransferLedgerEntry>,
 }
 
+/// Why `run_server_loop`'s select ended, which decides how the process leaves.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum LoopExit {
+    /// A successor acknowledged the handoff and owns the sessions now: defuse
+    /// the PTYs and leave the socket and the children alone.
+    HandoffCompleted,
+    /// This process is ending and its sessions end with it.
+    Shutdown,
+}
+
 #[allow(clippy::too_many_lines, reason = "server setup remains one ordered startup transaction")]
 async fn run_server_loop(
     session_manager: Arc<session_manager::SessionManager>,
@@ -550,43 +560,42 @@ async fn run_server_loop(
     }
     info!("IPC server listening");
 
-    let handoff_triggered = tokio::select! {
+    // Every arm but the handoff one means "shut down": checkpoint, stop the
+    // readers, hang the children up. The handoff arm resolves only for a
+    // handoff the successor acknowledged — a refused attempt or a broken
+    // listener never reaches it — and `handoff::hand_off_to_peer` has no
+    // suspension point once the payload is on the wire, so a signal arm
+    // cannot win this select after a receiver has been given the PTYs.
+    let exit = tokio::select! {
         result = ipc_server::start_ipc_server(listener, server_state) => {
             result?;
-            false
+            LoopExit::Shutdown
         }
-        result = handoff::run_handoff_listener(
+        () = handoff::run_handoff_listener(
             Arc::clone(&workspace_manager),
             Arc::clone(&live_sessions),
             github_ci_tracker,
             Arc::clone(&workspace_transfers),
         ) => {
-            match result {
-                Ok(()) => {
-                    info!("handoff complete — shutting down old server");
-                }
-                Err(e) => {
-                    warn!("handoff listener error: {e}");
-                }
-            }
-            true
+            info!("handoff complete — shutting down old server");
+            LoopExit::HandoffCompleted
         }
         result = tokio::signal::ctrl_c() => {
             result.map_err(|e| ScribeError::Io { source: e })?;
             info!("received shutdown signal");
-            false
+            LoopExit::Shutdown
         }
         () = wait_for_sigterm() => {
             // systemd stop, launchd job removal, and reboot all deliver
             // SIGTERM; handling it turns every ordinary service stop into the
             // same dump-then-exit path as Ctrl+C instead of a silent kill.
             info!("received SIGTERM");
-            false
+            LoopExit::Shutdown
         }
     };
 
     dump_task.abort();
-    if handoff_triggered {
+    if exit == LoopExit::HandoffCompleted {
         // Defuse Pty objects so the old server's exit doesn't send SIGHUP to
         // child processes. alacritty_terminal::Pty::drop() explicitly calls
         // kill(child_pid, SIGHUP) — the new server already has the master fds.

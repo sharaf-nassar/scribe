@@ -42,11 +42,12 @@ use std::io::{IoSlice, IoSliceMut};
 use std::os::fd::{AsFd, AsRawFd, OwnedFd, RawFd};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use nix::sys::socket::{self, AddressFamily, Backlog, MsgFlags, SockFlag, SockType, UnixAddr};
 use serde::{Deserialize, Serialize};
 use tokio::sync::RwLock;
-use tracing::{debug, info, warn};
+use tracing::{debug, error, info, warn};
 use unix_ancillary::{AncillaryData, SocketAncillary};
 
 use scribe_common::ai_state::{AiProcessState, AiProvider};
@@ -162,6 +163,57 @@ const MAX_STATE_SIZE: u32 = 256 * 1024 * 1024;
 
 /// Maximum number of PTY fds we support in a single handoff.
 const MAX_FDS: usize = 1024;
+
+/// How long the sender waits for a connected peer's upgrade request.
+///
+/// A real receiver sends its fourteen bytes the moment it connects, and
+/// nothing has been snapshotted or paused yet, so this can be short.
+const HANDOFF_REQUEST_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// How long the whole state-and-fds send may take.
+///
+/// The receiver has not touched the IPC socket path while it is still reading
+/// state, so giving up here is clean: it sees the connection close and exits.
+const HANDOFF_SEND_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// How long the sender waits for the receiver's ACK after the fds are sent.
+///
+/// Deliberately as patient as the Debian hot-reload watchdog
+/// (`HOT_RELOAD_READY_TIMEOUT_SECS`), which gives up on the same receiver
+/// after the same thirty seconds and cold-restarts. The receiver renames its
+/// listener over the live IPC socket path just before it sends the ACK, so a
+/// sender that stopped waiting sooner than anything else would have could
+/// turn a slow but successful takeover into a stranded socket path: the
+/// receiver's ACK would hit a closed socket after the rename. Normally the
+/// ACK arrives in well under a second.
+const HANDOFF_ACK_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// How long the listener waits before retrying an `accept` that failed for a
+/// reason that may clear (fd exhaustion, an aborted connection).
+const HANDOFF_ACCEPT_RETRY_PAUSE: Duration = Duration::from_secs(1);
+
+/// Bytes sent alongside the `SCM_RIGHTS` message that carries the PTY fds.
+const FDS_MARKER: &[u8] = b"fds";
+
+/// The sender's bounds, bundled so tests can shrink them.
+#[derive(Clone, Copy)]
+pub(crate) struct HandoffTimeouts {
+    /// Bound on the reader park; see
+    /// [`crate::ipc_server::READER_PAUSE_TIMEOUT`].
+    pub(crate) reader_pause: Duration,
+    pub(crate) request: Duration,
+    pub(crate) send: Duration,
+    pub(crate) ack: Duration,
+}
+
+impl HandoffTimeouts {
+    pub(crate) const PRODUCTION: Self = Self {
+        reader_pause: crate::ipc_server::READER_PAUSE_TIMEOUT,
+        request: HANDOFF_REQUEST_TIMEOUT,
+        send: HANDOFF_SEND_TIMEOUT,
+        ack: HANDOFF_ACK_TIMEOUT,
+    };
+}
 
 /// Complete serialised server state for a handoff.
 ///
@@ -316,18 +368,16 @@ struct HandoffPayload {
     fds: Vec<Arc<OwnedFd>>,
 }
 
-/// What the sender snapshots, plus how long it waits for the PTY readers to
-/// park first. `pub(crate)` so the handoff tests can drive
-/// [`hand_off_to_peer`] over a socket pair.
+/// What the sender snapshots, plus the bounds on each step of the exchange.
+/// `pub(crate)` so the handoff tests can drive [`hand_off_to_peer`] over a
+/// socket pair.
 #[derive(Clone, Copy)]
 pub(crate) struct HandoffSources<'a> {
     pub(crate) live_sessions: &'a LiveSessionRegistry,
     pub(crate) workspace_manager: &'a Arc<RwLock<WorkspaceManager>>,
     pub(crate) github_ci_tracker: &'a crate::github_ci::GithubCiTrackerHandle,
     pub(crate) workspace_transfers: &'a TransferGate,
-    /// Bound on the reader park; see
-    /// [`crate::ipc_server::READER_PAUSE_TIMEOUT`].
-    pub(crate) reader_pause_timeout: std::time::Duration,
+    pub(crate) timeouts: HandoffTimeouts,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -338,33 +388,54 @@ struct PeerIdentity {
 
 // ── Sender (old server) ─────────────────────────────────────────────
 
-/// Listen for an incoming upgrade connection and perform the handoff.
+/// Serve upgrade requests until one of them completes a handoff.
 ///
-/// This function blocks (async) until a new server connects and the handoff
-/// completes. On success the caller should exit so the new server takes over.
+/// Resolves only once a successor has acknowledged the handoff, at which point
+/// the caller must exit so the new server takes over. It never resolves for
+/// any other reason: a refused or failed attempt puts the listener back in
+/// service, and a listener that cannot be set up or stops working is logged
+/// and parked. Reporting either as completion would make the caller defuse
+/// every PTY and exit as if a successor had taken the sessions, losing them.
 pub async fn run_handoff_listener(
     workspace_manager: Arc<RwLock<WorkspaceManager>>,
     live_sessions: LiveSessionRegistry,
     github_ci_tracker: crate::github_ci::GithubCiTrackerHandle,
     workspace_transfers: TransferGate,
-) -> Result<(), ScribeError> {
-    let path = handoff_socket_path();
-    let listen_async = prepare_handoff_listener(&path)?;
-    wait_for_successful_handoff(
-        &listen_async,
-        &path,
+) {
+    until_handoff_completes(
+        &handoff_socket_path(),
         HandoffSources {
             live_sessions: &live_sessions,
             workspace_manager: &workspace_manager,
             github_ci_tracker: &github_ci_tracker,
             workspace_transfers: &workspace_transfers,
-            reader_pause_timeout: crate::ipc_server::READER_PAUSE_TIMEOUT,
+            timeouts: HandoffTimeouts::PRODUCTION,
         },
     )
-    .await
+    .await;
 }
 
-async fn wait_for_successful_handoff(
+/// [`run_handoff_listener`] with the socket path and sources supplied.
+pub(crate) async fn until_handoff_completes(path: &PathBuf, sources: HandoffSources<'_>) {
+    let failure = match prepare_handoff_listener(path) {
+        Ok(listen_async) => match wait_for_successful_handoff(&listen_async, path, sources).await {
+            Ok(()) => return,
+            Err(e) => e,
+        },
+        Err(e) => e,
+    };
+    // Without a listener this server cannot be upgraded in place, but its
+    // sessions are untouched and it must keep serving them. An upgrade
+    // attempt now fails to connect and takes the installer's cold-restart
+    // path, which stops this server through the ordinary dump-then-exit.
+    error!(
+        ?path,
+        "handoff listener unavailable — serving without hot upgrade until restart: {failure}"
+    );
+    std::future::pending::<()>().await;
+}
+
+pub(crate) async fn wait_for_successful_handoff(
     listen_async: &tokio::io::unix::AsyncFd<std::os::fd::OwnedFd>,
     path: &PathBuf,
     sources: HandoffSources<'_>,
@@ -386,7 +457,7 @@ async fn wait_for_successful_handoff(
     }
 }
 
-fn prepare_handoff_listener(
+pub(crate) fn prepare_handoff_listener(
     path: &PathBuf,
 ) -> Result<tokio::io::unix::AsyncFd<std::os::fd::OwnedFd>, ScribeError> {
     // Prepare the socket directory and clean stale socket.
@@ -395,6 +466,15 @@ fn prepare_handoff_listener(
     let listen_fd = socket::socket(AddressFamily::Unix, SockType::Stream, cloexec_flag(), None)
         .map_err(|e| ScribeError::IpcError { reason: format!("handoff socket() failed: {e}") })?;
     set_cloexec_if_needed(&listen_fd)?;
+    // Non-blocking, because `accept_handoff_peer` is driven by reactor
+    // readiness and runs inline on the server's main task. On a blocking
+    // listener its `accept` never reports `WouldBlock`, so the cached
+    // readiness is never cleared and the retry after a failed attempt parks
+    // the main thread in accept(2), starving the IPC accept loop and the
+    // shutdown signals until the next peer connects.
+    socket2::SockRef::from(&listen_fd).set_nonblocking(true).map_err(|e| {
+        ScribeError::IpcError { reason: format!("handoff listener O_NONBLOCK failed: {e}") }
+    })?;
 
     let addr = UnixAddr::new(path).map_err(|e| ScribeError::IpcError {
         reason: format!("handoff UnixAddr::new failed: {e}"),
@@ -444,6 +524,13 @@ async fn accept_handoff_peer(
             Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
                 guard.clear_ready();
             }
+            Err(e) if accept_error_may_clear(e) => {
+                // Readiness stays set, so the retry is immediate once the
+                // pause ends; the pause keeps a persistent cause (a full fd
+                // table leaves the connection in the backlog) from spinning.
+                warn!("handoff accept failed, retrying: {e}");
+                tokio::time::sleep(HANDOFF_ACCEPT_RETRY_PAUSE).await;
+            }
             Err(e) => {
                 break Err(ScribeError::IpcError { reason: format!("handoff accept failed: {e}") });
             }
@@ -451,12 +538,22 @@ async fn accept_handoff_peer(
     }
 }
 
+/// Whether a failed `accept` is worth retrying on the same listener: the
+/// connection went away, the call was interrupted, or the process or system
+/// is out of a resource that can come back. Anything else means the listener
+/// itself is broken.
+fn accept_error_may_clear(error: rustix::io::Errno) -> bool {
+    use rustix::io::Errno;
+    [Errno::INTR, Errno::CONNABORTED, Errno::MFILE, Errno::NFILE, Errno::NOBUFS, Errno::NOMEM]
+        .contains(&error)
+}
+
 async fn process_handoff_peer(
     peer_fd: &std::os::fd::OwnedFd,
     path: &PathBuf,
     sources: HandoffSources<'_>,
 ) -> bool {
-    if let Err(e) = receive_upgrade_request(peer_fd) {
+    if let Err(e) = receive_upgrade_request(peer_fd, sources.timeouts.request) {
         warn!("handoff upgrade request failed: {e}");
         return false;
     }
@@ -479,6 +576,18 @@ async fn process_handoff_peer(
 /// return drops the [`ReaderPause`](crate::session_exit::ReaderPause), which
 /// resumes the readers; only the ACK commits it and leaves them parked until
 /// this process exits. The caller clears the transfer latch on failure.
+///
+/// # No suspension point after the payload is sent
+///
+/// `run_server_loop` races this future against the shutdown signals. If a
+/// signal arm could win after the receiver had the state and fds, this server
+/// would take the ordinary shutdown path — final dump, readers cancelled,
+/// every `Pty` dropped with a SIGHUP to its child — while the receiver went
+/// on to acknowledge and own those same children. So the last `.await` here
+/// is the snapshot, and everything from the first payload byte to the
+/// outcome runs in [`exchange_with_peer`], which is not `async` and therefore
+/// cannot yield to the select. Keep it that way: nothing between that call
+/// and the `return Ok(())` in `wait_for_successful_handoff` may await.
 pub(crate) async fn hand_off_to_peer(peer_fd: &OwnedFd, sources: HandoffSources<'_>) -> bool {
     // Latch the transfer refusal BEFORE the snapshot: a transfer committed
     // after serialization would mutate state the payload no longer carries,
@@ -492,7 +601,7 @@ pub(crate) async fn hand_off_to_peer(peer_fd: &OwnedFd, sources: HandoffSources<
     // some output instead of stalling the upgrade.
     let readers = crate::ipc_server::pause_pty_readers_for_handoff(
         sources.live_sessions,
-        sources.reader_pause_timeout,
+        sources.timeouts.reader_pause,
     )
     .await;
 
@@ -504,13 +613,8 @@ pub(crate) async fn hand_off_to_peer(peer_fd: &OwnedFd, sources: HandoffSources<
         }
     };
 
-    if let Err(e) = send_handoff_payload(peer_fd, &payload) {
-        warn!("handoff transfer failed: {e}");
-        return false;
-    }
-
-    if let Err(e) = receive_handoff_ack(peer_fd.as_raw_fd()) {
-        warn!("handoff not acknowledged (version mismatch?): {e}");
+    if let Err(e) = exchange_with_peer(peer_fd, &payload, sources.timeouts) {
+        warn!("handoff not completed (transfer failed, or no ACK: version mismatch?): {e}");
         return false;
     }
 
@@ -520,9 +624,80 @@ pub(crate) async fn hand_off_to_peer(peer_fd: &OwnedFd, sources: HandoffSources<
     true
 }
 
-fn receive_upgrade_request(peer_fd: &OwnedFd) -> Result<(), ScribeError> {
+/// Send the payload and wait for the receiver's ACK, blocking the calling
+/// thread for at most about `timeouts.send + timeouts.ack`.
+///
+/// Synchronous on purpose — see "No suspension point" on [`hand_off_to_peer`].
+/// The same property covers a signal that lands mid-call: the socket timeouts
+/// make these calls fail with `EINTR` instead of restarting, and
+/// [`bounded_io`] retries them, so SIGTERM or Ctrl+C during the ACK wait
+/// cannot abandon a receiver that is about to take over. The outcome of the
+/// exchange is decided first; the signal is handled on the next turn of the
+/// server's select if the handoff did not complete.
+fn exchange_with_peer(
+    peer_fd: &OwnedFd,
+    payload: &HandoffPayload,
+    timeouts: HandoffTimeouts,
+) -> Result<(), ScribeError> {
+    bound_peer_io(peer_fd, timeouts.ack, timeouts.send)?;
+    send_handoff_payload(peer_fd, payload, Instant::now() + timeouts.send)?;
+    receive_handoff_ack(peer_fd.as_raw_fd(), Instant::now() + timeouts.ack)
+}
+
+/// Put an accepted peer in blocking mode with per-call timeouts.
+///
+/// The exchange is blocking I/O on the server's main task, so every call needs
+/// a bound: without one a receiver that stalls pins the main thread, and with
+/// it the IPC accept loop and both shutdown signals. Linux hands `accept` a
+/// blocking socket whatever the listener's mode; BSD and macOS copy the
+/// listener's `O_NONBLOCK`, which would turn each wait into a busy retry.
+fn bound_peer_io(peer_fd: &OwnedFd, read: Duration, write: Duration) -> Result<(), ScribeError> {
+    let peer = socket2::SockRef::from(peer_fd);
+    peer.set_nonblocking(false)
+        .and_then(|()| peer.set_read_timeout(Some(read)))
+        .and_then(|()| peer.set_write_timeout(Some(write)))
+        .map_err(|e| ScribeError::IpcError {
+            reason: format!("handoff peer socket setup failed: {e}"),
+        })
+}
+
+/// Run one blocking socket call of the handoff exchange until it completes,
+/// fails for good, or `deadline` passes.
+///
+/// `EINTR` and the socket-timeout `EAGAIN` are retried while time remains.
+/// A socket with `SO_RCVTIMEO`/`SO_SNDTIMEO` set is never restarted after a
+/// signal handler runs, whatever `SA_RESTART` says, so without the retry any
+/// signal delivered to this thread would abort the exchange. The socket
+/// timeout only bounds one wait; `deadline` is what bounds the step.
+fn bounded_io<T>(
+    what: &str,
+    deadline: Instant,
+    mut call: impl FnMut() -> std::io::Result<T>,
+) -> Result<T, ScribeError> {
+    loop {
+        let error = match call() {
+            Ok(value) => return Ok(value),
+            Err(error) => error,
+        };
+        let retryable = matches!(
+            error.kind(),
+            std::io::ErrorKind::Interrupted | std::io::ErrorKind::WouldBlock
+        );
+        if !retryable {
+            return Err(ScribeError::IpcError {
+                reason: format!("handoff {what} failed: {error}"),
+            });
+        }
+        if Instant::now() >= deadline {
+            return Err(ScribeError::IpcError { reason: format!("handoff {what} timed out") });
+        }
+    }
+}
+
+fn receive_upgrade_request(peer_fd: &OwnedFd, timeout: Duration) -> Result<(), ScribeError> {
     verify_peer_identity(peer_fd)?;
-    read_upgrade_request(peer_fd.as_raw_fd())?;
+    bound_peer_io(peer_fd, timeout, timeout)?;
+    read_upgrade_request(peer_fd.as_raw_fd(), Instant::now() + timeout)?;
     info!("received upgrade request from new server");
     Ok(())
 }
@@ -545,8 +720,12 @@ async fn prepare_handoff_payload(
     Ok(HandoffPayload { state_bytes, fds })
 }
 
-fn send_handoff_payload(peer_fd: &OwnedFd, payload: &HandoffPayload) -> Result<(), ScribeError> {
-    send_state_bytes(peer_fd.as_raw_fd(), &payload.state_bytes)?;
+fn send_handoff_payload(
+    peer_fd: &OwnedFd,
+    payload: &HandoffPayload,
+    deadline: Instant,
+) -> Result<(), ScribeError> {
+    send_state_bytes(peer_fd.as_raw_fd(), &payload.state_bytes, deadline)?;
     info!(
         state_len = payload.state_bytes.len(),
         fd_count = payload.fds.len(),
@@ -557,13 +736,13 @@ fn send_handoff_payload(peer_fd: &OwnedFd, payload: &HandoffPayload) -> Result<(
         return Ok(());
     }
 
-    send_fds(peer_fd, &payload.fds)?;
+    send_fds(peer_fd, &payload.fds, deadline)?;
     info!(count = payload.fds.len(), "sent PTY fds via SCM_RIGHTS");
     Ok(())
 }
 
-fn receive_handoff_ack(raw_peer: RawFd) -> Result<(), ScribeError> {
-    read_ack(raw_peer)?;
+fn receive_handoff_ack(raw_peer: RawFd, deadline: Instant) -> Result<(), ScribeError> {
+    read_ack(raw_peer, deadline)?;
     info!("received ACK from new server — handoff complete");
     Ok(())
 }
@@ -744,18 +923,9 @@ fn same_executable_path(left: &Path, right: &Path) -> bool {
 }
 
 /// Read the upgrade request magic bytes from the peer.
-fn read_upgrade_request(fd: RawFd) -> Result<(), ScribeError> {
+fn read_upgrade_request(fd: RawFd, deadline: Instant) -> Result<(), ScribeError> {
     let mut buf = [0u8; 32];
-
-    let bytes_read = {
-        let mut iov = [IoSliceMut::new(&mut buf)];
-        let msg = socket::recvmsg::<()>(fd, &mut iov, None, MsgFlags::empty()).map_err(|e| {
-            ScribeError::IpcError {
-                reason: format!("handoff recvmsg (upgrade request) failed: {e}"),
-            }
-        })?;
-        msg.bytes
-    };
+    let bytes_read = recv_once(fd, &mut buf, "recvmsg (upgrade request)", deadline)?;
 
     let received = buf.get(..bytes_read).ok_or_else(|| ScribeError::IpcError {
         reason: "upgrade request bytes out of range".to_owned(),
@@ -766,6 +936,21 @@ fn read_upgrade_request(fd: RawFd) -> Result<(), ScribeError> {
     }
 
     Ok(())
+}
+
+/// One bounded `recvmsg` into `buf`, returning the byte count (0 at EOF).
+fn recv_once(
+    fd: RawFd,
+    buf: &mut [u8],
+    what: &str,
+    deadline: Instant,
+) -> Result<usize, ScribeError> {
+    bounded_io(what, deadline, || {
+        let mut iov = [IoSliceMut::new(buf)];
+        socket::recvmsg::<()>(fd, &mut iov, None, MsgFlags::empty())
+            .map(|msg| msg.bytes)
+            .map_err(std::io::Error::from)
+    })
 }
 
 /// Collect serialisable state from the live session registry and workspace manager.
@@ -805,24 +990,54 @@ pub async fn serialize_state(
 }
 
 /// Send length-prefixed serialised state bytes over the socket.
-fn send_state_bytes(fd: RawFd, state_bytes: &[u8]) -> Result<(), ScribeError> {
+pub(crate) fn send_state_bytes(
+    fd: RawFd,
+    state_bytes: &[u8],
+    deadline: Instant,
+) -> Result<(), ScribeError> {
     // Send length as u32 big-endian.
     let len: u32 = state_bytes.len().try_into().map_err(|_| ScribeError::IpcError {
         reason: "handoff state too large to encode as u32 length prefix".to_owned(),
     })?;
-    let len_bytes = len.to_be_bytes();
 
-    let iov = [IoSlice::new(&len_bytes), IoSlice::new(state_bytes)];
+    send_all(fd, &len.to_be_bytes(), deadline)?;
+    send_all(fd, state_bytes, deadline)
+}
 
-    socket::sendmsg::<()>(fd, &iov, &[], MsgFlags::empty(), None).map_err(|e| {
-        ScribeError::IpcError { reason: format!("handoff sendmsg (state) failed: {e}") }
-    })?;
-
+/// Write every byte of `bytes`, looping over short writes.
+///
+/// `sendmsg` on a stream socket may accept only part of the buffer: when a
+/// signal interrupts it mid-transfer, or when the send timeout expires with
+/// some bytes already queued. Treating that as done would leave the receiver
+/// waiting for state that never comes while this side moved on to the fds,
+/// with the fd marker swallowed as state — both ends stuck.
+fn send_all(fd: RawFd, bytes: &[u8], deadline: Instant) -> Result<(), ScribeError> {
+    let mut remaining = bytes;
+    while !remaining.is_empty() {
+        let sent = bounded_io("sendmsg (state)", deadline, || {
+            let iov = [IoSlice::new(remaining)];
+            socket::sendmsg::<()>(fd, &iov, &[], MsgFlags::empty(), None)
+                .map_err(std::io::Error::from)
+        })?;
+        if sent == 0 {
+            return Err(ScribeError::IpcError {
+                reason: "handoff sendmsg (state) made no progress".to_owned(),
+            });
+        }
+        remaining = remaining.get(sent..).ok_or_else(|| ScribeError::IpcError {
+            reason: "handoff sendmsg (state) reported more bytes than were offered".to_owned(),
+        })?;
+        if !remaining.is_empty() && Instant::now() >= deadline {
+            return Err(ScribeError::IpcError {
+                reason: "handoff sendmsg (state) timed out".to_owned(),
+            });
+        }
+    }
     Ok(())
 }
 
 /// Send file descriptors via `SCM_RIGHTS`.
-fn send_fds(fd: &OwnedFd, fds: &[Arc<OwnedFd>]) -> Result<(), ScribeError> {
+fn send_fds(fd: &OwnedFd, fds: &[Arc<OwnedFd>], deadline: Instant) -> Result<(), ScribeError> {
     let borrowed: Vec<_> = fds.iter().map(|owned_fd| owned_fd.as_fd()).collect();
     let mut ancillary_buf = vec![0u8; SocketAncillary::buffer_size_for_rights(borrowed.len())];
     let mut ancillary = SocketAncillary::new(&mut ancillary_buf);
@@ -830,25 +1045,28 @@ fn send_fds(fd: &OwnedFd, fds: &[Arc<OwnedFd>]) -> Result<(), ScribeError> {
         reason: format!("handoff ancillary buffer setup failed: {e}"),
     })?;
 
-    let iov = [IoSlice::new(b"fds")];
-    unix_ancillary::cmsg_sendmsg(fd.as_fd(), &iov, &ancillary).map_err(|e| {
-        ScribeError::IpcError { reason: format!("handoff sendmsg (SCM_RIGHTS) failed: {e}") }
+    let iov = [IoSlice::new(FDS_MARKER)];
+    let sent = bounded_io("sendmsg (SCM_RIGHTS)", deadline, || {
+        unix_ancillary::cmsg_sendmsg(fd.as_fd(), &iov, &ancillary)
     })?;
+    // The rights ride on the first byte, so anything short of the whole
+    // marker would leave the receiver's stream out of step for the ACK.
+    if sent != FDS_MARKER.len() {
+        return Err(ScribeError::IpcError {
+            reason: format!(
+                "handoff sendmsg (SCM_RIGHTS) sent {sent} of {} bytes",
+                FDS_MARKER.len()
+            ),
+        });
+    }
 
     Ok(())
 }
 
 /// Read the ACK magic bytes from the peer.
-fn read_ack(fd: RawFd) -> Result<(), ScribeError> {
+fn read_ack(fd: RawFd, deadline: Instant) -> Result<(), ScribeError> {
     let mut buf = [0u8; 8];
-
-    let bytes_read = {
-        let mut iov = [IoSliceMut::new(&mut buf)];
-        let msg = socket::recvmsg::<()>(fd, &mut iov, None, MsgFlags::empty()).map_err(|e| {
-            ScribeError::IpcError { reason: format!("handoff recvmsg (ACK) failed: {e}") }
-        })?;
-        msg.bytes
-    };
+    let bytes_read = recv_once(fd, &mut buf, "recvmsg (ACK)", deadline)?;
 
     let received = buf
         .get(..bytes_read)
