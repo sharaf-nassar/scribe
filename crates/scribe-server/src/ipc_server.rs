@@ -5575,6 +5575,17 @@ async fn dispatch_message(mut msg: ClientMessage, context: &mut ClientDispatchCo
         );
         return;
     }
+    // A peer keeps its window id, and the sessions it attached, after it loses
+    // the window: displaced by a takeover, or reconnected to a window another
+    // controller holds and welcomed without being registered. Without this
+    // those would still let it rearrange the window or answer for it.
+    if context.is_remote
+        && guard(&msg).requires_peer_membership()
+        && connection_may_attach(shares, context.window_id, context.writer).await.is_none()
+    {
+        debug!(window_id = %context.window_id, "ignoring a message from a peer without the window");
+        return;
+    }
     match route(&msg) {
         Route::Session => dispatch_session_message(msg, context).await,
         Route::Workspace => dispatch_workspace_message(msg, context).await,
@@ -5757,7 +5768,7 @@ async fn session_message_is_authorized(
     context: &ClientDispatchContext<'_>,
 ) -> bool {
     let (session_id, generation) = match guard(msg) {
-        Guard::Handler | Guard::WindowControl | Guard::Focus => return true,
+        Guard::Handler | Guard::PeerMember | Guard::WindowControl | Guard::Focus => return true,
         Guard::Session(session_id) => (session_id, None),
         Guard::Input { session_id, generation } => (session_id, Some(generation)),
     };
@@ -5911,9 +5922,10 @@ async fn dispatch_workspace_message(msg: ClientMessage, context: &mut ClientDisp
     }
 }
 
-/// Close an empty workspace. A peer closes only a workspace that is not
-/// another window's, the rule [`handle_create_session`] applies to the
-/// workspace a peer launches into.
+/// Close an empty workspace. Dispatch has already dropped the frame from a
+/// peer that no longer belongs to its window ([`Guard::PeerMember`]); a peer
+/// that does closes only a workspace that is not another window's, the rule
+/// [`handle_create_session`] applies to the workspace a peer launches into.
 async fn handle_close_workspace(workspace_id: WorkspaceId, context: &ClientDispatchContext<'_>) {
     let mut workspaces = context.server.workspace_manager.write().await;
     if context.is_remote && !workspaces.accepts_remote_session(context.window_id, workspace_id) {
@@ -14769,28 +14781,49 @@ mod tests {
         assert!(matches!(reply, ServerMessage::EnvPreflightResult { ok: true, error: None }));
     }
 
+    /// A workspace manager holding one empty region in each given window.
+    fn empty_regions(windows: &[WindowId]) -> (Arc<RwLock<WorkspaceManager>>, Vec<WorkspaceId>) {
+        let mut manager = WorkspaceManager::new(Vec::new());
+        let mut regions = Vec::new();
+        for &window_id in windows {
+            let workspace_id = manager.create_workspace();
+            manager.set_window_tree(
+                window_id,
+                WorkspaceTreeNode::Leaf {
+                    workspace_id,
+                    session_ids: Vec::new(),
+                    pane_trees: Vec::new(),
+                    active_tab_index: 0,
+                },
+            );
+            regions.push(workspace_id);
+        }
+        (Arc::new(RwLock::new(manager)), regions)
+    }
+
+    fn remote_peer(writer: &SharedWriter) -> Participant {
+        Participant::new(
+            writer,
+            ControllerIdentity::Remote { device_name: "peer".to_owned() },
+            ParticipantTransport::Remote,
+        )
+    }
+
     #[tokio::test]
     async fn a_peer_cannot_close_another_windows_empty_workspace() {
         let host_window = WindowId::new();
         let peer_window = WindowId::new();
-        let empty_leaf = |workspace_id| WorkspaceTreeNode::Leaf {
-            workspace_id,
-            session_ids: Vec::new(),
-            pane_trees: Vec::new(),
-            active_tab_index: 0,
-        };
-        let mut manager = WorkspaceManager::new(Vec::new());
-        let host_workspace = manager.create_workspace();
-        let peer_workspace = manager.create_workspace();
-        manager.set_window_tree(host_window, empty_leaf(host_workspace));
-        manager.set_window_tree(peer_window, empty_leaf(peer_workspace));
-        let workspaces = Arc::new(RwLock::new(manager));
-        let server = transfer_server_state(
-            Arc::clone(&workspaces),
-            new_live_session_registry(),
-            new_window_shares(),
-        );
+        let (workspaces, regions) = empty_regions(&[host_window, peer_window]);
+        let (host_workspace, peer_workspace) = (regions[0], regions[1]);
         let (writer, _client) = ci_test_writer();
+        // The peer took `peer_window` over and is its registered controller.
+        let shares = new_window_shares();
+        shares
+            .write()
+            .await
+            .insert(peer_window, WindowShare::new_single_controller(remote_peer(&writer)));
+        let server =
+            transfer_server_state(Arc::clone(&workspaces), new_live_session_registry(), shares);
         let attached_ids = AttachedSessionIds::default();
         let mut context = ClientDispatchContext {
             server: &server,
@@ -14807,6 +14840,170 @@ mod tests {
         let workspaces = workspaces.read().await;
         assert!(workspaces.workspace_info(host_workspace).is_some(), "the host's region survives");
         assert!(workspaces.workspace_info(peer_workspace).is_none(), "the peer's own one closes");
+    }
+
+    #[tokio::test]
+    async fn a_peer_that_lost_its_window_cannot_close_the_windows_workspace() {
+        let window_id = WindowId::new();
+        let (workspaces, regions) = empty_regions(&[window_id]);
+        let (displaced, _displaced_client) = ci_test_writer();
+        let (unregistered, _unregistered_client) = ci_test_writer();
+        let (host, _host_client) = ci_test_writer();
+        // The host took the window back. One peer was displaced by that; the
+        // other reconnected afterwards and was welcomed without being registered.
+        let shares = new_window_shares();
+        shares
+            .write()
+            .await
+            .insert(window_id, WindowShare::new_single_controller(Participant::local(&host)));
+        let server =
+            transfer_server_state(Arc::clone(&workspaces), new_live_session_registry(), shares);
+        let attached_ids = AttachedSessionIds::default();
+
+        for writer in [&displaced, &unregistered] {
+            let mut context = ClientDispatchContext {
+                server: &server,
+                writer,
+                attached_ids: &attached_ids,
+                window_id,
+                is_remote: true,
+            };
+            let close = ClientMessage::CloseWorkspace { workspace_id: regions[0] };
+            dispatch_message(close, &mut context).await;
+        }
+
+        assert!(workspaces.read().await.workspace_info(regions[0]).is_some());
+    }
+
+    #[tokio::test]
+    async fn a_peer_that_lost_its_window_cannot_replace_its_layout() {
+        let window_id = WindowId::new();
+        let (workspaces, _regions) = empty_regions(&[window_id]);
+        let (peer, _peer_client) = ci_test_writer();
+        let (host, _host_client) = ci_test_writer();
+        let shares = new_window_shares();
+        shares
+            .write()
+            .await
+            .insert(window_id, WindowShare::new_single_controller(Participant::local(&host)));
+        let server = transfer_server_state(
+            Arc::clone(&workspaces),
+            new_live_session_registry(),
+            Arc::clone(&shares),
+        );
+        let attached_ids = AttachedSessionIds::default();
+        let mut context = ClientDispatchContext {
+            server: &server,
+            writer: &peer,
+            attached_ids: &attached_ids,
+            window_id,
+            is_remote: true,
+        };
+        let reported = WorkspaceTreeNode::Leaf {
+            workspace_id: WorkspaceId::new(),
+            session_ids: Vec::new(),
+            pane_trees: Vec::new(),
+            active_tab_index: 0,
+        };
+        let report = ClientMessage::ReportWorkspaceTree { tree: reported.clone() };
+
+        dispatch_message(report.clone(), &mut context).await;
+        assert_ne!(workspaces.read().await.window_tree(window_id), Some(&reported));
+
+        // The same report is the window's layout once the peer holds the window.
+        shares
+            .write()
+            .await
+            .insert(window_id, WindowShare::new_single_controller(remote_peer(&peer)));
+        dispatch_message(report, &mut context).await;
+        assert_eq!(workspaces.read().await.window_tree(window_id), Some(&reported));
+    }
+
+    #[tokio::test]
+    async fn a_peer_that_lost_its_window_cannot_open_a_tab_mirror() {
+        let window_id = WindowId::new();
+        let (peer, mut peer_client) = ci_test_writer();
+        let (host, _host_client) = ci_test_writer();
+        let shares = new_window_shares();
+        shares
+            .write()
+            .await
+            .insert(window_id, WindowShare::new_single_controller(Participant::local(&host)));
+        let server = transfer_server_state(
+            Arc::new(RwLock::new(WorkspaceManager::new(Vec::new()))),
+            new_live_session_registry(),
+            Arc::clone(&shares),
+        );
+        let attached_ids = AttachedSessionIds::default();
+        let mut context = ClientDispatchContext {
+            server: &server,
+            writer: &peer,
+            attached_ids: &attached_ids,
+            window_id,
+            is_remote: true,
+        };
+        let session_id = SessionId::new();
+        let viewport = ClientMessage::MirrorViewport { session_id, size: TerminalSize::default() };
+
+        dispatch_message(viewport.clone(), &mut context).await;
+        send_error(&peer, "sent after the refused mirror").await;
+        shares
+            .write()
+            .await
+            .insert(window_id, WindowShare::new_single_controller(remote_peer(&peer)));
+        dispatch_message(viewport, &mut context).await;
+
+        // The refused viewport was not answered, so the marker comes first; the
+        // one sent while holding the window gets its feed state.
+        let marker = read_message::<ServerMessage, _>(&mut peer_client).await.expect("marker");
+        assert!(matches!(marker, ServerMessage::Error { .. }), "{marker:?}");
+        let feed = read_message::<ServerMessage, _>(&mut peer_client).await.expect("feed");
+        assert!(
+            matches!(feed, ServerMessage::MirrorFeed { session_id: mirrored, .. } if mirrored == session_id)
+        );
+    }
+
+    #[tokio::test]
+    async fn a_peer_that_lost_its_window_cannot_answer_its_clipboard_prompt() {
+        let fixture = transfer_fixture([None, None]).await;
+        let (answers, mut answered) = new_clipboard_command_channel();
+        fixture
+            .server
+            .live_sessions
+            .write()
+            .await
+            .get_mut(&fixture.left_session)
+            .expect("live session")
+            .clipboard_command_tx = answers;
+        let answer = ClientMessage::ClipboardPromptResponse {
+            request_id: scribe_common::protocol::PromptId(1),
+            decision: scribe_common::protocol::ClipboardDecision::AlwaysAllow,
+        };
+
+        // The peer attached the session while it held the window and still
+        // lists it; the window's share no longer has the peer.
+        let (peer, _peer_client) = ci_test_writer();
+        let stale_attached: AttachedSessionIds =
+            Arc::new(Mutex::new(HashSet::from([fixture.left_session])));
+        let mut lost = ClientDispatchContext {
+            server: &fixture.server,
+            writer: &peer,
+            attached_ids: &stale_attached,
+            window_id: fixture.source_window,
+            is_remote: true,
+        };
+        dispatch_message(answer.clone(), &mut lost).await;
+        assert!(answered.try_recv().is_err(), "the peer's answer reached the session");
+
+        let mut controller = ClientDispatchContext {
+            server: &fixture.server,
+            writer: &fixture.writer,
+            attached_ids: &fixture.attached_ids,
+            window_id: fixture.source_window,
+            is_remote: false,
+        };
+        dispatch_message(answer, &mut controller).await;
+        assert!(matches!(answered.try_recv(), Ok(ClipboardCommand::PromptResponse { .. })));
     }
 
     #[tokio::test]
