@@ -7835,7 +7835,7 @@ impl TerminalView {
     /// the pattern), so this stays in-process rather than re-spawning the
     /// binary the way the winit client's `spawn_client_process` had to. The new
     /// window gets its own [`Shared`] and its own IPC connection from
-    /// [`start_window_backend`], so it is a genuinely separate client: the
+    /// [`prepare_window_backend`], so it is a genuinely separate client: the
     /// server registers a fresh window for it and its tab strip, status line,
     /// and grid are independent of this one's.
     ///
@@ -7852,7 +7852,7 @@ impl TerminalView {
     ) -> bool {
         let terminal_size = self.terminal_size;
         let window_id = WindowId::new();
-        let (shared, sink) = start_window_backend(
+        let prepared = prepare_window_backend(
             terminal_size,
             WindowBackend {
                 claim: Some(window_id),
@@ -7863,11 +7863,19 @@ impl TerminalView {
             },
         );
         // A deliberately opened window replays no snapshot and inherits no
-        // geometry, then its backend creates its own first login shell.
-        let opened =
-            open_window(cx, &shared, &sink, terminal_size, ColdStart::for_window(None)).is_some();
+        // geometry, then its backend creates its own first login shell. The
+        // backend connects only once the window exists: one that failed to open
+        // must not leave a server window holding a shell nobody can see. Its
+        // completion is dropped unreported with it, and the `false` returned
+        // here is what makes the dispatcher report the action as failed.
+        let opened = prepared.launch_if_opened(|prepared| {
+            let cold_start = ColdStart::for_window(None);
+            open_window(cx, &prepared.shared, &prepared.sink, terminal_size, cold_start).is_some()
+        });
         if opened {
             tracing::info!(%window_id, "opened a new terminal window");
+        } else {
+            tracing::error!(%window_id, "a new terminal window could not be opened");
         }
         opened
     }
@@ -16505,6 +16513,21 @@ impl PreparedWindowBackend {
     fn launch(self) {
         start_ipc_thread(self.ipc);
     }
+
+    /// Open this backend's platform window, and start its IPC thread only if
+    /// that produced one.
+    ///
+    /// The order is the point. A backend that is already connected when the
+    /// open fails keeps a server window claimed — and, for a deliberate new
+    /// window, a freshly created login shell running — with nothing on screen
+    /// to reach it. Dropped unlaunched, it never said `Hello`.
+    fn launch_if_opened(self, open: impl FnOnce(&Self) -> bool) -> bool {
+        let opened = open(&self);
+        if opened {
+            self.launch();
+        }
+        opened
+    }
 }
 
 /// Build one terminal window's backend without claiming it yet.
@@ -17141,9 +17164,11 @@ fn run_terminal_app(
     terminal_size: TerminalSize,
     cold_start: ColdStart,
     focus_setup: TerminalFocusSetup,
-) {
+) -> bool {
     let restore_child_runtime = Arc::new(Mutex::new(None));
     let runtime_slot = Arc::clone(&restore_child_runtime);
+    let window_opened = Arc::new(AtomicBool::new(true));
+    let open_outcome = Arc::clone(&window_opened);
     let application = application();
     if shared.remote_target.is_some() {
         app_shortcuts::open_local_client_on_reopen(&application);
@@ -17181,12 +17206,21 @@ fn run_terminal_app(
                 }
             },
         };
-        if let Some(terminal_window) = open_window(cx, &shared, &sink, terminal_size, cold_start) {
-            RECENT_TERMINAL_WINDOW.with(|recent| recent.replace(Some(terminal_window)));
-            cx.on_action(move |_: &Quit, cx| {
-                defer_terminal_window_close(terminal_window, cx);
-            });
-        }
+        let Some(terminal_window) = open_window(cx, &shared, &sink, terminal_size, cold_start)
+        else {
+            open_outcome.store(false, Ordering::Release);
+            fail_unopened_bootstrap(&shared);
+            // Nothing else can end this process: quit is otherwise reached
+            // only through a window. Requested from a task rather than here
+            // because on Linux a quit asked for before the run loop starts is
+            // discarded when the loop resets its stop flag on entry.
+            cx.spawn(async move |app| app.update(|quitting| quitting.quit())).detach();
+            return;
+        };
+        RECENT_TERMINAL_WINDOW.with(|recent| recent.replace(Some(terminal_window)));
+        cx.on_action(move |_: &Quit, cx| {
+            defer_terminal_window_close(terminal_window, cx);
+        });
         if let Some(focus_rx) = focus_rx {
             cx.spawn(async move |app| drive_terminal_focus(focus_rx, app).await).detach();
         }
@@ -17194,6 +17228,25 @@ fn run_terminal_app(
     });
     if let Ok(mut slot) = restore_child_runtime.lock() {
         drop(slot.take());
+    }
+    window_opened.load(Ordering::Acquire)
+}
+
+/// The process's first window could not be opened.
+///
+/// Its backend is already connected — the bootstrap deliberately dials while
+/// GPUI brings the GPU up, so the first prompt is not held behind that — and
+/// without a window nothing could ever quit the process: it would sit holding
+/// the terminal singleton, answering every later launch with a focus request
+/// for a window that does not exist. The caller quits; this fails whatever was
+/// waiting on the window. A shell the backend already created stays in a
+/// server window with no client, which the next launch is offered back.
+fn fail_unopened_bootstrap(shared: &Shared) {
+    tracing::error!("the first terminal window could not be opened; exiting");
+    if let Some(completion) = shared.initial_session.take_action_completion()
+        && let Err(error) = completion.report(AgentActionOutcome::Failed, None)
+    {
+        tracing::warn!(%error, "initial action failure report dropped");
     }
 }
 
@@ -17393,11 +17446,11 @@ fn main() -> std::process::ExitCode {
         },
     );
 
-    run_terminal_app(shared, sink, terminal_size, cold_start, focus_setup);
+    let window_opened = run_terminal_app(shared, sink, terminal_size, cold_start, focus_setup);
     if let Some(socket_path) = terminal_socket_path {
         scribe_client::settings::singleton::cleanup_socket(&socket_path);
     }
-    std::process::ExitCode::SUCCESS
+    if window_opened { std::process::ExitCode::SUCCESS } else { std::process::ExitCode::FAILURE }
 }
 
 /// Reopen the remote windows an update closed, each as the separate client
@@ -17503,19 +17556,12 @@ fn open_claimed_window(
     cold_start: ColdStart,
     initial_bounds: Option<Bounds<Pixels>>,
 ) -> bool {
-    let prepared = prepare_window_backend(terminal_size, WindowBackend::claimed(window_id));
-    let opened = open_window(
-        cx,
-        &prepared.shared,
-        &prepared.sink,
-        terminal_size,
-        cold_start.with_initial_bounds(initial_bounds),
+    let cold_start = cold_start.with_initial_bounds(initial_bounds);
+    prepare_window_backend(terminal_size, WindowBackend::claimed(window_id)).launch_if_opened(
+        |prepared| {
+            open_window(cx, &prepared.shared, &prepared.sink, terminal_size, cold_start).is_some()
+        },
     )
-    .is_some();
-    if opened {
-        prepared.launch();
-    }
-    opened
 }
 
 fn open_window(
@@ -24748,6 +24794,53 @@ mod tests {
 
         assert!(!bootstrap.claim(true, 1));
         assert!(!bootstrap.claim(true, 0));
+    }
+
+    #[test]
+    fn a_backend_whose_window_failed_to_open_is_never_launched() {
+        PROCESS_SHUTDOWN.get_or_init(ProcessShutdown::for_test);
+        let prepared = prepare_window_backend(
+            TerminalSize::default(),
+            WindowBackend::claimed(WindowId::new()),
+        );
+        let sink = prepared.sink.clone();
+
+        assert!(!prepared.launch_if_opened(|_| false));
+
+        // A launched IPC thread owns the outbound queue's reader for as long
+        // as it runs. Dropped unlaunched, the queue has no reader left, so
+        // the backend can never have said `Hello`.
+        assert_eq!(
+            sink.action_completed(1, AgentActionOutcome::Failed, None),
+            Err(SinkError::Closed)
+        );
+    }
+
+    #[tokio::test]
+    async fn an_unopened_bootstrap_fails_the_action_waiting_on_its_window() {
+        PROCESS_SHUTDOWN.get_or_init(ProcessShutdown::for_test);
+        let (origin_tx, mut origin_rx) = outbound_channel();
+        let origin = IpcSink::new(origin_tx);
+        let prepared = prepare_window_backend(
+            TerminalSize::default(),
+            WindowBackend {
+                initial_session: true,
+                initial_action_completion: Some(origin.action_completion(41)),
+                ..WindowBackend::claimed(WindowId::new())
+            },
+        );
+
+        fail_unopened_bootstrap(&prepared.shared);
+
+        assert!(matches!(
+            origin_rx.recv().await,
+            Some(ClientMessage::ActionCompleted {
+                correlation_id: 41,
+                outcome: AgentActionOutcome::Failed,
+                created_session_id: None,
+            })
+        ));
+        assert!(prepared.shared.initial_session.take_action_completion().is_none());
     }
 
     #[test]
