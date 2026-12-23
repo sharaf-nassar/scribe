@@ -164,12 +164,6 @@ impl LanChrome {
         self.env = Some(env);
     }
 
-    /// This machine's own LAN environment, once probed.
-    #[must_use]
-    pub fn env(&self) -> Option<&LanEnvSummary> {
-        self.env.as_ref()
-    }
-
     /// Record the route this client's own dial is taking, before it starts.
     pub fn begin_dial(&mut self, route: PeerTransport) {
         self.route = Some(route);

@@ -318,12 +318,6 @@ impl ArboardClipboard {
             .ok();
         Self { inner }
     }
-
-    /// Whether a live arboard handle is present.
-    #[must_use]
-    pub fn is_available(&self) -> bool {
-        self.inner.is_some()
-    }
 }
 
 impl Default for ArboardClipboard {

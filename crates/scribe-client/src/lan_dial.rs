@@ -37,7 +37,7 @@ use std::time::Duration;
 
 use scribe_common::framing::{read_message, write_message};
 use scribe_common::protocol::{ClientMessage, REMOTE_PROTOCOL_VERSION, ServerMessage};
-use scribe_server::lan::identity::{self, DeviceIdentity};
+use scribe_server::lan::identity::DeviceIdentity;
 use scribe_server::lan::tls::{DevicePins, LanTls};
 use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::net::TcpStream;
@@ -134,12 +134,6 @@ impl LanDialer {
             host,
             port,
         })
-    }
-
-    /// The peer this dialer targets, for logging and status copy.
-    #[must_use]
-    pub fn target(&self) -> (&str, u16) {
-        (&self.host, self.port)
     }
 
     /// Dial the peer over TCP and mutual TLS without an expected device identity.
@@ -330,15 +324,6 @@ fn server_message_name(message: &ServerMessage) -> &'static str {
         ServerMessage::LanDialIdentity { .. } => "LanDialIdentity",
         ServerMessage::Error { .. } => "Error",
         _ => "another message",
-    }
-}
-
-/// Adapt an [`identity::IdentityError`] into this module's error shape. Kept as
-/// a named conversion so the identity layer's typed errors never leak into the
-/// shell's status copy verbatim.
-impl From<identity::IdentityError> for LanDialError {
-    fn from(error: identity::IdentityError) -> Self {
-        Self::new(format!("LAN device identity error: {error}"))
     }
 }
 

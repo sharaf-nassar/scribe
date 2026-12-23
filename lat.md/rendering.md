@@ -51,7 +51,7 @@ count. Resource review reads its GPU numbers from that line rather than
 re-deriving them from definitions; the line carries no pixels.
 
 GPUI exposes no source UV rectangle at this revision. Instead,
-[[crates/scribe-client/src/gpui_image_lifecycle.rs#paint_cropped_image]] scales
+[[crates/scribe-client/src/gpui_image_lifecycle.rs#paint_cropped_image_clipped]] scales
 the full image so the requested source rectangle covers its destination,
 translates by the source offset, and intersects it with
 `Window::with_content_mask`. The WGPU shader derives UVs from those translated

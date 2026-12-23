@@ -460,12 +460,6 @@ impl CommandPaletteView {
         }
     }
 
-    /// Replace the entry list and reset the query/selection (called on open).
-    pub fn set_entries(&mut self, entries: Vec<CommandPaletteEntry>, cx: &mut Context<Self>) {
-        self.entries = entries;
-        self.clear_query(cx);
-    }
-
     /// The current query string.
     #[must_use]
     pub fn query(&self) -> &str {

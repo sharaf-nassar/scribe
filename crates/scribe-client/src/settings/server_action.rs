@@ -70,22 +70,6 @@ fn read_frame<R: std::io::Read>(reader: &mut R) -> Result<ServerMessage, String>
     rmp_serde::from_slice(&buf).map_err(|e| format!("deserialize ServerMessage failed: {e}"))
 }
 
-/// Send `TriggerUpdate` to the server. Fire-and-forget: the server has no
-/// reply for this message, so we just write the frame and close.
-///
-/// The settings webview kicks the install off this way instead of opening a
-/// registered window connection. Install progress is broadcast only to
-/// registered clients, so the in-client overlay (not the settings window)
-/// owns the user-facing progress and restart-required prompt. The settings
-/// UI just disables its button and waits for the next manual re-check.
-pub fn request_trigger_update(timeout: Duration) -> Result<(), String> {
-    let path = server_socket_path();
-    let mut stream = UnixStream::connect(&path)
-        .map_err(|e| format!("connect to {} failed: {e}", path.display()))?;
-    stream.set_write_timeout(Some(timeout)).map_err(|e| format!("set_write_timeout: {e}"))?;
-    write_frame(&mut stream, &ClientMessage::TriggerUpdate)
-}
-
 /// Send `ListReleases` to the server and wait for the matching response.
 ///
 /// Mirrors [`request_update_check`]: any transport or protocol error becomes
@@ -266,23 +250,6 @@ pub struct LanEnvOutcome {
     pub current_network_reason: Option<String>,
 }
 
-/// Send [`ClientMessage::GetLanEnv`] to the server and wait for the matching
-/// [`ServerMessage::LanEnv`].
-///
-/// Any transport or protocol error — including a timeout — becomes the
-/// fail-closed [`LanEnvOutcome::default`] so the settings window always has a
-/// single shape to render. A fresh connection is opened per call so this never
-/// reuses sockets from other server actions.
-pub fn request_lan_env(timeout: Duration) -> LanEnvOutcome {
-    match try_request_lan_env(timeout) {
-        Ok(outcome) => outcome,
-        Err(reason) => {
-            tracing::warn!("lan env transport error: {reason}");
-            LanEnvOutcome::default()
-        }
-    }
-}
-
 pub(super) fn try_request_lan_env(timeout: Duration) -> Result<LanEnvOutcome, String> {
     let path = server_socket_path();
     let mut stream = UnixStream::connect(&path)
@@ -327,19 +294,6 @@ pub struct TrustedNetworksOutcome {
     pub networks: Vec<TrustedNetworkInfo>,
     /// Whether the network the machine is currently on is trusted.
     pub current_trusted: bool,
-}
-
-/// Send [`ClientMessage::ListTrustedNetworks`] and wait for the matching
-/// [`ServerMessage::TrustedNetworkList`]. Any error folds into the fail-closed
-/// [`TrustedNetworksOutcome::default`]. A fresh connection is opened per call.
-pub fn request_trusted_networks(timeout: Duration) -> TrustedNetworksOutcome {
-    match try_request_trusted_networks(timeout) {
-        Ok(outcome) => outcome,
-        Err(reason) => {
-            tracing::warn!("trusted networks transport error: {reason}");
-            TrustedNetworksOutcome::default()
-        }
-    }
 }
 
 pub(super) fn try_request_trusted_networks(
@@ -406,11 +360,11 @@ fn parse_trusted_devices_response(msg: ServerMessage) -> Result<Vec<TrustedDevic
 
 /// Send [`ClientMessage::AddCurrentNetworkTrusted`] to the server (feature 014).
 ///
-/// Fire-and-forget, exactly like [`request_trigger_update`]: the server has no
-/// reply frame for this mutation, so we write the frame and close. The settings
-/// UI re-issues the list/env queries afterward to render the updated trust
-/// state; the conditional "Add current network" control already pre-empts the
-/// unidentifiable-network case surfaced by [`request_lan_env`].
+/// Fire-and-forget: the server has no reply frame for this mutation, so we
+/// write the frame and close. The settings UI re-issues the list/env queries
+/// afterward to render the updated trust state; the conditional "Add current
+/// network" control already pre-empts the unidentifiable-network case surfaced
+/// by the `GetLanEnv` query.
 pub fn request_add_current_network(timeout: Duration) -> Result<(), String> {
     let path = server_socket_path();
     let mut stream = UnixStream::connect(&path)

@@ -2498,7 +2498,7 @@ An in-region bar carries the same drag-reorder its titlebar counterpart does, he
 
 A region below the top row carries the legacy client's per-workspace tab bar instead: [[crates/scribe-client/src/pane_shell.rs#PaneShell#region_bar_rects]] reserves the same live resolved tab-row height at the region's top (every pane-geometry consumer receives that value and shrinks through the same content-rect rule, so panes, dividers and hit-tests agree), and [[crates/scribe-client/src/main.rs#TerminalView#render_region_tab_bars]] paints the partition's [[crates/scribe-client/src/main.rs#RegionBarData]] with the same project headers, frames, raised selection, flash, AI dot and context suffix as the titlebar, minus keyboard tab stops. A lower tab draws a separator only against a neighbour in its own group. The lower pill label registers the same dedicated workspace drag marker as the titlebar labels and keeps its Beads child outside that grab surface. Empty lower regions keep their pill and focus their retained pane on click. Both tab renderers use the same compact `text_xs`, full-height, vertically centered row. `tests/e2e/visual/titlebar.sh` measures the real glyph box in both default 36 px bars, while `tests/e2e/visual/window-chrome-bands.sh` measures 16, 60, and 80 px rows through live reload. A bar tab is "active" when its session is the one the region shows ([[crates/scribe-client/src/pane_shell.rs#PaneShell#region_shown_session]]), independent of window focus — but only the focused region's shown tab takes the `Focused` tier's bright title and standing close button, in both bars; clicking selects by session id, and the bar-set shape is logged on change as the scripted oracle (`tests/e2e/visual/workspace-split.sh`).
 
-After reconnect adoption, [[crates/scribe-client/src/tab_session.rs#TabSessions#order_by]] restores the strip's region order. Titlebar tabs expose stable AccessKit roles, selection, Click actions, close controls, AI state, context usage, and attention flashes. [[crates/scribe-client/src/titlebar.rs#TitlebarView#update_drag]] reorders as the dragged tab crosses a neighbour, while [[crates/scribe-client/src/titlebar.rs#TitlebarView#end_drag]] preserves click-to-select when GPUI arms a drag but no reorder occurs. [[crates/scribe-client/src/titlebar.rs#pane_title_pill]] builds split-pane titles; `tests/e2e/visual/titlebar.sh` exercises the assembled bar.
+After reconnect adoption, [[crates/scribe-client/src/tab_session.rs#TabSessions#order_by]] restores the strip's region order. Titlebar tabs expose stable AccessKit roles, selection, Click actions, close controls, AI state, context usage, and attention flashes. [[crates/scribe-client/src/titlebar.rs#TitlebarView#update_drag]] reorders as the dragged tab crosses a neighbour, while [[crates/scribe-client/src/titlebar.rs#TitlebarView#end_drag]] preserves click-to-select when GPUI arms a drag but no reorder occurs. [[crates/scribe-client/src/titlebar.rs#pane_title_pill]] builds a split-pane title pill, but nothing calls it yet, so split panes paint no title pill; `tests/e2e/visual/titlebar.sh` exercises the assembled bar.
 
 ### Window move region
 
@@ -3212,7 +3212,7 @@ Verifies  derives the reason line for the multiline-only, control-only, and comb
 
 ### Paste preview is caret-escaped
 
-Verifies the paste dialog body never contains a raw control byte (ESC renders as `^[`) and that  returns the parked text verbatim for byte-identical delivery.
+Verifies the paste dialog body never contains a raw control byte (ESC renders as `^[`). The dialog only previews the paste: the paste gate keeps the parked bytes it delivers on confirm.
 
 ### Clipboard dialog four-button policy
 
@@ -3220,7 +3220,7 @@ Verifies  renders Deny once / Always deny / Allow once / Always allow with the t
 
 ### Disallowed scheme dialog truncation
 
-Verifies  names the blocked scheme, head-and-tail-truncates a long URI while keeping both ends visible, defaults focus to Cancel, and preserves the full URI verbatim via .
+Verifies  names the blocked scheme, head-and-tail-truncates a long URI while keeping both ends visible, and defaults focus to Cancel. The view, not the dialog, keeps the full URI it opens on confirm.
 
 ### Dialog view confirms the focused button
 
@@ -3539,7 +3539,7 @@ Nothing local moves on release. [[crates/scribe-client/src/main.rs#TerminalView#
 
 When a move empties its source window, the server closes that window after the acknowledged commit. [[crates/scribe-client/src/window_lifecycle.rs#WindowLifecycle#on_window_closed]] accepts a frame naming this window even without a pending close, so an emptied shell cannot remain or create replacement sessions.
 
-Click sequencing is tracked by , which records each press time and position to classify the event as  (Single, Double, Triple, or Quadruple). Multi-click is recognized when a press arrives within 400 ms and 5 px of the previous one. The derived  (Cell, Word, or Line) follows directly from the click kind. Auto-scrolling during drag is triggered by `edge_scroll_delta` when the cursor enters the 20 px edge zone at the top or bottom of the content area.
+Click sequencing is tracked by , which records each press time and position to classify the event as  (Single, Double, Triple, or Quadruple). Multi-click is recognized when a press arrives within 400 ms and 5 px of the previous one. The derived  (Cell, Word, or Line) follows directly from the click kind. `edge_scroll_delta` computes the auto-scroll step for a drag inside the 20 px edge zone at the top or bottom of the content area, but the GPUI client does not call it yet, so a drag selection does not auto-scroll.
 
 OSC 133 `click_events=1` prompt click-to-move is evaluated on mouse release through , only when the press/release left an empty selection. Dragging the live prompt row therefore keeps normal text selection, while a plain click can still send arrow-key movement.
 
