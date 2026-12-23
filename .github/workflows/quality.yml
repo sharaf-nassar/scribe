@@ -59,6 +59,26 @@ jobs:
       - name: Check A2/A3 contract and coverage ownership
         run: python3 .impeccable/mocks/check-contract.py
 
+      # The guard above is only as good as its own detection: this replays it
+      # against a throwaway repository with a known-bad and a known-good tree.
+      - name: Self-test the lint suppression guard
+        run: tools/check-no-new-lint-suppressions-tests.sh
+
+  format:
+    name: Formatting
+    runs-on: ubuntu-22.04
+
+    steps:
+      - uses: actions/checkout@v6
+
+      - uses: dtolnay/rust-toolchain@1.95.0
+        with:
+          components: rustfmt
+
+      # `just ready` runs the mutating `cargo fmt`; CI only reports the diff.
+      - name: Check formatting
+        run: cargo fmt --all -- --check
+
   rust:
     name: Clippy and unit tests (${{ matrix.platform }})
     strategy:
@@ -74,6 +94,9 @@ jobs:
     env:
       # Keep debug assertions but omit symbols from CI test binaries.
       CARGO_PROFILE_TEST_DEBUG: '0'
+      # Makes `just clippy` and `just test` pass --locked, so a manifest change
+      # that leaves Cargo.lock stale fails here instead of being re-resolved.
+      SCRIBE_CARGO_LOCKED: '1'
 
     steps:
       - uses: actions/checkout@v6

@@ -49,9 +49,14 @@ beads-board-contract-gen:
 beads-board-contract:
     python3 .impeccable/mocks/check-contract.py
 
+# `--locked` for the cargo gates below when SCRIBE_CARGO_LOCKED is set. CI sets
+# it so a Cargo.lock that no longer matches the manifests fails the run; it
+# stays unset locally, where cargo may update the lockfile as usual.
+cargo_locked := if env("SCRIBE_CARGO_LOCKED", "") == "" { "" } else { "--locked " }
+
 # Lint (strict clippy config)
 clippy:
-    cargo clippy --workspace --all-targets --all-features -- -D warnings
+    cargo clippy {{ cargo_locked }}--workspace --all-targets --all-features -- -D warnings
 
 # Format
 fmt:
@@ -59,7 +64,7 @@ fmt:
 
 # Run all tests
 test:
-    cargo test --workspace
+    cargo test {{ cargo_locked }}--workspace
 
 # Pre-commit gate: fmt, lint, test
 ready:
