@@ -59,7 +59,7 @@ fn displacement_freezes_and_reclaims_exactly_once() {
         remote.displaced().map(LostControlState::headline).as_deref(),
         Some("Controlled by desk-mini")
     );
-    // Displacement has its own banner; the status bar keeps the severance reason.
+    // Displacement has its own banner; the status line keeps the severance reason.
     assert!(remote.status_line().is_some_and(|line| line.contains("connection limit")));
 
     assert!(remote.reclaim());
