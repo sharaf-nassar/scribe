@@ -90,6 +90,40 @@ falls back to when the config is unreadable. Landed as commit `05cc12b`, bead
 `scribe-boug`; verified by five consecutive passes with
 `preserve_ai_scrollback = false` still set on disk.
 
+## Remaining ambient reads
+
+The session-start path reads three more values from the user config:
+`terminal.scrollback_lines` (the other half of `load_shared_scrollback_state`),
+the OSC 52 clipboard policy (`load_clipboard_policy_snapshot`) and
+`terminal.env_persistence.enabled` (`env_persistence_enabled` in
+`session_manager.rs`).
+
+- `scrollback_lines` is pinned beside `preserve_ai_scrollback` in
+  `live_session_with_sink`, to the `10_000` its loader falls back to.
+- The clipboard policy belongs to the PTY reader task. A helper can reach it
+  only by queueing `ClipboardCommand::RefreshPolicy`, which the reader applies
+  at no fixed point relative to the first PTY bytes and which also runs the
+  image release check, so it is not pinned.
+- `env_persistence.enabled` is read inside `SessionManager::create_session`,
+  where a helper has nothing to pin. The helpers restore sessions from a
+  handoff and never get there. The one test that creates sessions through
+  dispatch does so as a remote desktop, whose restore selector is stripped
+  first, so the value reaches only the launch setup of the `/bin/cat` it spawns.
+
+No server test depends on any of the three. To check that on Linux, where the
+config directory follows `XDG_CONFIG_HOME`, run the suite against a hostile
+config:
+
+```bash
+mkdir -p /tmp/hostile/scribe
+printf '[terminal]\nscrollback_lines = 1\npreserve_ai_scrollback = false\n\n[terminal.clipboard]\nread_mode = "deny"\nwrite_mode = "deny"\n\n[terminal.env_persistence]\nenabled = true\n' \
+  > /tmp/hostile/scribe/config.toml
+XDG_CONFIG_HOME=/tmp/hostile cargo test -p scribe-server
+```
+
+Removing the `preserve_ai_scrollback` pin makes that run fail on the test from
+this incident, which is how to tell the hostile config is being read.
+
 ## Rule
 
 A unit test that constructs production objects inherits every ambient input
