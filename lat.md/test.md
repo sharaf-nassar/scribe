@@ -7447,7 +7447,7 @@ Unit tests for the GPUI settings window that replaces the deleted `scribe-settin
 
 ### Per-page parity checklist
 
-Every settings page exposes controls, and each config-backed control routes through the apply path with the value the window reads for it.
+Every settings page exposes controls, and each config-backed control routes through the apply path with the value the window reads for it. [[crates/scribe-client/src/settings/apply.rs#apply_config_key]] returns an error for a key no applier routes, so a control whose top-level prefix was never wired fails this check instead of passing it silently and reporting a no-op edit as saved.
 
 Window-placement coverage converts the live terminal bounds into a launcher anchor and proves the settings rectangle is centered over that anchor before display clamping. Updates additionally proves release navigation stops at both ends, HTTP(S) link targets survive parsing, sanitized HTML becomes readable typed note blocks without duplicate version chrome, and the persistent nested scrollbar tracks scroll progress only when notes overflow.
 
