@@ -550,7 +550,11 @@ two-leaf authoritative window tree.
 
 Success coverage asserts both trees, session ownership, env coordinates,
 controller and viewer severance, source refresh, and destination activity-lease
-rebroadcast.
+rebroadcast. One fixture arms a held mobile lease, a pending paced resize and a
+sink no participant owns on a session, then requires `TransferWorkspace`,
+`TransferTab` and a cross-window `MoveWorkspace` each to leave no lease holder
+and no pending resize. A non-controlling participant naming an existing window
+as the target is refused `NoWindowControl` by both transfers.
 
 Refusal tests serialize the workspace manager and env coordinates before and
 after capability, handoff, ownership, sole-workspace, target-collision, and

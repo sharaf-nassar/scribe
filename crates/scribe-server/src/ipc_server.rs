@@ -6187,16 +6187,6 @@ fn share_connection_may_manage(share: &WindowShare, writer: &SharedWriter) -> bo
     }
 }
 
-/// [`share_connection_may_manage`] for a window looked up by id.
-async fn connection_may_manage(
-    window_shares: &WindowShares,
-    window_id: WindowId,
-    writer: &SharedWriter,
-) -> bool {
-    let shares = window_shares.read().await;
-    shares.get(&window_id).is_some_and(|share| share_connection_may_manage(share, writer))
-}
-
 /// Await a connection's sever signal, or never resolve when there is none (local
 /// connections). Lets the shared read paths `select!` on severing uniformly.
 async fn await_sever(sever_rx: Option<&mut tokio::sync::oneshot::Receiver<()>>) {
@@ -7818,12 +7808,14 @@ async fn validate_workspace_transfer_request(
         if !capable {
             return Err(WorkspaceTransferRefusal::CapabilityAbsent);
         }
+        // Same order as the commit-time recheck: whether the requester may
+        // manage the window is answered before anything about the target.
+        if !share_connection_may_manage(share, context.writer) {
+            return Err(WorkspaceTransferRefusal::NoWindowControl);
+        }
         if shares.contains_key(&target_window_id) {
             return Err(WorkspaceTransferRefusal::TargetWindowIdCollision);
         }
-    }
-    if !connection_may_manage(&server.window_shares, source_window, context.writer).await {
-        return Err(WorkspaceTransferRefusal::NoWindowControl);
     }
     server.workspace_manager.read().await.validate_workspace_transfer(
         source_window,
@@ -7922,9 +7914,7 @@ async fn commit_workspace_transfer(
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .revoke();
-            if sever_transfer_sinks(session, &viewers) {
-                lock_resize_pacer(&session.resize_pacer).discard_pending();
-            }
+            sever_moved_session_routes(session, &viewers);
             attachments.push((session_id, Arc::clone(&session.handles.attachment)));
         }
     }
@@ -8140,12 +8130,14 @@ async fn validate_tab_transfer_request(
         if !capable {
             return Err(WorkspaceTransferRefusal::CapabilityAbsent);
         }
+        // Same order as the commit-time recheck: whether the requester may
+        // manage the window is answered before anything about the target.
+        if !share_connection_may_manage(share, context.writer) {
+            return Err(WorkspaceTransferRefusal::NoWindowControl);
+        }
         if shares.contains_key(&target_window_id) {
             return Err(WorkspaceTransferRefusal::TargetWindowIdCollision);
         }
-    }
-    if !connection_may_manage(&server.window_shares, source_window, context.writer).await {
-        return Err(WorkspaceTransferRefusal::NoWindowControl);
     }
     server.workspace_manager.read().await.validate_tab_transfer(TabTransferRequest {
         source_window,
@@ -8215,9 +8207,13 @@ async fn commit_tab_transfer(
             // A minted workspace re-files its sessions; a whole-workspace
             // transfer keeps the original id, so this is a no-op there.
             session.workspace_id = target_workspace;
-            if sever_transfer_sinks(session, &viewers) {
-                lock_resize_pacer(&session.resize_pacer).discard_pending();
-            }
+            session
+                .handles
+                .input_authority
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .revoke();
+            sever_moved_session_routes(session, &viewers);
             attachments.push((session_id, Arc::clone(&session.handles.attachment)));
         }
     }
@@ -21487,6 +21483,139 @@ mod tests {
                 reason: WorkspaceTransferRefusal::TargetWindowIdCollision
             }
         );
+    }
+
+    /// Leave on `session` what a re-home must clear: a held mobile lease, an
+    /// armed trailing resize, and a sink no window participant owns — so the
+    /// pending size cannot be dropped merely because the last sink left. The
+    /// returned socket ends keep that sink's connection open.
+    async fn arm_rehome_leftovers(
+        live_sessions: &LiveSessionRegistry,
+        session: SessionId,
+    ) -> (SharedWriter, tokio::net::UnixStream) {
+        let (stream, peer) = unix_stream_pair();
+        let (_read, write) = tokio::io::split(stream);
+        let outsider = test_shared_writer(write);
+        let live = live_sessions.read().await;
+        let now = std::time::Instant::now();
+        live[&session]
+            .handles
+            .input_authority
+            .lock()
+            .unwrap()
+            .claim(crate::session_control::ConnectionId(1), "phone".into(), now)
+            .unwrap();
+        {
+            let mut sinks = lock_sinks(&live[&session].handles.client_writer);
+            sinks.begin_attach(&outsider, outsider.queue(), true);
+            sinks.finish_attach(&outsider, 0, session);
+        }
+        let mut pacer = lock_resize_pacer(&live[&session].resize_pacer);
+        pacer.admit(viewport(80, 24), now);
+        pacer.admit(viewport(100, 30), now);
+        assert!(pacer.pending.is_some(), "the fixture armed a trailing resize");
+        drop(pacer);
+        drop(live);
+        (outsider, peer)
+    }
+
+    async fn assert_rehome_cleared(live_sessions: &LiveSessionRegistry, session: SessionId) {
+        let live = live_sessions.read().await;
+        let authority = &live[&session].handles.input_authority;
+        assert!(
+            authority.lock().unwrap().holder(std::time::Instant::now()).is_none(),
+            "a re-homed session kept its mobile input lease"
+        );
+        assert!(
+            crate::session_control::permits_legacy(authority),
+            "desktop typing is still locked out of a re-homed session"
+        );
+        assert!(
+            !lock_sinks(&live[&session].handles.client_writer).is_empty(),
+            "the fixture's outside sink should outlive the severance"
+        );
+        assert!(
+            lock_resize_pacer(&live[&session].resize_pacer).pending.is_none(),
+            "a re-homed session kept the old window's pending resize"
+        );
+    }
+
+    // @lat: [[server#Workspace Transfer#Viewer severance and authoritative ownership]]
+    #[tokio::test]
+    async fn workspace_transfer_revokes_the_lease_and_drops_the_pending_resize() {
+        let mut fixture = transfer_fixture([None, None]).await;
+        let _outsider =
+            arm_rehome_leftovers(&fixture.server.live_sessions, fixture.left_session).await;
+        assert_eq!(
+            fixture.run(80, fixture.left_workspace, WindowId::new()).await,
+            WorkspaceTransferResult::Transferred
+        );
+        assert_rehome_cleared(&fixture.server.live_sessions, fixture.left_session).await;
+    }
+
+    // @lat: [[server#Workspace Move#Tab tear-out into a new window]]
+    #[tokio::test]
+    async fn tab_transfer_revokes_the_lease_and_drops_the_pending_resize() {
+        let mut fixture = transfer_fixture([None, None]).await;
+        let _outsider =
+            arm_rehome_leftovers(&fixture.server.live_sessions, fixture.left_session).await;
+        assert_eq!(
+            fixture
+                .run_tab(81, fixture.left_workspace, fixture.left_session, WindowId::new())
+                .await,
+            WorkspaceTransferResult::Transferred
+        );
+        assert_rehome_cleared(&fixture.server.live_sessions, fixture.left_session).await;
+    }
+
+    // @lat: [[server#Workspace Move#Share route migration]]
+    #[tokio::test]
+    async fn cross_window_move_revokes_the_lease_and_drops_the_pending_resize() {
+        let mut fixture = move_fixture(2, [None; 4]).await;
+        let _outsider =
+            arm_rehome_leftovers(&fixture.server.live_sessions, fixture.sessions[0]).await;
+        let operation = WorkspaceMoveOperation::MoveTab {
+            tab_session_id: fixture.sessions[0],
+            target_index: 0,
+        };
+        assert_eq!(fixture.run(82, 2, operation).await.result, WorkspaceMoveResult::Moved);
+        assert_rehome_cleared(&fixture.server.live_sessions, fixture.sessions[0]).await;
+    }
+
+    // @lat: [[server#Workspace Transfer#Typed refusals leave state byte-identical]]
+    #[tokio::test]
+    async fn transfer_without_window_control_is_refused_before_a_target_collision() {
+        let fixture = transfer_fixture([None, None]).await;
+
+        // A capable participant that does NOT hold control, asking for a
+        // target id that is already a window.
+        let (viewer_stream, _viewer_client) = unix_stream_pair();
+        let (_viewer_read, viewer_write) = tokio::io::split(viewer_stream);
+        let viewer_writer = test_shared_writer(viewer_write);
+        viewer_writer.queue().set_capability(Cap::WorkspaceTransfer, true);
+        viewer_writer.queue().set_capability(Cap::TabTransfer, true);
+        {
+            let mut shares = fixture.server.window_shares.write().await;
+            let share = shares.get_mut(&fixture.source_window).expect("share");
+            share.add_participant(Participant::local(&viewer_writer));
+        }
+        let viewer_attached: AttachedSessionIds = Arc::new(Mutex::new(HashSet::new()));
+        let mut context = ClientDispatchContext {
+            server: &fixture.server,
+            writer: &viewer_writer,
+            attached_ids: &viewer_attached,
+            window_id: fixture.source_window,
+            is_remote: false,
+        };
+        let colliding = fixture.source_window;
+        let no_control =
+            WorkspaceTransferResult::Refused { reason: WorkspaceTransferRefusal::NoWindowControl };
+        assert_eq!(
+            run_workspace_transfer(90, fixture.left_workspace, colliding, &mut context).await,
+            no_control
+        );
+        let (workspace, tab) = (fixture.left_workspace, fixture.left_session);
+        assert_eq!(run_tab_transfer(91, workspace, tab, colliding, &mut context).await, no_control);
     }
 
     // @lat: [[server#Workspace Transfer]]
