@@ -296,6 +296,19 @@ fn restored_managed_session(
     }
 }
 
+/// Duplicate a PTY master for the session's long-lived resize fd.
+///
+/// The copy is close-on-exec, which plain `dup(2)` is not: the server forks a
+/// shell per session plus git/updater helpers, and nothing in those children
+/// closes unrelated descriptors. An inheritable master would hand every later
+/// child a read/write handle on this terminal and keep the PTY open after the
+/// server's own copies close, so the kernel hangup a crashed or detached
+/// session relies on would never arrive. Handoff is unaffected: it passes the
+/// fd over `SCM_RIGHTS`, which does not depend on inheritance.
+fn dup_master_cloexec(master: &OwnedFd) -> rustix::io::Result<OwnedFd> {
+    rustix::io::fcntl_dupfd_cloexec(master, 0)
+}
+
 /// Terminal dimensions implementing the `Dimensions` trait from `alacritty_terminal`.
 struct TermDimensions {
     cols: usize,
@@ -398,9 +411,10 @@ impl PreparedSessionLaunch {
             reason: format!("failed to clone PTY master fd: {e}"),
         })?;
         let master_fd: OwnedFd = master_file.into();
-        let resize_fd = rustix::io::dup(&master_fd).map_err(|e| ScribeError::PtySpawnFailed {
-            reason: format!("failed to duplicate PTY master fd: {e}"),
-        })?;
+        let resize_fd =
+            dup_master_cloexec(&master_fd).map_err(|e| ScribeError::PtySpawnFailed {
+                reason: format!("failed to duplicate PTY master fd: {e}"),
+            })?;
         let pty_fd = AsyncPtyFd::new(master_fd).map_err(|e| ScribeError::PtySpawnFailed {
             reason: format!("AsyncPtyFd::new failed: {e}"),
         })?;
@@ -709,7 +723,7 @@ impl SessionManager {
 
             // Wrap the received fd for async I/O.
             let resize_fd =
-                rustix::io::dup(&owned_fd).map_err(|e| ScribeError::PtySpawnFailed {
+                dup_master_cloexec(&owned_fd).map_err(|e| ScribeError::PtySpawnFailed {
                     reason: format!(
                         "failed to duplicate restored PTY master fd for {}: {e}",
                         handoff_session.session_id
@@ -1588,6 +1602,40 @@ mod tests_session_cap {
 
         assert_eq!(manager.pending_session_ids().await.len(), 2);
         assert!(manager.reserve_session_slot().is_err(), "truncated restore must fill the cap");
+    }
+
+    fn is_cloexec(fd: &OwnedFd) -> bool {
+        rustix::io::fcntl_getfd(fd).expect("fcntl_getfd").contains(rustix::io::FdFlags::CLOEXEC)
+    }
+
+    /// The resize fd is a second handle on the PTY master that lives as long
+    /// as the session. It must be close-on-exec: every shell and helper the
+    /// server forks afterwards would otherwise inherit a read/write handle on
+    /// this terminal and keep its PTY open past the session's own teardown.
+    #[test]
+    fn duplicated_master_is_close_on_exec() {
+        let pty = nix::pty::openpty(None, None).expect("openpty");
+        // `openpty` leaves the master inheritable, so the flag asserted below
+        // can only come from the duplication itself.
+        assert!(!is_cloexec(&pty.master));
+
+        let resize_fd = super::dup_master_cloexec(&pty.master).expect("dup master");
+
+        assert!(is_cloexec(&resize_fd));
+    }
+
+    /// Same guarantee on the handoff-restore path, which duplicates each
+    /// received master for the restored session's resize fd.
+    #[tokio::test]
+    async fn handoff_restored_resize_fd_is_close_on_exec() {
+        let (state, masters, _slaves) = handoff_state(2);
+        let manager = SessionManager::restore_from_handoff(&state, masters, 100).unwrap();
+
+        for handoff_session in &state.sessions {
+            let session =
+                manager.take_session(handoff_session.session_id).await.expect("restored session");
+            assert!(is_cloexec(&session.resize_fd));
+        }
     }
 }
 
