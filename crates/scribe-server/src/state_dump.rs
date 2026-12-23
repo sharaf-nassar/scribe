@@ -137,33 +137,28 @@ pub async fn dump_now(
     }
     DUMPED_LIVE_SESSIONS.store(true, Ordering::Relaxed);
     let session_count = state.sessions.len();
-    let plaintext = match rmp_serde::to_vec_named(&state) {
-        Ok(bytes) => bytes,
-        Err(error) => {
-            warn!(%error, "state dump encode failed");
-            return false;
-        }
-    };
-    if plaintext.len() > MAX_DUMP_BYTES {
-        warn!(bytes = plaintext.len(), "state dump exceeds the handoff size cap; skipping");
-        return false;
-    }
     let Some(dek) = dump_dek_for_write().await else {
         return false;
     };
-    let bytes = plaintext.len();
-    let written = tokio::task::spawn_blocking(move || -> std::io::Result<()> {
-        let sealed = envelope::seal_bytes(&plaintext, &dek)
-            .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
-        write_private_atomic(&path, &sealed)
-    })
-    .await;
+    // The MessagePack encode walks every session's replay bytes, so it goes to
+    // the blocking pool with the seal and the write instead of holding a
+    // runtime worker for the whole payload.
+    let written =
+        tokio::task::spawn_blocking(move || encode_seal_and_write(&state, &dek, &path)).await;
     match written {
-        Ok(Ok(())) => {
+        Ok(Ok(bytes)) => {
             debug!(sessions = session_count, bytes, "state dump written");
             true
         }
-        Ok(Err(error)) => {
+        Ok(Err(DumpWriteError::Encode(error))) => {
+            warn!(%error, "state dump encode failed");
+            false
+        }
+        Ok(Err(DumpWriteError::TooLarge(bytes))) => {
+            warn!(bytes, "state dump exceeds the handoff size cap; skipping");
+            false
+        }
+        Ok(Err(DumpWriteError::Write(error))) => {
             warn!(%error, "state dump write failed");
             false
         }
@@ -172,6 +167,33 @@ pub async fn dump_now(
             false
         }
     }
+}
+
+/// Why one dump could not be written.
+#[derive(Debug)]
+enum DumpWriteError {
+    Encode(rmp_serde::encode::Error),
+    /// The encoded size, above [`MAX_DUMP_BYTES`].
+    TooLarge(usize),
+    Write(std::io::Error),
+}
+
+/// Encode `state`, seal it, and write it to `path`; returns the plaintext
+/// size. Pure CPU plus file I/O, so [`dump_now`] runs it on the blocking pool.
+fn encode_seal_and_write(
+    state: &HandoffState,
+    dek: &Dek,
+    path: &Path,
+) -> Result<usize, DumpWriteError> {
+    let plaintext = rmp_serde::to_vec_named(state).map_err(DumpWriteError::Encode)?;
+    if plaintext.len() > MAX_DUMP_BYTES {
+        return Err(DumpWriteError::TooLarge(plaintext.len()));
+    }
+    let sealed = envelope::seal_bytes(&plaintext, dek)
+        .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))
+        .map_err(DumpWriteError::Write)?;
+    write_private_atomic(path, &sealed).map_err(DumpWriteError::Write)?;
+    Ok(plaintext.len())
 }
 
 /// Run the dirty-gated dump loop until the server exits.
@@ -510,6 +532,25 @@ mod tests {
         let map = recovered_map_from_state(decoded);
         assert_eq!(map.len(), 1);
         assert_eq!(map.get("launch-a").map(|r| r.replay_zstd.clone()), Some(vec![1, 2, 3]));
+    }
+
+    // @lat: [[server#Server#Crash Recovery Dump#Dump round-trips through the sealed envelope]]
+    #[test]
+    fn a_written_dump_file_decodes_back() {
+        let dek = sample_dek();
+        let dir =
+            std::env::temp_dir().join(format!("scribe-state-dump-write-{}", std::process::id()));
+        drop(std::fs::remove_dir_all(&dir));
+        let path = dir.join("recovery").join("server-state.envz");
+        let original = state(vec![session(Some("launch-a"), true)]);
+
+        let bytes = encode_seal_and_write(&original, &dek, &path).expect("write dump");
+
+        assert_eq!(bytes, rmp_serde::to_vec_named(&original).expect("encode").len());
+        let sealed = std::fs::read(&path).expect("read dump");
+        let decoded = decode_dump(&sealed, &dek).expect("decode");
+        assert_eq!(recovered_map_from_state(decoded).len(), 1);
+        drop(std::fs::remove_dir_all(&dir));
     }
 
     // @lat: [[server#Server#Crash Recovery Dump#Dump rejects foreign versions and keys]]
