@@ -53,9 +53,7 @@
 //! folds into (peers, environment, the displaced freeze, and the queued
 //! automation actions), [`remote_dial`] is where a dialed process reads its
 //! target and route from, and [`lost_control`] renders the frozen displaced
-//! banner. The remaining consumers
-//! (pane splits, scrollback navigation, zoom) land in later beads of the
-//! `gpui-client-rebuild` epic.
+//! banner.
 
 pub mod ai_indicator;
 pub mod animation;
