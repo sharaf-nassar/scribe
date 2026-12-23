@@ -2537,6 +2537,12 @@ mod tests {
 /// we cannot read means every env event is dropped server-side, so neither
 /// the restore-apply nor the shells' snapshot machinery should run. Reading
 /// from disk here is fine — this is session creation, not a hot path.
+///
+/// Deliberately not served from [`crate::config::CurrentConfig`]: that gate
+/// re-reads the file on every event, and a spawn that trusted the last
+/// applied config while the gate read a changed or broken file would start a
+/// shell's snapshot machinery for events the server then drops. The two
+/// reads move together or not at all.
 fn env_persistence_enabled() -> bool {
     match scribe_common::config::load_config() {
         Ok(cfg) => cfg.terminal.env_persistence.enabled,

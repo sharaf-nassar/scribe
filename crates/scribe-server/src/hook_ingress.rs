@@ -186,7 +186,10 @@ async fn handle_env_changed_dispatch(
     // whether or not a client ever sends `ConfigReloaded`. The reload
     // handler (`apply_env_persistence_transition`) is the state teardown
     // that follows — it disarms an already-counting debounce and deletes
-    // the envelopes. Do not cache this behind the reload path.
+    // the envelopes. Do not cache this behind the reload path, which is why
+    // it does not go through `server.config`; the spawn-time gate in
+    // `session_manager::env_persistence_enabled` reads the file for the
+    // same reason and the two must keep agreeing.
     let enabled = matches!(
         scribe_common::config::load_config(),
         Ok(cfg) if cfg.terminal.env_persistence.enabled
