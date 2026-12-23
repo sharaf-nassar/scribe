@@ -36,6 +36,10 @@ pub(super) fn remote_access(msg: &ClientMessage) -> RemoteAccess {
         | ClientMessage::CheckForUpdates
         | ClientMessage::ListReleases
         | ClientMessage::EnvPreflight
+        // A reload of this machine's own config file. A remote window sends it
+        // when its own machine's file changes, which says nothing about this
+        // one.
+        | ClientMessage::ConfigReloaded
         // This machine's own tailnet and LAN view, and its approval prompt.
         | ClientMessage::ListRemotePeers
         | ClientMessage::ListLanPeers
@@ -63,7 +67,6 @@ pub(super) fn remote_access(msg: &ClientMessage) -> RemoteAccess {
         | ClientMessage::CloseSession { .. }
         | ClientMessage::Resize { .. }
         | ClientMessage::AttachSessions { .. }
-        | ClientMessage::ConfigReloaded
         | ClientMessage::FocusChanged { .. }
         | ClientMessage::SearchRequest { .. }
         | ClientMessage::SearchClosed { .. }
@@ -117,10 +120,11 @@ pub(super) mod tests {
     use std::path::PathBuf;
 
     /// The variants a remote desktop cannot have dispatched today.
-    const LOCAL_ONLY: [&str; 23] = [
+    const LOCAL_ONLY: [&str; 24] = [
         "AddCurrentNetworkTrusted",
         "AgentRequest",
         "CheckForUpdates",
+        "ConfigReloaded",
         "DismissUpdate",
         "EnvPreflight",
         "GetLanDialIdentity",
@@ -144,7 +148,7 @@ pub(super) mod tests {
     ];
 
     /// The variants a remote desktop reaches the handler of today.
-    const PEER: [&str; 39] = [
+    const PEER: [&str; 38] = [
         "ActionCompleted",
         "AgentPromptResponse",
         "AttachSessions",
@@ -154,7 +158,6 @@ pub(super) mod tests {
         "CloseSession",
         "CloseWindow",
         "CloseWorkspace",
-        "ConfigReloaded",
         "CreateSession",
         "CreateWorkspace",
         "DismissCiRun",

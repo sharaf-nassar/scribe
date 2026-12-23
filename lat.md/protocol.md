@@ -374,6 +374,8 @@ It replaces a contract that lived in wording: the client used to recognise that 
 
 `ConfigReloaded` notifies the server that the config file has changed, triggering scrollback limit, shell integration, and workspace-root updates across live sessions.
 
+The server acts on it only from a local connection: the file it re-reads is its own, so a remote window's announcement about another machine's file is dropped.
+
 ### Update Control
 
 `TriggerUpdate` confirms a download. `DismissUpdate` suppresses the notification for the current version. `CheckForUpdates` requests an immediate update check.
