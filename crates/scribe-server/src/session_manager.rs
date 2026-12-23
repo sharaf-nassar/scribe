@@ -180,10 +180,6 @@ pub struct ManagedSession {
     /// `None` for sessions restored from a hot-reload handoff — the child stays
     /// alive because it holds the slave fd; we only need the master fd.
     pub pty: Option<PtyGuard>,
-    /// Screen snapshot from a hot-reload handoff. Sent to the first client
-    /// that attaches (then cleared) so the pre-handoff screen content is
-    /// restored instead of a blank terminal.
-    pub handoff_snapshot: Option<ScreenSnapshot>,
     /// Title from handoff, used to restore tab name. `None` for fresh sessions.
     pub title: Option<String>,
     /// Icon/tab title from handoff. `None` for fresh sessions.
@@ -240,7 +236,6 @@ struct RestoredSessionParts {
     ansi_processor: AnsiProcessor,
     osc_parser: VteParser,
     event_rx: mpsc::UnboundedReceiver<SessionEvent>,
-    handoff_snapshot: Option<ScreenSnapshot>,
 }
 
 /// Assemble one handoff-restored session.
@@ -273,7 +268,6 @@ fn restored_managed_session(
         workspace_id: handoff_session.workspace_id,
         shell_name: handoff_session.shell_name.clone(),
         pty: None,
-        handoff_snapshot: parts.handoff_snapshot,
         title: handoff_session.title.clone(),
         icon_title: handoff_session.icon_title.clone(),
         task_label: handoff_session
@@ -437,7 +431,6 @@ impl PreparedSessionLaunch {
             workspace_id: self.workspace_id,
             shell_name: self.shell_name,
             pty: Some(PtyGuard::new(pty)),
-            handoff_snapshot: None,
             title: None,
             icon_title: None,
             task_label: None,
@@ -719,7 +712,7 @@ impl SessionManager {
             let dimensions = TermDimensions { cols: usize::from(cols), lines: usize::from(rows) };
             let mut term = Term::new(term_config, &dimensions, event_listener);
 
-            let handoff_snapshot = apply_handoff_content(handoff_session, &mut term, scrollback);
+            apply_handoff_content(handoff_session, &mut term, scrollback);
 
             // Wrap the received fd for async I/O.
             let resize_fd =
@@ -760,7 +753,6 @@ impl SessionManager {
                     ansi_processor,
                     osc_parser,
                     event_rx,
-                    handoff_snapshot,
                 },
             );
 
@@ -778,18 +770,26 @@ impl SessionManager {
 
 /// Populate a freshly-restored `Term` with the pre-handoff content.
 ///
-/// - v5 path: decompress the `SessionReplay` and feed it through
-///   `AnsiProcessor` into `term`, then normalize history for a replay produced
-///   by a pre-RIS server. Returns `None` because the Term now owns the content.
-/// - v4 fallback (or if v5 decompression fails): return the legacy
-///   `ScreenSnapshot` so the first attach can deliver it.
+/// Decompress the `SessionReplay` and feed it through `AnsiProcessor` into
+/// `term`, then normalize history for a replay produced by a pre-RIS server.
+/// The Term owns the content from then on, so every later attach replays it.
+///
+/// A payload with no replay, or one that fails to decompress, leaves the Term
+/// blank: the session and its shell survive, only the pre-handoff screen is
+/// lost. There is no other source to fall back to. The legacy
+/// [`crate::handoff::HandoffSession::snapshot`] field is never read, because
+/// no sender of an accepted handoff version populates it.
 fn apply_handoff_content(
     handoff_session: &crate::handoff::HandoffSession,
     term: &mut Term<ScribeEventListener>,
     scrollback: usize,
-) -> Option<ScreenSnapshot> {
+) {
     let Some(replay) = handoff_session.session_replay.as_ref() else {
-        return handoff_session.snapshot.clone();
+        tracing::warn!(
+            session_id = %handoff_session.session_id,
+            "handoff carried no replay for this session; restoring it blank"
+        );
+        return;
     };
 
     let bytes = match scribe_common::screen_replay::decompress_session_replay(replay) {
@@ -797,9 +797,9 @@ fn apply_handoff_content(
         Err(e) => {
             tracing::warn!(
                 session_id = %handoff_session.session_id,
-                "v5 replay decompress failed, falling back to legacy snapshot: {e}"
+                "handoff replay decompress failed; restoring the session blank: {e}"
             );
-            return handoff_session.snapshot.clone();
+            return;
         }
     };
 
@@ -812,8 +812,6 @@ fn apply_handoff_content(
     let grid = term.grid_mut();
     grid.update_history(kept);
     grid.update_history(scrollback);
-
-    None
 }
 
 fn session_geometry(size: Option<TerminalSize>) -> SessionGeometry {

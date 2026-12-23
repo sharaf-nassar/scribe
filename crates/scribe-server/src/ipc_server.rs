@@ -1706,9 +1706,6 @@ pub struct LiveSession {
     /// [`PtyGuard::teardown`], and by `defuse_for_handoff`, which leaks it via
     /// [`PtyGuard::defuse`] so a hot-reload never hangs up on a child.
     pty: Option<PtyGuard>,
-    /// Screen snapshot from a hot-reload handoff, sent to the first client
-    /// that attaches. Taken (cleared) after first use.
-    pub(crate) handoff_snapshot: Option<scribe_common::screen::ScreenSnapshot>,
     /// Shared runtime flag updated by config reloads.
     preserve_ai_scrollback: Arc<AtomicBool>,
     /// Shared runtime scrollback limit updated by config reloads.
@@ -1781,7 +1778,6 @@ pub struct AttachSessionData {
     pub image_sharing: SharedImageSharing,
     pub resize_fd: Arc<OwnedFd>,
     pub target_dims: Option<TerminalSize>,
-    pub has_handoff_snapshot: bool,
     /// The session's exit funnel, so an attach that queued behind the replay
     /// concurrency cap can tell whether the session it targets died while it
     /// waited.
@@ -1833,13 +1829,8 @@ impl LiveSession {
             image_sharing: Arc::clone(&self.image_sharing),
             resize_fd: Arc::clone(&self.resize_fd),
             target_dims,
-            has_handoff_snapshot: self.handoff_snapshot.is_some(),
             exit_gate: Arc::clone(&self.exit_gate),
         }
-    }
-
-    pub fn take_handoff_snapshot(&mut self) -> Option<ScreenSnapshot> {
-        self.handoff_snapshot.take()
     }
 
     /// Take the session's PTY guard so a close path can tear it down after it
@@ -9277,7 +9268,7 @@ async fn start_session(
     #[rustfmt::skip]
     let ManagedSession {
         slot, pty_fd, resize_fd, child_pid, child_pidfd, child_identity, term, ansi_processor,
-        osc_parser, event_rx, shell_name, pty, handoff_snapshot, task_label, title, icon_title, cwd,
+        osc_parser, event_rx, shell_name, pty, task_label, title, icon_title, cwd,
         context, ai_state, ai_provider_hint, ai_launch_origin, shell_tool, prompt_state, cell_width, cell_height,
         env_window_id, env_envelope_id, image_state, cwd_reported, ..
     } = session;
@@ -9300,7 +9291,7 @@ async fn start_session(
         context, ai_state, ai_state_revision: 0, ai_provider_hint, ai_launch_origin, shell_tool,
         prompt_state, focused_issue: None,
         cell_width, cell_height, resize_pacer: std::sync::Mutex::default(),
-        pty, handoff_snapshot,
+        pty,
         preserve_ai_scrollback: Arc::clone(&shared.preserve_ai_scrollback),
         scrollback_lines: Arc::clone(&shared.scrollback_lines), has_focus: Arc::clone(&shared.has_focus),
         env_window_id: env_window_id.unwrap_or(window_id), env_envelope_id,
@@ -10607,8 +10598,7 @@ async fn repair_session(
     // PTY ingress holds this lock from fan-out through Term commit. Wait out
     // the last pre-buffer delivery before taking the snapshot, not during encoding.
     drop(images.lock().await);
-    let (replay, commit) =
-        crate::attach_flow::take_session_replay(session_id, &term, &cursor, live_sessions).await?;
+    let (replay, commit) = crate::attach_flow::take_session_replay(&term, &cursor).await?;
     let message = ServerMessage::SessionReplay { session_id, replay };
     for sink in &mut lock_sinks(&sinks).sinks {
         if buffer.writers.iter().any(|writer| Arc::ptr_eq(writer, &sink.writer)) {
@@ -15248,8 +15238,8 @@ pub async fn serialize_live_for_handoff(
         drop(term);
 
         // Encode as a v5 replay (compressed ANSI). If encoding fails, log and
-        // leave session_replay None — the receiver will fall back to the
-        // legacy snapshot field and still produce a working session.
+        // leave session_replay None — the receiver then restores this session
+        // with a blank screen; its shell and PTY still carry over.
         handoff.session_replay = match scribe_common::screen_replay::build_session_replay(&snapshot)
         {
             Ok(replay) => Some(replay),

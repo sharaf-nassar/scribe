@@ -425,64 +425,30 @@ async fn environment_identity_survives_handoff_restore_and_reexport() {
 }
 
 #[tokio::test]
-async fn v4_legacy_handoff_snapshot_is_restored_durably() {
-    // v4 compat path: the sender populated `snapshot` (legacy), not
-    // `session_replay`. On first attach we feed the snapshot through
-    // AnsiProcessor into the Term, then every attach sees the same content.
+async fn replayless_handoff_session_restores_blank_and_ignores_the_legacy_snapshot() {
+    // `make_handoff_state` fills the retired v4 `snapshot` field (alt screen
+    // on, cursor hidden) and carries no `session_replay`. No sender of an
+    // accepted handoff version produces that, so the receiver must not read
+    // the field: the session is kept and its Term starts blank.
     let (state, masters, _slaves) = make_handoff_state(1);
     let session_id = state.sessions[0].session_id;
+    assert!(state.sessions[0].snapshot.is_some());
+    assert!(state.sessions[0].session_replay.is_none());
 
-    let sm = Arc::new(SessionManager::restore_from_handoff(&state, masters, 100).unwrap());
-    let wm = Arc::new(RwLock::new(WorkspaceManager::new(vec![])));
-    let registry = ipc_server::new_live_session_registry();
+    let sm = SessionManager::restore_from_handoff(&state, masters, 100).unwrap();
+    let restored = sm.take_session(session_id).await.expect("a replay-less session is kept");
 
-    let shares = ipc_server::new_window_shares();
-    let git_ref_watcher = Arc::new(GitRefWatcherControl::new(false));
-    ipc_server::activate_pending_sessions(&sm, &wm, &registry, &shares, &git_ref_watcher).await;
-    wait_registry_count(&registry, 1).await;
+    // What an attaching client is sent is the Term's own (blank) state.
+    let term_commit = ipc_server::TermCommit::default();
+    let (replay, _) = crate::attach_flow::take_session_replay(&restored.term, &term_commit)
+        .await
+        .expect("take_session_replay");
+    assert!(!replay.alt_screen, "the legacy snapshot's alt screen must not be applied");
+    assert!(replay.cursor_visible, "the legacy snapshot's hidden cursor must not be applied");
 
-    // The legacy handoff snapshot had alt_screen=true and cursor_visible=false.
-    // A blank Term would have alt_screen=false and cursor_visible=true.
-    {
-        let live = registry.read().await;
-        let session = live.get(&session_id).unwrap();
-        assert!(
-            session.handoff_snapshot.is_some(),
-            "v4 handoff snapshot should be stored in LiveSession pending first attach"
-        );
-    }
-
-    // Simulate what handle_attach_sessions does: take_session_replay.
-    let (term, term_commit) = {
-        let live = registry.read().await;
-        let session = live.get(&session_id).unwrap();
-        (Arc::clone(&session.term), Arc::clone(&session.term_commit))
-    };
-    let (first, _) =
-        crate::attach_flow::take_session_replay(session_id, &term, &term_commit, &registry)
-            .await
-            .expect("first take_session_replay");
-    assert!(first.alt_screen, "first attach should see legacy snapshot (alt_screen=true)");
-    assert!(
-        !first.cursor_visible,
-        "first attach should see legacy snapshot (cursor_visible=false)"
-    );
-
-    // Second attach MUST see the same content — the snapshot was fed into
-    // the Term durably. This is the regression guard against the
-    // pre-v5 "first-attach-only" bug.
-    let (second, _) =
-        crate::attach_flow::take_session_replay(session_id, &term, &term_commit, &registry)
-            .await
-            .expect("second take_session_replay");
-    assert!(
-        second.alt_screen,
-        "second attach must see the durably-restored Term (alt_screen=true)"
-    );
-    assert!(
-        !second.cursor_visible,
-        "second attach must see the durably-restored Term (cursor_visible=false)"
-    );
+    let term = restored.term.lock().await;
+    let rows = visible_rows(&term);
+    assert!(rows.iter().all(String::is_empty), "the restored Term must be blank: {rows:?}");
 }
 
 #[tokio::test]
@@ -496,12 +462,8 @@ async fn restore_from_handoff_v5_replay_populates_term_durably() {
 
     let sm = SessionManager::restore_from_handoff(&state, masters, 100).unwrap();
 
-    // v5 path must NOT store a handoff_snapshot — the Term carries state.
+    // The Term carries the restored state; nothing is parked for first attach.
     let restored = sm.take_session(session_id).await.expect("restored session");
-    assert!(
-        restored.handoff_snapshot.is_none(),
-        "v5 replay restore must leave handoff_snapshot None; the Term owns the state"
-    );
 
     // Snapshotting the restored Term must reproduce the source's cells.
     let restored_term = restored.term.lock().await;

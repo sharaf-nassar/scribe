@@ -2,7 +2,6 @@ use std::collections::HashSet;
 use std::os::fd::OwnedFd;
 use std::sync::Arc;
 
-use alacritty_terminal::grid::Dimensions;
 use futures_util::future::join_all;
 use tokio::sync::{Mutex, Semaphore};
 use tracing::{info, warn};
@@ -59,7 +58,6 @@ struct AttachEntry {
     image_sharing: SharedImageSharing,
     resize_fd: Arc<OwnedFd>,
     target_dims: Option<TerminalSize>,
-    has_handoff_snapshot: bool,
     exit_gate: Arc<crate::session_exit::SessionExitGate>,
 }
 
@@ -79,7 +77,6 @@ impl From<AttachSessionData> for AttachEntry {
             image_sharing: data.image_sharing,
             resize_fd: data.resize_fd,
             target_dims: data.target_dims,
-            has_handoff_snapshot: data.has_handoff_snapshot,
             exit_gate: data.exit_gate,
         }
     }
@@ -283,29 +280,24 @@ async fn send_attach_replay(
     let session_id = entry.session_id;
 
     if let Some(size) = entry.target_dims
-        && !entry.has_handoff_snapshot
+        && size.has_grid()
     {
-        // Handoff-restored sessions replay the preserved pre-upgrade snapshot
-        // first; resizing before that replay can make a live foreground
-        // process redraw and overwrite the restored history immediately.
-        if size.has_grid() {
-            let target = TerminalGridTarget {
-                session_id,
-                term: Arc::clone(&entry.term),
-                images: Arc::clone(&entry.terminal_images),
-                client_writer: Arc::clone(&entry.client_writer),
-                sharing: Arc::clone(&entry.image_sharing),
-            };
-            resize_term(&target, size).await;
-            if let Err(error) = set_pty_winsize(entry.resize_fd.as_ref(), size) {
-                warn!(%session_id, "pre-snapshot TIOCSWINSZ failed: {error}");
-            }
-            // This apply bypasses the session's pacer, so the pacer has to be
-            // told: a size a previous client's drag left armed must not mature
-            // over the geometry this client just attached at, and the report
-            // this client sends next belongs in the window that starts here.
-            note_unpaced_resize_apply(session_id, live_sessions).await;
+        let target = TerminalGridTarget {
+            session_id,
+            term: Arc::clone(&entry.term),
+            images: Arc::clone(&entry.terminal_images),
+            client_writer: Arc::clone(&entry.client_writer),
+            sharing: Arc::clone(&entry.image_sharing),
+        };
+        resize_term(&target, size).await;
+        if let Err(error) = set_pty_winsize(entry.resize_fd.as_ref(), size) {
+            warn!(%session_id, "pre-snapshot TIOCSWINSZ failed: {error}");
         }
+        // This apply bypasses the session's pacer, so the pacer has to be
+        // told: a size a previous client's drag left armed must not mature
+        // over the geometry this client just attached at, and the report
+        // this client sends next belongs in the window that starts here.
+        note_unpaced_resize_apply(session_id, live_sessions).await;
     }
 
     send_message(
@@ -319,7 +311,7 @@ async fn send_attach_replay(
     )
     .await;
 
-    match take_session_replay(session_id, &entry.term, &entry.term_commit, live_sessions).await {
+    match take_session_replay(&entry.term, &entry.term_commit).await {
         Ok((replay, snapshot_commit)) => {
             send_message(writer, &ServerMessage::SessionReplay { session_id, replay }).await;
             snapshot_commit
@@ -341,61 +333,33 @@ async fn install_session_attachment(entry: &AttachEntry, attached_ids: &Attached
 /// Produce a `SessionReplay` for a live session — the unified primitive that
 /// both hot-reload handoff (server-to-server) and client reattach use.
 ///
-/// Drains any legacy v4 handoff snapshot into the Term exactly once, then
-/// snapshots the Term and zstd-compresses its ANSI replay. After this call,
-/// subsequent attaches and server-side grid reads see the same content — the
-/// Term is the durable source of truth.
-///
-/// The v4 legacy drain path takes a short write lock on the live-session
-/// registry to extract the `handoff_snapshot` field; the common v5 case does
-/// not need to touch the registry at all and keeps this pipeline lock-free
-/// against other parallel attaches.
+/// Snapshots the Term and zstd-compresses its ANSI replay. The Term is the
+/// durable source of truth — a handoff restore has already fed the
+/// predecessor's replay into it — so every attach and every server-side grid
+/// read sees the same content, and this pipeline never touches the
+/// live-session registry.
 ///
 /// Returns the replay together with the commit-cursor value it was taken at,
 /// read inside the same `Term` critical section as the snapshot — the single
 /// atom that lets a buffering sink tell the frames this replay already contains
 /// from the frames it is missing.
 ///
-/// Everything after the registry lock runs on the blocking pool: the grid copy,
+/// The build itself runs on the blocking pool: the grid copy,
 /// the ANSI encode and the zstd pass are tens of milliseconds of pure CPU at
 /// realistic geometries, and leaving them on a runtime worker stalled every
 /// other session's I/O on that thread for the duration. The `Term` lock is
 /// still acquired asynchronously and simply carried into the blocking task, so
 /// the lock ordering and the snapshot/commit atomicity are unchanged.
 pub async fn take_session_replay(
-    session_id: SessionId,
     term: &Arc<Mutex<alacritty_terminal::Term<scribe_pty::event_listener::ScribeEventListener>>>,
     term_commit: &TermCommit,
-    live_sessions: &LiveSessionRegistry,
 ) -> std::io::Result<(SessionReplay, u64)> {
-    let legacy_snapshot = {
-        let mut registry = live_sessions.write().await;
-        registry
-            .get_mut(&session_id)
-            .and_then(crate::ipc_server::LiveSession::take_handoff_snapshot)
-    };
-
-    let mut guard = Arc::clone(term).lock_owned().await;
-    // Safe to read here rather than after the drain below: only the owning PTY
-    // reader advances the cursor, and it cannot while this guard is held.
+    let guard = Arc::clone(term).lock_owned().await;
+    // Only the owning PTY reader advances the cursor, and it cannot while this
+    // guard is held, so this value is exactly what the snapshot below reflects.
     let commit = term_commit.get();
 
     tokio::task::spawn_blocking(move || {
-        if let Some(snapshot) = legacy_snapshot {
-            let ansi = scribe_common::screen_replay::snapshot_to_ansi(&snapshot);
-            let mut processor: vte::ansi::Processor = vte::ansi::Processor::new();
-            processor.advance(&mut *guard, &ansi);
-
-            // This branch can drain a snapshot through replay bytes produced by
-            // the previous server. Normalize any pre-RIS ED-2 history to the
-            // snapshot's authoritative count, then restore the configured cap.
-            let scrollback_cap = guard.grid().history_size();
-            let kept = (snapshot.scrollback_rows as usize).min(scrollback_cap);
-            let grid = guard.grid_mut();
-            grid.update_history(kept);
-            grid.update_history(scrollback_cap);
-        }
-
         let snapshot = snapshot_term(&guard);
         drop(guard);
         build_session_replay(&snapshot).map(|replay| (replay, commit))
@@ -476,7 +440,6 @@ mod tests {
             )),
             resize_fd: Arc::new(std::fs::File::open("/dev/null").unwrap().into()),
             target_dims: None,
-            has_handoff_snapshot: false,
             exit_gate: Arc::new(crate::session_exit::SessionExitGate::new()),
         }
     }

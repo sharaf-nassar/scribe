@@ -219,11 +219,13 @@ pub struct HandoffSession {
     pub cell_width: u16,
     #[serde(default)]
     pub cell_height: u16,
+    /// Retired v4 per-cell screen payload, kept only so the wire shape stays
+    /// stable for N-1 peers. Every sender since v5 writes `None`, and v4 is
+    /// below the accepted handoff versions, so receivers never read it.
     pub snapshot: Option<ScreenSnapshot>,
-    /// v5 replay payload (zstd-compressed ANSI produced by `snapshot_to_ansi`).
-    /// v5+ senders populate this and leave `snapshot` at None. v4 senders leave
-    /// this at None and populate `snapshot`. Receivers prefer `session_replay`
-    /// when present and fall through to `snapshot` otherwise.
+    /// Replay payload (zstd-compressed ANSI produced by `snapshot_to_ansi`),
+    /// the only carrier of pre-handoff screen content. A session whose replay
+    /// is absent or undecodable is restored with a blank screen.
     #[serde(default)]
     pub session_replay: Option<SessionReplay>,
     /// Last-known terminal title. `#[serde(default)]` for backward compat with
