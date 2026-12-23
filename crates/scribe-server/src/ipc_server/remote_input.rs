@@ -4,9 +4,9 @@
 use super::{
     Arc, ClientDispatchContext, ClientMessage, ConnState, FOCUS_GAINED, FOCUS_LOST, HashMap,
     LegacyInputData, LegacyInputHandles, MAX_KEY_INPUT_BYTES, SessionId, VecDeque, WindowId,
-    attached_contains, connection_may_type, focus_reporting, legacy_input_bytes, owned_session_id,
-    prepare_focus_event, prepare_key_input, prepare_paste_input, session_message_is_authorized,
-    session_owned_by_window, share_connection_may_type,
+    attached_contains, connection_may_type, focus_reporting, guard, legacy_input_bytes,
+    owned_session_id, prepare_focus_event, prepare_key_input, prepare_paste_input,
+    session_message_is_authorized, session_owned_by_window, share_connection_may_type,
 };
 use futures_util::{StreamExt as _, future::BoxFuture, stream::FuturesUnordered};
 use std::borrow::Cow;
@@ -30,13 +30,9 @@ pub(super) struct Pending<'a> {
     paste_bytes: usize,
 }
 
+/// Whether a remote connection queues `msg` here instead of dispatching it.
 pub(super) fn is_input(msg: &ClientMessage) -> bool {
-    matches!(
-        msg,
-        ClientMessage::KeyInput { .. }
-            | ClientMessage::PasteInput { .. }
-            | ClientMessage::FocusChanged { .. }
-    )
+    guard(msg).is_ordered_input()
 }
 
 impl<'a> Pending<'a> {
