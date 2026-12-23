@@ -93,7 +93,7 @@ echo "PHASE 3 PASS: optional fields accepted, context % rendered"
 # ── Phase 3b: shell return clears dismissed attention chrome ─────────────
 # Enter dismisses the visible attention state before it releases `read`. The
 # following shell PromptStart must still clear retained prompt/provider chrome.
-hold_ai_state "$HELPER --provider=claude_code --event=state_changed --state=waiting_for_input; $HELPER --provider=claude_code --event=prompt_received --text='exit lifecycle probe'; $HELPER --provider=claude_code --event=context_changed --fill-percent=52"
+hold_ai_state "$HELPER --provider=claude_code --event=state_changed --state=waiting_for_input; printf '%s' '{\"text\":\"exit lifecycle probe\"}' | $HELPER --provider=claude_code --event=prompt_received --payload-stdin; $HELPER --provider=claude_code --event=context_changed --fill-percent=52"
 if ! chrome_wait "52%"; then
     echo "PHASE 3B FAIL: attention chrome never appeared, cannot test shell-return cleanup"
     printf 'chrome was:\n%s\n' "$CHROME"
@@ -169,7 +169,7 @@ scribe-test send "$NO_SHELL_SESSION" \
 scribe-test wait-output "$NO_SHELL_SESSION" "hook-env-ready"
 
 scribe-test send "$NO_SHELL_SESSION" \
-    "$HELPER --provider=codex_code --event=state_changed --state=processing; $HELPER --provider=codex_code --event=prompt_received --text='no shell integration'; $HELPER --provider=codex_code --event=context_changed --fill-percent=77; echo no-shell-hooked; read -r; $HELPER --provider=codex_code --event=state_cleared; echo session-end-cleared\n"
+    "$HELPER --provider=codex_code --event=state_changed --state=processing; printf '%s' '{\"text\":\"no shell integration\"}' | $HELPER --provider=codex_code --event=prompt_received --payload-stdin; $HELPER --provider=codex_code --event=context_changed --fill-percent=77; echo no-shell-hooked; read -r; $HELPER --provider=codex_code --event=state_cleared; echo session-end-cleared\n"
 scribe-test wait-output "$NO_SHELL_SESSION" "no-shell-hooked"
 chrome_wait "77%" "$NO_SHELL_SESSION" || {
     echo "PHASE 8 FAIL: hook chrome did not appear without shell integration"

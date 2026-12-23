@@ -304,8 +304,9 @@ PROMPT_H=28
 PROMPT_Y="$GRID_Y"
 crop_band /output/chrome-bands-01-filled.png /output/chrome-bands-prompt-before.png \
     "$PROMPT_Y" "$PROMPT_H"
-SCRIBE_HOOK_SOCK="$HOOK_SOCK" SCRIBE_SESSION_ID="$SESSION" scribe-hook-helper \
-    --provider=claude_code --event=prompt_received --text="$PROMPT_TEXT"
+printf '{"text":"%s"}' "$PROMPT_TEXT" \
+    | SCRIBE_HOOK_SOCK="$HOOK_SOCK" SCRIBE_SESSION_ID="$SESSION" scribe-hook-helper \
+        --provider=claude_code --event=prompt_received --payload-stdin
 sleep 1.5
 shot /output/chrome-bands-02-prompt.png
 crop_band /output/chrome-bands-02-prompt.png /output/chrome-bands-prompt-after.png \
