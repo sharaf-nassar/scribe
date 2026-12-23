@@ -11656,9 +11656,9 @@ async fn handle_config_reloaded(server: &IpcServerState) {
     } else {
         Vec::new()
     };
-    apply_reload_to_sessions(&sessions, &term_config, new_scrollback, &cfg).await;
     let sessions_len = sessions.len();
     drop(sessions);
+    apply_reload_to_sessions(live_sessions, &term_config, new_scrollback, &cfg).await;
 
     for cwd in github_ci_cwds {
         observe_git_repository(&server.git_ref_watcher, &cwd);
@@ -11717,19 +11717,54 @@ fn apply_image_master_switch(enabled: bool, sessions: &HashMap<SessionId, LiveSe
     releasing
 }
 
+/// The handles a config reload updates on one session, cloned out of the
+/// registry so its `Term` lock is awaited with the registry guard released.
+struct ReloadTarget {
+    session_id: SessionId,
+    term: Arc<Mutex<alacritty_terminal::Term<scribe_pty::event_listener::ScribeEventListener>>>,
+    scrollback_lines: Arc<AtomicUsize>,
+    preserve_ai_scrollback: Arc<AtomicBool>,
+    clipboard_command_tx: tokio::sync::mpsc::UnboundedSender<ClipboardCommand>,
+}
+
+impl LiveSession {
+    /// Clone the handles [`apply_reload_to_sessions`] needs, so the reload
+    /// walk can await each `Term` lock after the registry guard is dropped.
+    fn stage_for_reload(&self, session_id: SessionId) -> ReloadTarget {
+        ReloadTarget {
+            session_id,
+            term: Arc::clone(&self.term),
+            scrollback_lines: Arc::clone(&self.scrollback_lines),
+            preserve_ai_scrollback: Arc::clone(&self.preserve_ai_scrollback),
+            clipboard_command_tx: self.clipboard_command_tx.clone(),
+        }
+    }
+}
+
 /// Apply a reloaded server config to every live session: refresh the
 /// alacritty `TermConfig`, the scrollback cap, the AI-scrollback flag, and
 /// the OSC 52 `ClipboardPolicyConfig` snapshot (FR-010). Extracted from
 /// [`handle_config_reloaded`] so the parent stays below the cognitive-
 /// complexity budget while keeping the per-session fan-out in one place.
+///
+/// The caller must not hold a registry guard. The handles are cloned under a
+/// read guard that is released before the walk: each `Term` lock is awaited,
+/// and a `Term` can be held for a whole replay build, so holding the registry
+/// across the walk would stall every attach, create, and close behind it (see
+/// [`LiveSessionRegistry`]).
 async fn apply_reload_to_sessions(
-    sessions: &HashMap<SessionId, LiveSession>,
+    live_sessions: &LiveSessionRegistry,
     term_config: &alacritty_terminal::term::Config,
     new_scrollback: usize,
     cfg: &crate::config::ScribeConfig,
 ) {
+    let staged: Vec<ReloadTarget> = {
+        let sessions = live_sessions.read().await;
+        sessions.iter().map(|(&id, session)| session.stage_for_reload(id)).collect()
+    };
     let clipboard_policy = cfg.clipboard_policy.clone();
-    for (session_id, session) in sessions {
+    for session in staged {
+        let session_id = session.session_id;
         session.term.lock().await.set_options(term_config.clone());
         session.scrollback_lines.store(new_scrollback, Ordering::Relaxed);
         session
@@ -21844,6 +21879,46 @@ mod tests {
             ));
         };
         tokio::join!(serving, exercise);
+    }
+
+    /// A config reload waits on each session's `Term`, which a replay build
+    /// can hold for a long time. It must wait without the registry guard, or
+    /// one queued registry writer stalls every keystroke and attach behind it.
+    #[tokio::test]
+    async fn a_config_reload_waits_for_a_busy_term_without_the_registry_guard() {
+        let fixture = transfer_fixture([None, None]).await;
+        let live_sessions = &fixture.server.live_sessions;
+        let handles = |sessions: &HashMap<SessionId, LiveSession>, id: SessionId| {
+            let session = &sessions[&id];
+            (Arc::clone(&session.scrollback_lines), Arc::clone(&session.preserve_ai_scrollback))
+        };
+        let (busy_term, left, right) = {
+            let sessions = live_sessions.read().await;
+            (
+                Arc::clone(&sessions[&fixture.left_session].term),
+                handles(&sessions, fixture.left_session),
+                handles(&sessions, fixture.right_session),
+            )
+        };
+        let mut cfg = crate::config::ScribeConfig::default();
+        cfg.ai_terminal.preserve_ai_scrollback = false;
+        let term_config = build_term_config(7);
+
+        let held = busy_term.lock().await;
+        let reload = apply_reload_to_sessions(live_sessions, &term_config, 7, &cfg);
+        tokio::pin!(reload);
+        assert!(futures_util::poll!(&mut reload).is_pending(), "the reload must wait for the Term");
+        assert!(
+            live_sessions.try_write().is_ok(),
+            "a registry writer must not queue behind a reload waiting on a Term"
+        );
+
+        drop(held);
+        reload.await;
+        for (scrollback_lines, preserve_ai_scrollback) in [left, right] {
+            assert_eq!(scrollback_lines.load(Ordering::Relaxed), 7);
+            assert!(!preserve_ai_scrollback.load(Ordering::Relaxed));
+        }
     }
 
     /// A failed `accept` must park the accept loop for the backoff, not hand
