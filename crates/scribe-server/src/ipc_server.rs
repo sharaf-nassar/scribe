@@ -485,6 +485,59 @@ impl AttachedSinks {
         self.sinks.retain(|s| !Arc::ptr_eq(&s.writer, writer));
         self.sinks.len() != before
     }
+
+    /// Whether `writer`'s connection has a sink attached here (`Arc::ptr_eq`).
+    fn contains(&self, writer: &SharedWriter) -> bool {
+        self.sinks.iter().any(|s| Arc::ptr_eq(&s.writer, writer))
+    }
+
+    /// Deliver one frame to `writer`'s sink alone, by its attach state exactly
+    /// as [`AttachedSinks::fan_out`] would. A no-op when that connection has
+    /// no sink here.
+    fn deliver_to(&mut self, writer: &SharedWriter, commit: Option<u64>, msg: &ServerMessage) {
+        if let Some(sink) = self.sinks.iter_mut().find(|sink| Arc::ptr_eq(&sink.writer, writer)) {
+            deliver_frame(sink, commit, msg);
+        }
+    }
+
+    /// Put every `Live` sink `recipient` selects back into `Buffering`, so its
+    /// output queues behind the repair replay about to be captured, and return
+    /// those sinks' writers. The caller releases each with
+    /// [`AttachedSinks::finish_attach`], whether or not the replay was built.
+    fn begin_repair(&mut self, recipient: &RepairTarget<'_>) -> Vec<SharedWriter> {
+        let mut writers = Vec::new();
+        for sink in &mut self.sinks {
+            if matches!(sink.state, SinkState::Live)
+                && match recipient {
+                    RepairTarget::All => true,
+                    RepairTarget::Request(writer) => Arc::ptr_eq(writer, &sink.writer),
+                    RepairTarget::Overflow { queue, .. } => Arc::ptr_eq(queue, &sink.queue.0),
+                }
+            {
+                sink.state = SinkState::Buffering(BufferedFrames::default());
+                writers.push(Arc::clone(&sink.writer));
+            }
+        }
+        writers
+    }
+
+    /// Queue the repair replay to each of `writers`' sinks, ahead of whatever
+    /// they buffered since [`AttachedSinks::begin_repair`]. An overflow repair
+    /// that also shed image deltas leaves the sink owing a combined replay.
+    fn queue_repair(
+        &mut self,
+        writers: &[SharedWriter],
+        replay: &ServerMessage,
+        recipient: &RepairTarget<'_>,
+    ) {
+        for sink in &mut self.sinks {
+            if writers.iter().any(|writer| Arc::ptr_eq(writer, &sink.writer)) {
+                sink.queue.enqueue(replay);
+                sink.owes_image_replay |=
+                    matches!(recipient, RepairTarget::Overflow { with_images: true, .. });
+            }
+        }
+    }
 }
 
 /// Hold a replay burst for a sink still awaiting its attach replay, reporting
@@ -2488,6 +2541,14 @@ impl OutputSink {
     fn shutdown(&self) {
         self.0.lock().closed = true;
         self.0.notify.notify_one();
+    }
+
+    /// Resolves once this connection's output has failed: a write error, a
+    /// resync that could not be built, or a backlog over every bound. The
+    /// connection's read loop waits on it, so a failed writer also releases
+    /// the reader and its participant.
+    fn failed(&self) -> impl Future<Output = ()> + '_ {
+        self.0.failed.notified()
     }
 }
 
@@ -6202,7 +6263,7 @@ where
         let read = tokio::select! {
             biased;
             () = await_sever(sever_rx.as_mut()) => return LoopExit::Severed,
-            () = output.0.failed.notified() => return LoopExit::Disconnected,
+            () = output.failed() => return LoopExit::Disconnected,
             // Observe an already closed socket before starting any queued work.
             read = read_client_frame(reader, idle_timeout) => read,
             () = inputs.drive(), if is_remote => return LoopExit::Disconnected,
@@ -6255,7 +6316,7 @@ where
             let exit = tokio::select! {
                 biased;
                 () = await_sever(sever_rx.as_mut()) => LoopExit::Severed,
-                () = output.0.failed.notified() => LoopExit::Disconnected,
+                () = output.failed() => LoopExit::Disconnected,
                 () = inputs.drive(), if is_remote => LoopExit::Disconnected,
                 () = &mut dispatch => continue,
             };
@@ -10258,18 +10319,7 @@ async fn repair_session(
     let order = Arc::clone(&lock_sinks(&sinks).replay_order);
     let _order = order.lock().await;
     let mut buffer = RepairBuffer { sinks: &sinks, session_id, writers: Vec::new(), commit: 0 };
-    for sink in &mut lock_sinks(&sinks).sinks {
-        if matches!(sink.state, SinkState::Live)
-            && match recipient {
-                RepairTarget::All => true,
-                RepairTarget::Request(writer) => Arc::ptr_eq(writer, &sink.writer),
-                RepairTarget::Overflow { queue, .. } => Arc::ptr_eq(queue, &sink.queue.0),
-            }
-        {
-            sink.state = SinkState::Buffering(BufferedFrames::default());
-            buffer.writers.push(Arc::clone(&sink.writer));
-        }
-    }
+    buffer.writers = lock_sinks(&sinks).begin_repair(&recipient);
     if buffer.writers.is_empty() {
         return Ok(());
     }
@@ -10278,13 +10328,7 @@ async fn repair_session(
     drop(images.lock().await);
     let (replay, commit) = crate::attach_flow::take_session_replay(&term, &cursor).await?;
     let message = ServerMessage::SessionReplay { session_id, replay };
-    for sink in &mut lock_sinks(&sinks).sinks {
-        if buffer.writers.iter().any(|writer| Arc::ptr_eq(writer, &sink.writer)) {
-            sink.queue.enqueue(&message);
-            sink.owes_image_replay |=
-                matches!(recipient, RepairTarget::Overflow { with_images: true, .. });
-        }
-    }
+    lock_sinks(&sinks).queue_repair(&buffer.writers, &message, &recipient);
     buffer.commit = commit;
     drop(buffer);
     if matches!(recipient, RepairTarget::Overflow { .. }) {
@@ -10548,14 +10592,10 @@ async fn handle_subscribe(
                 send_to_client(&session.handles.client_writer, None, &msg);
                 changed = true;
             }
-        } else if let Some(cwd) = session.meta.cwd.as_ref()
-            && let Some(sink) = lock_sinks(&session.handles.client_writer)
-                .sinks
-                .iter_mut()
-                .find(|sink| Arc::ptr_eq(&sink.writer, writer))
-        {
+        } else if let Some(cwd) = session.meta.cwd.as_ref() {
             // A cached reply is for this sink alone, including during attach buffering.
-            deliver_frame(sink, None, &ServerMessage::CwdChanged { session_id, cwd: cwd.clone() });
+            let message = ServerMessage::CwdChanged { session_id, cwd: cwd.clone() };
+            lock_sinks(&session.handles.client_writer).deliver_to(writer, None, &message);
         }
     }
     changed
@@ -14854,7 +14894,7 @@ async fn publish_cwd_report(
             window.and_then(|id| shares.get(&id)).into_iter().flat_map(|s| s.participants.values());
         for participant in participants {
             let Some(queue) = &participant.cwd_queue else { continue };
-            if sinks.sinks.iter().any(|s| Arc::ptr_eq(&s.writer, &participant.writer)) {
+            if sinks.contains(&participant.writer) {
                 continue;
             }
             queue.enqueue(&message);
