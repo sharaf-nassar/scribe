@@ -858,7 +858,7 @@ The GPUI rebuild ports the winit  spec-011 gate so a risky paste is parked behin
 
  is the byte-for-byte classifier port: it returns  iff the content has a line break (`\n`/`\r`) or a non-tab control/escape character.  is a `gpui::Entity` whose `request` emits  `Confirm` (and parks a ) only when the `terminal.paste_confirmation` config is on, the focused pane has NOT enabled bracketed paste, and the content classifies as risky; otherwise it emits `Send`. The enabled and bracketed checks short-circuit before classification so the common path adds no work.
 
-[[crates/scribe-client/src/main.rs#TerminalView#request_paste_into]] tries to read the target pane's live bracketed-paste mode. While the parser holds the stream lock, the gate treats that mode as off. A stale published bit must not bypass confirmation. Confirm sends the parked bytes and cancel discards them.
+[[crates/scribe-client/src/main.rs#TerminalView#request_paste_into]] tries to read the target pane's live bracketed-paste mode. While the parser holds the stream lock, the gate treats that mode as off. A stale published bit must not bypass confirmation. Confirm sends the parked bytes and cancel discards them. The target session is parked with the bytes ([[crates/scribe-client/src/paste.rs#ParkedPaste]]) and carried on `Send`, so confirming delivers to the session the confirmation was shown for even when another paste went through in between; it used to sit in one view field that the later paste overwrote, sending the confirmed text to the focused pane instead.
 
 ### Bell Routing
 
@@ -3207,6 +3207,14 @@ While a modal exists, [[crates/scribe-client/src/main.rs#TerminalView#ensure_foc
 The spike wires two representative modals into  — Ctrl+Shift+D opens the close dialog and Ctrl+Shift+K opens the clipboard dialog, the latter a demo with a fabricated preview that is a test seam and so claimed only under `SCRIBE_VISUAL_TEST_SEAMS` — and `tests/e2e/visual/dialogs.sh` requires both modals, their focus transitions, and safe dismissal to change the live window by bounded pixel deltas.
 
 The update confirmation is the first of the five that is a live surface rather than a demo:  routes the resolved  before dropping the overlay, so `DialogOutcome::Update` reaches  and turns into IPC (see ). The other four still only close.
+
+### One modal slot
+
+[[crates/scribe-client/src/main.rs#TerminalView#open_dialog]] keeps what a dialog's answer is owed to ([[crates/scribe-client/src/main.rs#ModalReply]]) with the dialog in the window's one modal slot, so a choice is routed with the reply that dialog was raised for.
+
+A newcomer never displaces a server-held prompt — a LAN device approval, an OSC 52 request or an agent consent. The server is holding a peer, a PTY program or an agent's call open for an answer only the user can give, and the prompt would not come back, so the newcomer is refused; a risky paste that could not show its confirmation is dropped from the gate rather than left parked. Any other open dialog gives way unanswered, which is its safe outcome, and a displaced paste confirmation cancels its parked bytes. Before this the reply lived in separate fields beside the slot: a risky paste from a tab mirror, or a server-dispatched action, replaced the prompt and its reply was silently discarded when the newcomer resolved.
+
+A server withdrawal or a retired remote connection closes a modal only when the stored reply names it, and a choice delivered by a dialog that is no longer the one in the slot is ignored. The three tests here cover the refused newcomer, a confirmed paste keeping its target session, and a withdrawal leaving other modals alone.
 
 ### Close dialog buttons and safe default
 
