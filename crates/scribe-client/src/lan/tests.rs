@@ -155,3 +155,24 @@ fn a_dial_is_named_for_the_route_it_took() {
     local.settle_dial(LanConnectOutcome::Accepted);
     assert_eq!(local.transport_label(), Some("Local network"));
 }
+
+// @lat: [[test#GPUI Client Headless Suites#GPUI LAN chrome#A new dial forgets the last outcome]]
+#[test]
+fn a_new_dial_forgets_the_outcome_of_the_last_one() {
+    let mut lan = LanChrome::new();
+    lan.begin_dial(PeerTransport::Tailnet);
+    lan.settle_dial(LanConnectOutcome::Accepted);
+    assert_eq!(lan.transport_label(), Some("Tailscale"));
+
+    // The redial has not reached its handshake, so it has settled nothing. A
+    // failure before then (no route to the host) must not leave the window
+    // claiming the route the previous dial was accepted over.
+    lan.begin_dial(PeerTransport::Tailnet);
+    assert_eq!(lan.dial(), LanDialStatus::Idle);
+    assert!(lan.transport_label().is_none());
+
+    // Nor does an old refusal describe the new attempt.
+    lan.settle_dial(LanConnectOutcome::Refused(LanRefusal::Declined));
+    lan.begin_dial(PeerTransport::Tailnet);
+    assert!(lan.status_line().is_none());
+}

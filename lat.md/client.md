@@ -230,6 +230,14 @@ The local IPC supervisor redials an upgraded server without restarting the GPUI 
 
 [[crates/scribe-client/src/main.rs#supervise_connection]] retains one window's IPC queues across a local server handoff, redials with bounded backoff, and sends `Hello` plus `ListSessions` before queued UI traffic. A successful connection resets the backoff from at most 2 s to 100 ms. [[crates/scribe-client/src/main.rs#local_step]] decides what follows from how the connection ended: it stops when the reader reports this window's acknowledged close, redials at once for a reclaim, and otherwise backs off. [[crates/scribe-client/src/main.rs#on_session_list]] rebuilds the registry, workspace metadata and tab strip, then reattaches retained panes. [[client#Remote Control#Reconnect State Machine|Remote desktops]] have a separate retry policy because a network interruption can change which machine answers.
 
+#### Connection-scoped state
+
+What a window holds only on one connection's word is forgotten in one place, [[crates/scribe-client/src/main.rs#begin_connection]], before every `Hello` on either transport.
+
+[[crates/scribe-client/src/main.rs#ConnectionScoped]] is replaced whole there, so a field added to it cannot survive a redial. It holds the four capabilities that gate what this client sends ([[crates/scribe-client/src/main.rs#ConnectionCaps]]: Pi provider metadata, workspace tear-out, workspace move, tab transfer) and the agent-activity set. A request queued during an outage is written after the handshake, so a stale grant would send the next server a frame it never agreed to. The same function makes the sink wait for the new `Welcome` before input leaves, and retires the lost-control banner and the severance reason. The server repeats `WindowTakenOver` right after `Welcome` on every connection that lands on a window someone else holds, and a local claim that got a window is never told it was displaced, so a banner kept across a local redial froze a window that owned itself.
+
+Three kinds of state are deliberately elsewhere. The other `Welcome` answers stay with their owners until the next `Welcome` replaces them: clipboard gating only admits inbound frames, and clearing the Beads capabilities would close open panels and discard the in-flight writes a reconnect reconciles. What a stream leaves behind when it ends (the unprovable create origin, unsent input, in-flight transfers) is handled where the stream ends, because it must not run for a dial that produced no stream. A remote desktop additionally retires clipboard jobs and consent prompts ([[client#Remote Control#Reconnect State Machine]]).
+
 #### Frames from a newer server
 
 The reader skips a frame whose message type this build has no name for, instead of ending the connection on it. Every other undecodable frame still ends the connection.
@@ -1084,7 +1092,9 @@ Agent-dispatched actions run through the same foreground handlers as keyboard, p
 
 ### Session activity indicator
 
-The client mirrors server `AgentActivity` edges into a per-session set and derives tab data from it; it does not invent timers or clear activity locally.
+The client mirrors server `AgentActivity` edges into a per-session set and derives tab data from it; it does not invent timers.
+
+The set is part of [[crates/scribe-client/src/main.rs#ConnectionScoped]], so it is emptied before every `Hello`. The server sends edges only and replays none on a new connection. A set carried across a redial therefore kept an indicator lit, until the session exited, for a lease whose clear was sent while the window was away. The cost of emptying it is the opposite, smaller error: an agent still holding its lease across the redial shows no indicator until its next active edge. Closing that needs the server to replay active sessions after `SessionList`.
 
 [[crates/scribe-client/src/titlebar.rs#agent_active_glyph]] renders a leading `◆` in the accent color before the existing AI dot. Both indicators are `flex_none` siblings of the flexed title, so they keep their room and the title truncates around them rather than being budgeted against a fixed column count. The same children are used in the top titlebar and lower split-region tab bars. [[crates/scribe-client/src/titlebar.rs#tab_accessible_label]] appends “agent active” to the AccessKit name.
 
@@ -1190,7 +1200,7 @@ The whole surface is verified against the running app, not headlessly: see .
 
 The feature-013 tailnet surface is live in the terminal window: Tailscale and its machines are probed, a displaced window freezes under a reclaim banner, `SCRIBE_REMOTE_DIAL` reaches a peer, and automation actions round trip.
 
-[[crates/scribe-client/src/remote_chrome.rs#RemoteChrome]] is the one piece of state the IPC reader and the GPUI view share for all of it, the tailnet twin of [[crates/scribe-client/src/lan.rs#LanChrome]]. It holds the last `RemotePeerList`, the [[crates/scribe-client/src/remote_chrome.rs#RemoteEnvSummary]] from the last `RemoteEnv`, the displaced state, the typed severance reason, and the queue of inbound automation actions. A dial this client makes is not kept here: it is the same on both routes and lives in `LanChrome`. Its one-line [[crates/scribe-client/src/remote_chrome.rs#RemoteChrome#status_line]] reports only actionable warnings and errors, which the reader logs as window status; nothing renders it. Healthy peer counts stay in the picker.
+[[crates/scribe-client/src/remote_chrome.rs#RemoteChrome]] is the one piece of state the IPC reader and the GPUI view share for all of it, the tailnet twin of [[crates/scribe-client/src/lan.rs#LanChrome]]. It holds the last `RemotePeerList`, the [[crates/scribe-client/src/remote_chrome.rs#RemoteEnvSummary]] from the last `RemoteEnv`, the displaced state, the typed severance reason, and the queue of inbound automation actions. The displaced state and the severance reason describe one connection, so [[crates/scribe-client/src/remote_chrome.rs#RemoteChrome#retire_link]] drops those two before each `Hello` and keeps the rest; a redial once replaced the whole value and lost queued actions with it. A dial this client makes is not kept here: it is the same on both routes and lives in `LanChrome`. Its one-line [[crates/scribe-client/src/remote_chrome.rs#RemoteChrome#status_line]] reports only actionable warnings and errors, which the reader logs as window status; nothing renders it. Healthy peer counts stay in the picker.
 
 ### Startup probe: Tailscale and its machines
 
@@ -1212,7 +1222,7 @@ The probe once also learned the Tailscale account this machine was signed in to,
 
 With `SCRIBE_REMOTE_DIAL` set, the client reaches a peer at its Tailscale address instead of the local Unix socket, by the same mutual TLS and device approval as a peer on the local network ([[client#Remote Control#LAN Dial]]).
 
-[[crates/scribe-client/src/remote_dial.rs#target_from_env]] reads both dial hooks and names the route each stands for. The route sets the default port (46061 for Tailscale, 46062 for the local network), what a failed dial is called on the status bar, and the accepted route's status label ([[crates/scribe-client/src/lan.rs#LanChrome#transport_label]]). The local network wins a double-set, as the preferred route to the same machine. Both routes use [[crates/scribe-client/src/main.rs#dial_remote]].
+[[crates/scribe-client/src/remote_dial.rs#target_from_env]] reads both dial hooks and names the route each stands for. The route sets the default port (46061 for Tailscale, 46062 for the local network), what a failed dial is called on the status bar, and the accepted route's status label ([[crates/scribe-client/src/lan.rs#LanChrome#transport_label]]). [[crates/scribe-client/src/lan.rs#LanChrome#begin_dial]] forgets the previous dial's outcome, so a redial that fails before its handshake no longer reports the route the last dial was accepted over. The local network wins a double-set, as the preferred route to the same machine. Both routes use [[crates/scribe-client/src/main.rs#dial_remote]].
 
 Tailscale had a dial of its own until 2026-12-19: plain TCP and a `RemoteHandshake` preamble, with no identity for this process to present because the owning side asked Tailscale's WhoIs who was calling. That rule admitted nobody on a tagged machine ([[server#Remote Control]]), so the dial went with it.
 

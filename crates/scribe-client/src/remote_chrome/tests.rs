@@ -117,3 +117,28 @@ fn correlated_action_reserves_capacity_without_dropping_older_work() {
     );
     assert_eq!(drained.first().and_then(|action| action.correlation_id), Some(0));
 }
+
+// @lat: [[test#GPUI Client Headless Suites#GPUI remote chrome#A retired link keeps what is the window's]]
+#[test]
+fn a_retired_link_forgets_its_standing_and_keeps_what_is_the_windows() {
+    let mut remote = RemoteChrome::new();
+    remote.set_env(RemoteEnvSummary { tailscale_detected: true });
+    remote.set_peers(vec![peer("desk", true)]);
+    assert!(remote.queue_correlated_action(7, AutomationAction::NewTab));
+    remote.displace(LostControlState::new("desk-mini".to_owned()));
+    remote.sever(LanRefusal::Disabled);
+
+    remote.retire_link();
+
+    // What the old connection said about itself is gone with it.
+    assert!(remote.displaced().is_none());
+    assert_eq!(remote.severed(), None);
+    assert!(remote.status_line().is_none());
+    assert!(!remote.reclaim());
+    // The machine's peers and the reserved automation slot are not the link's.
+    assert_eq!(remote.peers().len(), 1);
+    assert!(matches!(
+        remote.take_action(),
+        Some(QueuedAction { action: AutomationAction::NewTab, correlation_id: Some(7) })
+    ));
+}

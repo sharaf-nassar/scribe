@@ -835,6 +835,64 @@ fn native_titlebar(remote: Option<&RemoteTarget>) -> TitlebarOptions {
     TitlebarOptions { title: Some(title), ..Default::default() }
 }
 
+/// What a server agreed to in `Welcome` that gates work this client SENDS.
+///
+/// Only these are forgotten before the next `Hello`. A request queued during
+/// an outage is written after the handshake, so a stale `true` would send the
+/// next server a frame it never agreed to. The other answers in `Welcome`
+/// are deliberately left with their owners until the next `Welcome` replaces
+/// them: clipboard gating only admits inbound frames, and nothing arrives
+/// before `Welcome`; clearing the Beads capabilities closes every open panel
+/// and discards the in-flight writes a reconnect has to reconcile.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+struct ConnectionCaps(u8);
+
+/// One capability in [`ConnectionCaps`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Cap {
+    /// Structured Pi provider metadata on a launch.
+    PiProvider,
+    /// Workspace tear-out into a new window.
+    WorkspaceTransfer,
+    /// Moving a workspace into an existing window.
+    WorkspaceMove,
+    /// Cross-window tab moves and single-tab tear-out.
+    TabTransfer,
+}
+
+impl ConnectionCaps {
+    const fn bit(cap: Cap) -> u8 {
+        1 << cap as u8
+    }
+
+    /// These capabilities with `cap` set to what `Welcome` answered for it.
+    const fn with(self, cap: Cap, granted: bool) -> Self {
+        if granted { Self(self.0 | Self::bit(cap)) } else { Self(self.0 & !Self::bit(cap)) }
+    }
+
+    /// Whether this connection's `Welcome` confirmed `cap`.
+    const fn has(self, cap: Cap) -> bool {
+        self.0 & Self::bit(cap) != 0
+    }
+}
+
+/// Everything this window holds only on the word of one connection.
+///
+/// A field belongs here when the next connection's server may never have
+/// said it. It is not reset field by field: [`begin_connection`] replaces the
+/// whole value, so a field added here cannot be left behind by a redial.
+#[derive(Debug, Default)]
+struct ConnectionScoped {
+    /// False until this connection's `Welcome` confirms each one.
+    caps: ConnectionCaps,
+    /// Sessions with a server-owned agent activity lease, driving the leading
+    /// tab indicator until the server sends its post-dwell clear transition.
+    /// The server sends edges only and replays none on a new connection, so
+    /// a set carried across a redial keeps an indicator lit for a lease whose
+    /// clear this window never saw, until the session exits.
+    agent_activity: HashSet<SessionId>,
+}
+
 /// Shared handles for the IPC thread and foreground GPUI view.
 ///
 /// The connection reader holds a clone of this whole struct ([`ReaderCtx`]),
@@ -875,20 +933,12 @@ struct Shared {
     /// The user asked for a displaced window back: the next handshake claims
     /// it with `takeover`, once.
     reclaim: Arc<AtomicBool>,
-    /// Whether the connected server negotiated structured Pi provider metadata.
-    /// False until each connection's `Welcome` confirms support.
-    pi_provider: Arc<AtomicBool>,
-    /// Whether the server accepted this client's workspace-transfer support.
-    /// False until each connection's `Welcome` confirms support.
-    workspace_transfer: Arc<AtomicBool>,
+    /// What this window holds only on the word of the connection it is on:
+    /// the capabilities `Welcome` negotiated and the server's agent-activity
+    /// edges. [`begin_connection`] replaces it whole before every `Hello`.
+    connection: Arc<Mutex<ConnectionScoped>>,
     /// Correlated tear-out request, retry, and foreground-open state.
     workspace_transfers: Arc<Mutex<WorkspaceTransfers>>,
-    /// Whether the server accepted this client's existing-window move support.
-    /// False until each connection's `Welcome` confirms support.
-    workspace_move: Arc<AtomicBool>,
-    /// Whether the server accepted cross-window tab moves and single-tab
-    /// tear-out. False until each connection's `Welcome` confirms support.
-    tab_transfer: Arc<AtomicBool>,
     /// Correlated existing-window move request and refusal state.
     workspace_moves: Arc<Mutex<WorkspaceMoves>>,
     /// Set by the IPC reader once the server has answered this connection's
@@ -903,9 +953,6 @@ struct Shared {
     /// AI state + prompt history driving the prompt bar and the tab context %.
     ai: Arc<Mutex<AiChrome>>,
     ai_launch_origin: Arc<Mutex<HashMap<SessionId, bool>>>,
-    /// Sessions with a server-owned agent activity lease, driving the leading
-    /// tab indicator until the server sends its post-dwell clear transition.
-    agent_activity: Arc<Mutex<HashSet<SessionId>>>,
     /// Server-reported terminal chrome (CWD, git branch, session context, env
     /// health, workspace names) driving the status bar's metadata segments.
     chrome_metadata: Arc<Mutex<ChromeMetadata>>,
@@ -1002,6 +1049,14 @@ struct Shared {
     beads_boards: Arc<Mutex<BeadsBoards>>,
     /// Read-only issue panels and their parked detail requests.
     beads_panels: Arc<Mutex<BeadsPanels>>,
+}
+
+impl Shared {
+    /// What this connection's `Welcome` agreed to. Everything is off until it
+    /// has, and for a store a panic poisoned.
+    fn caps(&self) -> ConnectionCaps {
+        self.connection.lock().map(|connection| connection.caps).unwrap_or_default()
+    }
 }
 
 /// Spec-027 agent capability prompt handoff between the IPC reader and the GPUI
@@ -4275,9 +4330,9 @@ impl TerminalView {
         let mut data = self.rendered_tabs.to_tab_data();
         let terminal = &self.config.config().config.terminal;
         let ansi = &self.config.config().theme.ansi_colors;
-        if let Ok(agent_activity) = self.shared.agent_activity.lock() {
+        if let Ok(connection) = self.shared.connection.lock() {
             for (tab, slot) in data.iter_mut().zip(self.rendered_tabs.addresses()) {
-                tab.agent_active = agent_activity.contains(&slot.session_id);
+                tab.agent_active = connection.agent_activity.contains(&slot.session_id);
             }
         }
         if let Ok(share) = self.shared.share.lock() {
@@ -6859,7 +6914,7 @@ impl TerminalView {
 
     fn poll_workspace_transfers(&mut self, cx: &mut Context<Self>) {
         let can_retry = self.shared.connected.load(Ordering::Acquire)
-            && self.shared.workspace_transfer.load(Ordering::Acquire);
+            && self.shared.caps().has(Cap::WorkspaceTransfer);
         let retry = self
             .shared
             .workspace_transfers
@@ -6869,9 +6924,8 @@ impl TerminalView {
         // A tab tear-out retries only over a connection that negotiated it: an
         // older server cannot decode `TransferTab`. Unsent, it stays due and
         // goes out once a capable connection answers.
-        let retry = retry.filter(|request| {
-            request.tab.is_none() || self.shared.tab_transfer.load(Ordering::Acquire)
-        });
+        let retry = retry
+            .filter(|request| request.tab.is_none() || self.shared.caps().has(Cap::TabTransfer));
         if let Some(request) = retry {
             self.send_workspace_transfer_request(request, "retry");
         }
@@ -7273,7 +7327,7 @@ impl TerminalView {
         let Some(snapshot) = self.restore.pending.take() else { return };
         let rebuilt = restore_replay::promote_pi_replay_launches(
             prepare_replay(&snapshot),
-            self.shared.pi_provider.load(Ordering::Acquire),
+            self.shared.caps().has(Cap::PiProvider),
         );
         let bindings: HashMap<PaneId, LaunchBinding> = rebuilt
             .panes
@@ -7709,8 +7763,7 @@ impl TerminalView {
     /// Launch Pi with the shared AI working-directory policy while preserving
     /// legacy shell-tool metadata for older servers.
     fn create_pi_tab(&mut self, cx: &App) {
-        let (ai_launch, shell_tool) =
-            pi_launch_metadata(self.shared.pi_provider.load(Ordering::Acquire));
+        let (ai_launch, shell_tool) = pi_launch_metadata(self.shared.caps().has(Cap::PiProvider));
         let cwd = self.ai_tab_cwd(cx);
         if let Some(tool) = shell_tool {
             self.create_shell_tool_tab(tool, cwd, cx);
@@ -9728,7 +9781,7 @@ impl TerminalView {
             divider_blocked,
             // A pointer already resolved onto a sibling window is not at this
             // window's edge to detach; the same release commits a move.
-            tear_enabled: self.shared.workspace_transfer.load(Ordering::Acquire)
+            tear_enabled: self.shared.caps().has(Cap::WorkspaceTransfer)
                 && self.workspace_drag_external.is_none(),
         });
     }
@@ -9781,7 +9834,7 @@ impl TerminalView {
             layout_pointer,
             regions: &regions,
             divider_blocked,
-            tear_enabled: self.shared.workspace_transfer.load(Ordering::Acquire)
+            tear_enabled: self.shared.caps().has(Cap::WorkspaceTransfer)
                 && self.workspace_drag_external.is_none(),
         });
         cx.notify();
@@ -9907,9 +9960,7 @@ impl TerminalView {
         window: &Window,
         cx: &mut Context<Self>,
     ) {
-        if !self.shared.workspace_move.load(Ordering::Acquire)
-            || !Self::cross_window_pointer_supported()
-        {
+        if !self.shared.caps().has(Cap::WorkspaceMove) || !Self::cross_window_pointer_supported() {
             self.clear_external_drop(cx);
             return;
         }
@@ -10123,7 +10174,7 @@ impl TerminalView {
             return true;
         }
         self.take_project_drag();
-        let capable = self.shared.workspace_transfer.load(Ordering::Acquire);
+        let capable = self.shared.caps().has(Cap::WorkspaceTransfer);
         let release_point = self.workspace_drag.pointer();
         let grab_point = self.workspace_drag.grab_point();
         let source_bounds = self.workspace_drag_bounds.take();
@@ -10207,7 +10258,7 @@ impl TerminalView {
             return;
         };
         let begin = transfers.begin(
-            self.shared.workspace_transfer.load(Ordering::Acquire),
+            self.shared.caps().has(Cap::WorkspaceTransfer),
             self.shell.region_count(cx),
             request,
             spec,
@@ -10234,7 +10285,7 @@ impl TerminalView {
         target_resolved: bool,
         cx: &mut Context<Self>,
     ) {
-        let eligibility = if !self.shared.workspace_move.load(Ordering::Acquire) {
+        let eligibility = if !self.shared.caps().has(Cap::WorkspaceMove) {
             WorkspaceMoveEligibility::Unsupported
         } else if target_resolved {
             WorkspaceMoveEligibility::Ready
@@ -10853,7 +10904,7 @@ impl TerminalView {
         let external = self.resolve_external_tab_drop(pointer, ghost, window, cx);
         let Some(mut drag) = self.tab_subtree_drag else { return };
         let sole_tab = self.rendered_tabs.addresses().count() <= 1;
-        let tear_capable = sole_tab || self.shared.tab_transfer.load(Ordering::Acquire);
+        let tear_capable = sole_tab || self.shared.caps().has(Cap::TabTransfer);
         let tear_armed = tear_capable
             && external.is_none()
             && tab_tear_armed(
@@ -10914,7 +10965,7 @@ impl TerminalView {
     /// a server that moves tabs between windows, and another window open.
     fn tab_siblings_targetable(&self, cx: &App) -> bool {
         Self::cross_window_pointer_supported()
-            && self.shared.tab_transfer.load(Ordering::Acquire)
+            && self.shared.caps().has(Cap::TabTransfer)
             && !self.workspace_move_siblings(cx).is_empty()
     }
 
@@ -11024,8 +11075,8 @@ impl TerminalView {
         window: &Window,
         cx: &mut Context<Self>,
     ) -> Option<TabExternalTarget> {
-        let capable = self.shared.tab_transfer.load(Ordering::Acquire)
-            && self.shared.workspace_move.load(Ordering::Acquire);
+        let capable =
+            self.shared.caps().has(Cap::TabTransfer) && self.shared.caps().has(Cap::WorkspaceMove);
         let owner = (capable && Self::cross_window_pointer_supported())
             .then(|| self.drag_pointer_owner(pointer, window, cx));
         let Some(PointerOwner::Root { root: root_pointer, top }) = owner else {
@@ -11168,7 +11219,7 @@ impl TerminalView {
                 self.tab_settle_flight(ghost, pointer, target, cx)
             });
             self.begin_tab_drop_settle(&drag, flight.map(|flight| (target, flight)), cx);
-        } else if !self.shared.tab_transfer.load(Ordering::Acquire)
+        } else if !self.shared.caps().has(Cap::TabTransfer)
             && drag.pointer.is_some_and(|(pointer, bounds)| {
                 tab_tear_armed(
                     pointer,
@@ -11288,12 +11339,8 @@ impl TerminalView {
             tracing::warn!("workspace transfer state mutex poisoned");
             return;
         };
-        let begin = transfers.begin(
-            self.shared.tab_transfer.load(Ordering::Acquire),
-            tab_count,
-            request,
-            spec,
-        );
+        let begin =
+            transfers.begin(self.shared.caps().has(Cap::TabTransfer), tab_count, request, spec);
         drop(transfers);
         match begin {
             Ok(accepted) => {
@@ -12637,19 +12684,18 @@ impl TerminalView {
         // affordances can never disagree about whether an update is offered.
         let update_version =
             self.shared.update.lock().ok().and_then(|state| state.version().map(str::to_owned));
-        let move_targets: Vec<WorkspaceMoveTarget> =
-            if self.shared.workspace_move.load(Ordering::Acquire) {
-                self.workspace_move_siblings(cx).into_iter().map(|(_, sibling)| sibling).collect()
-            } else {
-                Vec::new()
-            };
+        let move_targets: Vec<WorkspaceMoveTarget> = if self.shared.caps().has(Cap::WorkspaceMove) {
+            self.workspace_move_siblings(cx).into_iter().map(|(_, sibling)| sibling).collect()
+        } else {
+            Vec::new()
+        };
         let mut entries = build_entries(
             update_version.as_deref(),
             &profile_names,
             active.as_deref(),
             &move_targets,
         );
-        if self.shared.tab_transfer.load(Ordering::Acquire) {
+        if self.shared.caps().has(Cap::TabTransfer) {
             entries.extend(tab_move_entries(&move_targets));
         }
         if let Some(target) = &self.shared.remote_target {
@@ -16707,11 +16753,8 @@ fn prepare_window_backend(
         tabs: Arc::new(Mutex::new(TabSessions::new())),
         connected: Arc::new(AtomicBool::new(false)),
         reclaim: Arc::new(AtomicBool::new(false)),
-        pi_provider: Arc::new(AtomicBool::new(false)),
-        workspace_transfer: Arc::new(AtomicBool::new(false)),
+        connection: Arc::default(),
         workspace_transfers: Arc::new(Mutex::new(WorkspaceTransfers::default())),
-        workspace_move: Arc::new(AtomicBool::new(false)),
-        tab_transfer: Arc::new(AtomicBool::new(false)),
         workspace_moves: Arc::new(Mutex::new(WorkspaceMoves::default())),
         session_list_seen: Arc::new(AtomicBool::new(false)),
         initial_session: Arc::new(InitialSessionBootstrap::new(
@@ -16722,7 +16765,6 @@ fn prepare_window_backend(
         ai: Arc::new(Mutex::new(AiChrome::new(
             load_config().unwrap_or_default().terminal.ai_session.ai_states,
         ))),
-        agent_activity: Arc::new(Mutex::new(HashSet::new())),
         chrome_metadata: Arc::new(Mutex::new(ChromeMetadata::new())),
         share: Arc::new(Mutex::new(ShareChrome::new())),
         update: Arc::new(Mutex::new(UpdateState::default())),
@@ -18264,14 +18306,9 @@ where
     // One-shot: the bootstrap's first handshake reopens the server's other
     // windows, and no later handshake on this or any other connection does.
     let fan_out_other_windows = std::mem::take(&mut ctx.fan_out);
-    // Capabilities belong to this connection. Reset before `Hello` so a queued
-    // Pi launch or future workspace tear-out cannot reuse a newer server's answer
-    // while reconnecting to an older one.
-    ctx.shared.pi_provider.store(false, Ordering::Release);
-    ctx.shared.workspace_transfer.store(false, Ordering::Release);
-    ctx.shared.workspace_move.store(false, Ordering::Release);
-    ctx.shared.tab_transfer.store(false, Ordering::Release);
-    ctx.sink.reset_session_controls();
+    // Before `Hello`: a queued Pi launch or workspace tear-out must not reuse
+    // a newer server's answer while reconnecting to an older one.
+    begin_connection(ctx);
 
     // Write the connection handshake directly before draining the shared
     // outbound queue. A reconnect may have queued UI work while no stream was
@@ -18353,6 +18390,35 @@ where
     ctx.sink.invalidate_pending_create_origin();
     ctx.sink.discard_connection_input();
     result
+}
+
+/// Start a connection knowing nothing the previous one was told.
+///
+/// The one place connection-scoped state is forgotten, for both transports,
+/// before `Hello` is written:
+///
+/// - [`ConnectionScoped`] is replaced whole: the negotiated capabilities and
+///   the agent-activity set.
+/// - The sink waits for this connection's `Welcome` before it lets input out.
+/// - The lost-control banner and the sever reason are retired. Both were
+///   delivered on the old stream, and the server says so again, right after
+///   `Welcome`, on every connection that lands on a window someone else
+///   holds. A claim that got its window back is never told it was displaced.
+///
+/// What a stream leaves behind when it ENDS is not here, because it must not
+/// run for a dial that never produced one: the unprovable create origin and
+/// the unsent input ([`serve_connection`]'s tail) and the in-flight transfers
+/// ([`connection_ended`]). Nor is what only `Welcome` can answer
+/// ([`on_welcome`]) or the remote consent policy
+/// ([`remote_connection::Recovery`]).
+fn begin_connection(ctx: &IpcThread) {
+    *ctx.shared.connection.lock().unwrap_or_else(std::sync::PoisonError::into_inner) =
+        ConnectionScoped::default();
+    ctx.sink.reset_session_controls();
+    if let Ok(mut remote) = ctx.shared.remote.lock() {
+        remote.retire_link();
+    }
+    ctx.shared.generation.bump();
 }
 
 /// Clone the durable per-window handles for one connection reader.
@@ -19046,12 +19112,12 @@ fn apply_agent_activity(
 
 /// Consume an `AgentActivity` edge and repaint the tab strip when it changes.
 fn on_agent_activity(ctx: &ReaderCtx, session_id: SessionId, active: bool) {
-    let Ok(mut active_sessions) = ctx.shared.agent_activity.lock() else {
-        tracing::warn!("agent activity mutex poisoned; dropping update");
+    let Ok(mut connection) = ctx.shared.connection.lock() else {
+        tracing::warn!("connection state mutex poisoned; dropping agent activity");
         return;
     };
-    let changed = apply_agent_activity(&mut active_sessions, session_id, active);
-    drop(active_sessions);
+    let changed = apply_agent_activity(&mut connection.agent_activity, session_id, active);
+    drop(connection);
     if changed {
         ctx.shared.generation.bump();
     }
@@ -21606,10 +21672,13 @@ fn on_welcome(
     if let Err(error) = ctx.sink.negotiate_session_controls(session_controls) {
         log_window_status(&ctx.shared.generation, &format!("session input unavailable: {error}"));
     }
-    ctx.shared.pi_provider.store(pi_provider, Ordering::Release);
-    ctx.shared.workspace_transfer.store(workspace_transfer, Ordering::Release);
-    ctx.shared.workspace_move.store(workspace_move, Ordering::Release);
-    ctx.shared.tab_transfer.store(tab_transfer, Ordering::Release);
+    if let Ok(mut connection) = ctx.shared.connection.lock() {
+        connection.caps = ConnectionCaps::default()
+            .with(Cap::PiProvider, pi_provider)
+            .with(Cap::WorkspaceTransfer, workspace_transfer)
+            .with(Cap::WorkspaceMove, workspace_move)
+            .with(Cap::TabTransfer, tab_transfer);
+    }
     update_lifecycle(ctx, |lifecycle| lifecycle.adopt_window(window_id));
     if ctx.fan_out_other_windows && !other_windows.is_empty() {
         tracing::info!(
@@ -23038,6 +23107,12 @@ mod tests {
 
     /// A `Welcome` that assigns `window_id` and negotiates nothing.
     fn test_welcome(window_id: WindowId) -> ServerMessage {
+        test_welcome_granting(window_id, false)
+    }
+
+    /// A `Welcome` that answers `granted` for each of the four capabilities
+    /// that gate what this client sends, and negotiates nothing else.
+    fn test_welcome_granting(window_id: WindowId, granted: bool) -> ServerMessage {
         ServerMessage::Welcome {
             window_id,
             other_windows: vec![],
@@ -23048,11 +23123,11 @@ mod tests {
             beads_detail: false,
             beads_write: false,
             beads_flow: false,
-            pi_provider: false,
+            pi_provider: granted,
             agent_api: false,
-            workspace_transfer: false,
-            workspace_move: false,
-            tab_transfer: false,
+            workspace_transfer: granted,
+            workspace_move: granted,
+            tab_transfer: granted,
         }
     }
 
@@ -23394,6 +23469,64 @@ mod tests {
         assert!(redial_for_reclaim(&backend.ipc.shared.reclaim, &mut dialling));
         assert!(!redial_for_reclaim(&backend.ipc.shared.reclaim, &mut dialling));
         assert!(!backend.ipc.shared.reclaim.load(Ordering::Acquire));
+    }
+
+    /// Everything one connection was told, then a redial. The handshake that
+    /// redial opens with must find none of it: not the capabilities its
+    /// `Welcome` has yet to answer, not an agent-activity edge whose clear
+    /// was sent while this window was away, not the lost-control banner of a
+    /// stream that is gone. What belongs to the window survives.
+    // @lat: [[test#GPUI Client Headless Suites#A redial starts from a clean connection]]
+    #[test]
+    fn a_redial_starts_from_nothing_the_last_connection_was_told() {
+        let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        let mut backend = suspend_test_backend();
+        let shared = backend.shared.clone();
+        let window = backend.ipc.window_claim().unwrap();
+        let session = SessionId::new();
+        let every_cap =
+            [Cap::PiProvider, Cap::WorkspaceTransfer, Cap::WorkspaceMove, Cap::TabTransfer];
+
+        // The first connection: `Welcome` grants all four, an agent starts
+        // working, the sink may type, and another machine takes the window.
+        let told = runtime.block_on(async {
+            let bytes = framed(&[
+                test_welcome_granting(window, true),
+                ServerMessage::AgentActivity { session_id: session, active: true },
+                ServerMessage::WindowTakenOver {
+                    device_name: "desk-mini".into(),
+                    login_name: scribe_common::protocol::LegacyLogin,
+                },
+                ServerMessage::RunActionCorrelated {
+                    correlation_id: 7,
+                    action: AutomationAction::NewTab,
+                },
+            ])
+            .await;
+            let watch = remote_connection::LinkWatch::default();
+            run_reader(bytes.as_slice(), reader_ctx(&backend.ipc, false), &watch, None).await
+        });
+        assert!(told.is_err(), "the stream ended");
+        assert!(every_cap.into_iter().all(|cap| shared.caps().has(cap)));
+        assert!(shared.connection.lock().unwrap().agent_activity.contains(&session));
+        assert!(shared.remote.lock().unwrap().displaced().is_some());
+        backend.sink.key_input(session, b"a".to_vec(), false).unwrap();
+
+        // The redial, up to its `Hello` and no further.
+        runtime.block_on(handshake_of(&mut backend.ipc));
+        assert_eq!(shared.caps(), ConnectionCaps::default());
+        assert!(!every_cap.into_iter().any(|cap| shared.caps().has(cap)));
+        assert!(shared.connection.lock().unwrap().agent_activity.is_empty());
+        assert!(matches!(
+            backend.sink.key_input(session, b"b".to_vec(), false),
+            Err(SinkError::InputNotReady)
+        ));
+        let mut remote = shared.remote.lock().unwrap();
+        assert!(remote.displaced().is_none(), "a banner from a dead stream froze the window");
+        assert!(
+            matches!(remote.take_action(), Some(queued) if queued.correlation_id == Some(7)),
+            "the automation queue is the window's, not the connection's"
+        );
     }
 
     #[test]
