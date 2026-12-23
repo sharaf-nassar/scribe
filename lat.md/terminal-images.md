@@ -573,6 +573,21 @@ arriving during an ordinary read retire the same way: the refused admission
 becomes a typed quota boundary and the pending transfer is dropped with it - see
 [[terminal-images#Terminal Images#Mandatory Decode Scheduling]].
 
+A transfer that ends early leaves chunks still on their way. Every control of
+a chunked transfer travels on its first chunk, so read on their own the rest
+are commands with default controls: no identifier, no quiet level, a raw format
+with no dimensions. A megabyte PNG is hundreds of them.
+[[crates/scribe-server/src/terminal_image_state.rs#SessionTerminal#stage_kitty_event]]
+therefore remembers, payload-free, that a chunk announced more data while
+nothing is accumulating it — the transfer was refused, failed, or began while
+the capability was off — and records each following bare `m=` chunk as one
+failure boundary carrying that transfer's reason and naming no image, so none
+is answered. The transfer's own failure was the one reply it was owed. The
+final chunk ends the dropping, and so does any command that spells a control
+of its own, which is read as the new command it is. The marker is not carried
+across a handoff; a successor reads leftover chunks as malformed commands,
+which name no image and are not answered either.
+
 Repetition is safe by construction. A retired session has no framing state and no
 pending transfer, so a second reset or close produces an empty commit and touches
 no counter, which is what keeps a double close from underflowing the ledger.
@@ -930,10 +945,12 @@ string reaches the decode scheduler, a decoder, or a retention slot. Each one
 becomes a payload-free `policy_disabled` failure boundary that owes no reply.
 
 A Kitty transfer accepted before the capability went away is released at the
-next Kitty command, without waiting for the reload wake. A
-transfer whose first chunk arrived while the capability was off has nothing to
-continue, so after a latch its remaining chunks fail as malformed commands
-instead of defining an image from part of its data.
+next Kitty command, without waiting for the reload wake. A transfer whose first
+chunk arrived while the capability was off has nothing to continue, so its
+remaining chunks are dropped as `policy_disabled` through its final chunk, even
+when a viewer latches part-way through, instead of defining an image from part
+of its data — see
+[[terminal-images#Terminal Images#Incomplete Transfer Retirement]].
 
 Text is never part of this. The release opens a retirement boundary whose raw
 outputs are the same bytes the terminal already showed, and the grid, its

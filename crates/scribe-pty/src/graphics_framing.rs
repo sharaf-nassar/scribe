@@ -554,6 +554,21 @@ impl KittyCommand {
         self.control_mask.get(word).is_some_and(|mask| mask & (1_u64 << bit) != 0)
     }
 
+    /// Whether this command spells `m=` and nothing else.
+    ///
+    /// That is the shape of a continuation chunk: every control of a chunked
+    /// transfer travels on its first chunk, and the rest carry only whether
+    /// more follows. A command that starts anything spells at least one other
+    /// control.
+    #[must_use]
+    pub fn is_bare_chunk(&self) -> bool {
+        let mut only_more = [0_u64; 4];
+        if let Some(mask) = only_more.get_mut(usize::from(b'm') / 64) {
+            *mask = 1_u64 << u32::from(b'm' % 64);
+        }
+        self.control_mask == only_more
+    }
+
     /// Payload-free record of which controls this command carried explicitly.
     #[must_use]
     pub fn control_presence(&self) -> KittyControlPresence {
