@@ -196,11 +196,12 @@ const HANDOFF_SEND_TIMEOUT: Duration = Duration::from_secs(30);
 ///
 /// Giving up is made safe on both ends, because the receiver renames its
 /// listener over the live IPC socket path just before it sends the ACK. The
-/// sender shuts the socket down the moment it stops waiting and takes an ACK
-/// that had already arrived as success ([`peer_acknowledged_after_all`]); the
-/// receiver checks for that hang-up before it renames ([`sender_hung_up`]).
-/// A receiver that stalls past this bound therefore aborts with the old
-/// server's socket untouched instead of stranding it.
+/// sender closes the socket the moment it stops waiting, before it resumes
+/// its readers, and takes an ACK that had already arrived as success
+/// ([`close_peer_unless_acknowledged`]); the receiver checks for that
+/// hang-up before it renames ([`sender_hung_up`]). A receiver that stalls
+/// past this bound therefore aborts with the old server's socket untouched
+/// instead of stranding it.
 const HANDOFF_ACK_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// How long the listener waits before retrying an `accept` that failed for a
@@ -499,14 +500,14 @@ pub(crate) async fn wait_for_successful_handoff(
     // postinst cold-restarts via systemctl.
     loop {
         let peer_fd = accept_handoff_peer(listen_async).await?;
-        let done = process_handoff_peer(&peer_fd, path, sources).await;
+        // The peer socket is handed over for good: a failed attempt must have
+        // closed it before it resumes the readers and long before the await
+        // below, because an open socket still accepts a late ACK, and a
+        // receiver whose ACK was accepted believes it has taken over.
+        let done = process_handoff_peer(peer_fd, path, sources).await;
         if done {
             return Ok(());
         }
-        // Closed before the await below, not at the end of this turn: while
-        // the socket is open the kernel still accepts a late ACK, and a
-        // receiver whose ACK was accepted believes it has taken over.
-        drop(peer_fd);
         // Failed handoff: this server keeps serving, so transfers may run
         // again — the state snapshotted above is stale and discarded. The
         // PTY readers were already resumed when the attempt dropped its
@@ -624,11 +625,11 @@ fn accept_error_may_clear(error: rustix::io::Errno) -> bool {
 }
 
 async fn process_handoff_peer(
-    peer_fd: &std::os::fd::OwnedFd,
+    peer_fd: std::os::fd::OwnedFd,
     path: &PathBuf,
     sources: HandoffSources<'_>,
 ) -> bool {
-    if let Err(e) = receive_upgrade_request(peer_fd, sources.timeouts.request) {
+    if let Err(e) = receive_upgrade_request(&peer_fd, sources.timeouts.request) {
         warn!("handoff upgrade request failed: {e}");
         return false;
     }
@@ -652,6 +653,15 @@ async fn process_handoff_peer(
 /// resumes the readers; only the ACK commits it and leaves them parked until
 /// this process exits. The caller clears the transfer latch on failure.
 ///
+/// # The peer socket is closed before the readers resume
+///
+/// `peer_fd` is taken by value so that a failed attempt can close it, and
+/// closes it first. The order on failure is: one last look for an ACK that
+/// already arrived, close, and only then the `false` return that drops the
+/// `ReaderPause`. While the socket is open the kernel accepts an ACK, and the
+/// receiver acts on its own `send` succeeding; if the readers were already
+/// running again by then, two servers would be reading the same PTYs.
+///
 /// # No suspension point after the payload is sent
 ///
 /// `run_server_loop` races this future against the shutdown signals. If a
@@ -663,7 +673,7 @@ async fn process_handoff_peer(
 /// outcome runs in [`exchange_with_peer`], which is not `async` and therefore
 /// cannot yield to the select. Keep it that way: nothing between that call
 /// and the `return Ok(())` in `wait_for_successful_handoff` may await.
-pub(crate) async fn hand_off_to_peer(peer_fd: &OwnedFd, sources: HandoffSources<'_>) -> bool {
+pub(crate) async fn hand_off_to_peer(peer_fd: OwnedFd, sources: HandoffSources<'_>) -> bool {
     // Latch the transfer refusal BEFORE the snapshot: a transfer committed
     // after serialization would mutate state the payload no longer carries,
     // so from here until this handoff succeeds (process exit) or fails (the
@@ -684,14 +694,17 @@ pub(crate) async fn hand_off_to_peer(peer_fd: &OwnedFd, sources: HandoffSources<
         Ok(payload) => payload,
         Err(e) => {
             warn!("handoff serialization failed: {e}");
+            // Nothing was sent, so there is nothing to acknowledge; closed
+            // ahead of the readers all the same, to keep one order.
+            drop(peer_fd);
             return false;
         }
     };
 
-    if let Err(e) = exchange_with_peer(peer_fd, &payload, sources.timeouts) {
-        // Still no suspension point: the readers stay parked until the door
-        // is shut on the peer and it is certain no ACK got through.
-        if !peer_acknowledged_after_all(peer_fd) {
+    if let Err(e) = exchange_with_peer(&peer_fd, &payload, sources.timeouts) {
+        // Still no suspension point. The socket is closed in here, before
+        // the `return false` that lets the readers go again.
+        if !close_peer_unless_acknowledged(peer_fd) {
             warn!("handoff not completed (transfer failed, or no ACK: version mismatch?): {e}");
             return false;
         }
@@ -704,30 +717,60 @@ pub(crate) async fn hand_off_to_peer(peer_fd: &OwnedFd, sources: HandoffSources<
     true
 }
 
-/// Give up on a peer without leaving the outcome ambiguous: shut the socket
-/// down so no later ACK can be accepted, and report whether one had already
-/// arrived.
+/// Give up on a peer whose exchange failed: report whether its ACK had
+/// already arrived, and if not, close the socket so none can arrive later.
 ///
 /// The ACK is the commit point, and the receiver acts on its own `send`
 /// succeeding: it then waits for this server's lock and takes the sessions
-/// over. So an ACK the kernel accepted must count even if the wait for it
-/// had just timed out, and after this returns `false` the receiver must be
-/// unable to send one. Looking before and after the shutdown covers both
-/// platforms: Linux keeps queued bytes readable across a shutdown, so the
-/// second look catches an ACK that landed between the first look and the
-/// shutdown; BSD and macOS discard them, where the first look is all there
-/// is and the two calls are adjacent.
+/// over. So an ACK the kernel accepted must count even if the wait for it had
+/// just timed out, and once this returns `false` the receiver must be unable
+/// to get one accepted.
 ///
-/// Once shut down, the receiver's `send` fails, and its hang-up check before
-/// the socket takeover ([`sender_hung_up`]) sees the end of stream.
-pub(crate) fn peer_acknowledged_after_all(peer_fd: &OwnedFd) -> bool {
-    if take_queued_ack(peer_fd) {
+/// **Closing is the refusal, on every platform.** After the close the
+/// receiver's `send` fails and its hang-up check before the socket takeover
+/// ([`sender_hung_up`]) sees the end of the stream. A shutdown is not a
+/// refusal everywhere: on macOS the peer's `send` after this side's
+/// `shutdown` still returns success and the bytes are dropped, so the
+/// receiver would believe an ACK the sender never saw. That is why the
+/// socket is consumed here rather than borrowed.
+///
+/// What differs by platform is how small the gap is between the last look
+/// and the refusal:
+///
+/// * **Linux:** none. [`refuse_then_look_again`] shuts the socket down, after
+///   which a `send` fails with `EPIPE`, and bytes queued before the shutdown
+///   stay readable, so the second look sees any ACK that slipped in after
+///   the first.
+/// * **Elsewhere (macOS, BSD):** the two adjacent system calls between the
+///   look and the close. A shutdown there would discard queued bytes without
+///   refusing new ones, so there is no second look. An ACK landing in that
+///   gap is accepted and lost. Closing it needs a protocol change.
+pub(crate) fn close_peer_unless_acknowledged(peer_fd: OwnedFd) -> bool {
+    if take_queued_ack(&peer_fd) || refuse_then_look_again(&peer_fd) {
         return true;
     }
+    drop(peer_fd);
+    false
+}
+
+/// Linux: stop the peer from sending, then read what it had already sent.
+///
+/// `shutdown(SHUT_RDWR)` makes the peer's next `send` fail with `EPIPE`, and
+/// an `AF_UNIX` stream keeps bytes that were queued before it readable.
+#[cfg(target_os = "linux")]
+pub(crate) fn refuse_then_look_again(peer_fd: &OwnedFd) -> bool {
     if let Err(e) = socket::shutdown(peer_fd.as_raw_fd(), socket::Shutdown::Both) {
         debug!("handoff peer shutdown failed (already gone?): {e}");
     }
     take_queued_ack(peer_fd)
+}
+
+/// Not Linux: there is no second look. `shutdown` here discards queued bytes
+/// and does not make the peer's `send` fail, so it would lose an ACK without
+/// refusing one. The caller's close is the refusal.
+#[cfg(not(target_os = "linux"))]
+pub(crate) fn refuse_then_look_again(_peer_fd: &OwnedFd) -> bool {
+    false
 }
 
 /// Read an ACK that is already queued on `peer_fd`, without waiting.

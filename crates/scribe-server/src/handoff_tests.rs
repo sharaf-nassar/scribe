@@ -1049,8 +1049,8 @@ enum PeerReply {
     Ack,
     HangUp,
     /// Say nothing and keep the socket open until the test lets go, then try
-    /// to acknowledge after all. The sender has given up by then, so that
-    /// late ACK must be refused and the hang-up must be visible.
+    /// to acknowledge after all. The sender has given up and closed its end
+    /// by then, so that late ACK must be refused and the hang-up visible.
     SilentThenLate(std::sync::mpsc::Receiver<()>),
 }
 
@@ -1174,7 +1174,7 @@ async fn an_unacknowledged_handoff_resumes_the_readers() {
     let peer = spawn_handoff_peer(theirs, PeerReply::HangUp);
 
     let done =
-        crate::handoff::hand_off_to_peer(&OwnedFd::from(ours), fx.sources(&ci, &transfers)).await;
+        crate::handoff::hand_off_to_peer(OwnedFd::from(ours), fx.sources(&ci, &transfers)).await;
 
     assert!(!done, "a peer that hangs up without an ACK did not take over");
     assert_eq!(peer.join().unwrap(), 1, "the peer was sent the session before it hung up");
@@ -1195,7 +1195,7 @@ async fn an_acknowledged_handoff_leaves_the_readers_parked_for_the_successor() {
     let peer = spawn_handoff_peer(theirs, PeerReply::Ack);
 
     let done =
-        crate::handoff::hand_off_to_peer(&OwnedFd::from(ours), fx.sources(&ci, &transfers)).await;
+        crate::handoff::hand_off_to_peer(OwnedFd::from(ours), fx.sources(&ci, &transfers)).await;
 
     assert!(done, "an acknowledged handoff is complete");
     assert_eq!(peer.join().unwrap(), 1);
@@ -1597,8 +1597,8 @@ fn a_receiver_that_never_acknowledges_times_out_and_resumes_the_readers() {
         let (ours, theirs) = std::os::unix::net::UnixStream::pair().unwrap();
         let (release, released) = std::sync::mpsc::channel();
         let peer = spawn_handoff_peer(theirs, PeerReply::SilentThenLate(released));
-        // Kept open past the call: the sender must shut the socket down
-        // itself, not rely on the descriptor being dropped.
+        // Handed over for good: the sender closes it when it gives up, and
+        // the peer checks below that it did so before returning.
         let ours = OwnedFd::from(ours);
         let timeouts = crate::handoff::HandoffTimeouts {
             ack: std::time::Duration::from_millis(200),
@@ -1607,7 +1607,7 @@ fn a_receiver_that_never_acknowledges_times_out_and_resumes_the_readers() {
 
         let started = std::time::Instant::now();
         let done =
-            crate::handoff::hand_off_to_peer(&ours, fx.sources_with(&ci, &transfers, timeouts))
+            crate::handoff::hand_off_to_peer(ours, fx.sources_with(&ci, &transfers, timeouts))
                 .await;
 
         assert!(!done, "a receiver that stays silent has not taken over");
@@ -1638,29 +1638,62 @@ fn an_ack_that_arrived_as_the_sender_gave_up_still_completes_the_handoff() {
     theirs.write_all(b"ACK").unwrap();
 
     assert!(
-        crate::handoff::peer_acknowledged_after_all(&OwnedFd::from(ours)),
+        crate::handoff::close_peer_unless_acknowledged(OwnedFd::from(ours)),
         "an ACK the kernel accepted commits the handoff, however late it was read"
     );
 }
 
 // @lat: [[server#Server#Handoff#Sender Bounds]]
 #[test]
-fn a_sender_that_gave_up_cannot_be_acknowledged_and_is_seen_as_gone() {
+fn a_sender_that_gave_up_has_closed_its_end_and_cannot_be_acknowledged() {
     use std::io::Write as _;
     use std::os::fd::AsRawFd as _;
 
     let (ours, mut theirs) = std::os::unix::net::UnixStream::pair().unwrap();
-    let ours = OwnedFd::from(ours);
     assert!(!crate::handoff::sender_hung_up(theirs.as_raw_fd()), "a waiting sender is not gone");
 
-    assert!(!crate::handoff::peer_acknowledged_after_all(&ours), "nothing was acknowledged");
+    // Consumed: giving up closes the socket, which is what refuses a later
+    // ACK on every platform.
+    assert!(
+        !crate::handoff::close_peer_unless_acknowledged(OwnedFd::from(ours)),
+        "nothing was acknowledged"
+    );
 
-    // `ours` is still open: the shutdown, not the close, is what decides it.
     assert!(
         crate::handoff::sender_hung_up(theirs.as_raw_fd()),
         "the receiver must see the hang-up before it renames its listener over the socket"
     );
     assert!(theirs.write_all(b"ACK").is_err(), "a late ACK must be refused, not queued");
+}
+
+/// Linux closes the gap between the last look and the refusal: what was
+/// queued before the shutdown is still read after it. Other platforms have
+/// no such step; see `close_peer_unless_acknowledged`.
+// @lat: [[server#Server#Handoff#Sender Bounds]]
+#[cfg(target_os = "linux")]
+#[test]
+fn on_linux_an_ack_queued_before_the_shutdown_is_still_found() {
+    use std::io::Write as _;
+
+    let (ours, mut theirs) = std::os::unix::net::UnixStream::pair().unwrap();
+    theirs.write_all(b"ACK").unwrap();
+
+    assert!(crate::handoff::refuse_then_look_again(&OwnedFd::from(ours)));
+}
+
+/// And after the shutdown a send fails, with this side's descriptor still
+/// open. macOS accepts and drops such a send, which is why the close, not
+/// the shutdown, is the refusal everywhere.
+// @lat: [[server#Server#Handoff#Sender Bounds]]
+#[cfg(target_os = "linux")]
+#[test]
+fn on_linux_the_shutdown_alone_refuses_a_later_ack() {
+    use std::io::Write as _;
+
+    let (ours, mut theirs) = std::os::unix::net::UnixStream::pair().unwrap();
+    let ours = OwnedFd::from(ours);
+
+    assert!(!crate::handoff::refuse_then_look_again(&ours));
+    assert!(theirs.write_all(b"ACK").is_err(), "a send after the shutdown must fail");
     drop(ours);
-    assert!(crate::handoff::sender_hung_up(theirs.as_raw_fd()), "a closed sender is gone too");
 }
