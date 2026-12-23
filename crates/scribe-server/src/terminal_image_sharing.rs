@@ -85,7 +85,12 @@ impl SessionImageSharing {
         self.latched.is_some()
     }
 
-    /// Whether image parsing, replies, and retention are active right now.
+    /// Whether image decode, replies, and retention are active right now.
+    ///
+    /// The PTY reader reads this once per read and hands it to the image seam,
+    /// which decodes nothing while it is off. Framing still runs either way,
+    /// because that is what keeps text and control strings split at the same
+    /// bytes; it retains only the one bounded string in flight.
     #[must_use]
     pub const fn images_enabled(self) -> bool {
         self.master_enabled && self.latched.is_some()

@@ -875,6 +875,24 @@ committed scene survives to be replayed to a later viewer. The seam skips a
 session holding nothing, so the reload costs one predicate per text-only
 session, and a second release is a no-op.
 
+The switch and the latch gate the work itself, not only what is shown for it.
+[[crates/scribe-server/src/ipc_server.rs#process_pty_chunk]] reads the
+session's capability once per read, before ingress, and hands that one
+snapshot both to
+[[crates/scribe-server/src/terminal_image_state.rs#SessionTerminal#process_bytes_with_policy]]
+and to publication, so a read is never decoded under one answer and published
+under another. While the capability is off — the master switch is off, or no
+capable viewer has latched yet — the framer still runs, which keeps byte
+offsets and the split between text and control strings exact, but no image
+string reaches the decode scheduler, a decoder, or a retention slot. Each one
+becomes a payload-free `policy_disabled` failure boundary that owes no reply.
+
+A Kitty transfer accepted before the capability went away is released at the
+next Kitty command, without waiting for the reload wake. A
+transfer whose first chunk arrived while the capability was off has nothing to
+continue, so after a latch its remaining chunks fail as malformed commands
+instead of defining an image from part of its data.
+
 Text is never part of this. The release opens a retirement boundary whose raw
 outputs are the same bytes the terminal already showed, and the grid, its
 scrollback, and the application's own textual fallback are untouched.
