@@ -584,26 +584,50 @@ impl KittyCommand {
         controls: KittyCommandControls,
         presence: KittyControlPresence,
     ) {
-        self.action = controls.action;
-        self.format = controls.format;
-        self.image_id = controls.image_id;
-        self.placement_id = controls.placement_id;
-        self.width = controls.width;
-        self.height = controls.height;
-        self.source_x = controls.source_x;
-        self.source_y = controls.source_y;
-        self.source_width = controls.source_width;
-        self.source_height = controls.source_height;
-        self.columns = controls.columns;
-        self.rows = controls.rows;
-        self.pixel_x = controls.pixel_x;
-        self.pixel_y = controls.pixel_y;
-        self.z_index = controls.z_index;
-        self.move_cursor = controls.move_cursor;
-        self.placement_mode = controls.placement_mode;
-        self.quiet = controls.quiet;
-        self.compression = controls.compression;
-        self.delete = controls.delete;
+        // Destructured without `..` so a control added to the struct does not
+        // compile until it is adopted here; an unused binding fails the lints.
+        let KittyCommandControls {
+            action,
+            format,
+            image_id,
+            placement_id,
+            width,
+            height,
+            source_x,
+            source_y,
+            source_width,
+            source_height,
+            columns,
+            rows,
+            pixel_x,
+            pixel_y,
+            z_index,
+            move_cursor,
+            placement_mode,
+            quiet,
+            compression,
+            delete,
+        } = controls;
+        self.action = action;
+        self.format = format;
+        self.image_id = image_id;
+        self.placement_id = placement_id;
+        self.width = width;
+        self.height = height;
+        self.source_x = source_x;
+        self.source_y = source_y;
+        self.source_width = source_width;
+        self.source_height = source_height;
+        self.columns = columns;
+        self.rows = rows;
+        self.pixel_x = pixel_x;
+        self.pixel_y = pixel_y;
+        self.z_index = z_index;
+        self.move_cursor = move_cursor;
+        self.placement_mode = placement_mode;
+        self.quiet = quiet;
+        self.compression = compression;
+        self.delete = delete;
         self.control_mask = presence.0;
     }
 }
@@ -616,26 +640,50 @@ impl KittyCommandControls {
     /// Validate every explicitly repeated continuation control against chunk one.
     #[must_use]
     pub fn accepts_continuation(self, command: &KittyCommand) -> bool {
-        (!command.control_present(b'a') || command.action == self.action)
-            && (!command.control_present(b'f') || command.format == self.format)
-            && (!command.control_present(b'i') || command.image_id == self.image_id)
-            && (!command.control_present(b'p') || command.placement_id == self.placement_id)
-            && (!command.control_present(b's') || command.width == self.width)
-            && (!command.control_present(b'v') || command.height == self.height)
-            && (!command.control_present(b'x') || command.source_x == self.source_x)
-            && (!command.control_present(b'y') || command.source_y == self.source_y)
-            && (!command.control_present(b'w') || command.source_width == self.source_width)
-            && (!command.control_present(b'h') || command.source_height == self.source_height)
-            && (!command.control_present(b'c') || command.columns == self.columns)
-            && (!command.control_present(b'r') || command.rows == self.rows)
-            && (!command.control_present(b'X') || command.pixel_x == self.pixel_x)
-            && (!command.control_present(b'Y') || command.pixel_y == self.pixel_y)
-            && (!command.control_present(b'z') || command.z_index == self.z_index)
-            && (!command.control_present(b'C') || command.move_cursor == self.move_cursor)
-            && (!command.control_present(b'U') || command.placement_mode == self.placement_mode)
-            && (!command.control_present(b'q') || command.quiet == self.quiet)
-            && (!command.control_present(b'o') || command.compression == self.compression)
-            && (!command.control_present(b'd') || command.delete == self.delete)
+        // Destructured without `..` so a control added to the struct does not
+        // compile until it is compared here; an unused binding fails the lints.
+        let Self {
+            action,
+            format,
+            image_id,
+            placement_id,
+            width,
+            height,
+            source_x,
+            source_y,
+            source_width,
+            source_height,
+            columns,
+            rows,
+            pixel_x,
+            pixel_y,
+            z_index,
+            move_cursor,
+            placement_mode,
+            quiet,
+            compression,
+            delete,
+        } = self;
+        (!command.control_present(b'a') || command.action == action)
+            && (!command.control_present(b'f') || command.format == format)
+            && (!command.control_present(b'i') || command.image_id == image_id)
+            && (!command.control_present(b'p') || command.placement_id == placement_id)
+            && (!command.control_present(b's') || command.width == width)
+            && (!command.control_present(b'v') || command.height == height)
+            && (!command.control_present(b'x') || command.source_x == source_x)
+            && (!command.control_present(b'y') || command.source_y == source_y)
+            && (!command.control_present(b'w') || command.source_width == source_width)
+            && (!command.control_present(b'h') || command.source_height == source_height)
+            && (!command.control_present(b'c') || command.columns == columns)
+            && (!command.control_present(b'r') || command.rows == rows)
+            && (!command.control_present(b'X') || command.pixel_x == pixel_x)
+            && (!command.control_present(b'Y') || command.pixel_y == pixel_y)
+            && (!command.control_present(b'z') || command.z_index == z_index)
+            && (!command.control_present(b'C') || command.move_cursor == move_cursor)
+            && (!command.control_present(b'U') || command.placement_mode == placement_mode)
+            && (!command.control_present(b'q') || command.quiet == quiet)
+            && (!command.control_present(b'o') || command.compression == compression)
+            && (!command.control_present(b'd') || command.delete == delete)
     }
 }
 
