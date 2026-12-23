@@ -16157,6 +16157,31 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_peer_cannot_make_the_host_reload_its_config() {
+        let server = transfer_server_state(
+            Arc::new(RwLock::new(WorkspaceManager::new(Vec::new()))),
+            new_live_session_registry(),
+            new_window_shares(),
+        );
+        let (writer, _client) = ci_test_writer();
+        let attached_ids = AttachedSessionIds::default();
+        let mut context = ClientDispatchContext {
+            server: &server,
+            writer: &writer,
+            attached_ids: &attached_ids,
+            window_id: WindowId::new(),
+            is_remote: true,
+        };
+
+        dispatch_message(ClientMessage::ConfigReloaded, &mut context).await;
+
+        // A reload ends by poking the remote-control supervisor, and a poke
+        // nobody is waiting for is kept for the next waiter.
+        let poke = std::pin::pin!(server.remote_control.reload.notified());
+        assert!(futures_util::poll!(poke).is_pending(), "the peer's frame reloaded the config");
+    }
+
+    #[tokio::test]
     async fn a_peer_cannot_probe_the_hosts_keystore() {
         ENV_PREFLIGHT_PROBE_STUBBED.with(|stubbed| stubbed.set(true));
         let server = transfer_server_state(
