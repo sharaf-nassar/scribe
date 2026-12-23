@@ -348,7 +348,9 @@ After a miss, [[crates/scribe-server/src/ipc_server.rs#handle_list_sessions]] re
 
 The server detects local pushes from Git's ref state and never treats PTY text as evidence of network activity.
 
-[[crates/scribe-server/src/git_ref_watcher.rs#GitRefWatcherControl|GitRefWatcherControl]] is owned by `IpcServerState`. Fresh and handoff-restored sessions submit their initial CWD, and later `CwdChanged` metadata uses the same path. Registration runs on the blocking pool, never a PTY reader's Tokio worker.
+[[crates/scribe-server/src/git_ref_watcher.rs#GitRefWatcherControl|GitRefWatcherControl]] is owned by `IpcServerState`. Fresh and handoff-restored sessions submit their initial CWD, and later `CwdChanged` metadata uses the same path. Registration runs on the blocking pool, never a PTY reader's Tokio worker. The gate a PTY reader checks first is the lock-free `github_ci_enabled()` setting, not the control's mutex.
+
+The control's `running` mutex is held only for a field read or a swap. Registration and the sweep clone the watcher out and release it before they run Git or wait for the repository map, and a stop tears the old watcher down after releasing it, so `is_running` and the receiver hand-off, which async code calls on Tokio workers, never wait behind a `git` subprocess. The repository map itself is still held across Git by a registration and by the worker's rescan, and `git` runs without a deadline; a stop still waits for both.
 
 Git resolves the worktree root, private git dir, and shared common dir, so a linked worktree's `.git` file is followed instead of parsed as a directory. Repositories sharing a common dir share a snapshot and watcher. Each live checkout keeps its own root and private Git directory. Snapshot reads can use any surviving checkout. The CI view sweeper prunes roots that no session uses on the blocking pool, without running Git.
 

@@ -562,11 +562,18 @@ pub type PushEventReceiver = Receiver<PushDetected>;
 pub type StartedGitRefWatcher = (GitRefWatcher, PushEventReceiver);
 
 struct RunningGitRefWatcher {
-    watcher: GitRefWatcher,
+    /// Shared so a caller can clone it out and release `running` before it
+    /// runs Git or waits for the repository map.
+    watcher: Arc<GitRefWatcher>,
     events: Option<PushEventReceiver>,
 }
 
 /// Server-owned live enable/disable handle for Git ref watching.
+///
+/// `running` is only ever held for a field read or a swap, never across a
+/// `git` subprocess or the repository map, because async code asks
+/// [`is_running`](Self::is_running) and takes the event receiver on Tokio
+/// workers.
 // @lat: [[server#Sessions#Git Push Detection]]
 pub struct GitRefWatcherControl {
     running: Mutex<Option<RunningGitRefWatcher>>,
@@ -582,11 +589,16 @@ impl GitRefWatcherControl {
 
     /// Reconcile the live watcher with the setting and report whether it changed.
     pub fn set_enabled(&self, enabled: bool) -> bool {
-        let mut running = self.lock();
-        if enabled == running.is_some() {
-            return false;
-        }
-        *running = Self::start(enabled);
+        let previous = {
+            let mut running = self.lock();
+            if enabled == running.is_some() {
+                return false;
+            }
+            std::mem::replace(&mut *running, Self::start(enabled))
+        };
+        // Stopping a watcher waits for its worker, which may be inside a `git`
+        // subprocess. That wait happens here, with `running` released.
+        drop(previous);
         self.changes.send_modify(|generation| *generation = generation.wrapping_add(1));
         true
     }
@@ -598,15 +610,14 @@ impl GitRefWatcherControl {
 
     /// Discover a session CWD only while the live setting is enabled.
     pub fn watch_cwd(&self, cwd: &Path) -> Result<bool, GitRefWatchError> {
-        self.lock().as_ref().map_or(Ok(false), |running| running.watcher.watch_cwd(cwd))
+        self.watcher().map_or(Ok(false), |watcher| watcher.watch_cwd(cwd))
     }
 
     /// Drop watches no longer covered by a session. Run on the blocking pool;
     /// this canonicalizes paths but never invokes Git.
     pub fn retain_cwds(&self, cwds: &[PathBuf]) {
-        let running = self.lock();
-        let Some(running) = running.as_ref() else { return };
-        let mut repositories = lock_repositories(&running.watcher.repositories);
+        let Some(watcher) = self.watcher() else { return };
+        let mut repositories = lock_repositories(&watcher.repositories);
         if repositories.is_empty() {
             return;
         }
@@ -638,7 +649,7 @@ impl GitRefWatcherControl {
     fn start(enabled: bool) -> Option<RunningGitRefWatcher> {
         match GitRefWatcher::start(enabled) {
             Ok(Some((watcher, events))) => {
-                Some(RunningGitRefWatcher { watcher, events: Some(events) })
+                Some(RunningGitRefWatcher { watcher: Arc::new(watcher), events: Some(events) })
             }
             Ok(None) => None,
             Err(error) => {
@@ -646,6 +657,13 @@ impl GitRefWatcherControl {
                 None
             }
         }
+    }
+
+    /// The live watcher, cloned out so `running` is released before the
+    /// caller runs Git or waits for the repository map. A watcher stopped in
+    /// the meantime is torn down once the last such caller lets go of it.
+    fn watcher(&self) -> Option<Arc<GitRefWatcher>> {
+        self.lock().as_ref().map(|running| Arc::clone(&running.watcher))
     }
 
     fn lock(&self) -> MutexGuard<'_, Option<RunningGitRefWatcher>> {
@@ -870,6 +888,7 @@ mod tests {
     use std::ffi::OsStr;
     use std::fs;
     use std::path::{Path, PathBuf};
+    use std::sync::Arc;
     use std::time::Duration;
 
     use notify::event::AccessKind;
@@ -1133,6 +1152,61 @@ mod tests {
         assert!(control.set_enabled(true));
         changes.changed().await.expect("enable notification");
         assert!(control.take_event_receiver().is_some());
+    }
+
+    /// Answer `ask` on its own thread, or `None` if it is still waiting after
+    /// five seconds.
+    fn answered<T: Send + 'static>(ask: impl FnOnce() -> T + Send + 'static) -> Option<T> {
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || drop(tx.send(ask())));
+        rx.recv_timeout(Duration::from_secs(5)).ok()
+    }
+
+    /// A registration or rescan holds the repository map across `git`. A
+    /// second registration and the sweep queue behind it, and neither may
+    /// keep `running` while they wait: async code asks `is_running` and takes
+    /// the receiver on Tokio workers.
+    // @lat: [[test#GitHub CI Tracking#Git ref-state detection#Waiting on Git never holds the running check]]
+    #[test]
+    fn work_queued_behind_git_does_not_stall_the_running_check() {
+        let fixture = Fixture::new();
+        let control = Arc::new(GitRefWatcherControl::new(true));
+        let repositories = Arc::clone(&control.watcher().expect("running").repositories);
+        // Stand in for a rescan that is inside a slow `git`.
+        let busy = super::lock_repositories(&repositories);
+        let (registering, sweeping) = (Arc::clone(&control), Arc::clone(&control));
+        let work = fixture.work.clone();
+        let registering = std::thread::spawn(move || registering.watch_cwd(&work));
+        let sweeping = std::thread::spawn(move || sweeping.retain_cwds(&[]));
+        // Long enough for both to have discovered the repository and queued.
+        std::thread::sleep(Duration::from_millis(300));
+
+        let asking = Arc::clone(&control);
+        let reply = answered(move || (asking.is_running(), asking.take_event_receiver().is_some()));
+        drop(busy);
+        assert_eq!(reply, Some((true, true)), "the running check waited behind Git");
+        registering.join().expect("join registration").expect("watch repository");
+        sweeping.join().expect("join sweep");
+    }
+
+    /// Stopping the watcher waits for its worker and the repository map. The
+    /// wait happens with `running` released, so the stop is visible at once.
+    // @lat: [[test#GitHub CI Tracking#Git ref-state detection#Waiting on Git never holds the running check]]
+    #[test]
+    fn a_stop_waiting_on_git_does_not_stall_the_running_check() {
+        let control = Arc::new(GitRefWatcherControl::new(true));
+        let repositories = Arc::clone(&control.watcher().expect("running").repositories);
+        let busy = super::lock_repositories(&repositories);
+        let stopping = Arc::clone(&control);
+        let stopping = std::thread::spawn(move || stopping.set_enabled(false));
+        std::thread::sleep(Duration::from_millis(300));
+
+        let asking = Arc::clone(&control);
+        let reply = answered(move || asking.is_running());
+        assert!(!stopping.is_finished(), "the stop waits for the repository map");
+        drop(busy);
+        assert_eq!(reply, Some(false), "the running check waited behind the stop");
+        assert!(stopping.join().expect("join stop"));
     }
 
     // @lat: [[test#GitHub CI Tracking#Git ref-state detection#Loose refs emit pushed head]]
