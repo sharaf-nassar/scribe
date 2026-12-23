@@ -25,8 +25,8 @@ use scribe_common::protocol::{
 use crate::layout::{LayoutNode, PaneId, Rect, SplitDirection};
 use crate::prompt_bar::PromptBarData;
 use crate::restore_state::{
-    LaunchBinding, LaunchKind, LaunchRecord, PaneSnapshot, TabSnapshot, WindowRestoreState,
-    WorkspaceLayoutSnapshot, WorkspaceSnapshot,
+    LaunchBinding, LaunchKind, LaunchRecord, PaneSnapshot, RESTORE_SCHEMA_VERSION, TabSnapshot,
+    WindowRestoreState, WorkspaceLayoutSnapshot, WorkspaceSnapshot,
 };
 use crate::workspace_layout::WindowLayout;
 
@@ -169,7 +169,7 @@ pub fn snapshot_window_restore<S: BuildHasher>(
         panes.iter().map(|(pane_id, pane)| (*pane_id, pane.session_id)).collect();
 
     WindowRestoreState {
-        version: 1,
+        version: RESTORE_SCHEMA_VERSION,
         window_id,
         focused_workspace_id: layout.focused_workspace_id(),
         root: snapshot_workspace_tree(&layout.to_tree(&pane_to_session)),

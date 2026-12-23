@@ -14,14 +14,13 @@ use std::io::Write as _;
 #[cfg(unix)]
 use std::os::unix::fs::{OpenOptionsExt as _, PermissionsExt as _};
 use std::path::{Path, PathBuf};
-use std::time::Duration;
+use std::time::{Duration, SystemTime};
 
 use scribe_common::ai_state::AiProvider;
 use scribe_common::app::current_state_dir;
 use scribe_common::ids::{WindowId, WorkspaceId};
 pub use scribe_common::protocol::AiResumeMode;
 use scribe_common::protocol::{LayoutDirection, SessionPromptState, ShellTool};
-use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 
 /// Persisted list of windows that should be reopened on the next cold start.
@@ -60,6 +59,49 @@ pub struct RestoreIndex {
 /// second launch into a duplicate replay; short enough that one mid-replay
 /// crash costs the user a single restart, not the layout.
 pub const CLAIM_TTL_MS: u64 = 15 * 60 * 1000;
+
+/// Schema version this build writes into every snapshot and index.
+///
+/// Bump it in the same change that makes this build write a snapshot the
+/// previous build cannot parse (a new enum value, a new required field). A
+/// build that meets a higher number in a snapshot it cannot parse leaves the
+/// file and its index entry alone for the build that wrote it, instead of
+/// treating it as damage.
+pub const RESTORE_SCHEMA_VERSION: u32 = 1;
+
+/// How long a snapshot set aside as unparsable is kept before a claim scan
+/// deletes it. Matches the server's env-envelope orphan retention: past that
+/// age the launches the file names have lost their envelopes anyway.
+pub const SET_ASIDE_RETENTION: Duration = Duration::from_hours(24 * 30);
+
+/// Suffix appended to a snapshot's file name when it is set aside. The result
+/// no longer ends in `.toml`, so neither a claim scan nor the server's
+/// env-envelope sweep reads it as a live snapshot.
+const SET_ASIDE_SUFFIX: &str = ".unreadable";
+
+/// Why [`RestoreStore::load_window`] produced no snapshot.
+///
+/// The cases are kept apart because only the first one means there is nothing
+/// on disk to lose.
+#[derive(Debug)]
+pub enum WindowLoadError {
+    /// No snapshot file exists for the window.
+    Missing,
+    /// The file exists but could not be read — permissions, an I/O fault. It
+    /// may be intact.
+    Unreadable(std::io::Error),
+    /// The file does not parse and names a schema version newer than
+    /// [`RESTORE_SCHEMA_VERSION`]: a newer build wrote it and can read it.
+    Newer(u32),
+    /// The file was read but is not a snapshot this build understands.
+    Unparsable(String),
+}
+
+/// The one field read out of a snapshot that failed to parse as a whole.
+#[derive(Deserialize)]
+struct VersionProbe {
+    version: u32,
+}
 
 /// Persisted logical state for one client window.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -236,15 +278,6 @@ impl RestoreStore {
         }
     }
 
-    fn read_toml<T: DeserializeOwned>(path: Option<PathBuf>) -> std::io::Result<T> {
-        let path = path.ok_or_else(|| {
-            std::io::Error::new(std::io::ErrorKind::NotFound, "missing state dir")
-        })?;
-        let content = std::fs::read_to_string(&path)?;
-        toml::from_str(&content)
-            .map_err(|error| std::io::Error::new(std::io::ErrorKind::InvalidData, error))
-    }
-
     fn write_toml_atomic<T: Serialize>(
         &self,
         path: Option<PathBuf>,
@@ -350,9 +383,24 @@ impl RestoreStore {
     }
 
     /// Load the persisted logical state for a single window.
-    #[must_use]
-    pub fn load_window(&self, window_id: WindowId) -> Option<WindowRestoreState> {
-        Self::read_toml(self.window_path(window_id)).ok()
+    ///
+    /// # Errors
+    /// Returns a [`WindowLoadError`] saying whether the file is absent, could
+    /// not be read, was written by a newer build, or does not parse.
+    pub fn load_window(&self, window_id: WindowId) -> Result<WindowRestoreState, WindowLoadError> {
+        let path = self.window_path(window_id).ok_or(WindowLoadError::Missing)?;
+        let content = match std::fs::read_to_string(&path) {
+            Ok(content) => content,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                return Err(WindowLoadError::Missing);
+            }
+            // The bytes were read but are not text: damage, not a read fault.
+            Err(error) if error.kind() == std::io::ErrorKind::InvalidData => {
+                return Err(WindowLoadError::Unparsable(error.to_string()));
+            }
+            Err(error) => return Err(WindowLoadError::Unreadable(error)),
+        };
+        parse_window(&content)
     }
 
     /// Save one window's logical state to disk.
@@ -380,23 +428,30 @@ impl RestoreStore {
 
     /// Atomically claim the first valid window from the restore index for
     /// cold-restart replay. Returns the claimed window's state and the number
-    /// of remaining unclaimed windows (so the caller can spawn additional
-    /// client processes). Corrupted entries are skipped and removed. The
-    /// claimed entry moves to the index's `claimed` list — never claimable
-    /// again, so a crash loop cannot double-replay it — but its on-disk file
-    /// survives until a fresh snapshot supersedes it via [`Self::upsert_index`]
-    /// or the claimant discards it via [`Self::remove_from_index`].
+    /// of remaining claimable windows (so the caller can spawn additional
+    /// client processes). An entry whose file is gone is dropped; one whose
+    /// file exists but did not load is never deleted — see
+    /// [`Self::keep_unloadable_entry`]. The claimed entry moves to the index's
+    /// `claimed` list — never claimable again, so a crash loop cannot
+    /// double-replay it — but its on-disk file survives until a fresh snapshot
+    /// supersedes it via [`Self::upsert_index`] or the claimant discards it
+    /// via [`Self::remove_from_index`].
     #[must_use]
     pub fn claim_first_window(&self) -> Option<(WindowRestoreState, usize)> {
         let _lock = self.acquire_index_lock().ok()?;
         let mut index = self.read_index_for_update().ok()?;
         reclaim_stale_claims(&mut index, unix_time_ms());
+        self.expire_set_aside_windows(SystemTime::now());
         let mut claimed: Option<WindowRestoreState> = None;
-        let mut remaining_valid = Vec::with_capacity(index.windows.len());
+        let mut retained = Vec::with_capacity(index.windows.len());
+        // Entries kept for a later start or a newer build stay in the index
+        // but are not claimable now, so they must not be counted: each one
+        // would fan out a `--restore-child` that claims nothing.
+        let mut claimable = 0_usize;
 
         for window_id in index.windows.drain(..) {
             match self.load_window(window_id) {
-                Some(state) if !state.is_replayable() => {
+                Ok(state) if !state.is_replayable() => {
                     self.remove_window(window_id);
                     tracing::warn!(
                         %window_id,
@@ -404,7 +459,7 @@ impl RestoreStore {
                         "skipping non-replayable restore entry"
                     );
                 }
-                Some(state) if claimed.is_none() => {
+                Ok(state) if claimed.is_none() => {
                     // The file stays on disk: it is the last good layout for
                     // this window and only a durably written replacement may
                     // retire it.
@@ -412,23 +467,115 @@ impl RestoreStore {
                     index.claimed_at_ms.push(unix_time_ms());
                     claimed = Some(state);
                 }
-                Some(_) => {
-                    remaining_valid.push(window_id);
+                Ok(_) => {
+                    retained.push(window_id);
+                    claimable += 1;
                 }
-                None => {
-                    // File missing or corrupted — clean up and drop the stale
-                    // index entry.
-                    self.remove_window(window_id);
-                    tracing::warn!(%window_id, "skipping unreadable restore entry");
+                Err(failure) if self.keep_unloadable_entry(window_id, &failure) => {
+                    retained.push(window_id);
                 }
+                Err(_) => {}
             }
         }
 
-        index.windows = remaining_valid;
+        index.windows = retained;
         index.updated_at_ms = unix_time_ms();
         drop(self.save_index(&index));
 
-        claimed.map(|state| (state, index.windows.len()))
+        claimed.map(|state| (state, claimable))
+    }
+
+    /// Settle an index entry whose snapshot did not load, and say whether the
+    /// entry stays in the index. Nothing here deletes a file that exists.
+    ///
+    /// A missing file leaves nothing to keep, so the entry goes. A file that
+    /// could not be read, or that a newer build wrote, is left exactly where
+    /// it is with its entry: the next start, or that build, can still claim
+    /// it. A file that does not parse is renamed aside so it stops shadowing
+    /// the window and stops holding back the server's env-envelope sweep, and
+    /// its entry goes; if the rename fails the entry stays so a later start
+    /// retries.
+    fn keep_unloadable_entry(&self, window_id: WindowId, failure: &WindowLoadError) -> bool {
+        match failure {
+            WindowLoadError::Missing => {
+                tracing::warn!(%window_id, "dropping restore entry with no snapshot file");
+                false
+            }
+            WindowLoadError::Unreadable(error) => {
+                tracing::warn!(%window_id, %error, "restore snapshot could not be read; left in place");
+                true
+            }
+            WindowLoadError::Newer(version) => {
+                tracing::warn!(
+                    %window_id,
+                    version,
+                    supported = RESTORE_SCHEMA_VERSION,
+                    "restore snapshot was written by a newer build; left in place"
+                );
+                true
+            }
+            WindowLoadError::Unparsable(reason) => match self.set_window_aside(window_id) {
+                Ok(aside) => {
+                    tracing::warn!(
+                        %window_id,
+                        %reason,
+                        aside = %aside.display(),
+                        "restore snapshot does not parse; set aside"
+                    );
+                    false
+                }
+                Err(error) => {
+                    tracing::warn!(%window_id, %reason, %error, "restore snapshot does not parse and could not be set aside");
+                    true
+                }
+            },
+        }
+    }
+
+    /// Rename a window's snapshot to its set-aside name and return that path.
+    fn set_window_aside(&self, window_id: WindowId) -> std::io::Result<PathBuf> {
+        let path = self.window_path(window_id).ok_or_else(|| {
+            std::io::Error::new(std::io::ErrorKind::NotFound, "missing state dir")
+        })?;
+        let mut aside = path.clone().into_os_string();
+        aside.push(SET_ASIDE_SUFFIX);
+        let aside = PathBuf::from(aside);
+        std::fs::rename(&path, &aside)?;
+        // Retention counts from now, not from the snapshot's last write. Best
+        // effort: a file that keeps its old stamp only expires sooner.
+        let stamped = std::fs::File::options()
+            .write(true)
+            .open(&aside)
+            .and_then(|file| file.set_modified(SystemTime::now()));
+        if let Err(error) = stamped {
+            tracing::debug!(%window_id, %error, "could not restamp a set-aside restore snapshot");
+        }
+        Ok(aside)
+    }
+
+    /// Delete set-aside snapshots older than [`SET_ASIDE_RETENTION`]. They
+    /// carry prompt history and nothing else ever reads them, so they must
+    /// not accumulate without bound.
+    fn expire_set_aside_windows(&self, now: SystemTime) {
+        let Some(root) = self.root.as_ref() else { return };
+        let Ok(entries) = std::fs::read_dir(root.join("windows")) else { return };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            let set_aside = path
+                .file_name()
+                .and_then(|name| name.to_str())
+                .is_some_and(|name| name.ends_with(SET_ASIDE_SUFFIX));
+            let expired = entry
+                .metadata()
+                .and_then(|meta| meta.modified())
+                .ok()
+                .and_then(|modified| now.duration_since(modified).ok())
+                .is_some_and(|age| age >= SET_ASIDE_RETENTION);
+            if set_aside && expired {
+                tracing::info!(path = %path.display(), "deleting an expired set-aside restore snapshot");
+                drop(std::fs::remove_file(&path));
+            }
+        }
     }
 
     /// Check whether a bootstrap lock file is old enough to be considered stale.
@@ -489,7 +636,7 @@ impl RestoreStore {
                 Ok(index)
             }
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(RestoreIndex {
-                version: 1,
+                version: RESTORE_SCHEMA_VERSION,
                 updated_at_ms: 0,
                 windows: Vec::new(),
                 claimed: Vec::new(),
@@ -497,6 +644,20 @@ impl RestoreStore {
             }),
             Err(error) => Err(error.into()),
         }
+    }
+}
+
+/// Parse a snapshot's text, telling a newer build's file from damage.
+fn parse_window(content: &str) -> Result<WindowRestoreState, WindowLoadError> {
+    let error = match toml::from_str(content) {
+        Ok(state) => return Ok(state),
+        Err(error) => error,
+    };
+    match toml::from_str::<VersionProbe>(content) {
+        Ok(probe) if probe.version > RESTORE_SCHEMA_VERSION => {
+            Err(WindowLoadError::Newer(probe.version))
+        }
+        _ => Err(WindowLoadError::Unparsable(error.to_string())),
     }
 }
 
@@ -738,9 +899,9 @@ mod tests {
         assert_eq!(remaining, 1);
         // The claimed window's file survives the claim: it is the last good
         // layout until a replacement snapshot is durably written.
-        assert!(store.load_window(win_a).is_some());
+        assert!(store.load_window(win_a).is_ok());
         // The blank (non-replayable) window's file is still pruned.
-        assert!(store.load_window(win_blank).is_none());
+        assert!(matches!(store.load_window(win_blank), Err(WindowLoadError::Missing)));
 
         // A second claim skips the already-claimed win_a — a crash loop must
         // never replay the same snapshot twice — and takes win_b instead.
@@ -755,6 +916,158 @@ mod tests {
         store.upsert_index(win_a).expect("re-index a");
         let (reclaimed, _) = store.claim_first_window().expect("claim replacement");
         assert_eq!(reclaimed.window_id, win_a);
+    }
+
+    fn read_index(root: &Path) -> RestoreIndex {
+        let raw = std::fs::read_to_string(root.join("restore").join("index.toml"))
+            .expect("read restore index");
+        toml::from_str(&raw).expect("parse restore index")
+    }
+
+    fn window_file(root: &Path, window_id: WindowId) -> PathBuf {
+        root.join("restore").join("windows").join(format!("{}.toml", window_id.to_full_string()))
+    }
+
+    fn set_aside_file(root: &Path, window_id: WindowId) -> PathBuf {
+        let mut name = window_file(root, window_id).into_os_string();
+        name.push(SET_ASIDE_SUFFIX);
+        PathBuf::from(name)
+    }
+
+    /// Index `window_id` with `content` as its snapshot file, ahead of one good
+    /// window, and return that good window's id.
+    fn index_raw_snapshot_before_a_good_one(
+        root: &Path,
+        store: &RestoreStore,
+        window_id: WindowId,
+        content: &str,
+    ) -> WindowId {
+        let good = WindowId::new();
+        store.save_window(&leaf_snapshot(good, WorkspaceId::new())).expect("save good window");
+        std::fs::write(window_file(root, window_id), content).expect("write raw snapshot");
+        store.upsert_index(window_id).expect("index raw window");
+        store.upsert_index(good).expect("index good window");
+        good
+    }
+
+    // @lat: [[client#GPUI Client Spike#Cold Restart Restore#Unloadable snapshots are never deleted]]
+    #[test]
+    fn unparsable_snapshot_is_set_aside_not_deleted() {
+        let dir = scratch_root();
+        let store = store_at(&dir);
+        let broken = WindowId::new();
+        let garbage = "version = 1\nthis is not a snapshot";
+        let good = index_raw_snapshot_before_a_good_one(&dir, &store, broken, garbage);
+
+        let (claimed, remaining) = store.claim_first_window().expect("claim the good window");
+        assert_eq!(claimed.window_id, good);
+        assert_eq!(remaining, 0);
+
+        // The bytes survive under the set-aside name; only the live name and
+        // the index entry are gone.
+        assert!(matches!(store.load_window(broken), Err(WindowLoadError::Missing)));
+        let kept = std::fs::read_to_string(set_aside_file(&dir, broken)).expect("set-aside file");
+        assert_eq!(kept, garbage);
+        let index = read_index(&dir);
+        assert!(index.windows.is_empty());
+        assert_eq!(index.claimed, vec![good]);
+    }
+
+    // @lat: [[client#GPUI Client Spike#Cold Restart Restore#Unloadable snapshots are never deleted]]
+    #[test]
+    fn newer_build_snapshot_survives_a_claim_scan_in_place() {
+        let dir = scratch_root();
+        let store = store_at(&dir);
+        let newer = WindowId::new();
+        let mut from_the_future = leaf_snapshot(newer, WorkspaceId::new());
+        from_the_future.version = RESTORE_SCHEMA_VERSION + 1;
+        let content = toml::to_string_pretty(&from_the_future)
+            .expect("encode snapshot")
+            .replace("kind = \"shell\"", "kind = \"not_invented_yet\"");
+        assert!(content.contains("not_invented_yet"), "fixture must carry the unknown kind");
+        let good = index_raw_snapshot_before_a_good_one(&dir, &store, newer, &content);
+
+        assert!(matches!(store.load_window(newer), Err(WindowLoadError::Newer(2))));
+        let (claimed, remaining) = store.claim_first_window().expect("claim the good window");
+        assert_eq!(claimed.window_id, good);
+        // Kept in the index for the build that can read it, but not counted:
+        // a `--restore-child` fanned out for it would claim nothing.
+        assert_eq!(remaining, 0);
+        assert_eq!(read_index(&dir).windows, vec![newer]);
+        let on_disk = std::fs::read_to_string(window_file(&dir, newer)).expect("file in place");
+        assert_eq!(on_disk, content);
+        assert!(!set_aside_file(&dir, newer).exists());
+
+        // The same unknown kind under this build's own version is damage, not
+        // a newer schema.
+        let same_version = content.replace("version = 2", "version = 1");
+        assert!(matches!(parse_window(&same_version), Err(WindowLoadError::Unparsable(_))));
+    }
+
+    // @lat: [[client#GPUI Client Spike#Cold Restart Restore#Unloadable snapshots are never deleted]]
+    #[test]
+    fn snapshot_that_cannot_be_read_is_left_in_place() {
+        let dir = scratch_root();
+        let store = store_at(&dir);
+        let unread = WindowId::new();
+        let good = index_raw_snapshot_before_a_good_one(&dir, &store, unread, "");
+        // A directory under the snapshot's name fails the read with something
+        // other than `NotFound`, standing in for EACCES or EIO on an intact
+        // file (which a root-run test cannot produce with permissions).
+        let path = window_file(&dir, unread);
+        std::fs::remove_file(&path).expect("remove placeholder");
+        std::fs::create_dir(&path).expect("create unreadable stand-in");
+
+        assert!(matches!(store.load_window(unread), Err(WindowLoadError::Unreadable(_))));
+        let (claimed, remaining) = store.claim_first_window().expect("claim the good window");
+        assert_eq!(claimed.window_id, good);
+        assert_eq!(remaining, 0);
+        assert!(path.exists(), "an unreadable snapshot must never be removed");
+        assert!(!set_aside_file(&dir, unread).exists());
+        assert_eq!(read_index(&dir).windows, vec![unread], "the next start retries it");
+    }
+
+    // @lat: [[client#GPUI Client Spike#Cold Restart Restore#Unloadable snapshots are never deleted]]
+    #[test]
+    fn index_entry_without_a_file_is_dropped() {
+        let dir = scratch_root();
+        let store = store_at(&dir);
+        let gone = WindowId::new();
+        let good = index_raw_snapshot_before_a_good_one(&dir, &store, gone, "");
+        std::fs::remove_file(window_file(&dir, gone)).expect("remove snapshot");
+
+        let (claimed, remaining) = store.claim_first_window().expect("claim the good window");
+        assert_eq!(claimed.window_id, good);
+        assert_eq!(remaining, 0);
+        assert!(read_index(&dir).windows.is_empty());
+        assert!(!set_aside_file(&dir, gone).exists());
+    }
+
+    // @lat: [[client#GPUI Client Spike#Cold Restart Restore#Set-aside snapshots expire]]
+    #[test]
+    fn set_aside_snapshot_expires_after_its_retention() {
+        let dir = scratch_root();
+        let store = store_at(&dir);
+        let broken = WindowId::new();
+        let good = index_raw_snapshot_before_a_good_one(&dir, &store, broken, "garbage");
+        // Backdate the broken file: retention must count from the moment it
+        // was set aside, not from the snapshot's last write.
+        let long_ago = SystemTime::now() - SET_ASIDE_RETENTION - Duration::from_hours(1);
+        std::fs::File::options()
+            .write(true)
+            .open(window_file(&dir, broken))
+            .and_then(|file| file.set_modified(long_ago))
+            .expect("backdate snapshot");
+        drop(store.claim_first_window());
+        let aside = set_aside_file(&dir, broken);
+
+        let now = SystemTime::now();
+        store.expire_set_aside_windows(now);
+        assert!(aside.exists(), "a freshly set-aside snapshot is kept");
+
+        store.expire_set_aside_windows(now + SET_ASIDE_RETENTION + Duration::from_hours(1));
+        assert!(!aside.exists(), "an expired set-aside snapshot is deleted");
+        assert!(window_file(&dir, good).exists(), "live snapshots are never expired");
     }
 
     // @lat: [[client#GPUI Client Spike#Cold Restart Restore#Stale claim reclaimed]]
