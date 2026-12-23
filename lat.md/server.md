@@ -334,7 +334,9 @@ Detection is skipped outright when the session's attached-sink set is empty. A d
 
 #### Branch Resolution in ListSessions
 
-A `SessionList` build splits branch resolution around its guards: the cache probe runs inline, and every miss is [[crates/scribe-server/src/ipc_server.rs#resolve_pending_git_branches|resolved]] once the live-session and workspace-manager read guards are released. The distinct directories are walked together, so the reply waits at most one walk deadline however many of them have stopped answering.
+A `SessionList` build splits branch resolution around its guards: the cache probe runs inline, and every miss is [[crates/scribe-server/src/ipc_server.rs#resolve_pending_git_branches|resolved]] once the live-session and workspace-manager read guards are released.
+
+The distinct directories are walked together, so the reply waits at most one walk deadline however many of them have stopped answering.
 
 Probing the memo is a path compare and a clone, so it stays under the guards; a miss is filesystem I/O and would otherwise block every registry and workspace writer for the length of the walk — the reply is built while holding both read guards, and the walk count scales with the number of panes in the window.
 
