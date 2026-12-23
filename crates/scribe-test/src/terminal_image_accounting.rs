@@ -1100,8 +1100,6 @@ async fn verify_completed_kitty() -> Result<(usize, usize), String> {
     let expected_rgba = [255, 0, 0, 255, 0, 255, 0, 255];
     if measured.requested_peak != 1_043
         || owner.pending_kitty_requested != 0
-        || owner.completed_kitty_requested != 0
-        || owner.completed_kitty_observed != 0
         || owner.kitty_decoded_requested != 8
         || owner.kitty_decoded_observed < owner.kitty_decoded_requested
         || digests.kitty_decoded != digest(&expected_rgba)
@@ -2323,9 +2321,7 @@ fn verify_cross_session_exact(
         || replacement_process.reserve_before_allocation_calls != 37
         || replacement_process.observed_reconciliations != 28
         || !replacement_classes_exact
-        || first_owner.completed_kitty_requested != 0
         || first_owner.kitty_decoded_requested != 4
-        || first_digests.completed_kitty != 0
         || first_digests.kitty_decoded != 626_081_712_147_647_002
         || setup_second_owner.sixel_body_requested != 1
         || setup_second_owner.sixel_decoded_requested != 24

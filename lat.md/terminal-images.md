@@ -665,6 +665,16 @@ charged. The lease is released when the last owner drops it, which is what
 makes eviction, delete, erase, scroll-out, reset, and the master switch free
 the pixels without a second accounting path.
 
+The per-protocol decode slots and the Sixel body copy are evidence, not
+retention: nothing in production reads them, and the accounting probes inspect
+them between a framed read and its commit.
+[[crates/scribe-server/src/terminal_image_state.rs#SessionTerminal#release_committed_slots]]
+runs at the end of every mutation commit and drops the Sixel body and any
+decode slot that is by then the only owner of its buffer, so a session whose
+images are gone is charged nothing and no longer reports image resources to the
+master switch. Before that, a slot kept the newest decode of its protocol — up
+to one maximum-size image each — charged after the image itself had been freed.
+
 Pairing is per image, not per read. A read can transmit several images in one
 uninterrupted write, so the decode slots — which only ever hold the newest
 decode of each protocol — cannot say which bytes belong to which definition.
