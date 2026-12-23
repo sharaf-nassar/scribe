@@ -2061,9 +2061,23 @@ pub async fn start_ipc_server(
             }
             Err(e) => {
                 error!("accept error: {e}");
+                pause_after_accept_error().await;
             }
         }
     }
+}
+
+/// How long an accept loop waits after a failed `accept` before retrying.
+const ACCEPT_ERROR_BACKOFF: std::time::Duration = std::time::Duration::from_millis(20);
+
+/// Pause an accept loop after a failed `accept`.
+///
+/// A listener can surface persistent accept errors (e.g. `EMFILE` when the fd
+/// table is full): the pending connection stays in the backlog, so the next
+/// `accept` fails again at once. Without a pause the loop spins a runtime
+/// worker and writes one error line per iteration for as long as that lasts.
+async fn pause_after_accept_error() {
+    tokio::time::sleep(ACCEPT_ERROR_BACKOFF).await;
 }
 
 // ── Remote-control transports (features 013 and 014) ────────────────────────
@@ -4024,9 +4038,7 @@ async fn remote_accept_loop(listener: TcpListener, accept: RemoteAccept) {
             }
             Err(e) => {
                 error!(?transport, "remote accept error: {e}");
-                // A network listener can surface persistent accept errors (e.g.
-                // EMFILE); a brief pause avoids a hot error loop.
-                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+                pause_after_accept_error().await;
             }
         }
     }
@@ -21832,5 +21844,21 @@ mod tests {
             ));
         };
         tokio::join!(serving, exercise);
+    }
+
+    /// A failed `accept` must park the accept loop for the backoff, not hand
+    /// control straight back: `EMFILE` leaves the connection in the backlog,
+    /// so an immediate retry fails again and the loop spins.
+    #[tokio::test(start_paused = true)]
+    async fn a_failed_accept_pauses_the_loop_before_retrying() {
+        let started = tokio::time::Instant::now();
+        let mut pause = std::pin::pin!(pause_after_accept_error());
+
+        assert!(futures_util::poll!(&mut pause).is_pending(), "the retry must not be immediate");
+        tokio::time::advance(ACCEPT_ERROR_BACKOFF / 2).await;
+        assert!(futures_util::poll!(&mut pause).is_pending(), "the pause ended early");
+
+        pause.await;
+        assert_eq!(started.elapsed(), ACCEPT_ERROR_BACKOFF);
     }
 }
