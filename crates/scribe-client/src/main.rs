@@ -846,9 +846,6 @@ struct Shared {
     /// `PtyOutput` the reader lets through. A split window streams several
     /// panes at once, so this replaces the single-attached-session gate.
     attached: Arc<Mutex<HashSet<SessionId>>>,
-    /// Actionable warning/error shown in the existing window status bar. Empty
-    /// means routine healthy state, which leaves the normal path visible.
-    status: Arc<Mutex<String>>,
     generation: Arc<RedrawSignal>,
     /// The session in the focused pane: what keystrokes reach and what the
     /// status bar, prompt bar, and tab-context suffix describe.
@@ -4798,18 +4795,16 @@ impl TerminalView {
     fn move_tab_to_new_window(&mut self, cx: &mut Context<Self>) {
         let Some(source) = self.focused_tab_address(cx) else { return };
         if self.rendered_tabs.addresses().count() <= 1 {
-            set_status(
-                &self.shared.status,
+            log_window_status(
                 &self.shared.generation,
-                "This is the window's only tab; it already has its own window".to_owned(),
+                "This is the window's only tab; it already has its own window",
             );
             return;
         }
         let Some(geometry) = self.restore.geometry.as_ref() else {
-            set_status(
-                &self.shared.status,
+            log_window_status(
                 &self.shared.generation,
-                "Tab move is unavailable until window geometry is ready".to_owned(),
+                "Tab move is unavailable until window geometry is ready",
             );
             return;
         };
@@ -4870,10 +4865,9 @@ impl TerminalView {
                 self.focus_pane_session(cx);
                 self.after_layout_change(cx);
             }
-            Ok(false) => set_status(
-                &self.shared.status,
+            Ok(false) => log_window_status(
                 &self.shared.generation,
-                workspace_move_no_neighbor_message(direction).to_owned(),
+                workspace_move_no_neighbor_message(direction),
             ),
             Err(error) => tracing::warn!(%error, ?direction, "workspace palette move refused"),
         }
@@ -4882,10 +4876,9 @@ impl TerminalView {
     /// Start a correlated tear-out for the workspace holding focus.
     fn move_workspace_to_new_window(&mut self, cx: &mut Context<Self>) {
         let Some(geometry) = self.restore.geometry.as_ref() else {
-            set_status(
-                &self.shared.status,
+            log_window_status(
                 &self.shared.generation,
-                "Workspace move is unavailable until window geometry is ready".to_owned(),
+                "Workspace move is unavailable until window geometry is ready",
             );
             return;
         };
@@ -6807,10 +6800,9 @@ impl TerminalView {
         self.restore.siblings = 0;
         for window_id in siblings {
             if !self.open_restored_window(window_id, cx) {
-                set_status(
-                    &self.shared.status,
+                log_window_status(
                     &self.shared.generation,
-                    "A restored window could not open; restart Scribe to retry".to_owned(),
+                    "A restored window could not open; restart Scribe to retry",
                 );
             }
         }
@@ -6851,18 +6843,14 @@ impl TerminalView {
                 }
                 WorkspaceTransferOutcome::Open(target) => {
                     let opened = self.open_transferred_window(target, cx);
-                    set_status(
-                        &self.shared.status,
-                        &self.shared.generation,
-                        transferred_window_status(opened).to_owned(),
-                    );
+                    log_window_status(&self.shared.generation, transferred_window_status(opened));
                 }
             }
         }
     }
 
     fn show_workspace_transfer_feedback(&self, feedback: WorkspaceTransferFeedback) {
-        set_status(&self.shared.status, &self.shared.generation, feedback.message().to_owned());
+        log_window_status(&self.shared.generation, feedback.message());
     }
 
     fn send_workspace_transfer_request(
@@ -10145,11 +10133,7 @@ impl TerminalView {
         match begin {
             Ok(accepted) => self.send_workspace_move_request(accepted),
             Err(feedback) => {
-                set_status(
-                    &self.shared.status,
-                    &self.shared.generation,
-                    feedback.message().to_owned(),
-                );
+                log_window_status(&self.shared.generation, feedback.message());
             }
         }
         self.apply_workspace_move_feedback(cx);
@@ -10180,7 +10164,7 @@ impl TerminalView {
             .map(|mut moves| moves.take_feedback())
             .unwrap_or_default();
         for entry in feedback {
-            set_status(&self.shared.status, &self.shared.generation, entry.message().to_owned());
+            log_window_status(&self.shared.generation, entry.message());
             cx.notify();
         }
     }
@@ -14082,15 +14066,14 @@ impl TerminalView {
         scribe_common::perf_probe::record_input_sent(session_id);
     }
 
-    /// Put a refused input frame on the window status bar.
+    /// Log a refused input frame as window status.
     ///
     /// The bounded outbound queue refuses rather than evicts, so a refusal is a
-    /// keystroke the user typed and the server will never see. Logging it is not
-    /// enough: the status bar is a live region, so the refusal is announced as
-    /// well as painted, and the user learns the pane is deaf instead of assuming
-    /// the command they typed went through.
+    /// keystroke the user typed and the server will never see. The log is the
+    /// only place this is recorded: window status is not rendered (see
+    /// [`log_window_status`]), so nothing on screen says the pane is deaf.
     fn report_refused_input(&self, error: SinkError) {
-        set_status(&self.shared.status, &self.shared.generation, format!("input refused: {error}"));
+        log_window_status(&self.shared.generation, &format!("input refused: {error}"));
     }
 
     /// Publish this frame to the perf rig's probe, along with the tab sessions
@@ -16554,7 +16537,6 @@ fn prepare_window_backend(
         remote_target,
         panes: Arc::new(Mutex::new(PaneGrids::new(usize::from(COLUMNS), usize::from(ROWS)))),
         attached: Arc::new(Mutex::new(HashSet::new())),
-        status: Arc::new(Mutex::new(String::new())),
         generation: Arc::new(RedrawSignal::default()),
         active_session: Arc::new(Mutex::new(None)),
         focused_size: Arc::new(Mutex::new(terminal_size)),
@@ -17721,11 +17703,7 @@ fn start_ipc_thread(ctx: IpcThread) {
         let runtime = match tokio::runtime::Builder::new_current_thread().enable_all().build() {
             Ok(runtime) => runtime,
             Err(error) => {
-                set_status(
-                    &ctx.shared.status,
-                    &ctx.shared.generation,
-                    format!("IPC runtime failed: {error}"),
-                );
+                log_window_status(&ctx.shared.generation, &format!("IPC runtime failed: {error}"));
                 return;
             }
         };
@@ -17735,10 +17713,9 @@ fn start_ipc_thread(ctx: IpcThread) {
 
 /// Why the writer tore a stream that had not failed on its own.
 ///
-/// Named once because it is both the writer's error and the phrasing the status
-/// strip shows: the cap is only ever reached behind a server that has stopped
-/// reading, and the user needs to be told that rather than left typing into a
-/// queue that is going nowhere.
+/// Named once because it is both the writer's error and the phrasing of the
+/// window-status log line: the cap is only ever reached behind a server that
+/// has stopped reading, and the log has to say so.
 const OUTBOUND_TEAR_REASON: &str = "outbound queue full; the server is not draining";
 
 /// Keep a local client attached across a server handoff.
@@ -17759,11 +17736,7 @@ async fn supervise_connection(mut ctx: IpcThread) {
     let mut reclaiming = false;
     let Some(in_rx) = ctx.in_rx.take() else {
         tracing::error!("IPC inbound receiver was already consumed");
-        set_status(
-            &ctx.shared.status,
-            &ctx.shared.generation,
-            "IPC inbound receiver unavailable".to_owned(),
-        );
+        log_window_status(&ctx.shared.generation, "IPC inbound receiver unavailable");
         return;
     };
     spawn_drain(in_rx, ctx.sink.clone(), &ctx.shared);
@@ -17802,8 +17775,7 @@ async fn supervise_connection(mut ctx: IpcThread) {
         match result {
             Ok(()) => tracing::info!("server connection closed"),
             Err(error) => {
-                // Logged as well as published: the status line is one line wide
-                // and the reason a connect failed — a stale socket, a refused
+                // The reason a connect failed — a stale socket, a refused
                 // autostart, a rejected dial — is the first thing anyone
                 // diagnosing a dead window needs, long after the window is gone.
                 tracing::warn!(%error, "server connection failed");
@@ -17812,7 +17784,8 @@ async fn supervise_connection(mut ctx: IpcThread) {
 
         // A queue still at its cap outranks the generic "connection lost" line:
         // the user is typing into a window that is refusing input, and that is
-        // the fact that has to be on screen while the redial backs off.
+        // the fact the log has to carry while the redial backs off. The call
+        // also requests the repaint that turns the connection dot red.
         let reason = if ctx.out_rx.is_refusing() {
             format!(
                 "input refused: {OUTBOUND_TEAR_REASON} ({OUTBOUND_QUEUE_FRAMES} frames queued); \
@@ -17822,7 +17795,7 @@ async fn supervise_connection(mut ctx: IpcThread) {
         } else {
             format!("server connection lost; retrying in {} ms", reconnect_delay.as_millis())
         };
-        set_status(&ctx.shared.status, &ctx.shared.generation, reason);
+        log_window_status(&ctx.shared.generation, &reason);
         tokio::time::sleep(reconnect_delay).await;
         reconnect_delay = (reconnect_delay * 2).min(MAX_RECONNECT_DELAY);
     }
@@ -17899,16 +17872,12 @@ async fn run_local_connection(ctx: &mut IpcThread) -> Result<(), String> {
     }
     // Connected — but possibly to a server older than the installed binary
     // (a package upgrade or a local rebuild landed under a live process). Say so
-    // on the status bar instead of leaving the mismatch to surface as a protocol
-    // oddity later.
+    // in the log instead of leaving the mismatch to surface as a protocol oddity
+    // later.
     if let Some(reason) = server_lifecycle::connected_server_staleness(&stream) {
-        set_status(
-            &ctx.shared.status,
-            &ctx.shared.generation,
-            format!("stale scribe-server: {reason}"),
-        );
+        log_window_status(&ctx.shared.generation, &format!("stale scribe-server: {reason}"));
     } else {
-        set_status(&ctx.shared.status, &ctx.shared.generation, String::new());
+        log_window_status(&ctx.shared.generation, "");
     }
     // Socket is up: light the status-bar connection dot green.
     ctx.shared.connected.store(true, Ordering::Release);
@@ -17925,10 +17894,9 @@ async fn dial_remote(
     use remote_connection::Failure;
     let (host, port, route) = (target.host.clone(), target.port, target.route);
     let lan = &shared.lan;
-    let status = &shared.status;
     let generation = &shared.generation;
     tracing::info!(%host, port, ?route, "dialing a remote peer instead of the local socket");
-    publish_lan_status(lan, status, generation, false, |chrome| chrome.begin_dial(route));
+    publish_lan_status(lan, generation, false, |chrome| chrome.begin_dial(route));
 
     let dialer = LanDialer::build(host, port)
         .await
@@ -17944,16 +17912,16 @@ async fn dial_remote(
     target.peer.get_or_init(|| peer);
 
     // The gate can block on a human for as long as the peer's approval hold
-    // allows, so the interim "waiting" state is pushed to the window the moment
-    // the peer reports it rather than after the decision.
+    // allows, so the interim "waiting" state is folded into the LAN chrome and
+    // logged the moment the peer reports it rather than after the decision.
     let pending = Notify::new();
     let handshake = lan_dial::handshake(&mut stream, lan_dial::local_device_name(), || {
         pending.notify_one();
-        publish_lan_status(lan, status, generation, true, LanChrome::awaiting_approval);
+        publish_lan_status(lan, generation, true, LanChrome::awaiting_approval);
     });
     let outcome = remote_connection::await_approval(handshake, &pending).await?;
 
-    publish_lan_status(lan, status, generation, outcome != LanConnectOutcome::Accepted, |chrome| {
+    publish_lan_status(lan, generation, outcome != LanConnectOutcome::Accepted, |chrome| {
         chrome.settle_dial(outcome);
     });
     match outcome {
@@ -17965,13 +17933,13 @@ async fn dial_remote(
     }
 }
 
-/// Apply `mutate` to the LAN chrome, publishing only warning/error copy.
+/// Apply `mutate` to the LAN chrome, logging only warning/error copy, and
+/// request a repaint.
 ///
-/// The dial path runs before any [`ReaderCtx`] exists, so it holds the three
+/// The dial path runs before any [`ReaderCtx`] exists, so it holds the two
 /// shared handles directly rather than going through [`update_lan_chrome`].
 fn publish_lan_status(
     lan: &Arc<Mutex<LanChrome>>,
-    status: &Arc<Mutex<String>>,
     generation: &Arc<RedrawSignal>,
     publish: bool,
     mutate: impl FnOnce(&mut LanChrome),
@@ -17983,7 +17951,7 @@ fn publish_lan_status(
     mutate(&mut guard);
     let line = publish.then(|| guard.status_line()).flatten();
     drop(guard);
-    set_status(status, generation, line.unwrap_or_default());
+    log_window_status(generation, &line.unwrap_or_default());
 }
 
 /// The pre-`Hello` environment answers a LOCAL connection carries in from its
@@ -18158,7 +18126,6 @@ fn reader_ctx(ctx: &IpcThread, fan_out_other_windows: bool) -> ReaderCtx {
         fan_out_other_windows,
         panes: Arc::clone(&ctx.shared.panes),
         attached: Arc::clone(&ctx.shared.attached),
-        status: Arc::clone(&ctx.shared.status),
         generation: Arc::clone(&ctx.shared.generation),
         active_session: Arc::clone(&ctx.shared.active_session),
         focused_size: Arc::clone(&ctx.shared.focused_size),
@@ -18708,7 +18675,6 @@ struct ReaderCtx {
     panes: Arc<Mutex<PaneGrids>>,
     /// Sessions the client has attached; the pane-output gate reads it.
     attached: Arc<Mutex<HashSet<SessionId>>>,
-    status: Arc<Mutex<String>>,
     generation: Arc<RedrawSignal>,
     active_session: Arc<Mutex<Option<SessionId>>>,
     /// The focused pane's live grid; see the `focused_size` field of `Shared`.
@@ -19001,12 +18967,12 @@ fn update_lan_chrome(ctx: &ReaderCtx, mutate: impl FnOnce(&mut LanChrome)) {
     ctx.generation.bump();
 }
 
-/// Fold a LAN warning/error and mirror it onto the status bar.
+/// Fold a LAN update into the chrome and log its warning/error line, if any.
 fn update_lan_chrome_and_status(ctx: &ReaderCtx, mutate: impl FnOnce(&mut LanChrome)) {
     update_lan_chrome(ctx, mutate);
     let line = ctx.lan.lock().ok().and_then(|lan| lan.status_line());
     if let Some(line) = line {
-        set_status(&ctx.status, &ctx.generation, line);
+        log_window_status(&ctx.generation, &line);
     }
 }
 
@@ -19025,12 +18991,12 @@ fn update_remote_chrome(ctx: &ReaderCtx, mutate: impl FnOnce(&mut RemoteChrome))
     ctx.generation.bump();
 }
 
-/// Fold a tailnet warning/error and mirror it onto the status bar.
+/// Fold a tailnet update into the chrome and log its warning/error line, if any.
 fn update_remote_chrome_and_status(ctx: &ReaderCtx, mutate: impl FnOnce(&mut RemoteChrome)) {
     update_remote_chrome(ctx, mutate);
     let line = ctx.remote.lock().ok().and_then(|remote| remote.status_line());
     if let Some(line) = line {
-        set_status(&ctx.status, &ctx.generation, line);
+        log_window_status(&ctx.generation, &line);
     }
 }
 
@@ -19827,9 +19793,9 @@ fn on_session_exited(
         }
     }
     if existed && Some(session_id) == attached {
-        set_status(&ctx.status, &ctx.generation, "attached pane exited".to_owned());
+        log_window_status(&ctx.generation, "attached pane exited");
     }
-    // A background tab's exit reaches neither `set_status` nor `attach_session`,
+    // A background tab's exit reaches neither `log_window_status` nor `attach_session`,
     // so nothing above would repaint the tab strip until an unrelated tick.
     ctx.generation.bump();
     Ok(())
@@ -19897,7 +19863,7 @@ async fn forward_replay(ctx: &ReaderCtx, session_id: SessionId, replay: SessionR
             .await;
         }
         Err(error) => {
-            set_status(&ctx.status, &ctx.generation, error.to_string());
+            log_window_status(&ctx.generation, &error.to_string());
             if let Err(sink_error) = ctx.sink.request_snapshot(session_id) {
                 tracing::warn!(%sink_error, "replay-failure snapshot request dropped");
             } else {
@@ -20157,10 +20123,9 @@ async fn dispatch_server_message(
                     scribe_common::protocol::BeadsIssueWriteResult::Applied { .. } => "saved",
                     _ => "not saved",
                 };
-                set_status(
-                    &ctx.status,
+                log_window_status(
                     &ctx.generation,
-                    format!("{issue_id} {outcome} in {}", root.display()),
+                    &format!("{issue_id} {outcome} in {}", root.display()),
                 );
                 return Ok(());
             }
@@ -20199,7 +20164,7 @@ async fn dispatch_server_message(
         ServerMessage::SearchResults { session_id, query, matches } => {
             on_search_results(ctx, session_id, query, matches, attached);
         }
-        ServerMessage::Error { message } => on_server_error(ctx, message),
+        ServerMessage::Error { message } => on_server_error(ctx, &message),
         // Feature 015: the four share/control notices are routed as one group so
         // this table stays a screen of routing decisions; the arm names each
         // variant, so none of them can fall through to the drop counter.
@@ -20689,10 +20654,10 @@ fn on_workspace_move_result(ctx: &ReaderCtx, move_id: u64, result: WorkspaceMove
     }
 }
 
-/// Surface one server rejection on the status line.
-fn on_server_error(ctx: &ReaderCtx, message: String) {
+/// Log one server rejection as window status.
+fn on_server_error(ctx: &ReaderCtx, message: &str) {
     ctx.sink.invalidate_pending_create_origin();
-    set_status(&ctx.status, &ctx.generation, message);
+    log_window_status(&ctx.generation, message);
 }
 
 /// Fold one `WorkspaceInfo` onto the window's chrome and park it for the shell.
@@ -20862,8 +20827,8 @@ async fn on_pane_output_message(ctx: &ReaderCtx, message: ServerMessage) {
     }
 }
 
-/// Route live image records through the pane FIFO and show typed attach
-/// mismatches in the existing window status bar.
+/// Route live image records through the pane FIFO and log typed attach
+/// mismatches as window status.
 async fn on_terminal_image_message(ctx: &ReaderCtx, message: ServerMessage) {
     match message {
         ServerMessage::TerminalImageLive { session_id, message } => {
@@ -20879,7 +20844,7 @@ async fn on_terminal_image_message(ctx: &ReaderCtx, message: ServerMessage) {
         }
         ServerMessage::TerminalImageCapabilityMismatch { session_id, mismatch } => {
             tracing::warn!(%session_id, ?mismatch, "terminal image capability mismatch");
-            set_status(&ctx.status, &ctx.generation, capability_mismatch_message(mismatch));
+            log_window_status(&ctx.generation, &capability_mismatch_message(mismatch));
         }
         other => unhandled_server_message(&other),
     }
@@ -21108,7 +21073,7 @@ fn on_lan_message(ctx: &ReaderCtx, message: ServerMessage) {
             };
             if current_network_addable {
                 update_lan_chrome(ctx, update);
-                set_status(&ctx.status, &ctx.generation, String::new());
+                log_window_status(&ctx.generation, "");
             } else {
                 update_lan_chrome_and_status(ctx, update);
             }
@@ -21128,7 +21093,7 @@ fn on_lan_message(ctx: &ReaderCtx, message: ServerMessage) {
             let outcome = lan_approval_outcome(approved, refusal);
             if outcome == LanConnectOutcome::Accepted {
                 update_lan_chrome(ctx, |lan| lan.settle_dial(outcome));
-                set_status(&ctx.status, &ctx.generation, String::new());
+                log_window_status(&ctx.generation, "");
             } else {
                 update_lan_chrome_and_status(ctx, |lan| lan.settle_dial(outcome));
             }
@@ -21186,7 +21151,7 @@ fn on_remote_message(ctx: &ReaderCtx, message: ServerMessage) {
             };
             if tailscale_detected {
                 update_remote_chrome(ctx, update);
-                set_status(&ctx.status, &ctx.generation, String::new());
+                log_window_status(&ctx.generation, "");
             } else {
                 update_remote_chrome_and_status(ctx, update);
             }
@@ -21284,7 +21249,7 @@ fn on_welcome(
     }
     ctx.sink.reset_session_controls();
     if let Err(error) = ctx.sink.negotiate_session_controls(session_controls) {
-        set_status(&ctx.status, &ctx.generation, format!("session input unavailable: {error}"));
+        log_window_status(&ctx.generation, &format!("session input unavailable: {error}"));
     }
     ctx.pi_provider.store(pi_provider, Ordering::Release);
     ctx.workspace_transfer.store(workspace_transfer, Ordering::Release);
@@ -21691,7 +21656,7 @@ fn tab_entry_for(info: &SessionInfo) -> TabEntry {
 /// a subscription for an unattached session, which the shared ordered writer
 /// channel makes impossible by construction.
 fn attach_session(ctx: &ReaderCtx, session_id: SessionId) -> Result<(), String> {
-    // Logged (not just surfaced in the status bar) because "the client is
+    // Logged because "the client is
     // showing a live pane" is the readiness gate the visual E2E rig waits on
     // before it drives the window; a screenshot cannot tell an unattached
     // client from an idle one.
@@ -21779,17 +21744,18 @@ async fn forward_inbound(ctx: &ReaderCtx, event: InboundEvent) {
     }
 }
 
-fn set_status(status: &Arc<Mutex<String>>, generation: &RedrawSignal, message: String) {
-    // The status string is deliberately not rendered anywhere: transient
-    // connection / pane errors are internal plumbing noise, so the log is
-    // their only user-reachable surface.
+/// Log a window-status line and request a repaint.
+///
+/// Window status is deliberately not rendered anywhere: transient connection
+/// and pane errors are internal plumbing noise, so the log is their only
+/// user-reachable surface. An empty message logs nothing. The repaint is
+/// requested either way, because callers pair this with state the chrome does
+/// draw — the connection dot, the tab strip — and rely on it to show the change.
+fn log_window_status(generation: &RedrawSignal, message: &str) {
     if !message.is_empty() {
         tracing::warn!(%message, "window status");
     }
-    if let Ok(mut status) = status.lock() {
-        *status = message;
-        generation.bump();
-    }
+    generation.bump();
 }
 
 #[cfg(test)]

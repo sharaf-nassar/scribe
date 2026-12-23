@@ -179,8 +179,8 @@ pub fn socket_failure_reason(socket_path: &Path, error: &std::io::Error) -> Stri
 ///
 /// A failed first connect is diagnosed through [`socket_failure_reason`] before
 /// the autostart is attempted, and that diagnosis is carried into the returned
-/// error when the autostart itself fails — so a wedged socket is named on the
-/// status bar rather than surfacing as a bare `systemctl` exit code.
+/// error when the autostart itself fails — so a wedged socket is named in the
+/// window-status log rather than surfacing as a bare `systemctl` exit code.
 ///
 /// # Errors
 /// Returns an error when the server cannot be started or does not become

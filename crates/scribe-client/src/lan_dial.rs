@@ -57,7 +57,7 @@ const TLS_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(5);
 pub type LanStream = tokio_rustls::client::TlsStream<TcpStream>;
 
 /// Why a dial could not be started or completed, in the shape the shell
-/// surfaces on the status bar.
+/// logs as window status.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LanDialError {
     message: String,

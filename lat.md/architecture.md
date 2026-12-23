@@ -358,8 +358,8 @@ debug accessibility-tree check for stable unique nodes.
 
 The AI prompt strip and window status bar each expose one stable AccessKit
 status node with a concise state label, leaving decorative spans anonymous.
-Pane connection and error feedback share the window status node instead of
-creating a redundant band. An actionable update label is a focusable button that accepts
+Transient pane connection and error feedback is log-only: neither the band nor
+its status node carries it. An actionable update label is a focusable button that accepts
 pointer, Enter/Space, and AccessKit Click activation through the same dialog.
 
 ### Parity Inventory Gate
