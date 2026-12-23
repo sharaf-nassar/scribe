@@ -28,21 +28,21 @@ Two reasons, both from audit findings #42–#45:
 
 Accepted keys, all optional, unknown keys ignored:
 
-| Key | Replaces |
+| Key | Argv form |
 |---|---|
 | `state` | `--state` |
 | `conversation_id` | `--conversation-id` |
-| `text` | `--text` |
-| `label` | `--label` |
+| `text` | none (was `--text`) |
+| `label` | none (was `--label`) |
 | `fill_percent` | `--fill-percent` |
-| `last_message` | `--last-message-file` |
-| `added` (object) | `--added-json` |
-| `removed` (array) | `--removed-json` |
+| `last_message` | none (was `--last-message-file`) |
+| `added` (object) | none (was `--added-json`) |
+| `removed` (array) | none (was `--removed-json`) |
 | `baseline_ready` (bool) | `--baseline-ready` |
 
 The document is drained before any other check, so a caller writing more than a pipe buffer never blocks on a helper that has already decided to bail. It is capped at 8 MiB (an order of magnitude above the server's 512 KiB per-terminal env cap, far below the 64 MiB IPC frame limit) and at 5 s of read time; exceeding either drops the event silently.
 
-**Dual accept.** A field the document omits falls back to its `--flag` counterpart, and the pre-transport flags stay accepted for one release. Shells that were already running when the package upgraded still hold the old integration functions in memory and go on calling the argv contract until they restart.
+**Selectors only on argv.** The four fixed selectors (`--state`, `--conversation-id`, `--fill-percent`, `--baseline-ready`) are still accepted as flags, and the document's key wins when both are given. The five value-bearing flags (`--text`, `--label`, `--last-message-file`, `--added-json`, `--removed-json`) were accepted for a transition period after the stdin transport landed and have been removed: an invocation that passes one fails to parse and exits 0 silently, like any other malformed call. No shipped script has used them since the transport change.
 
 ## Common flags
 
@@ -69,16 +69,16 @@ The document is drained before any other check, so a caller writing more than a 
 ### `--event=session_stopped`
 
 ```text
---last-message-file=<path>
+--payload-stdin            # document: {"last_message": "<text>"}
 [--conversation-id=<string>]
 ```
 
-| Flag | Required | Notes |
+| Field | Required | Notes |
 |---|---|---|
-| `--last-message-file` | yes | Path to a file containing the assistant's last-message text. The helper reads up to `LAST_MESSAGE_CAP_BYTES` (16 384) from it and discards the rest. File missing → exit 0 silently. |
+| `last_message` (stdin) | yes | The assistant's last-message text; may be empty. Absent → exit 0 silently. |
 | `--conversation-id` | no | Same as above. |
 
-**Superseded by the stdin transport**: the shipped adapters now send `{"last_message": …}` on stdin, so the message never lands on disk and no `mktemp` exec is spent. `--last-message-file` remains accepted for the dual-accept release; the helper still unlinks the file after reading (best-effort; missing-unlink is silent). The adapter reads the AI tool's own hook JSON off *its* stdin first, so the helper's stdin is free.
+The message never lands on disk and never appears in argv. The adapter reads the AI tool's own hook JSON off *its* stdin first, so the helper's stdin is free. (The original `--last-message-file=<path>` hand-off, which the helper read and unlinked, has been removed.)
 
 ### `--event=state_cleared`
 
@@ -87,23 +87,23 @@ No event-specific flags.
 ### `--event=prompt_received`
 
 ```text
---text=<string>
+--payload-stdin            # document: {"text": "<prompt>"}
 [--conversation-id=<string>]
 ```
 
-| Flag | Required | Notes |
+| Field | Required | Notes |
 |---|---|---|
-| `--text` | yes | The user's submitted prompt text. Truncated at `PROMPT_TEXT_CAP_BYTES` (256). Empty → exit 0 silently. |
+| `text` (stdin) | yes | The user's submitted prompt text. Truncated at `PROMPT_TEXT_CAP_BYTES` (256). Empty or absent → exit 0 silently. |
 
 ### `--event=task_label_changed`
 
 ```text
---label=<string>
+--payload-stdin            # document: {"label": "<label>"}
 ```
 
-| Flag | Required | Notes |
+| Field | Required | Notes |
 |---|---|---|
-| `--label` | yes | The sanitized task label. Truncated at `TASK_LABEL_CAP_BYTES` (256). Empty → exit 0 silently. |
+| `label` (stdin) | yes | The sanitized task label. Truncated at `TASK_LABEL_CAP_BYTES` (256). Empty or absent → exit 0 silently. |
 
 ### `--event=task_label_cleared`
 
@@ -191,7 +191,7 @@ The helper binary version follows the workspace version (set at build time via `
 | `--event` unknown | exit 0 silently |
 | Missing required flag | exit 0 silently |
 | `--state` / `--fill-percent` malformed | exit 0 silently |
-| `--last-message-file` path missing | exit 0 silently |
+| Removed value flag (`--text`, `--label`, `--last-message-file`, `--added-json`, `--removed-json`) | exit 0 silently |
 | `--payload-stdin` document malformed / non-UTF-8 / >8 MiB | exit 0 silently |
 | `--payload-stdin` writer wedged past 5 s | exit 0 silently |
 | Socket connect failed | exit 0 silently |

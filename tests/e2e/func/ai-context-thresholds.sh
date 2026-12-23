@@ -31,7 +31,7 @@ HELPER=scribe-hook-helper
 # foreground and the shell prompt is not being redrawn.
 hold_ai_state() {
     local provider="$1" percent="$2" label="$3"
-    scribe-test send "$SESSION" "$HELPER --provider=$provider --event=state_changed --state=processing; $HELPER --provider=$provider --event=prompt_received --text=$label; $HELPER --provider=$provider --event=context_changed --fill-percent=$percent; read -r\n"
+    scribe-test send "$SESSION" "$HELPER --provider=$provider --event=state_changed --state=processing; printf '%s' '{\"text\":\"$label\"}' | $HELPER --provider=$provider --event=prompt_received --payload-stdin; $HELPER --provider=$provider --event=context_changed --fill-percent=$percent; read -r\n"
 }
 
 # Release the parked shell; the returning prompt clears the AI state, so each

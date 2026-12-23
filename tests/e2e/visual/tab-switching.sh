@@ -526,9 +526,9 @@ echo "PHASE 1 PASS: ctrl+shift+t created tab session $NEW_SESSION"
 PLAIN_ROWS=$(published_rows)
 [ -n "$PLAIN_ROWS" ] || fail "phase 1: no published plain-tab row count"
 PROMPTS_BEFORE=$(count_server_to PromptReceived "$SESSION")
-SCRIBE_HOOK_SOCK="$HOOK_SOCK" SCRIBE_SESSION_ID="$SESSION" scribe-hook-helper \
-    --provider=claude_code --event=prompt_received \
-    --text="You are writing customer-facing GitHub release notes for this repo."
+printf '%s' '{"text":"You are writing customer-facing GitHub release notes for this repo."}' \
+    | SCRIBE_HOOK_SOCK="$HOOK_SOCK" SCRIBE_SESSION_ID="$SESSION" scribe-hook-helper \
+        --provider=claude_code --event=prompt_received --payload-stdin
 if ! wait_for_server_to PromptReceived "$SESSION" "$PROMPTS_BEFORE" 15; then
     fail "phase 1: the server never sent the prompt state for $SESSION"
 fi
