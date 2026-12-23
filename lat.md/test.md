@@ -264,6 +264,9 @@ Desktop attachment sets, window shares and both sessions remain intact.
 A second test connects the real portable client through the production LAN
 handler over mutual TLS, reads a session, severs its transport and verifies the
 connection slot is released without closing either PTY.
+A third parks a pinned phone between its TLS handshake and its preamble,
+withdraws the pin, and verifies the late preamble is refused `Declined` with
+no slot or sever registration left behind.
 Preamble fixtures decode the new offer through the legacy message type on both
 the tailnet and LAN transports, verify its reserved desktop version cannot be
 mistaken for a compatible client, and decode offer-less legacy frames of both

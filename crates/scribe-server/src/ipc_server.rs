@@ -3562,7 +3562,9 @@ impl RemoteControl {
     /// 1. Remove the pin from the trusted-device store (a disk fsync, so it runs on
     ///    the blocking pool). Done FIRST so any reconnect that races the sever is
     ///    already treated as an unknown device (re-approval required), never
-    ///    silently re-admitted.
+    ///    silently re-admitted. A connection whose TLS handshake finished while
+    ///    the pin still stood is caught at admission instead:
+    ///    [`register_admitted`] registers it and then asks the pin set again.
     /// 2. Fire each matched connection's sever oneshot via the T009
     ///    `device_id -> connection-id` index, dropping it out of its message loop
     ///    through the normal detach path — the owning sessions and every OTHER
@@ -4119,16 +4121,17 @@ async fn handle_remote_client(stream: TcpStream, peer_addr: SocketAddr, accept: 
     };
 
     // 6. Register the sever channel under the `device_id` index BEFORE
-    //    admitting, re-checking the disable flag under the sever lock so a
-    //    connection that raced a live disable is refused (`Disabled`) instead of
-    //    admitted then silently dropped (FR-016).
+    //    admitting, re-checking the disable flag and the device's pin so a
+    //    connection that raced a live disable or a revoke is refused instead of
+    //    admitted (FR-016, FR-010).
     let (sever_tx, sever_rx) = tokio::sync::oneshot::channel();
-    let Some(conn_id) =
-        accept.control.register_connection(transport, sever_tx, peer.device_id).await
-    else {
-        refusal.send(&mut write_half, LanRefusal::Disabled).await;
-        drop(permit);
-        return;
+    let conn_id = match register_admitted(&accept, &peer, sever_tx).await {
+        Ok(conn_id) => conn_id,
+        Err(reason) => {
+            refusal.send(&mut write_half, reason).await;
+            drop(permit);
+            return;
+        }
     };
 
     // 7. Admit: tell the dialer to proceed to `Hello`, then drive the shared
@@ -4174,6 +4177,38 @@ async fn handle_remote_client(stream: TcpStream, peer_addr: SocketAddr, accept: 
     shutdown_output_queue(&sink, drain_task).await;
     accept.control.deregister_connection(transport, conn_id).await;
     drop(permit);
+}
+
+/// Register a connection that passed the approval, version and cap gates in
+/// its transport's sever registry, or say what to refuse it with.
+///
+/// `Disabled`: the transport was turned off in the race between authorization
+/// and here (see [`RemoteControl::register_connection`]).
+///
+/// `Declined`: the device was revoked after its TLS handshake. The handshake's
+/// `Known` is a snapshot that may be seconds old (the preamble wait alone runs
+/// up to [`REMOTE_HANDSHAKE_TIMEOUT`]), and until this point the connection was
+/// in no registry a revoke could sever. So the pin set is asked again now that
+/// a revoke can see the connection: a revoke removes the pin and THEN severs
+/// what is registered, this registers and THEN checks the pin, so one side
+/// always sees the other. A device approved a moment ago (`Pending`) is not
+/// re-checked: its pin may have failed to persist, and the owner's decision
+/// still stands for this connection.
+async fn register_admitted(
+    accept: &RemoteAccept,
+    peer: &PeerIdentity,
+    sever: tokio::sync::oneshot::Sender<()>,
+) -> Result<u64, LanRefusal> {
+    let transport = accept.transport;
+    let Some(conn_id) = accept.control.register_connection(transport, sever, peer.device_id).await
+    else {
+        return Err(LanRefusal::Disabled);
+    };
+    if peer.decision == PinDecision::Known && !accept.lan_tls.is_pinned(&peer.device_id) {
+        accept.control.deregister_connection(transport, conn_id).await;
+        return Err(LanRefusal::Declined);
+    }
+    Ok(conn_id)
 }
 
 /// What a refusal is answered and audited with: the transport the dialer came
