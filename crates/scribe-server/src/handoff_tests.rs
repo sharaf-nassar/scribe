@@ -1052,6 +1052,9 @@ enum PeerReply {
     /// to acknowledge after all. The sender has given up and closed its end
     /// by then, so that late ACK must be refused and the hang-up visible.
     SilentThenLate(std::sync::mpsc::Receiver<()>),
+    /// Acknowledge before reading anything and say so on the channel, so the
+    /// ACK is already queued when the sender starts. Then take the payload.
+    AckFirst(std::sync::mpsc::Sender<()>),
 }
 
 /// Stand in for an upgrade receiver on the far end of a socket pair: read the
@@ -1063,6 +1066,10 @@ fn spawn_handoff_peer(
     use std::io::{Read as _, Write as _};
 
     std::thread::spawn(move || {
+        if let PeerReply::AckFirst(queued) = &reply {
+            peer.write_all(b"ACK").unwrap();
+            queued.send(()).unwrap();
+        }
         let mut len = [0u8; 4];
         peer.read_exact(&mut len).unwrap();
         let mut state = vec![0u8; usize::try_from(u32::from_be_bytes(len)).unwrap()];
@@ -1073,7 +1080,7 @@ fn spawn_handoff_peer(
         assert_eq!(&marker, b"fds");
         match reply {
             PeerReply::Ack => peer.write_all(b"ACK").unwrap(),
-            PeerReply::HangUp => {}
+            PeerReply::HangUp | PeerReply::AckFirst(_) => {}
             PeerReply::SilentThenLate(release) => {
                 use std::os::fd::AsRawFd as _;
 
@@ -1696,4 +1703,41 @@ fn on_linux_the_shutdown_alone_refuses_a_later_ack() {
     assert!(!crate::handoff::refuse_then_look_again(&ours));
     assert!(theirs.write_all(b"ACK").is_err(), "a send after the shutdown must fail");
     drop(ours);
+}
+
+// @lat: [[server#Server#Handoff#Sender Bounds]]
+#[test]
+fn an_ack_already_queued_when_the_wait_gives_up_commits_the_whole_handoff() {
+    // A regression that blocks here, rather than one that returns `false`,
+    // would park the thread an in-test timeout runs on.
+    run_or_fail_if_hung("the late-ACK path did not return", || async {
+        let fx = LiveReaderFixture::start().await;
+        let base = fx.commit().await;
+        let ci = crate::github_ci::GithubCiTrackerHandle::default();
+        let transfers = new_transfer_gate();
+        let (ours, theirs) = std::os::unix::net::UnixStream::pair().unwrap();
+        let (queued, ack_queued) = std::sync::mpsc::channel();
+        let peer = spawn_handoff_peer(theirs, PeerReply::AckFirst(queued));
+        ack_queued.recv().unwrap();
+        // No time at all to wait for the ACK: the wait fails at once, and the
+        // only thing that can complete the handoff is the last look.
+        let timeouts =
+            crate::handoff::HandoffTimeouts { ack: std::time::Duration::ZERO, ..TEST_TIMEOUTS };
+
+        let done = crate::handoff::hand_off_to_peer(
+            OwnedFd::from(ours),
+            fx.sources_with(&ci, &transfers, timeouts),
+        )
+        .await;
+
+        assert!(done, "the receiver's ACK was accepted, so it has taken over");
+        assert_eq!(peer.join().unwrap(), 1);
+        assert!(
+            fx.attach.exit_gate.is_pause_requested() && fx.attach.exit_gate.is_reader_parked(),
+            "a completed handoff must leave the readers parked for the successor"
+        );
+        fx.child_writes(b"for-successor");
+        LiveReaderFixture::let_a_live_reader_run().await;
+        assert_eq!(fx.commit().await, base, "this server must not read what the successor owns");
+    });
 }
