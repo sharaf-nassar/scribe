@@ -43,10 +43,10 @@ async fn seed_device_session(
         let mut sessions = fixture.server.live_sessions.write().await;
         let session = sessions.get_mut(&fixture.left_session).unwrap();
         session.title = Some("Mobile fixture".into());
-        let mut sharing = lock_image_sharing(&session.image_sharing);
+        let mut sharing = lock_image_sharing(&session.handles.image_sharing);
         sharing.set_master_enabled(true);
         sharing.latch(TerminalImageCapabilities::V1);
-        (Arc::clone(&session.terminal_images), Arc::clone(&session.term))
+        (Arc::clone(&session.handles.terminal_images), Arc::clone(&session.handles.term))
     };
     {
         let mut terminal = term.lock().await;
@@ -283,7 +283,7 @@ async fn mobile_device_fixture() {
     let sessions = fixture.server.live_sessions.read().await;
     assert_eq!(sessions.len(), 2);
     assert!(crate::session_control::permits_legacy(
-        &sessions.get(&fixture.left_session).unwrap().input_authority
+        &sessions.get(&fixture.left_session).unwrap().handles.input_authority
     ));
     assert_eq!(fixture.server.window_shares.read().await.len(), 1);
 }
@@ -301,9 +301,9 @@ async fn queued_desktop_input_rechecks_authority_at_the_pty_write_boundary() {
     let (authority, handoff) = {
         let mut sessions = fixture.server.live_sessions.write().await;
         let session = sessions.get_mut(&fixture.left_session).unwrap();
-        session.pty_write = Arc::clone(&writer);
+        session.handles.pty_write = Arc::clone(&writer);
         session.ai_state = Some(AiProcessState::new(AiState::WaitingForInput));
-        (Arc::clone(&session.input_authority), Arc::clone(&session.input_handoff))
+        (Arc::clone(&session.handles.input_authority), Arc::clone(&session.handles.input_handoff))
     };
     let held = handoff.lock().await;
     let sessions = Arc::clone(&fixture.server.live_sessions);
@@ -361,7 +361,7 @@ async fn desktop_session_control_opt_in_and_reclaim_are_window_scoped() {
     let (writer, authority) = {
         let sessions = fixture.server.live_sessions.read().await;
         let session = sessions.get(&fixture.left_session).unwrap();
-        (Arc::clone(&session.pty_write), Arc::clone(&session.input_authority))
+        (Arc::clone(&session.handles.pty_write), Arc::clone(&session.handles.input_authority))
     };
     let phone = crate::session_control::ConnectionId(1);
     let epoch = {
@@ -423,8 +423,8 @@ async fn desktop_paste_holds_handoff_barrier_through_the_closing_marker() {
     let (handoff, term) = {
         let mut sessions = fixture.server.live_sessions.write().await;
         let session = sessions.get_mut(&fixture.left_session).unwrap();
-        session.pty_write = Arc::clone(&writer);
-        (Arc::clone(&session.input_handoff), Arc::clone(&session.term))
+        session.handles.pty_write = Arc::clone(&writer);
+        (Arc::clone(&session.handles.input_handoff), Arc::clone(&session.handles.term))
     };
     {
         let mut terminal = term.lock().await;
@@ -840,7 +840,7 @@ async fn session_observer_is_read_only_and_never_claims_a_window() {
     assert_eq!(*fixture.attached_ids.lock().await, before_attached);
     let term = {
         let live = server.live_sessions.read().await;
-        Arc::clone(&live.get(&fixture.left_session).unwrap().term)
+        Arc::clone(&live.get(&fixture.left_session).unwrap().handles.term)
     };
     let grid = term.lock().await;
     assert_eq!((grid.columns(), grid.screen_lines()), (80, 24));

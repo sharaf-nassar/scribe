@@ -38,13 +38,13 @@ async fn target(server: &IpcServerState, session: SessionId) -> Result<Target, R
     let sessions = server.live_sessions.read().await;
     let live = sessions.get(&session).ok_or(Refusal::SessionNotFound)?;
     Ok(Target {
-        writer: Arc::clone(&live.pty_write),
-        handoff: Arc::clone(&live.input_handoff),
-        authority: Arc::clone(&live.input_authority),
-        term: Arc::clone(&live.term),
-        exit: Arc::clone(&live.exit_gate),
-        desktop_focus: Arc::clone(&live.has_focus),
-        sinks: Arc::clone(&live.client_writer),
+        writer: Arc::clone(&live.handles.pty_write),
+        handoff: Arc::clone(&live.handles.input_handoff),
+        authority: Arc::clone(&live.handles.input_authority),
+        term: Arc::clone(&live.handles.term),
+        exit: Arc::clone(&live.handles.exit_gate),
+        desktop_focus: Arc::clone(&live.handles.has_focus),
+        sinks: Arc::clone(&live.handles.client_writer),
         ai_state_revision: live.ai_state.as_ref().map(|_| live.ai_state_revision),
     })
 }
@@ -159,8 +159,11 @@ pub(super) async fn sharing_changed(server: &IpcServerState) {
         sessions
             .iter()
             .filter_map(|(id, live)| {
-                let mut authority =
-                    live.input_authority.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+                let mut authority = live
+                    .handles
+                    .input_authority
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
                 let active = authority.holder(now).is_some() || authority.pending(now).is_some();
                 active.then(|| authority.revoke()).map(|()| *id)
             })
@@ -232,6 +235,7 @@ pub(super) async fn desktop_attached(server: &IpcServerState, window: WindowId) 
             .filter(|id| {
                 let Some(session) = sessions.get(id) else { return false };
                 let mut authority = session
+                    .handles
                     .input_authority
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -254,7 +258,8 @@ pub(super) async fn after_control_change(server: &IpcServerState, session: Sessi
     let restore = {
         let sessions = server.live_sessions.read().await;
         sessions.get(&session).and_then(|live| {
-            live.input_authority
+            live.handles
+                .input_authority
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .take_geometry_restore(Instant::now())
@@ -470,8 +475,8 @@ async fn resize(
         let live = sessions.get(&attachment.session).ok_or(Refusal::SessionNotFound)?;
         (
             live.grid_target(attachment.session),
-            Arc::clone(&live.resize_fd),
-            Arc::clone(&live.input_authority),
+            Arc::clone(&live.handles.resize_fd),
+            Arc::clone(&live.handles.input_authority),
             (live.cell_width, live.cell_height),
         )
     };

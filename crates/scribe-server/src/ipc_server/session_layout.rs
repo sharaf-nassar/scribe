@@ -217,7 +217,7 @@ async fn previews(server: &IpcServerState, session_ids: &[String]) -> Vec<Previe
         }
         seen.push(id);
         let Some(term) =
-            server.live_sessions.read().await.get(&id).map(|live| Arc::clone(&live.term))
+            server.live_sessions.read().await.get(&id).map(|live| Arc::clone(&live.handles.term))
         else {
             continue;
         };

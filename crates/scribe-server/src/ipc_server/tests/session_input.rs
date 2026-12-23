@@ -24,8 +24,15 @@ async fn phone(capacity: usize) -> Phone {
     peer.set_nonblocking(true).unwrap();
     let fd: std::os::fd::OwnedFd = pty_end.into();
     let (_, writer) = tokio::io::split(scribe_pty::async_fd::AsyncPtyFd::new(fd).unwrap());
-    fixture.server.live_sessions.write().await.get_mut(&fixture.left_session).unwrap().pty_write =
-        Arc::new(Mutex::new(writer));
+    fixture
+        .server
+        .live_sessions
+        .write()
+        .await
+        .get_mut(&fixture.left_session)
+        .unwrap()
+        .handles
+        .pty_write = Arc::new(Mutex::new(writer));
     let (mut socket, host) = tokio::io::duplex(capacity);
     let (read, write) = tokio::io::split(host);
     let (revoked, receiver) = tokio::sync::oneshot::channel();
@@ -159,7 +166,7 @@ impl Phone {
     async fn generation(&self) -> u64 {
         let sessions = self.fixture.server.live_sessions.read().await;
         let session = sessions.get(&self.fixture.left_session).unwrap();
-        session.input_authority.lock().unwrap().generation()
+        session.handles.input_authority.lock().unwrap().generation()
     }
 }
 
@@ -217,7 +224,7 @@ async fn finish(phone: Phone) {
     tokio::time::timeout(std::time::Duration::from_secs(3), phone.worker).await.unwrap().unwrap();
     let sessions = phone.fixture.server.live_sessions.read().await;
     let session = sessions.get(&phone.fixture.left_session).unwrap();
-    assert!(crate::session_control::permits_legacy(&session.input_authority));
+    assert!(crate::session_control::permits_legacy(&session.handles.input_authority));
     assert_eq!(sessions.len(), 2);
 }
 
@@ -279,7 +286,7 @@ async fn mobile_typing_acknowledges_the_waiting_prompt_in_the_session_list() {
     assert_eq!(phone.listed_state().await.as_deref(), Some("PermissionPrompt"));
 
     // A second approval request can arrive while the first response waits for permission.
-    let writer = Arc::clone(&sessions.read().await[&session_id].pty_write);
+    let writer = Arc::clone(&sessions.read().await[&session_id].handles.pty_write);
     let message = Request::Input {
         request_id: phone.id(),
         attachment_id: phone.attachment.clone(),
@@ -310,7 +317,7 @@ async fn mobile_wheel_requires_control_and_live_fullscreen_mouse_tracking() {
     opt_in(&mut phone.fixture).await;
     let term = {
         let sessions = phone.fixture.server.live_sessions.read().await;
-        Arc::clone(&sessions.get(&phone.fixture.left_session).unwrap().term)
+        Arc::clone(&sessions.get(&phone.fixture.left_session).unwrap().handles.term)
     };
     let mut parser: vte::ansi::Processor = vte::ansi::Processor::new();
     parser.advance(&mut *term.lock().await, b"\x1b[?1049h\x1b[?1003h\x1b[?1006h");
@@ -365,7 +372,7 @@ async fn mobile_paste_is_bracketed_on_request_and_never_carries_an_escape() {
     phone.assert_pty_idle();
     let term = {
         let sessions = phone.fixture.server.live_sessions.read().await;
-        Arc::clone(&sessions.get(&phone.fixture.left_session).unwrap().term)
+        Arc::clone(&sessions.get(&phone.fixture.left_session).unwrap().handles.term)
     };
     let mut parser: vte::ansi::Processor = vte::ansi::Processor::new();
     parser.advance(&mut *term.lock().await, b"\x1b[?2004h");
@@ -538,8 +545,8 @@ async fn a_server_handoff_never_carries_a_mobile_lease_forward() {
     wait_for_live_sessions(&live_sessions, 2).await;
     let restored = live_sessions.read().await;
     for session in restored.values() {
-        assert!(crate::session_control::permits_legacy(&session.input_authority));
-        let authority = session.input_authority.lock().unwrap();
+        assert!(crate::session_control::permits_legacy(&session.handles.input_authority));
+        let authority = session.handles.input_authority.lock().unwrap();
         assert!(!authority.permits(Some((PHONE, 1)), std::time::Instant::now()));
         assert!(authority.holder(std::time::Instant::now()).is_none());
     }
@@ -555,7 +562,7 @@ async fn lifecycle_revocation_cannot_be_undone_by_a_claim_awaiting_policy() {
     let (writer, authority) = {
         let sessions = phone.fixture.server.live_sessions.read().await;
         let session = sessions.get(&phone.fixture.left_session).unwrap();
-        (Arc::clone(&session.pty_write), Arc::clone(&session.input_authority))
+        (Arc::clone(&session.handles.pty_write), Arc::clone(&session.handles.input_authority))
     };
     // Hold the policy registry through a cloned handle so the guard does not
     // pin `phone` for the rest of the test.
@@ -580,7 +587,7 @@ async fn queued_clipboard_reply_rechecks_control_after_the_writer_lock() {
     let (writer, authority) = {
         let sessions = phone.fixture.server.live_sessions.read().await;
         let session = sessions.get(&phone.fixture.left_session).unwrap();
-        (Arc::clone(&session.pty_write), Arc::clone(&session.input_authority))
+        (Arc::clone(&session.handles.pty_write), Arc::clone(&session.handles.input_authority))
     };
     let held = writer.lock().await;
     let formatter: ClipboardReplyFormatter = Arc::new(|text| format!("<{text}>"));
@@ -615,7 +622,7 @@ async fn lease_expiry_preserves_a_partially_received_request() {
     let deadline = {
         let sessions = phone.fixture.server.live_sessions.read().await;
         let session = sessions.get(&phone.fixture.left_session).unwrap();
-        session.input_authority.lock().unwrap().deadline(PHONE).unwrap()
+        session.handles.input_authority.lock().unwrap().deadline(PHONE).unwrap()
     };
     let payload = rmp_serde::to_vec_named(&Request::Ping { request_id: 4 }).unwrap();
     let mut wire = u32::try_from(payload.len()).unwrap().to_be_bytes().to_vec();
@@ -706,7 +713,10 @@ async fn a_sharing_host_takes_phone_typing_without_a_lease() {
     {
         let sessions = phone.fixture.server.live_sessions.read().await;
         let session = sessions.get(&phone.fixture.left_session).unwrap();
-        assert!(crate::session_control::permits_legacy_at(&session.input_authority, generation));
+        assert!(crate::session_control::permits_legacy_at(
+            &session.handles.input_authority,
+            generation
+        ));
     }
     // A sharer keeps the computer's size.
     let resize = Request::Resize {
@@ -802,7 +812,7 @@ async fn a_claim_that_waited_across_the_switch_to_sharing_gets_no_lease() {
     let (writer, authority) = {
         let sessions = phone.fixture.server.live_sessions.read().await;
         let session = sessions.get(&phone.fixture.left_session).unwrap();
-        (Arc::clone(&session.pty_write), Arc::clone(&session.input_authority))
+        (Arc::clone(&session.handles.pty_write), Arc::clone(&session.handles.input_authority))
     };
     // The claim passes its first check, then parks on the policy registry.
     let shares = Arc::clone(&phone.fixture.server.window_shares);

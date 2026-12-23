@@ -228,7 +228,7 @@ A shell prompt returning (OSC 133 `A`) while mouse-reporting or focus-event mode
 
 #### Focus State On Reporting Enable
 
-Focus reports become PTY focus events only for sessions with DECSET 1004 active, so [[crates/scribe-server/src/ipc_server.rs#handle_focus_changed]] also records each report in `LiveSession.has_focus`, and the reader replays that state when the mode turns on.
+Focus reports become PTY focus events only for sessions with DECSET 1004 active, so [[crates/scribe-server/src/ipc_server.rs#handle_focus_changed]] also records each report in `has_focus`, one of the handles the registry entry and the reader share through [[crates/scribe-server/src/ipc_server/session_handles.rs#SessionHandles]], and the reader replays that state when the mode turns on.
 
 An application that enables focus reporting *after* the client's last focus report — an AI CLI doing so during startup in the already-focused pane — would otherwise never learn it holds focus; Claude Code gates its own input-box cursor on focus-in, so it drew none until some unrelated focus change (the reason clicking into an already-focused Claude pane showed no cursor). After each chunk, [[crates/scribe-server/src/ipc_server.rs#deliver_focus_state_when_reporting_enables]] latches `FOCUS_IN_OUT` against the previous chunk's value via [[crates/scribe-server/src/ipc_server.rs#focus_mode_newly_enabled]] and, on the off→on edge, writes `\x1b[I` or `\x1b[O` — mirroring tmux, which reports the current state at enable time. It runs after the stale-mode reset so a 1004 that reset just cleared is not treated as newly enabled.
 

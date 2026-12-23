@@ -29,8 +29,8 @@ async fn capture(fixture: &TransferFixture, id: SessionId) -> tokio::net::UnixSt
     let term = {
         let mut sessions = fixture.server.live_sessions.write().await;
         let session = sessions.get_mut(&id).unwrap();
-        session.pty_write = Arc::new(Mutex::new(writer));
-        Arc::clone(&session.term)
+        session.handles.pty_write = Arc::new(Mutex::new(writer));
+        Arc::clone(&session.handles.term)
     };
     let mut parser: vte::ansi::Processor = vte::ansi::Processor::new();
     parser.advance(&mut *term.lock().await, b"\x1b[?1004h\x1b[?2004h");
@@ -65,7 +65,7 @@ async fn blocked_paste_keeps_focus_keys_and_probes_moving_in_other_panes() {
     let (left, right) = (fixture.left_session, fixture.right_session);
     let mut blocked = capture(&fixture, left).await;
     let mut free = capture(&fixture, right).await;
-    let writer = Arc::clone(&fixture.server.live_sessions.read().await[&left].pty_write);
+    let writer = Arc::clone(&fixture.server.live_sessions.read().await[&left].handles.pty_write);
     let held = writer.lock().await;
     let (mut client, _sever, task) = remote_loop(&fixture);
     let text = "é".repeat(3000);
@@ -81,7 +81,10 @@ async fn blocked_paste_keeps_focus_keys_and_probes_moving_in_other_panes() {
     probe(&mut client, &mut fixture).await;
     expect_bytes(&mut free, b"\x1b[Iother").await;
     assert!(
-        fixture.server.live_sessions.try_write().unwrap()[&right].has_focus.load(Ordering::Relaxed)
+        fixture.server.live_sessions.try_write().unwrap()[&right]
+            .handles
+            .has_focus
+            .load(Ordering::Relaxed)
     );
     drop(held);
     expect_bytes(&mut blocked, expected.as_bytes()).await;
@@ -96,7 +99,10 @@ async fn queued_focus_keys_and_paste_do_not_cross_a_control_cycle() {
     let mut peer = capture(&fixture, id).await;
     let (writer, authority) = {
         let sessions = fixture.server.live_sessions.read().await;
-        (Arc::clone(&sessions[&id].pty_write), Arc::clone(&sessions[&id].input_authority))
+        (
+            Arc::clone(&sessions[&id].handles.pty_write),
+            Arc::clone(&sessions[&id].handles.input_authority),
+        )
     };
     let held = writer.lock().await;
     let (mut client, _sever, task) = remote_loop(&fixture);
@@ -125,7 +131,10 @@ async fn displaced_writer_cannot_start_input_after_the_pty_becomes_writable() {
     let mut peer = capture(&fixture, id).await;
     let (writer, handoff) = {
         let sessions = fixture.server.live_sessions.read().await;
-        (Arc::clone(&sessions[&id].pty_write), Arc::clone(&sessions[&id].input_handoff))
+        (
+            Arc::clone(&sessions[&id].handles.pty_write),
+            Arc::clone(&sessions[&id].handles.input_handoff),
+        )
     };
     // Fill the actual descriptor, leaving the writer mutex available.
     let mut held = writer.lock().await;
@@ -152,7 +161,7 @@ async fn sever_finishes_only_the_started_paste_without_replaying_a_prefix() {
     let mut fixture = transfer_fixture([None, None]).await;
     let id = fixture.left_session;
     let mut peer = capture(&fixture, id).await;
-    let handoff = Arc::clone(&fixture.server.live_sessions.read().await[&id].input_handoff);
+    let handoff = Arc::clone(&fixture.server.live_sessions.read().await[&id].handles.input_handoff);
     let (mut client, sever, task) = remote_loop(&fixture);
     let text = "abcdef".repeat(128 * 1024);
     let suffix = format!("{text}\x1b[201~\x1b[I");
@@ -177,7 +186,7 @@ async fn eof_wins_when_a_queued_key_becomes_writable_at_disconnect() {
     let mut fixture = transfer_fixture([None, None]).await;
     let id = fixture.left_session;
     let peer = capture(&fixture, id).await;
-    let writer = Arc::clone(&fixture.server.live_sessions.read().await[&id].pty_write);
+    let writer = Arc::clone(&fixture.server.live_sessions.read().await[&id].handles.pty_write);
     let held = writer.lock().await;
     let (mut client, _sever, task) = remote_loop(&fixture);
     write_message(&mut client, &key(id, b"cancel")).await.unwrap();
@@ -196,7 +205,10 @@ async fn sever_during_dispatch_drops_uncommitted_input_before_finishing_the_requ
     let peer = capture(&fixture, id).await;
     let (writer, handoff) = {
         let sessions = fixture.server.live_sessions.read().await;
-        (Arc::clone(&sessions[&id].pty_write), Arc::clone(&sessions[&id].input_handoff))
+        (
+            Arc::clone(&sessions[&id].handles.pty_write),
+            Arc::clone(&sessions[&id].handles.input_handoff),
+        )
     };
     let held = writer.lock().await;
     let (mut client, mut reader) = tokio::io::duplex(4096);
@@ -230,7 +242,10 @@ async fn blocked_input_overflow_disconnects_without_writing_queued_keys() {
     let peer = capture(&fixture, id).await;
     let (writer, handoff) = {
         let sessions = fixture.server.live_sessions.read().await;
-        (Arc::clone(&sessions[&id].pty_write), Arc::clone(&sessions[&id].input_handoff))
+        (
+            Arc::clone(&sessions[&id].handles.pty_write),
+            Arc::clone(&sessions[&id].handles.input_handoff),
+        )
     };
     let held = writer.lock().await;
     let (mut client, _sever, task) = remote_loop(&fixture);

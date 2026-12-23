@@ -355,7 +355,7 @@ async fn lookup_client_writer(
     session_id: SessionId,
 ) -> Option<ClientWriter> {
     let sessions = server.live_sessions.read().await;
-    sessions.get(&session_id).map(|session| std::sync::Arc::clone(&session.client_writer))
+    sessions.get(&session_id).map(|session| std::sync::Arc::clone(&session.handles.client_writer))
 }
 
 /// Translate a `HookEventKind` into a `MetadataEvent`. Applies field caps
