@@ -1147,17 +1147,20 @@ async fn a_reader_that_cannot_park_in_time_does_not_stall_the_pause() {
     assert!(!fx.attach.exit_gate.is_reader_parked(), "a wedged reader cannot have parked");
     assert!(fx.attach.exit_gate.is_pause_requested(), "the request must stay raised");
 
-    // Once it gets back to its loop the straggler finishes that one chunk and
-    // parks without reading again.
+    // The handoff has snapshotted without it. More output is already waiting
+    // when it comes unstuck: it must finish the chunk it had taken and park
+    // without settling, because anything it reads now misses the snapshot.
+    fx.child_writes(b"more");
+    std::thread::sleep(std::time::Duration::from_millis(30));
     drop(term_guard);
     fx.wait_until("the straggler parked", |fx| fx.attach.exit_gate.is_reader_parked()).await;
-    assert_eq!(fx.commit().await, base + 6);
+    assert_eq!(fx.commit().await, base + 6, "a straggler must not read past its snapshot");
     fx.child_writes(b"later");
     LiveReaderFixture::let_a_live_reader_run().await;
     assert_eq!(fx.commit().await, base + 6);
 
     drop(pause);
-    fx.wait_for_commit(base + 11).await;
+    fx.wait_for_commit(base + 15).await;
 }
 
 // @lat: [[server#Server#Handoff#Reader Pause]]

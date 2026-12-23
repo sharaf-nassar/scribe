@@ -11514,7 +11514,15 @@ impl PauseSettle {
 /// close or shutdown that lands during a pause stops the reader through the
 /// ordinary exit funnel instead of waiting on a resume that may never come.
 async fn settle_then_park(state: &mut PtyReaderState, buf: &mut [u8]) -> PtyReadAction {
-    let settle_left = state.pause_settle.remaining(tokio::time::Instant::now());
+    // A reader the handoff has stopped waiting for was snapshotted without
+    // its acknowledgement. Whatever it reads now is lost to the successor,
+    // and after the ACK it would be reading the successor's PTY, so it skips
+    // the settle and goes to rest at once.
+    let settle_left = if state.handles.exit_gate.is_pause_wait_abandoned() {
+        std::time::Duration::ZERO
+    } else {
+        state.pause_settle.remaining(tokio::time::Instant::now())
+    };
     if !settle_left.is_zero() {
         let quiet_gap = settle_left.min(PAUSE_SETTLE_QUIET_GAP);
         let read = tokio::select! {
