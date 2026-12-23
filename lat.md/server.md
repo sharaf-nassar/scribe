@@ -607,9 +607,10 @@ leaves authoritative source state unchanged.
 Reasons cover unknown or foreign workspace, missing control or capability,
 sole workspace, target collision, handoff, and env staging. Commit-time
 revalidation failure discards staged target env copies before refusing. The
-request check and the commit-time recheck answer in one order — capability,
-window control, then target collision — so a participant without control is
-refused `NoWindowControl` whatever target id it names.
+request check and the commit-time recheck of both transfers answer through
+[[crates/scribe-server/src/ipc_server.rs#validate_transfer_control]] in one
+order — capability, window control, then target collision — so a participant
+without control is refused `NoWindowControl` whatever target id it names.
 
 ### Staged env re-bind
 
@@ -628,8 +629,10 @@ entries, then refreshes each over existing `SessionList` frames.
 The same commit revokes any mobile input lease on each moved session and drops
 its resize pacer's pending size, whether or not another sink remains: both
 belong to the window the session left, as in
-[[server#Workspace Move#Share route migration]]. `TransferWorkspace` and
-`TransferTab` apply the identical per-session commit.
+[[server#Workspace Move#Share route migration]].
+[[crates/scribe-server/src/ipc_server.rs#rehome_session]] is that per-session
+commit, the single copy `TransferWorkspace`, `TransferTab` and a cross-window
+`MoveWorkspace` all call, so a new duty of a moved session is added once.
 
 Session-addressed key, resize, search, and close mutations re-check
 authoritative session→window ownership, so a stale source frame for a re-homed

@@ -7799,23 +7799,12 @@ async fn validate_workspace_transfer_request(
     let source_window = context.window_id;
     {
         let shares = server.window_shares.read().await;
-        let Some(share) = shares.get(&source_window) else {
-            return Err(WorkspaceTransferRefusal::NoWindowControl);
-        };
-        let capable = share
-            .participant_for_writer(context.writer)
-            .is_some_and(|participant| participant.caps().has(Cap::WorkspaceTransfer));
-        if !capable {
-            return Err(WorkspaceTransferRefusal::CapabilityAbsent);
-        }
-        // Same order as the commit-time recheck: whether the requester may
-        // manage the window is answered before anything about the target.
-        if !share_connection_may_manage(share, context.writer) {
-            return Err(WorkspaceTransferRefusal::NoWindowControl);
-        }
-        if shares.contains_key(&target_window_id) {
-            return Err(WorkspaceTransferRefusal::TargetWindowIdCollision);
-        }
+        validate_transfer_control(
+            &shares,
+            (source_window, target_window_id),
+            context.writer,
+            Cap::WorkspaceTransfer,
+        )?;
     }
     server.workspace_manager.read().await.validate_workspace_transfer(
         source_window,
@@ -7873,63 +7862,69 @@ async fn commit_workspace_transfer(
     let shares = server.window_shares.read().await;
     let mut wm = server.workspace_manager.write().await;
 
-    let Some(share) = shares.get(&source_window) else {
-        return Err(WorkspaceTransferRefusal::NoWindowControl);
-    };
-    let capable = share
-        .participant_for_writer(context.writer)
-        .is_some_and(|participant| participant.caps().has(Cap::WorkspaceTransfer));
-    if !capable {
-        return Err(WorkspaceTransferRefusal::CapabilityAbsent);
-    }
-    if !share_connection_may_manage(share, context.writer) {
-        return Err(WorkspaceTransferRefusal::NoWindowControl);
-    }
-    if shares.contains_key(&target_window_id) {
-        return Err(WorkspaceTransferRefusal::TargetWindowIdCollision);
-    }
+    let share = validate_transfer_control(
+        &shares,
+        (source_window, target_window_id),
+        context.writer,
+        Cap::WorkspaceTransfer,
+    )?;
     if !candidates.iter().all(|session_id| sessions.contains_key(session_id)) {
         return Err(WorkspaceTransferRefusal::NotWorkspaceOwner);
     }
 
     let moved = wm.transfer_workspace(source_window, workspace_id, target_window_id)?;
-    let viewers: Vec<TransferViewer> = share
-        .participants
-        .values()
-        .map(|participant| {
-            (
-                Arc::clone(&participant.writer),
-                matches!(participant.transport, ParticipantTransport::Remote),
-                Arc::clone(&participant.attached_ids),
-            )
-        })
-        .collect();
+    // A whole-workspace transfer keeps the workspace id.
+    Ok(commit_transferred_sessions(&mut sessions, share, moved, (target_window_id, None)))
+}
+
+/// Whether `writer` may transfer out of `source_window` into a window that
+/// does not exist yet. The request check and the commit-time recheck of both
+/// `TransferWorkspace` and `TransferTab` (which differ only in `capability`)
+/// answer through this, in one order: capability, window control, then the
+/// target-id collision. Returns the source share the commit severs.
+fn validate_transfer_control<'a>(
+    shares: &'a HashMap<WindowId, WindowShare>,
+    (source_window, target_window): (WindowId, WindowId),
+    writer: &SharedWriter,
+    capability: Cap,
+) -> Result<&'a WindowShare, WorkspaceTransferRefusal> {
+    let Some(share) = shares.get(&source_window) else {
+        return Err(WorkspaceTransferRefusal::NoWindowControl);
+    };
+    let capable = share
+        .participant_for_writer(writer)
+        .is_some_and(|participant| participant.caps().has(capability));
+    if !capable {
+        return Err(WorkspaceTransferRefusal::CapabilityAbsent);
+    }
+    if !share_connection_may_manage(share, writer) {
+        return Err(WorkspaceTransferRefusal::NoWindowControl);
+    }
+    if shares.contains_key(&target_window) {
+        return Err(WorkspaceTransferRefusal::TargetWindowIdCollision);
+    }
+    Ok(share)
+}
+
+/// Registry bookkeeping for a committed transfer into a fresh window, shared
+/// by `TransferWorkspace` and `TransferTab`. Called strictly after the
+/// workspace-manager commit point, under the caller's gate-held guards (live
+/// sessions write -> window shares): it takes no lock and cannot refuse.
+fn commit_transferred_sessions(
+    sessions: &mut HashMap<SessionId, LiveSession>,
+    source_share: &WindowShare,
+    moved: Vec<SessionId>,
+    (target_window, target_workspace): (WindowId, Option<WorkspaceId>),
+) -> TransferCommit {
+    let viewers = transfer_viewers(source_share);
     let mut attachments = Vec::with_capacity(moved.len());
     for &session_id in &moved {
         if let Some(session) = sessions.get_mut(&session_id) {
-            session.env_window_id = target_window_id;
-            session
-                .handles
-                .input_authority
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .revoke();
-            sever_moved_session_routes(session, &viewers);
-            attachments.push((session_id, Arc::clone(&session.handles.attachment)));
+            let attachment = rehome_session(session, (target_window, target_workspace), &viewers);
+            attachments.push((session_id, attachment));
         }
     }
-    Ok(TransferCommit { moved, viewers, attachments })
-}
-
-fn sever_transfer_sinks<'a>(
-    session: &LiveSession,
-    viewers: impl IntoIterator<Item = &'a TransferViewer>,
-) -> bool {
-    let mut sinks = lock_sinks(&session.handles.client_writer);
-    for (writer, _, _) in viewers {
-        sinks.detach(writer);
-    }
-    sinks.is_empty()
+    TransferCommit { moved, viewers, attachments }
 }
 
 /// Discard target-coordinate env staging and build the typed refusal. Called
@@ -7956,32 +7951,7 @@ async fn finalize_workspace_transfer(
     let source_window = context.window_id;
     let TransferCommit { moved, viewers, attachments } = commit;
 
-    for (session_id, attachment) in attachments {
-        remove_from_session_attachment(&attachment, session_id).await;
-        clear_session_attachment(&attachment).await;
-        for (_, _, viewer_attached) in &viewers {
-            attached_remove(viewer_attached, session_id).await;
-        }
-        // The per-session persist scheduler captured the old window
-        // coordinates at spawn; dropping it re-binds the next delta to the
-        // committed coordinates (baseline + working delta are kept).
-        server.env_store.drop_scheduler(session_id).await;
-    }
-
-    // The staged copies are now the authoritative envelopes; the old
-    // coordinates are garbage. Best-effort delete, after the commit.
-    for rebind in env_rebinds {
-        if let Err(error) =
-            crate::env_store::store::delete_envelope(rebind.source_window, &rebind.launch_id).await
-        {
-            warn!(
-                session_id = %rebind.session_id,
-                source_window = %rebind.source_window,
-                launch_id = %rebind.launch_id,
-                "failed to delete the superseded env envelope: {error}"
-            );
-        }
-    }
+    cleanup_rehomed_routes(server, attachments, viewers.iter(), env_rebinds).await;
 
     ci_replay::refresh_window(server, source_window).await;
     // Refresh every remaining source connection over existing frames so
@@ -8121,23 +8091,12 @@ async fn validate_tab_transfer_request(
     let source_window = context.window_id;
     {
         let shares = server.window_shares.read().await;
-        let Some(share) = shares.get(&source_window) else {
-            return Err(WorkspaceTransferRefusal::NoWindowControl);
-        };
-        let capable = share
-            .participant_for_writer(context.writer)
-            .is_some_and(|participant| participant.caps().has(Cap::TabTransfer));
-        if !capable {
-            return Err(WorkspaceTransferRefusal::CapabilityAbsent);
-        }
-        // Same order as the commit-time recheck: whether the requester may
-        // manage the window is answered before anything about the target.
-        if !share_connection_may_manage(share, context.writer) {
-            return Err(WorkspaceTransferRefusal::NoWindowControl);
-        }
-        if shares.contains_key(&target_window_id) {
-            return Err(WorkspaceTransferRefusal::TargetWindowIdCollision);
-        }
+        validate_transfer_control(
+            &shares,
+            (source_window, target_window_id),
+            context.writer,
+            Cap::TabTransfer,
+        )?;
     }
     server.workspace_manager.read().await.validate_tab_transfer(TabTransferRequest {
         source_window,
@@ -8160,21 +8119,12 @@ async fn commit_tab_transfer(
     let shares = server.window_shares.read().await;
     let mut wm = server.workspace_manager.write().await;
 
-    let Some(share) = shares.get(&source_window) else {
-        return Err(WorkspaceTransferRefusal::NoWindowControl);
-    };
-    let capable = share
-        .participant_for_writer(context.writer)
-        .is_some_and(|participant| participant.caps().has(Cap::TabTransfer));
-    if !capable {
-        return Err(WorkspaceTransferRefusal::CapabilityAbsent);
-    }
-    if !share_connection_may_manage(share, context.writer) {
-        return Err(WorkspaceTransferRefusal::NoWindowControl);
-    }
-    if shares.contains_key(&target_window_id) {
-        return Err(WorkspaceTransferRefusal::TargetWindowIdCollision);
-    }
+    let share = validate_transfer_control(
+        &shares,
+        (source_window, target_window_id),
+        context.writer,
+        Cap::TabTransfer,
+    )?;
     if !candidates.iter().all(|session_id| sessions.contains_key(session_id)) {
         return Err(WorkspaceTransferRefusal::NotWorkspaceOwner);
     }
@@ -8189,35 +8139,10 @@ async fn commit_tab_transfer(
         },
         root_cwd.as_deref(),
     )?;
-    let viewers: Vec<TransferViewer> = share
-        .participants
-        .values()
-        .map(|participant| {
-            (
-                Arc::clone(&participant.writer),
-                matches!(participant.transport, ParticipantTransport::Remote),
-                Arc::clone(&participant.attached_ids),
-            )
-        })
-        .collect();
-    let mut attachments = Vec::with_capacity(moved.len());
-    for &session_id in &moved {
-        if let Some(session) = sessions.get_mut(&session_id) {
-            session.env_window_id = target_window_id;
-            // A minted workspace re-files its sessions; a whole-workspace
-            // transfer keeps the original id, so this is a no-op there.
-            session.workspace_id = target_workspace;
-            session
-                .handles
-                .input_authority
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .revoke();
-            sever_moved_session_routes(session, &viewers);
-            attachments.push((session_id, Arc::clone(&session.handles.attachment)));
-        }
-    }
-    Ok(TransferCommit { moved, viewers, attachments })
+    // A minted workspace re-files its sessions; a whole-workspace transfer
+    // keeps the original id, so the re-file is a no-op there.
+    let destination = (target_window_id, Some(target_workspace));
+    Ok(commit_transferred_sessions(&mut sessions, share, moved, destination))
 }
 
 // ── Workspace move (existing destination window) ─────────────────────
@@ -8606,15 +8531,11 @@ fn commit_cross_window_move(
         .chain(committed.target_sessions.iter().map(|session_id| (session_id, source_window)))
     {
         if let Some(session) = sessions.get_mut(&session_id) {
-            session.env_window_id = destination;
-            session
-                .handles
-                .input_authority
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .revoke();
-            sever_moved_session_routes(session, source_viewers.iter().chain(&target_viewers));
-            attachments.push((session_id, Arc::clone(&session.handles.attachment)));
+            // A cross-window tab move re-files its sessions afterwards, in
+            // `commit_workspace_move`; every other move keeps the workspace.
+            let viewers = source_viewers.iter().chain(&target_viewers);
+            let attachment = rehome_session(session, (destination, None), viewers);
+            attachments.push((session_id, attachment));
         }
     }
     if committed.source_closed {
@@ -8645,8 +8566,48 @@ fn sever_moved_session_routes<'a>(
     session: &LiveSession,
     viewers: impl IntoIterator<Item = &'a TransferViewer>,
 ) {
-    let _ = sever_transfer_sinks(session, viewers);
+    {
+        let mut sinks = lock_sinks(&session.handles.client_writer);
+        for (writer, _, _) in viewers {
+            sinks.detach(writer);
+        }
+    }
     lock_resize_pacer(&session.resize_pacer).discard_pending();
+}
+
+/// The one per-session commit of a re-home: everything a session that just
+/// changed window owes, for `TransferWorkspace`, `TransferTab` and a
+/// cross-window `MoveWorkspace` alike. A new duty of a moved session belongs
+/// here so no path can miss it.
+///
+/// Re-binds the env owner to the destination window, re-files the session
+/// under `workspace` when the move minted or changed one, revokes any mobile
+/// input lease (and petition) raised against the old ownership, and severs
+/// the routes into the window it left ([`sever_moved_session_routes`]).
+/// `viewers` are the participants of every window the session may have been
+/// attached through. Returns the attachment handle the finalizer sweeps.
+///
+/// Runs under the caller's `live_sessions` write guard, strictly after the
+/// workspace-manager commit point; it takes only the session's own
+/// synchronous locks and cannot refuse. A same-window tab move is not a
+/// re-home and must not call this: its routes and lease stay.
+fn rehome_session<'a>(
+    session: &mut LiveSession,
+    (window, workspace): (WindowId, Option<WorkspaceId>),
+    viewers: impl IntoIterator<Item = &'a TransferViewer>,
+) -> SessionAttachment {
+    session.env_window_id = window;
+    if let Some(workspace) = workspace {
+        session.workspace_id = workspace;
+    }
+    session
+        .handles
+        .input_authority
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .revoke();
+    sever_moved_session_routes(session, viewers);
+    Arc::clone(&session.handles.attachment)
 }
 
 async fn finalize_workspace_move(
@@ -8666,7 +8627,7 @@ async fn finalize_workspace_move(
         source_closed,
     } = commit;
 
-    cleanup_workspace_move_routes(
+    cleanup_rehomed_routes(
         server,
         attachments,
         source_viewers.iter().chain(&target_viewers),
@@ -8729,29 +8690,34 @@ async fn finalize_workspace_move(
     );
 }
 
-/// Route cleanup for a committed workspace move, in commit order: sweep the
-/// moved sessions' attachment rosters, apply the discarded control requests'
-/// denials, then delete the superseded env envelopes. Runs under the transfer
-/// gate with no registry guard held, before [`finalize_workspace_move`] emits
+/// Route cleanup for a committed transfer or workspace move, in commit order:
+/// sweep the moved sessions' attachment rosters, then delete the superseded
+/// env envelopes. Runs under the transfer gate with no registry guard held,
+/// before [`finalize_workspace_transfer`] or [`finalize_workspace_move`] emits
 /// its refreshes, so the post-commit refresh ordering stays explicit there,
 /// beside this cleanup.
-async fn cleanup_workspace_move_routes<'a>(
+async fn cleanup_rehomed_routes<'a>(
     server: &IpcServerState,
     attachments: Vec<(SessionId, SessionAttachment)>,
     viewers: impl Iterator<Item = &'a TransferViewer> + Clone,
     env_rebinds: &[EnvRebind],
 ) {
-    // Both rosters are swept for every moved session, so neither window keeps
-    // an attached id addressing a session it no longer owns.
+    // Every passed roster is swept for every moved session, so no window
+    // keeps an attached id addressing a session it no longer owns.
     for (session_id, attachment) in attachments {
         remove_from_session_attachment(&attachment, session_id).await;
         clear_session_attachment(&attachment).await;
         for (_, _, viewer_attached) in viewers.clone() {
             attached_remove(viewer_attached, session_id).await;
         }
+        // The per-session persist scheduler captured the old window
+        // coordinates at spawn; dropping it re-binds the next delta to the
+        // committed coordinates (baseline + working delta are kept).
         server.env_store.drop_scheduler(session_id).await;
     }
 
+    // The staged copies are now the authoritative envelopes; the old
+    // coordinates are garbage. Best-effort delete, after the commit.
     for rebind in env_rebinds {
         if let Err(error) =
             crate::env_store::store::delete_envelope(rebind.source_window, &rebind.launch_id).await
