@@ -44,6 +44,13 @@ repos:
         files: ^(\.impeccable/mocks/(a2a3-contract\.json|beads-board-directions\.html|check-contract\.py|check-flow\.py|gen-contract\.py)|specs/028-beads-board-contract\.md|crates/scribe-client/src/beads_(board|board_a2|flow)\.rs|tests/e2e/(beads_board_image_oracle\.py|func/beads-board\.sh|visual/beads-board(\.sh|-oracle\.py))|justfile)$
         pass_filenames: false
 
+      - id: gpui-fork-patch
+        name: gpui fork equals upstream plus patch
+        entry: tools/check-gpui-fork.sh
+        language: system
+        files: ^(third_party/gpui-retained/|Cargo\.toml$|tools/check-gpui-fork\.sh$)
+        pass_filenames: false
+
       - id: cargo-fmt
         name: cargo fmt
         entry: cargo fmt --all -- --check
