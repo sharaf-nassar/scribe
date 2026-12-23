@@ -105,14 +105,20 @@ pub(super) fn route(msg: &ClientMessage) -> Route {
 }
 
 /// What dispatch checks of a frame's sender before the frame reaches its
-/// handler. Every class but `Handler` requires the sender to still hold its
-/// window: a connection displaced by a takeover keeps its attached sessions,
-/// so those alone would let it go on typing into the window it lost.
+/// handler. A connection keeps its window id and its attached sessions after
+/// it loses the window, displaced by a takeover or welcomed to a window
+/// another controller holds without being registered. Those alone would let
+/// it go on acting on the window it lost, so every class but `Handler`
+/// asks the window's share about the sender.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Guard {
     /// Nothing here. The handler authorizes the frame itself, or the frame
     /// changes nothing a displaced connection could misuse.
     Handler,
+    /// A remote sender must still belong to its window: its controller, or
+    /// any participant of a shared window. The handler then checks what the
+    /// frame names against that window. A local sender is not checked.
+    PeerMember,
     /// Window control only.
     WindowControl,
     /// A focus report: window control, and a remote connection queues it in
@@ -133,8 +139,20 @@ impl Guard {
     /// Whether the sender must still hold control of its window.
     pub(super) fn requires_window_control(self) -> bool {
         match self {
-            Self::Handler => false,
+            Self::Handler | Self::PeerMember => false,
             Self::WindowControl | Self::Focus | Self::Session(_) | Self::Input { .. } => true,
+        }
+    }
+
+    /// Whether a remote sender must still belong to its window.
+    pub(super) fn requires_peer_membership(self) -> bool {
+        match self {
+            Self::PeerMember => true,
+            Self::Handler
+            | Self::WindowControl
+            | Self::Focus
+            | Self::Session(_)
+            | Self::Input { .. } => false,
         }
     }
 
@@ -143,7 +161,7 @@ impl Guard {
     pub(super) fn is_ordered_input(self) -> bool {
         match self {
             Self::Focus | Self::Input { .. } => true,
-            Self::Handler | Self::WindowControl | Self::Session(_) => false,
+            Self::Handler | Self::PeerMember | Self::WindowControl | Self::Session(_) => false,
         }
     }
 }
@@ -163,6 +181,16 @@ pub(super) fn guard(msg: &ClientMessage) -> Guard {
         | ClientMessage::PasteInput { session_id, generation, .. } => {
             Guard::Input { session_id: *session_id, generation: *generation }
         }
+        // The window's workspaces and layout, a tab mirror of one of its
+        // sessions, and the answer to a clipboard prompt one of them raised.
+        ClientMessage::CloseWorkspace { .. }
+        | ClientMessage::MoveSession { .. }
+        | ClientMessage::ReportWorkspaceTree { .. }
+        | ClientMessage::MirrorViewport { .. }
+        | ClientMessage::MirrorClose { .. }
+        | ClientMessage::MirrorScroll { .. }
+        | ClientMessage::ClipboardPromptResponse { .. }
+        | ClientMessage::ClipboardBridgeReadReply { .. } => Guard::PeerMember,
         // `AttachSessions` denies per session, with a reply, in
         // `filter_attachable_sessions`.
         ClientMessage::AttachSessions { .. }
@@ -170,24 +198,16 @@ pub(super) fn guard(msg: &ClientMessage) -> Guard {
         | ClientMessage::SessionControlsReady
         | ClientMessage::ReclaimSession { .. }
         | ClientMessage::SessionControlDecision { .. }
-        | ClientMessage::ClipboardPromptResponse { .. }
-        | ClientMessage::ClipboardBridgeReadReply { .. }
         | ClientMessage::MirrorStreamAttach { .. }
         | ClientMessage::MirrorFrame { .. }
-        | ClientMessage::MirrorViewport { .. }
-        | ClientMessage::MirrorClose { .. }
-        | ClientMessage::MirrorScroll { .. }
         | ClientMessage::Subscribe { .. }
         | ClientMessage::RequestSnapshot { .. }
         | ClientMessage::CreateWorkspace
-        | ClientMessage::CloseWorkspace { .. }
-        | ClientMessage::MoveSession { .. }
         | ClientMessage::ListSessions
         | ClientMessage::RequestBeadsBoard { .. }
         | ClientMessage::RequestBeadsIssueDetail { .. }
         | ClientMessage::RequestBeadsEpicGraph { .. }
         | ClientMessage::BeadsIssueWrite { .. }
-        | ClientMessage::ReportWorkspaceTree { .. }
         | ClientMessage::Hello { .. }
         | ClientMessage::QuitAll
         | ClientMessage::TriggerUpdate
@@ -414,7 +434,7 @@ mod tests {
     ];
 
     /// The frames dispatch checks nothing of: their handlers authorize them.
-    const HANDLER: [&str; 53] = [
+    const HANDLER: [&str; 45] = [
         "ActionCompleted",
         "AddCurrentNetworkTrusted",
         "AgentPromptResponse",
@@ -422,9 +442,6 @@ mod tests {
         "AttachSessions",
         "BeadsIssueWrite",
         "CheckForUpdates",
-        "ClipboardBridgeReadReply",
-        "ClipboardPromptResponse",
-        "CloseWorkspace",
         "ConfigReloaded",
         "CreateWorkspace",
         "DismissCiRun",
@@ -445,17 +462,12 @@ mod tests {
         "ListTrustedDevices",
         "ListTrustedNetworks",
         "ListWindows",
-        "MirrorClose",
         "MirrorFrame",
-        "MirrorScroll",
         "MirrorStreamAttach",
-        "MirrorViewport",
-        "MoveSession",
         "MoveWorkspace",
         "QuitAll",
         "ReclaimSession",
         "RemoveTrustedNetwork",
-        "ReportWorkspaceTree",
         "RequestBeadsBoard",
         "RequestBeadsEpicGraph",
         "RequestBeadsIssueDetail",
@@ -468,6 +480,18 @@ mod tests {
         "TransferTab",
         "TransferWorkspace",
         "TriggerUpdate",
+    ];
+
+    /// The frames a peer may send only while it still belongs to its window.
+    const PEER_MEMBER: [&str; 8] = [
+        "ClipboardBridgeReadReply",
+        "ClipboardPromptResponse",
+        "CloseWorkspace",
+        "MirrorClose",
+        "MirrorScroll",
+        "MirrorViewport",
+        "MoveSession",
+        "ReportWorkspaceTree",
     ];
 
     /// The predicates the connection code asks, over every variant. They kept
@@ -597,8 +621,10 @@ mod tests {
             class(|guard| matches!(guard, Guard::Input { .. })),
             named(&["KeyInput", "PasteInput"])
         );
+        assert_eq!(class(|guard| guard == Guard::PeerMember), named(&PEER_MEMBER));
+        assert_eq!(class(Guard::requires_peer_membership), named(&PEER_MEMBER));
         assert_eq!(class(|guard| guard == Guard::Handler), named(&HANDLER));
-        assert_eq!(HANDLER.len() + WINDOW_CONTROL.len(), VARIANTS);
+        assert_eq!(HANDLER.len() + PEER_MEMBER.len() + WINDOW_CONTROL.len(), VARIANTS);
     }
 
     #[test]
