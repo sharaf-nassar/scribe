@@ -12056,7 +12056,8 @@ impl TerminalView {
             SplitDirection::Horizontal => x,
             SplitDirection::Vertical => y,
         };
-        if self.shell.set_pane_ratio(drag.first_pane, divider::drag_ratio(&drag, mouse_pos), cx) {
+        let ratio = divider::drag_ratio(&drag, mouse_pos);
+        if self.shell.set_pane_ratio(drag.first_pane, drag.second_pane, ratio, cx) {
             self.after_layout_change(cx);
         }
         true

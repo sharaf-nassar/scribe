@@ -264,15 +264,17 @@ impl LayoutTree {
         collect_leaves(&self.root)
     }
 
-    /// Find the split containing `pane_id` and adjust its ratio.
+    /// Find the split whose first subtree contains `first` and whose second
+    /// subtree contains `second`, and set its ratio to an absolute value.
     ///
-    /// Returns `true` if the pane was found and the ratio was adjusted.
-    /// Find the split containing `pane_id` and set its ratio to an absolute value.
+    /// Naming a pane on each side identifies exactly one split: a single pane
+    /// is the first leaf of every split nested along its edge, so it cannot
+    /// tell an outer divider from an inner one.
     ///
     /// The ratio is clamped to `[MIN_RATIO, MAX_RATIO]`. Returns `true` if the
-    /// pane was found and the ratio was set, `false` otherwise.
-    pub fn set_ratio_for_pane(&mut self, pane_id: PaneId, new_ratio: f32) -> bool {
-        set_ratio_node(&mut self.root, pane_id, new_ratio)
+    /// split was found and the ratio was set, `false` otherwise.
+    pub fn set_ratio_between(&mut self, first: PaneId, second: PaneId, new_ratio: f32) -> bool {
+        set_ratio_node(&mut self.root, first, second, new_ratio)
     }
 
     /// Set every split node's ratio to `DEFAULT_RATIO` (0.5).
@@ -476,22 +478,26 @@ fn contains_pane(node: &LayoutNode, target: PaneId) -> bool {
     }
 }
 
-/// Recursively find the split containing `target` (as a direct child)
-/// and set its ratio to `new_ratio`, clamping to `[MIN_RATIO, MAX_RATIO]`.
-fn set_ratio_node(node: &mut LayoutNode, target: PaneId, new_ratio: f32) -> bool {
+/// Recursively find the split with `first_pane` in its first subtree and
+/// `second_pane` in its second, and set its ratio to `new_ratio`, clamping to
+/// `[MIN_RATIO, MAX_RATIO]`.
+fn set_ratio_node(
+    node: &mut LayoutNode,
+    first_pane: PaneId,
+    second_pane: PaneId,
+    new_ratio: f32,
+) -> bool {
     let LayoutNode::Split { ratio, first, second, .. } = node else {
         return false;
     };
 
-    let first_is_target = matches!(first.as_ref(), LayoutNode::Leaf(id) if *id == target);
-    let second_is_target = matches!(second.as_ref(), LayoutNode::Leaf(id) if *id == target);
-
-    if first_is_target || second_is_target {
+    if contains_pane(first, first_pane) && contains_pane(second, second_pane) {
         *ratio = new_ratio.clamp(MIN_RATIO, MAX_RATIO);
         return true;
     }
 
-    set_ratio_node(first, target, new_ratio) || set_ratio_node(second, target, new_ratio)
+    set_ratio_node(first, first_pane, second_pane, new_ratio)
+        || set_ratio_node(second, first_pane, second_pane, new_ratio)
 }
 
 /// Count the number of leaf (pane) nodes in a subtree.
