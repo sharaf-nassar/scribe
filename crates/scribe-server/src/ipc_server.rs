@@ -7075,7 +7075,7 @@ async fn dispatch_workspace_message(msg: ClientMessage, context: &mut ClientDisp
             handle_move_session(session_id, target_workspace, context).await;
         }
         ClientMessage::CloseWorkspace { workspace_id } => {
-            context.server.workspace_manager.write().await.close_workspace(workspace_id);
+            handle_close_workspace(workspace_id, context).await;
         }
         ClientMessage::ListSessions => {
             handle_list_sessions(
@@ -7117,6 +7117,22 @@ async fn dispatch_workspace_message(msg: ClientMessage, context: &mut ClientDisp
         }
         other => debug!(?other, "ignored non-workspace client message in workspace dispatcher"),
     }
+}
+
+/// Close an empty workspace. A peer closes only a workspace that is not
+/// another window's, the rule [`handle_create_session`] applies to the
+/// workspace a peer launches into.
+async fn handle_close_workspace(workspace_id: WorkspaceId, context: &ClientDispatchContext<'_>) {
+    let mut workspaces = context.server.workspace_manager.write().await;
+    if context.is_remote && !workspaces.accepts_remote_session(context.window_id, workspace_id) {
+        debug!(
+            %workspace_id,
+            window_id = %context.window_id,
+            "ignoring a peer's close of a workspace that belongs to another window"
+        );
+        return;
+    }
+    workspaces.close_workspace(workspace_id);
 }
 
 async fn handle_move_session(
@@ -16170,6 +16186,46 @@ mod tests {
         assert!(shares.read().await.is_empty(), "no phantom legacy window is registered");
         let reply = read_message::<ServerMessage, _>(&mut client).await.expect("probe reply");
         assert!(matches!(reply, ServerMessage::EnvPreflightResult { ok: true, error: None }));
+    }
+
+    #[tokio::test]
+    async fn a_peer_cannot_close_another_windows_empty_workspace() {
+        let host_window = WindowId::new();
+        let peer_window = WindowId::new();
+        let empty_leaf = |workspace_id| WorkspaceTreeNode::Leaf {
+            workspace_id,
+            session_ids: Vec::new(),
+            pane_trees: Vec::new(),
+            active_tab_index: 0,
+        };
+        let mut manager = WorkspaceManager::new(Vec::new());
+        let host_workspace = manager.create_workspace();
+        let peer_workspace = manager.create_workspace();
+        manager.set_window_tree(host_window, empty_leaf(host_workspace));
+        manager.set_window_tree(peer_window, empty_leaf(peer_workspace));
+        let workspaces = Arc::new(RwLock::new(manager));
+        let server = transfer_server_state(
+            Arc::clone(&workspaces),
+            new_live_session_registry(),
+            new_window_shares(),
+        );
+        let (writer, _client) = ci_test_writer();
+        let attached_ids = AttachedSessionIds::default();
+        let mut context = ClientDispatchContext {
+            server: &server,
+            writer: &writer,
+            attached_ids: &attached_ids,
+            window_id: peer_window,
+            is_remote: true,
+        };
+
+        let close = |workspace_id| ClientMessage::CloseWorkspace { workspace_id };
+        dispatch_message(close(host_workspace), &mut context).await;
+        dispatch_message(close(peer_workspace), &mut context).await;
+
+        let workspaces = workspaces.read().await;
+        assert!(workspaces.workspace_info(host_workspace).is_some(), "the host's region survives");
+        assert!(workspaces.workspace_info(peer_workspace).is_none(), "the peer's own one closes");
     }
 
     #[tokio::test]

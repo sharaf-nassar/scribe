@@ -496,6 +496,8 @@ The client's workspace-split flow seeds its session through the old workspace an
 
 The failure this guards against is real: a leftover pre-update client redialing across a server upgrade imposed its collapsed layout back onto a reconnecting window and closed seven rebuilt workspaces in one burst, unlinking their live sessions into an unlisted limbo no `SessionList` could show. [[crates/scribe-server/src/workspace_manager.rs#WorkspaceManager#close_workspace]] now removes only an empty workspace and logs a refusal warning otherwise; the stale sender at worst renders fewer regions than exist, which the next `SessionList` corrects.
 
+A remote connection's close is also dropped by [[crates/scribe-server/src/ipc_server.rs#handle_close_workspace]] when the workspace is a leaf of another window's tree, the same [[crates/scribe-server/src/workspace_manager.rs#WorkspaceManager#accepts_remote_session]] test that bounds where a peer may launch a session. A local connection's close is not checked against the window it names.
+
 ### Auto-Naming
 
 [[crates/scribe-common/src/config.rs#workspace_project]] matches the session's CWD against the configured roots in order. The first directory below the matching root supplies both the name and the project path (`root / name`).
