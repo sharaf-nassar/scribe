@@ -250,11 +250,15 @@ if command -v python3 >/dev/null 2>&1; then
     python_capture="$hook_fixture/python-called"
     mkdir -p "$hook_home/.claude" "$hook_home/.codex" "$hook_fixture/bin"
 
-    if ! HOME="$hook_home" SCRIBE_INSTALL_PREFIX="$repo_root/dist" \
-        bash "$repo_root/dist/setup-claude-hooks.sh" >/dev/null 2>&1; then
+    # Both installers are driven the way postinst, the macOS startup repair
+    # and `just setup-{claude,codex}` drive them: the prefix arrives through
+    # --hook-source, with no SCRIBE_INSTALL_PREFIX in the environment.
+    if ! env -u SCRIBE_INSTALL_PREFIX HOME="$hook_home" \
+        bash "$repo_root/dist/setup-claude-hooks.sh" \
+            --hook-source "$repo_root/dist" >/dev/null 2>&1; then
         echo "FAIL: Claude SessionEnd hook setup failed"
         failures=$((failures + 1))
-    elif ! HOME="$hook_home" \
+    elif ! env -u SCRIBE_INSTALL_PREFIX HOME="$hook_home" \
         bash "$repo_root/dist/setup-codex-hooks.sh" \
             --hook-source "$repo_root/dist" >/dev/null 2>&1; then
         echo "FAIL: Codex SessionEnd hook setup failed"
@@ -303,6 +307,52 @@ PY
         failures=$((failures + 1))
     else
         echo "PASS: Claude and Codex install unmatched trusted SessionEnd hooks"
+    fi
+
+    # ── The Claude installer takes its prefix from --hook-source ─────────
+    # `just setup-claude` passes a relative directory, here in the `=`
+    # spelling; what gets registered must still be absolute. With neither
+    # the flag nor the variable the installer falls back to a packaged
+    # location, never to the caller's directory.
+    flag_home="$hook_fixture/flag-home"
+    default_home="$hook_fixture/default-home"
+    mkdir -p "$flag_home/.claude" "$default_home/.claude"
+    if ! (cd "$repo_root" && env -u SCRIBE_INSTALL_PREFIX HOME="$flag_home" \
+            bash dist/setup-claude-hooks.sh --hook-source=dist >/dev/null 2>&1) || \
+       ! (cd "$repo_root" && env -u SCRIBE_INSTALL_PREFIX HOME="$default_home" \
+            bash dist/setup-claude-hooks.sh >/dev/null 2>&1); then
+        echo "FAIL: Claude hook setup failed with --hook-source=DIR or with no prefix"
+        failures=$((failures + 1))
+    elif ! python3 - "$repo_root" "$flag_home" "$default_home" <<'PY'
+import json
+import os
+import sys
+
+root, flag_home, default_home = sys.argv[1:]
+dist = os.path.join(os.path.realpath(root), "dist")
+
+
+def registered_dirs(home):
+    """Directory of every script the installer registered."""
+    with open(os.path.join(home, ".claude", "settings.json")) as handle:
+        settings = json.load(handle)
+    scripts = [settings["statusLine"]["command"]]
+    for entries in settings["hooks"].values():
+        for entry in entries:
+            scripts.extend(hook["command"].rsplit(" ", 1)[0] for hook in entry["hooks"])
+    assert len(scripts) == 8, scripts
+    return {os.path.dirname(script) for script in scripts}
+
+
+assert registered_dirs(flag_home) == {dist}, registered_dirs(flag_home)
+(default_dir,) = registered_dirs(default_home)
+assert os.path.isabs(default_dir) and default_dir != dist, default_dir
+PY
+    then
+        echo "FAIL: Claude installer did not register the --hook-source prefix"
+        failures=$((failures + 1))
+    else
+        echo "PASS: Claude installer registers the --hook-source prefix and keeps its default"
     fi
 
     cat > "$hook_fixture/bin/python3" <<'EOF'
