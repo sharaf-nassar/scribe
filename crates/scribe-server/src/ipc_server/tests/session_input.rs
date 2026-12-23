@@ -525,7 +525,7 @@ async fn a_server_handoff_never_carries_a_mobile_lease_forward() {
     // session accepts desktop input and the old epoch names nothing.
     let masters: Vec<std::os::fd::OwnedFd> =
         decoded.sessions.iter().map(|_| nix::pty::openpty(None, None).unwrap().master).collect();
-    let manager = SessionManager::restore_from_handoff(&decoded, masters, 100).unwrap();
+    let manager = SessionManager::restore_from_handoff(&decoded, masters, 100);
     let live_sessions = new_live_session_registry();
     activate_pending_sessions(
         &manager,
