@@ -345,7 +345,7 @@ ignore them. A result without a root does not establish project correlation.
 The correlated
 [[crates/scribe-common/src/protocol.rs#BeadsIssueWriteResult]] returns
 `Applied` with a generation, `PreconditionFailed`, or `Failed` with a
-displayable reason. [[server#Server#Beads issue writes]] owns authorization,
+displayable reason and a `timed_out` flag. [[server#Server#Beads issue writes]] owns authorization,
 guarded argv execution, generation fencing, and post-commit publication;
 [[client#Client#Beads Board CLI Data Source#Guarded issue writes]] owns intent
 construction and authoritative repaint.
@@ -353,6 +353,12 @@ construction and authoritative repaint.
 #### Named MessagePack round trip
 
 Named MessagePack tests cover all 14 verbs, optional status and assignee guards, and present or omitted project paths. For every result state, a legacy decoder must ignore the echoed root and a current decoder must accept a legacy reply with no root.
+
+#### Typed write timeout
+
+`Failed.timed_out` is true only when the server killed `bd` at its write deadline, so the change may still have landed.
+
+It replaces a contract that lived in wording: the client used to recognise that case by finding "timed out" in the free-text reason. The field is additive on the named MessagePack wire — `#[serde(default)]`, and left off unless true — so an older client skips the extra key and still sees the unchanged reason text, and an older server's reply decodes as `false`. The test pins both directions and that every other result is byte-identical to the legacy encoding.
 
 ### Configuration
 

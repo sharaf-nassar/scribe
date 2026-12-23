@@ -7480,6 +7480,7 @@ async fn handle_beads_issue_write(
         crate::beads_board::BeadsIssueWriteOutcome {
             result: BeadsIssueWriteResult::Failed {
                 reason: "bd is not installed or executable".into(),
+                timed_out: false,
             },
             lock: None,
         }

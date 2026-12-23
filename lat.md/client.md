@@ -1404,7 +1404,11 @@ matching in-flight intent. `Applied` clears an earlier error and requests fresh
 detail, except close, which opens undo. `PreconditionFailed` warns that the
 issue changed elsewhere and rereads detail. `Failed` retains loaded content and
 paints one error toast without rereading detail; a timeout `Failed` is a
-warning instead, because its outcome is unknown. The notice expires after five
+warning instead, because its outcome is unknown. The server marks its own write
+deadline with the typed [[protocol#Client Messages#Beads issue writes#Typed write timeout|`timed_out` flag]];
+[[crates/scribe-client/src/beads_panel.rs#reason_names_a_timeout]] keeps the
+older wording match only as the fallback for a server that predates the flag
+and for a timeout bd reports in its own stderr. The notice expires after five
 seconds or clears early on the next applied result.
 
 Each sent write gets a 15-second client deadline.

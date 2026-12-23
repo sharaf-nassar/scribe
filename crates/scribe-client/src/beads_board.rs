@@ -4359,7 +4359,7 @@ mod tests {
         boards.finish_card_drop(
             workspace,
             &drag.source.id,
-            &BeadsIssueWriteResult::Failed { reason: "bd rejected close".into() },
+            &BeadsIssueWriteResult::Failed { reason: "bd rejected close".into(), timed_out: false },
         );
 
         assert_eq!(board_card_lane(&boards, workspace), Some(0));
