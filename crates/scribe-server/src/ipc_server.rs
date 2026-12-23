@@ -6208,11 +6208,18 @@ async fn connection_may_attach(
 ) -> Option<scribe_config::SharingMode> {
     let shares = window_shares.read().await;
     let share = shares.get(&window_id)?;
-    let allowed = match share.mode {
+    share_connection_is_attached(share, writer).then_some(share.mode)
+}
+
+/// Whether `writer` still belongs to `share`: its registered controller in
+/// `SingleController`, any attached participant in a shared window. A
+/// connection displaced by a takeover, or one that reconnected to a window
+/// another controller holds, does not.
+fn share_connection_is_attached(share: &WindowShare, writer: &SharedWriter) -> bool {
+    match share.mode {
         scribe_config::SharingMode::SingleController => share.is_controlled_by(writer),
         scribe_config::SharingMode::FreeForAll => share.participant_for_writer(writer).is_some(),
-    };
-    allowed.then_some(share.mode)
+    }
 }
 
 /// Whether a client message mutates a window's live session state (or reads its
@@ -11816,15 +11823,24 @@ async fn handle_dispatch_action(
     let requested_window_id = requested_window_id.unwrap_or(sender_window_id);
     let target_window_id = shares.contains_key(&requested_window_id).then_some(requested_window_id);
 
-    let target_writer = target_window_id
-        .and_then(|window_id| shares.get(&window_id))
-        .and_then(|share| share.controller_writer().cloned());
+    let target_share = target_window_id.and_then(|window_id| shares.get(&window_id));
+    // A guest in a shared window offers its actions to the window's owner
+    // this way, so membership is enough. A connection that lost the window
+    // to a takeover is no longer a member.
+    let sender_attached =
+        target_share.is_some_and(|share| share_connection_is_attached(share, writer));
+    let target_writer = target_share.and_then(|share| share.controller_writer().cloned());
     drop(shares);
 
     let Some(target_window_id) = target_window_id else {
         send_error(writer, &format!("window not connected: {requested_window_id}")).await;
         return;
     };
+    if !sender_attached {
+        let refusal = format!("this connection no longer holds window {target_window_id}");
+        send_error(writer, &refusal).await;
+        return;
+    }
     let Some(target_writer) = target_writer else {
         send_error(writer, &format!("window not connected: {target_window_id}")).await;
         return;
@@ -19409,10 +19425,22 @@ mod tests {
         let (_target_read, target_write) = tokio::io::split(target_server);
         let target_writer: SharedWriter = test_shared_writer(target_write);
 
-        window_shares.write().await.insert(
-            window_id,
-            WindowShare::new_single_controller(Participant::local(&target_writer, false)),
+        // The requester is a guest in the target's shared window, which is how
+        // a client offers a window-arranging action to the window's owner.
+        let mut share = WindowShare::new(
+            Participant::local(&target_writer, false),
+            scribe_config::SharingMode::FreeForAll,
+            scribe_config::ControlAcquisition::FreeClaim,
+            None,
         );
+        share.add_participant(Participant::new(
+            &request_writer,
+            ControllerIdentity::Remote { device_name: "guest".to_owned() },
+            ParticipantTransport::Remote,
+            false,
+            AgentApiCapability::Unsupported,
+        ));
+        window_shares.write().await.insert(window_id, share);
 
         handle_dispatch_action(
             Some(window_id),
@@ -19433,6 +19461,48 @@ mod tests {
         assert!(
             matches!(ack, ServerMessage::ActionDispatched { window_id: ack_id } if ack_id == window_id)
         );
+    }
+
+    #[tokio::test]
+    async fn dispatch_action_is_refused_from_a_connection_that_lost_the_window() {
+        let window_shares = new_window_shares();
+        let window_id = WindowId::new();
+        let (displaced_writer, mut displaced_client) = ci_test_writer();
+        let (controller_writer, mut controller_client) = ci_test_writer();
+        // The takeover left the window with its new controller only.
+        window_shares.write().await.insert(
+            window_id,
+            WindowShare::new_single_controller(Participant::local(&controller_writer, false)),
+        );
+
+        handle_dispatch_action(
+            None,
+            AutomationAction::CloseTab,
+            &window_shares,
+            window_id,
+            &displaced_writer,
+        )
+        .await;
+        handle_dispatch_action(
+            None,
+            AutomationAction::OpenSettings,
+            &window_shares,
+            window_id,
+            &controller_writer,
+        )
+        .await;
+
+        let refusal: ServerMessage = read_message(&mut displaced_client).await.unwrap();
+        assert!(
+            matches!(refusal, ServerMessage::Error { message } if message.contains("no longer holds"))
+        );
+        // The controller's own action is the first thing its client is asked
+        // to run: the displaced connection's `CloseTab` never reached it.
+        let routed: ServerMessage = read_message(&mut controller_client).await.unwrap();
+        assert!(matches!(
+            routed,
+            ServerMessage::RunAction { action: AutomationAction::OpenSettings }
+        ));
     }
 
     fn action_workspaces(assignments: &[(WindowId, SessionId)]) -> Arc<RwLock<WorkspaceManager>> {
