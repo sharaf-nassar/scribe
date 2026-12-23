@@ -7,7 +7,6 @@ use tokio::sync::RwLock;
 use tracing::{info, warn};
 use tracing_subscriber::{EnvFilter, fmt};
 
-use scribe_common::config::{AgentApiConfig, UpdateConfig};
 use scribe_common::error::ScribeError;
 use scribe_common::macos_launchd::{self, LaunchdSlot};
 use scribe_common::socket::server_socket_path;
@@ -184,7 +183,8 @@ fn open_server_log_file() -> Option<(std::fs::File, std::path::PathBuf)> {
 async fn run_normal_server(launchd_slot: Option<LaunchdSlot>) -> Result<(), ScribeError> {
     info!("scribe-server starting (normal mode)");
 
-    let cfg = config::load_config()?;
+    let config = Arc::new(config::CurrentConfig::load()?);
+    let cfg = config.get();
 
     // Spec 020: mirror `terminal.images.enabled` into the process-wide master
     // switch before anything can advertise a capability. Nothing is latched
@@ -203,14 +203,15 @@ async fn run_normal_server(launchd_slot: Option<LaunchdSlot>) -> Result<(), Scri
 
     let session_manager = {
         let sm = session_manager::SessionManager::with_session_defaults(
-            session_manager::SessionDefaults::from(&cfg),
+            session_manager::SessionDefaults::from(&*cfg),
         )
         .with_session_cap(fd_budget::session_cap());
         sm.set_shell_integration_enabled(cfg.shell_integration_enabled);
         Arc::new(sm)
     };
-    let workspace_manager =
-        Arc::new(RwLock::new(workspace_manager::WorkspaceManager::new(cfg.workspace_roots)));
+    let workspace_manager = Arc::new(RwLock::new(workspace_manager::WorkspaceManager::new(
+        cfg.workspace_roots.clone(),
+    )));
 
     // Acquire the server socket with singleton enforcement. The lock guard must
     // live until the server shuts down to hold the advisory flock.
@@ -236,8 +237,7 @@ async fn run_normal_server(launchd_slot: Option<LaunchdSlot>) -> Result<(), Scri
         workspace_manager,
         (lock_guard, listener),
         ServerLoopConfig {
-            update: cfg.update,
-            agent_api: cfg.agent_api,
+            config,
             launchd_slot,
             restored_ci_windows: Vec::new(),
             recovered_sessions,
@@ -308,7 +308,8 @@ async fn run_upgrade_receiver(
 ) -> Result<(), ScribeError> {
     info!("scribe-server starting (upgrade mode)");
 
-    let cfg = config::load_config()?;
+    let config = Arc::new(config::CurrentConfig::load()?);
+    let cfg = config.get();
 
     // Spec 020: the successor decides its own image policy from the file it
     // just read, before restoring any handed-off session state.
@@ -331,7 +332,7 @@ async fn run_upgrade_receiver(
 
     // Reconstruct managers from handoff state. Each restored session starts
     // from the config this process loaded, exactly as a fresh one would.
-    let session_defaults = session_manager::SessionDefaults::from(&cfg);
+    let session_defaults = session_manager::SessionDefaults::from(&*cfg);
 
     // The create cap never drops a restored session: every handed-off session
     // is kept (up to `MAX_SESSIONS`), and only fresh creates wait for room.
@@ -345,7 +346,7 @@ async fn run_upgrade_receiver(
     let live_sessions = session_manager.pending_session_ids().await;
     let workspace_manager =
         Arc::new(RwLock::new(workspace_manager::WorkspaceManager::restore_from_handoff(
-            cfg.workspace_roots,
+            cfg.workspace_roots.clone(),
             &state.workspaces,
             state.workspace_tree,
             &state.windows,
@@ -368,8 +369,7 @@ async fn run_upgrade_receiver(
         workspace_manager,
         (lock_guard, listener),
         ServerLoopConfig {
-            update: cfg.update,
-            agent_api: cfg.agent_api,
+            config,
             launchd_slot,
             restored_ci_windows,
             // The handed-off sessions are alive — there is nothing to recover,
@@ -391,8 +391,9 @@ async fn run_upgrade_receiver(
 /// `_lock_guard` must live until the server shuts down to hold the advisory
 /// flock.
 struct ServerLoopConfig {
-    update: UpdateConfig,
-    agent_api: AgentApiConfig,
+    /// The config this process loaded at startup, and the cell every later
+    /// `ConfigReloaded` replaces.
+    config: Arc<config::CurrentConfig>,
     launchd_slot: Option<LaunchdSlot>,
     restored_ci_windows: Vec<github_ci::HandoffCiWindow>,
     /// Per-launch session content recovered from the previous process's state
@@ -422,13 +423,13 @@ async fn run_server_loop(
     config: ServerLoopConfig,
 ) -> Result<(), ScribeError> {
     let ServerLoopConfig {
-        update,
-        agent_api,
+        config,
         launchd_slot,
         restored_ci_windows,
         recovered_sessions,
         restored_transfer_ledger,
     } = config;
+    let cfg = config.get();
     let live_sessions = ipc_server::new_live_session_registry();
     let workspace_transfers = workspace_transfer::restored_transfer_gate(restored_transfer_ledger);
     let window_shares = ipc_server::new_window_shares();
@@ -453,7 +454,8 @@ async fn run_server_loop(
 
     // Spawn the background updater. The handle is passed into the IPC server
     // so that TriggerUpdate / DismissUpdate messages can reach it.
-    let updater_handle = Arc::new(updater::spawn_updater(Arc::clone(&window_shares), update));
+    let updater_handle =
+        Arc::new(updater::spawn_updater(Arc::clone(&window_shares), cfg.update.clone()));
 
     // No-op unless this process came up from an upgrade.
     tokio::spawn(updater::announce_upgrade_completion(Arc::clone(&window_shares)));
@@ -471,9 +473,10 @@ async fn run_server_loop(
 
     // T035: seed the cached `terminal.env_persistence.enabled` value so
     // the very first `ConfigReloaded` can compare against the real
-    // startup value (not the `false` default). Load failure fails safe
-    // to `false` — the feature is disabled by default (FR-009).
-    env_store.seed_last_enabled(load_env_persistence_seed());
+    // startup value (not the `false` default). It comes from the same
+    // snapshot everything else at startup was built from, as the reload
+    // transition's value does.
+    env_store.seed_last_enabled(cfg.env_persistence.enabled);
 
     // Sweep env envelopes no window snapshot still names. Spawned rather than
     // awaited: it walks the state tree and talks to the OS keystore, and a slow
@@ -508,6 +511,7 @@ async fn run_server_loop(
         Arc::clone(&git_ref_watcher),
     );
     let server_state = ipc_server::IpcServerState {
+        config,
         session_manager: Arc::clone(&session_manager),
         workspace_manager: Arc::clone(&workspace_manager),
         beads_boards: beads_board::BeadsBoardCache::default(),
@@ -521,7 +525,7 @@ async fn run_server_loop(
         env_store: Arc::clone(&env_store),
         remote_control: Arc::clone(&remote_control),
         git_ref_watcher: Arc::clone(&git_ref_watcher),
-        agent_api: agent_api::AgentApiState::new(agent_api),
+        agent_api: agent_api::AgentApiState::new(cfg.agent_api.clone()),
         recovered_sessions: Arc::new(std::sync::Mutex::new(recovered_sessions)),
         workspace_transfers: Arc::clone(&workspace_transfers),
         mirror_streams: Arc::default(),
@@ -683,19 +687,6 @@ fn cleanup_socket(path: &Path) {
         && e.kind() != std::io::ErrorKind::NotFound
     {
         warn!(?path, "failed to remove socket on shutdown: {e}");
-    }
-}
-
-/// Load the startup value of `terminal.env_persistence.enabled` for the
-/// env-store seed, falling back to `false` (disabled) on load failure so the
-/// feature stays off by default per FR-009.
-fn load_env_persistence_seed() -> bool {
-    match scribe_common::config::load_config() {
-        Ok(cfg) => cfg.terminal.env_persistence.enabled,
-        Err(e) => {
-            warn!(error = %e, "failed to load config for env_persistence seed; defaulting to false");
-            false
-        }
     }
 }
 

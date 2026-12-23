@@ -785,6 +785,10 @@ impl crate::agent_api::world::ShareView for WindowShare {
 
 #[derive(Clone)]
 pub struct IpcServerState {
+    /// The config the server is running on. Startup loads it and
+    /// `ConfigReloaded` replaces it; a reader that needs a setting asks here
+    /// rather than opening `config.toml` itself.
+    pub config: Arc<crate::config::CurrentConfig>,
     pub session_manager: Arc<SessionManager>,
     pub workspace_manager: Arc<RwLock<WorkspaceManager>>,
     /// Last-good Beads snapshots, shared by every window on this server.
@@ -2660,9 +2664,10 @@ impl RemoteRuntime {
 /// graph. Spawned once at server startup with its own [`RemoteListenerState`]:
 /// it applies the current `[remote]` config immediately (a no-op when disabled —
 /// the default), then re-applies on every [`RemoteControl::request_reload`]
-/// notification (fired by the `ConfigReloaded` path). Re-reading the config here
-/// serializes every start/stop/rebind through one task in notify order, so the
-/// server is never restarted and concurrent reloads can never race.
+/// notification (fired by the `ConfigReloaded` path). Applying the server's
+/// current config here serializes every start/stop/rebind through one task in
+/// notify order, so the server is never restarted and concurrent reloads can
+/// never race.
 ///
 /// Both startup paths — a fresh `run_normal_server` and a post-upgrade
 /// `run_upgrade_receiver` — funnel through the same `run_server_loop`, so this
@@ -2708,26 +2713,26 @@ pub async fn remote_supervisor(control: Arc<RemoteControl>, server: IpcServerSta
         )
     };
     loop {
-        match crate::config::load_config() {
-            Ok(cfg) => {
-                // Feature 015 (D6): refresh the sharing snapshot so a Hello handled
-                // after this reload builds its `WindowShare` in the current mode.
-                let previous = control.update_sharing(&cfg.remote);
-                // Feature 015 (T032, FR-017): a live mode change reconciles every
-                // ACTIVE share immediately (no restart), over this `ConfigReloaded`
-                // path — demote / detach / re-broadcast per the data-model table.
-                if previous.mode != cfg.remote.sharing_mode {
-                    reconcile_shares_for_mode_change(&server, control.sharing_snapshot()).await;
-                    mobile_control::sharing_changed(&server).await;
-                }
-                let sup = RemoteSupervise { networks: &control.trusted_networks, server: &server };
-                control.apply_tailnet(&mut tailnet_state, &cfg.remote, &mut runtime, sup).await;
-                control.apply_lan(&mut lan_state, &cfg.remote.lan, &mut runtime, sup).await;
-            }
-            Err(e) => {
-                warn!("remote supervisor: config load failed ({e}); listeners left unchanged");
-            }
+        // The config the server last applied, never a fresh read of the file:
+        // `handle_config_reloaded` replaces it before it pokes this task, and a
+        // poke from the network watcher has nothing new to read. Reading the
+        // file here used to skip the whole reconcile whenever it did not parse,
+        // so a roam onto an untrusted network left the LAN listener up for as
+        // long as `config.toml` had a typo in it.
+        let cfg = server.config.get();
+        // Feature 015 (D6): refresh the sharing snapshot so a Hello handled
+        // after this reload builds its `WindowShare` in the current mode.
+        let previous = control.update_sharing(&cfg.remote);
+        // Feature 015 (T032, FR-017): a live mode change reconciles every
+        // ACTIVE share immediately (no restart), over this `ConfigReloaded`
+        // path — demote / detach / re-broadcast per the data-model table.
+        if previous.mode != cfg.remote.sharing_mode {
+            reconcile_shares_for_mode_change(&server, control.sharing_snapshot()).await;
+            mobile_control::sharing_changed(&server).await;
         }
+        let sup = RemoteSupervise { networks: &control.trusted_networks, server: &server };
+        control.apply_tailnet(&mut tailnet_state, &cfg.remote, &mut runtime, sup).await;
+        control.apply_lan(&mut lan_state, &cfg.remote.lan, &mut runtime, sup).await;
         // Wait for the next config change or network-trust flip. `Notify` remembers
         // a poke that arrives mid-apply, so no reload is missed.
         control.reload.notified().await;
@@ -10227,7 +10232,6 @@ async fn filter_attachable_sessions(
 
 /// Handle `ConfigReloaded` — reload the config file and apply live changes.
 async fn handle_config_reloaded(server: &IpcServerState) {
-    let session_manager = &server.session_manager;
     let workspace_manager = &server.workspace_manager;
     let live_sessions = &server.live_sessions;
     let env_store = &server.env_store;
@@ -10236,7 +10240,10 @@ async fn handle_config_reloaded(server: &IpcServerState) {
     // and the dynamic color-query path — resolves against the new file.
     scribe_config::invalidate_config_snapshot();
 
-    let cfg = match crate::config::load_config() {
+    // The owner keeps the last applied config when the file does not parse,
+    // so returning here leaves every setting, and what a new session starts
+    // from, exactly as the previous reload left it.
+    let cfg = match server.config.reload() {
         Ok(cfg) => {
             info!("config reloaded successfully via client request");
             cfg
@@ -10249,13 +10256,6 @@ async fn handle_config_reloaded(server: &IpcServerState) {
 
     server.agent_api.refresh_policy(cfg.agent_api.clone());
 
-    // The one writer of what a new session starts from; live sessions get the
-    // same values through the fan-out below.
-    let session_defaults = SessionDefaults::from(&cfg);
-    let new_scrollback = session_defaults.scrollback_lines;
-    session_manager.set_session_defaults(session_defaults);
-
-    let term_config = build_term_config(new_scrollback);
     let sessions = live_sessions.read().await;
     let mut changed_windows = HashSet::new();
     {
@@ -10284,7 +10284,7 @@ async fn handle_config_reloaded(server: &IpcServerState) {
     };
     let sessions_len = sessions.len();
     drop(sessions);
-    apply_reload_to_sessions(live_sessions, &term_config, new_scrollback, &cfg).await;
+    apply_reload_to_sessions(&server.session_manager, live_sessions, &cfg).await;
 
     for cwd in github_ci_cwds {
         observe_git_repository(&server.git_ref_watcher, &cwd);
@@ -10294,7 +10294,7 @@ async fn handle_config_reloaded(server: &IpcServerState) {
         ci_replay::refresh_window(server, window).await;
     }
     info!(
-        scrollback_lines = new_scrollback,
+        scrollback_lines = cfg.scrollback_lines,
         preserve_ai_scrollback = cfg.ai_terminal.preserve_ai_scrollback,
         sessions = sessions_len,
         "config reload applied to live sessions"
@@ -10302,7 +10302,7 @@ async fn handle_config_reloaded(server: &IpcServerState) {
 
     apply_env_persistence_transition(env_store, live_sessions, cfg.env_persistence.enabled).await;
 
-    // Feature 013 (T007): poke the remote-control supervisor so it re-reads the
+    // Feature 013 (T007): poke the remote-control supervisor so it picks up the
     // reloaded `[remote]` config and starts, stops, or rebinds the listener live.
     // Synchronous notify — the actual apply runs on the supervisor task, never on
     // this dispatch loop, and the server is never restarted.
@@ -10369,9 +10369,12 @@ impl LiveSession {
     }
 }
 
-/// Apply a reloaded server config to every live session: refresh the
-/// alacritty `TermConfig`, the scrollback cap, the AI-scrollback flag, and
-/// the OSC 52 `ClipboardPolicyConfig` snapshot (FR-010). Extracted from
+/// Apply a reloaded server config to sessions. New ones: the manager's
+/// [`SessionDefaults`], of which this is the only writer after startup. Live
+/// ones: refresh the alacritty `TermConfig`, the scrollback cap, the
+/// AI-scrollback flag, and the OSC 52 `ClipboardPolicyConfig` snapshot
+/// (FR-010). Both from the one `cfg`, so a session created during the walk
+/// and a session the walk reaches end on the same values. Extracted from
 /// [`handle_config_reloaded`] so the parent stays below the cognitive-
 /// complexity budget while keeping the per-session fan-out in one place.
 ///
@@ -10381,11 +10384,14 @@ impl LiveSession {
 /// across the walk would stall every attach, create, and close behind it (see
 /// [`LiveSessionRegistry`]).
 async fn apply_reload_to_sessions(
+    session_manager: &SessionManager,
     live_sessions: &LiveSessionRegistry,
-    term_config: &alacritty_terminal::term::Config,
-    new_scrollback: usize,
     cfg: &crate::config::ScribeConfig,
 ) {
+    let defaults = SessionDefaults::from(cfg);
+    let new_scrollback = defaults.scrollback_lines;
+    let term_config = build_term_config(new_scrollback);
+    session_manager.set_session_defaults(defaults);
     let staged: Vec<ReloadTarget> = {
         let sessions = live_sessions.read().await;
         sessions.iter().map(|(&id, session)| session.stage_for_reload(id)).collect()
@@ -13329,6 +13335,11 @@ async fn current_term_color(
 /// Reads the process-wide snapshot rather than `load_config` + `resolve_theme`
 /// so a 256-index OSC 4 probe costs zero disk reads once warm; the snapshot is
 /// dropped by [`handle_config_reloaded`] whenever the file changes.
+///
+/// This is the one setting read outside [`crate::config::CurrentConfig`] for
+/// a reason of shape rather than timing: the server's projection carries no
+/// appearance or theme, and resolving a theme can read a second file. A file
+/// that does not parse yields `None` here, which is black for the caller.
 fn fallback_term_color(index: usize) -> Option<alacritty_terminal::vte::ansi::Rgb> {
     let snapshot = scribe_config::config_snapshot().ok()?;
 
@@ -19222,6 +19233,9 @@ mod tests {
         window_shares: WindowShares,
     ) -> IpcServerState {
         IpcServerState {
+            config: Arc::new(crate::config::CurrentConfig::new(
+                crate::config::ScribeConfig::default(),
+            )),
             session_manager: Arc::new(SessionManager::with_scrollback(100)),
             workspace_manager,
             beads_boards: BeadsBoardCache::default(),
@@ -21437,12 +21451,11 @@ mod tests {
                 handles(&sessions, fixture.right_session),
             )
         };
-        let mut cfg = crate::config::ScribeConfig::default();
+        let mut cfg = crate::config::ScribeConfig { scrollback_lines: 7, ..Default::default() };
         cfg.ai_terminal.preserve_ai_scrollback = false;
-        let term_config = build_term_config(7);
 
         let held = busy_term.lock().await;
-        let reload = apply_reload_to_sessions(live_sessions, &term_config, 7, &cfg);
+        let reload = apply_reload_to_sessions(&fixture.server.session_manager, live_sessions, &cfg);
         tokio::pin!(reload);
         assert!(futures_util::poll!(&mut reload).is_pending(), "the reload must wait for the Term");
         assert!(
@@ -21456,6 +21469,8 @@ mod tests {
             assert_eq!(scrollback_lines.load(Ordering::Relaxed), 7);
             assert!(!preserve_ai_scrollback.load(Ordering::Relaxed));
         }
+        // The same reload is what the next created session starts from.
+        assert_eq!(fixture.server.session_manager.session_defaults(), SessionDefaults::from(&cfg));
     }
 
     /// Wait for a parked walk of `cwd` to return and be forgotten.

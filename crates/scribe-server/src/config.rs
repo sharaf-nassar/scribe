@@ -1,4 +1,5 @@
 use std::path::PathBuf;
+use std::sync::{Arc, PoisonError, RwLock};
 
 use tracing::{info, warn};
 
@@ -67,14 +68,66 @@ impl Default for ScribeConfig {
     }
 }
 
-pub fn load_config() -> Result<ScribeConfig, ScribeError> {
-    Ok(project_config(scribe_common::config::load_config()?))
+/// The config the server is running on, held in one place.
+///
+/// Startup loads it once and every `ConfigReloaded` replaces it, but only
+/// with a file that parsed: a failed reload leaves the last applied config
+/// where it was. Server code that needs a setting asks here, so "what is the
+/// server running on" has one answer and one failure policy, instead of each
+/// reader opening `config.toml` and inventing its own fallback.
+///
+/// Three readers deliberately stay outside it, each documented where it
+/// reads: the `EnvChanged` ingress gate and the spawn-time env-persistence
+/// gate, which re-read the file so that turning the feature off stops writes
+/// without waiting for a reload, and the dynamic colour queries, which need
+/// the resolved theme that this projection does not carry.
+// @lat: [[server#Configuration#Current config]]
+pub struct CurrentConfig {
+    applied: RwLock<Arc<ScribeConfig>>,
+}
+
+impl CurrentConfig {
+    /// Own an already-built config.
+    #[must_use]
+    pub fn new(config: ScribeConfig) -> Self {
+        Self { applied: RwLock::new(Arc::new(config)) }
+    }
+
+    /// Read `config.toml` for a starting server.
+    pub fn load() -> Result<Self, ScribeError> {
+        Ok(Self::new(project_config(scribe_common::config::load_config()?)))
+    }
+
+    /// The config last applied.
+    #[must_use]
+    pub fn get(&self) -> Arc<ScribeConfig> {
+        Arc::clone(&self.applied.read().unwrap_or_else(PoisonError::into_inner))
+    }
+
+    /// Re-read `config.toml` and make it the applied config.
+    ///
+    /// On failure nothing changes and the error is returned for the caller to
+    /// log: the server keeps running on what it last applied.
+    pub fn reload(&self) -> Result<Arc<ScribeConfig>, ScribeError> {
+        self.replace_with(scribe_common::config::load_config())
+    }
+
+    /// [`Self::reload`] over an already-attempted load, so the keep-on-failure
+    /// rule can be exercised without a file.
+    fn replace_with(
+        &self,
+        loaded: Result<scribe_common::config::ScribeConfig, ScribeError>,
+    ) -> Result<Arc<ScribeConfig>, ScribeError> {
+        let config = Arc::new(project_config(loaded?));
+        *self.applied.write().unwrap_or_else(PoisonError::into_inner) = Arc::clone(&config);
+        Ok(config)
+    }
 }
 
 /// Project the shared config into the server-owned snapshot.
 ///
-/// `load_config` is called at startup and on every `ConfigReloaded`, so this
-/// projection keeps the agent policy and limits live without a restart.
+/// [`CurrentConfig`] runs this at startup and on every `ConfigReloaded`, so
+/// the projection keeps the agent policy and limits live without a restart.
 pub(crate) fn project_config(full: scribe_common::config::ScribeConfig) -> ScribeConfig {
     let workspace_roots = full.workspaces.expanded_roots();
 
@@ -132,8 +185,35 @@ pub(crate) fn project_config(full: scribe_common::config::ScribeConfig) -> Scrib
 
 #[cfg(test)]
 mod tests {
-    use super::project_config;
+    use super::{CurrentConfig, ScribeConfig, project_config};
     use scribe_common::agent::AgentPolicyMode;
+    use scribe_common::error::ScribeError;
+
+    fn parsed(toml_text: &str) -> Result<scribe_common::config::ScribeConfig, ScribeError> {
+        toml::from_str(toml_text)
+            .map_err(|e| ScribeError::ConfigError { reason: format!("config parse error: {e}") })
+    }
+
+    /// A reload replaces the applied config only when the file parses. A file
+    /// that does not parse leaves every reader on the last applied values.
+    #[test]
+    fn a_failed_reload_keeps_the_last_applied_config() {
+        let current = CurrentConfig::new(ScribeConfig::default());
+        let applied = current
+            .replace_with(parsed("[terminal]\nscrollback_lines = 4242\n"))
+            .expect("a parsable file is applied");
+        assert_eq!(applied.scrollback_lines, 4242);
+        assert_eq!(current.get().scrollback_lines, 4242);
+
+        let refused = current.replace_with(parsed("[terminal]\nscrollback_lines = \"many\"\n"));
+        assert!(matches!(refused, Err(ScribeError::ConfigError { .. })));
+        assert_eq!(current.get().scrollback_lines, 4242, "the last applied config stays");
+
+        current
+            .replace_with(parsed("[terminal]\nscrollback_lines = 17\n"))
+            .expect("the repaired file is applied");
+        assert_eq!(current.get().scrollback_lines, 17);
+    }
 
     #[test]
     fn projects_agent_api_config_for_each_reload() {
