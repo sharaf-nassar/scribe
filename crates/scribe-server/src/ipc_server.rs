@@ -5121,6 +5121,7 @@ fn is_transient_first_frame(msg: &ClientMessage) -> bool {
             | ClientMessage::HookEvent(_)
             | ClientMessage::ListRemotePeers
             | ClientMessage::GetRemoteEnv
+            | ClientMessage::EnvPreflight
             | ClientMessage::ListLanPeers
             | ClientMessage::GetLanEnv
             | ClientMessage::GetLanDialIdentity
@@ -5232,6 +5233,14 @@ async fn establish_local_first_frame(
             // frame is refused over TCP in `establish_client_window`, so a remote
             // peer cannot read a third machine's tailnet identity.
             handle_transient_get_remote_env(writer).await;
+            None
+        }
+        ClientMessage::EnvPreflight => {
+            // Transient keystore probe from the standalone settings window:
+            // one `EnvPreflightResult`, then close. Without this arm the
+            // frame fell through to the legacy no-`Hello` claim and
+            // registered a window that did not exist for the probe's length.
+            handle_env_preflight(writer).await;
             None
         }
         // Feature 014 LAN local-only transient first frames (and the legacy
@@ -12047,6 +12056,24 @@ fn affected_action_session(
         .then_some(session_id)
 }
 
+#[cfg(test)]
+thread_local! {
+    /// Test-only stand-in for the OS keystore probe: when set, the probe
+    /// reports success without touching the runner's real keystore, so the
+    /// `EnvPreflight` reply path can be driven deterministically.
+    static ENV_PREFLIGHT_PROBE_STUBBED: std::cell::Cell<bool> =
+        const { std::cell::Cell::new(false) };
+}
+
+/// The keystore probe behind [`handle_env_preflight`].
+async fn env_preflight_probe() -> Result<(), crate::env_store::keystore::KeystoreError> {
+    #[cfg(test)]
+    if ENV_PREFLIGHT_PROBE_STUBBED.with(std::cell::Cell::get) {
+        return Ok(());
+    }
+    crate::env_store::keystore::preflight().await
+}
+
 /// Run the OS keystore preflight probe on behalf of the settings UI and
 /// reply with `ServerMessage::EnvPreflightResult`.
 ///
@@ -12055,8 +12082,11 @@ fn affected_action_session(
 /// inline — `keystore::preflight()` already wraps the synchronous keyring
 /// calls in `spawn_blocking`, so the dispatch loop is not stalled. No
 /// retry, throttle, or rate limit is applied here per design.
+///
+/// Reached two ways: as a window message from a registered client, and as a
+/// transient first frame from the settings window, which registers nothing.
 async fn handle_env_preflight(writer: &SharedWriter) {
-    let result = match crate::env_store::keystore::preflight().await {
+    let result = match env_preflight_probe().await {
         Ok(()) => ServerMessage::EnvPreflightResult { ok: true, error: None },
         Err(e) => {
             tracing::warn!(
@@ -16041,6 +16071,36 @@ mod tests {
                 progress_ack: false,
             },
         )));
+    }
+
+    // @lat: [[test#Test Harness#Server lifecycle-1#The settings keystore probe registers no window]]
+    #[tokio::test]
+    async fn settings_env_preflight_is_answered_without_registering_a_window() {
+        assert!(is_transient_first_frame(&ClientMessage::EnvPreflight));
+
+        ENV_PREFLIGHT_PROBE_STUBBED.with(|stubbed| stubbed.set(true));
+        let shares = new_window_shares();
+        let server = transfer_server_state(
+            Arc::new(RwLock::new(WorkspaceManager::new(Vec::new()))),
+            new_live_session_registry(),
+            Arc::clone(&shares),
+        );
+        let (writer, mut client) = ci_test_writer();
+        let attached_ids = AttachedSessionIds::default();
+
+        let window = establish_local_first_frame(
+            ClientMessage::EnvPreflight,
+            &server,
+            &writer,
+            &attached_ids,
+        )
+        .await;
+        ENV_PREFLIGHT_PROBE_STUBBED.with(|stubbed| stubbed.set(false));
+
+        assert_eq!(window, None, "the probe is a one-shot action, not a window claim");
+        assert!(shares.read().await.is_empty(), "no phantom legacy window is registered");
+        let reply = read_message::<ServerMessage, _>(&mut client).await.expect("probe reply");
+        assert!(matches!(reply, ServerMessage::EnvPreflightResult { ok: true, error: None }));
     }
 
     // @lat: [[test#Test Harness#Pi Provider Compatibility#Remote and handoff version gates]]
