@@ -65,6 +65,16 @@ const MAX_DUMP_BYTES: usize = 256 * 1024 * 1024;
 /// flavor via [`keystore::service_identifier`]'s flavored service name.
 const DUMP_DEK_ACCOUNT: &str = "state-dump-key";
 
+/// File name a dump this build cannot use is moved to, beside the live dump.
+const REJECTED_DUMP_FILE: &str = "server-state.rejected.envz";
+
+/// How long a set-aside dump is kept, counted from when it was written.
+///
+/// Long enough to diagnose the failed upgrade that produced it, short enough
+/// that sealed terminal contents nobody can replay do not stay on disk for
+/// good.
+const REJECTED_DUMP_RETENTION: Duration = Duration::from_hours(7 * 24);
+
 #[cfg(unix)]
 const PRIVATE_DIR_MODE: u32 = 0o700;
 #[cfg(unix)]
@@ -205,10 +215,15 @@ pub fn spawn_dump_task(
 /// left in place — the next dirty dump supersedes it, and keeping it means a
 /// server that crashes again before its first dump still recovers the same
 /// content on the following start.
+///
+/// A dump this build cannot use is the exception: it is moved aside rather
+/// than left where the next dump would overwrite it (see
+/// [`set_aside_rejected_dump`]).
 pub async fn load_recovered_sessions() -> HashMap<String, SessionReplay> {
     let Some(path) = dump_path() else {
         return HashMap::new();
     };
+    expire_rejected_dump(&rejected_dump_path(&path), std::time::SystemTime::now());
     let sealed = match tokio::fs::read(&path).await {
         Ok(bytes) => bytes,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return HashMap::new(),
@@ -226,9 +241,8 @@ pub async fn load_recovered_sessions() -> HashMap<String, SessionReplay> {
     };
     let state = match decode_dump(&sealed, &dek) {
         Ok(state) => state,
-        Err(reason) => {
-            warn!(reason, "state dump rejected; discarding it");
-            remove_dump_file(&path);
+        Err(rejection) => {
+            discard_rejected_dump(&path, &rejection);
             return HashMap::new();
         }
     };
@@ -237,16 +251,89 @@ pub async fn load_recovered_sessions() -> HashMap<String, SessionReplay> {
     map
 }
 
+/// Why a sealed dump could not be loaded.
+#[derive(Debug)]
+enum DumpRejection {
+    /// The envelope does not open under this install's key: sealed by someone
+    /// else, or corrupt. Nothing in it can be read by any build.
+    Unopenable,
+    /// Authentic plaintext this build cannot use: its `HandoffState` does not
+    /// decode, or declares a version outside the accepted range. The string
+    /// says which, for the log.
+    Unusable(String),
+}
+
 /// Open and decode a sealed dump, gating the payload's declared handoff
 /// version exactly as an upgrade receiver would.
-fn decode_dump(sealed: &[u8], dek: &Dek) -> Result<HandoffState, &'static str> {
-    let plaintext = envelope::open_bytes(sealed, dek).map_err(|_| "envelope open failed")?;
-    let state: HandoffState =
-        rmp_serde::from_slice(&plaintext).map_err(|_| "handoff state decode failed")?;
+fn decode_dump(sealed: &[u8], dek: &Dek) -> Result<HandoffState, DumpRejection> {
+    let plaintext = envelope::open_bytes(sealed, dek).map_err(|_| DumpRejection::Unopenable)?;
+    let state: HandoffState = rmp_serde::from_slice(&plaintext).map_err(|error| {
+        DumpRejection::Unusable(format!("handoff state decode failed: {error}"))
+    })?;
     if !handoff::handoff_version_accepted(state.version, handoff::HANDOFF_VERSION) {
-        return Err("handoff version outside the supported range");
+        return Err(DumpRejection::Unusable(format!(
+            "handoff version {} outside the supported range",
+            state.version
+        )));
     }
     Ok(state)
+}
+
+/// Take a rejected dump out of the load path without losing what it can tell.
+///
+/// The dump decodes through the same types and version gate as the handoff,
+/// so it is rejected exactly when a handoff between the same two builds
+/// fails: the upgrade falls back to a cold restart, the old server writes its
+/// final dump on the way out, and the new one cannot read it. Deleting that
+/// file erased the only record of what the old server tried to hand over, so
+/// an authentic but unusable dump is set aside instead. One that does not
+/// even open under this install's key holds nothing readable and is removed.
+fn discard_rejected_dump(path: &Path, rejection: &DumpRejection) {
+    match rejection {
+        DumpRejection::Unopenable => {
+            warn!("state dump does not open under this install's key; discarding it");
+            remove_dump_file(path);
+        }
+        DumpRejection::Unusable(reason) => set_aside_rejected_dump(path, reason),
+    }
+}
+
+/// Where a rejected dump is kept: one slot beside the live dump.
+fn rejected_dump_path(path: &Path) -> PathBuf {
+    path.with_file_name(REJECTED_DUMP_FILE)
+}
+
+/// Move a dump this build cannot use to the rejected slot, replacing whatever
+/// an earlier rejection left there.
+///
+/// Renamed rather than left in place because the next dirty dump overwrites
+/// the live path within one [`DUMP_INTERVAL`] of the first session's output.
+/// The file stays sealed, in the same private directory, and recovery never
+/// reads the slot. If the rename fails the dump is left where it is, which
+/// still beats deleting it.
+fn set_aside_rejected_dump(path: &Path, reason: &str) {
+    let kept = rejected_dump_path(path);
+    match std::fs::rename(path, &kept) {
+        Ok(()) => warn!(
+            reason,
+            kept = %kept.display(),
+            "state dump rejected; no scrollback recovered, dump kept for diagnosis"
+        ),
+        Err(error) => warn!(reason, %error, "state dump rejected and could not be set aside"),
+    }
+}
+
+/// Remove a set-aside dump once it has outlived [`REJECTED_DUMP_RETENTION`].
+fn expire_rejected_dump(kept: &Path, now: std::time::SystemTime) {
+    let Ok(written) = std::fs::metadata(kept).and_then(|meta| meta.modified()) else {
+        return;
+    };
+    // A write time in the future (clock stepped back) reads as age zero.
+    let age = now.duration_since(written).unwrap_or_default();
+    if age > REJECTED_DUMP_RETENTION {
+        debug!(kept = %kept.display(), "removing an expired rejected state dump");
+        remove_dump_file(kept);
+    }
 }
 
 /// Reduce a decoded dump to the per-launch replay map.
@@ -442,6 +529,90 @@ mod tests {
             envelope::seal_bytes(&rmp_serde::to_vec_named(&current).expect("encode"), &dek)
                 .expect("seal");
         assert!(decode_dump(&sealed_current, &wrong_dek).is_err(), "a foreign key must fail AEAD");
+    }
+
+    /// A fresh private directory holding one sealed dump file.
+    fn dump_dir(tag: &str, sealed: &[u8]) -> (PathBuf, PathBuf) {
+        let dir =
+            std::env::temp_dir().join(format!("scribe-state-dump-{tag}-{}", std::process::id()));
+        drop(std::fs::remove_dir_all(&dir));
+        std::fs::create_dir_all(&dir).expect("create dir");
+        let path = dir.join("server-state.envz");
+        std::fs::write(&path, sealed).expect("write dump");
+        (dir, path)
+    }
+
+    // @lat: [[server#Server#Crash Recovery Dump#A dump this build cannot use is kept, not deleted]]
+    #[test]
+    fn an_undecodable_dump_is_set_aside_for_diagnosis_instead_of_deleted() {
+        let dek = sample_dek();
+        // Authentic, but not a `HandoffState` this build can decode: the same
+        // skew that makes the handoff itself fail.
+        let skewed = rmp_serde::to_vec_named(&std::collections::BTreeMap::from([(
+            "version",
+            "not-a-number",
+        )]))
+        .expect("encode");
+        let sealed = envelope::seal_bytes(&skewed, &dek).expect("seal");
+        let (dir, path) = dump_dir("undecodable", &sealed);
+
+        let Err(rejection) = decode_dump(&sealed, &dek) else {
+            panic!("a skewed payload must be refused");
+        };
+        assert!(matches!(rejection, DumpRejection::Unusable(_)), "{rejection:?}");
+        discard_rejected_dump(&path, &rejection);
+
+        assert!(!path.exists(), "a rejected dump must leave the load path");
+        let kept = rejected_dump_path(&path);
+        assert_eq!(std::fs::read(&kept).expect("kept dump"), sealed, "the evidence must survive");
+
+        // A later rejection takes the single slot over rather than piling up.
+        std::fs::write(&path, b"second").expect("write dump");
+        discard_rejected_dump(&path, &rejection);
+        assert_eq!(std::fs::read(&kept).expect("kept dump"), b"second");
+        drop(std::fs::remove_dir_all(&dir));
+    }
+
+    // @lat: [[server#Server#Crash Recovery Dump#A dump this build cannot use is kept, not deleted]]
+    #[test]
+    fn a_dump_sealed_under_another_key_is_still_removed() {
+        let dek = sample_dek();
+        let mut wrong_dek = sample_dek();
+        wrong_dek[0] ^= 1;
+        let current = state(vec![session(Some("launch-a"), true)]);
+        let sealed =
+            envelope::seal_bytes(&rmp_serde::to_vec_named(&current).expect("encode"), &dek)
+                .expect("seal");
+        let (dir, path) = dump_dir("foreign-key", &sealed);
+
+        let Err(rejection) = decode_dump(&sealed, &wrong_dek) else {
+            panic!("a foreign key must fail");
+        };
+        assert!(matches!(rejection, DumpRejection::Unopenable), "{rejection:?}");
+        discard_rejected_dump(&path, &rejection);
+
+        assert!(!path.exists());
+        assert!(!rejected_dump_path(&path).exists(), "unreadable ciphertext is not worth keeping");
+        drop(std::fs::remove_dir_all(&dir));
+    }
+
+    // @lat: [[server#Server#Crash Recovery Dump#A dump this build cannot use is kept, not deleted]]
+    #[test]
+    fn a_set_aside_dump_expires_after_its_retention() {
+        let (dir, path) = dump_dir("expiry", b"sealed");
+        let kept = rejected_dump_path(&path);
+        std::fs::rename(&path, &kept).expect("set aside");
+        let written = std::fs::metadata(&kept).and_then(|meta| meta.modified()).expect("mtime");
+
+        expire_rejected_dump(&kept, written + REJECTED_DUMP_RETENTION);
+        assert!(kept.exists(), "a dump inside its retention must be kept");
+        // A clock that stepped back must not expire it early either.
+        expire_rejected_dump(&kept, written - Duration::from_mins(1));
+        assert!(kept.exists());
+
+        expire_rejected_dump(&kept, written + REJECTED_DUMP_RETENTION + Duration::from_secs(1));
+        assert!(!kept.exists(), "a dump past its retention must be removed");
+        drop(std::fs::remove_dir_all(&dir));
     }
 
     // @lat: [[server#Server#Crash Recovery Dump#Sessions without a replay or launch id are dropped]]
