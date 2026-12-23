@@ -81,8 +81,8 @@ use crate::session_exit::{
     CancelWaiter, PauseWaiter, READER_JOIN_TIMEOUT, ReaderJoin, ReaderPause, SessionExitGate,
 };
 use crate::session_manager::{
-    ManagedSession, SessionLaunchRequest, SessionManager, SessionSlot, build_term_config,
-    snapshot_term,
+    ManagedSession, SessionDefaults, SessionLaunchRequest, SessionManager, SessionSlot,
+    build_term_config, snapshot_term,
 };
 use crate::session_meta::{CwdSource, HandoffIdentity, SessionListing, SessionMeta};
 use crate::terminal_image_replay;
@@ -7942,14 +7942,15 @@ async fn start_session(
     let ManagedSession {
         slot, pty_fd, resize_fd, child_pid, child_pidfd, child_identity, term, ansi_processor,
         osc_parser, event_rx, workspace_id: _, pty, meta, env_window_id, env_envelope_id,
-        image_state,
+        image_state, defaults,
     } = session;
     let (cell_width, cell_height) = (meta.cell_width, meta.cell_height);
     let (pty_read, pty_write) = tokio::io::split(pty_fd);
     let (terminal_images, terminal_grid_observer) =
         new_session_image_seam(session_id, cell_width, cell_height, image_state.as_deref());
     let handles =
-        SessionHandles::new(pty_write, resize_fd, term, terminal_images, initial_attachment);
+        SessionHandles::new(pty_write, resize_fd, term, terminal_images, initial_attachment)
+            .seeded_from(&defaults);
     let (clipboard_command_tx, clipboard_command_rx) = new_clipboard_command_channel();
     let live = LiveSession {
         handles: handles.clone(),
@@ -7982,6 +7983,7 @@ async fn start_session(
             osc_parser,
             event_rx,
             clipboard_command_rx,
+            clipboard_policy: defaults.clipboard_policy,
         },
         runtime,
     );
@@ -8026,6 +8028,10 @@ struct PtyReaderInputs {
     osc_parser: VteParser,
     event_rx: tokio::sync::mpsc::UnboundedReceiver<SessionEvent>,
     clipboard_command_rx: tokio::sync::mpsc::UnboundedReceiver<ClipboardCommand>,
+    /// The OSC 52 policy the session was built with (spec 010). The reader's
+    /// `ClipboardBurstState` starts on it and is dropped with the reader task;
+    /// later reloads land via `ConfigReloaded` → `ClipboardCommand::RefreshPolicy`.
+    clipboard_policy: scribe_common::config::ClipboardPolicyConfig,
 }
 
 /// Build one session's image seam, sized to its cells and carrying whatever a
@@ -8106,7 +8112,7 @@ fn spawn_pty_reader(inputs: PtyReaderInputs, runtime: SessionRuntimeContext<'_>)
         live_sessions: Arc::clone(runtime.live_sessions),
         git_ref_watcher: Arc::clone(runtime.git_ref_watcher),
         window_shares: Arc::clone(runtime.window_shares),
-        clipboard_burst: ClipboardBurstState::new(load_clipboard_policy_snapshot()),
+        clipboard_burst: ClipboardBurstState::new(inputs.clipboard_policy),
         pending_clipboard_reads: HashMap::new(),
         pending_clipboard_prompt: None,
         clipboard_command_rx: inputs.clipboard_command_rx,
@@ -8224,16 +8230,6 @@ fn spawn_child_exit_watcher(
     });
 }
 
-/// The pair of config-backed runtime flags a session and its PTY reader share:
-/// AI-scrollback preservation and the scrollback row cap. Both are swapped in
-/// place by config reloads, so both live behind an `Arc`.
-fn load_shared_scrollback_state() -> (Arc<AtomicBool>, Arc<AtomicUsize>) {
-    (
-        Arc::new(AtomicBool::new(load_preserve_ai_scrollback_setting())),
-        Arc::new(AtomicUsize::new(load_scrollback_lines_setting())),
-    )
-}
-
 /// Spec 010 C4: build the OSC 52 client→PTY-reader control channel.
 /// Unbounded because each session emits at most one prompt-in-flight
 /// at a time and the queue depth is naturally bounded by the burst
@@ -8243,14 +8239,6 @@ fn new_clipboard_command_channel() -> (
     tokio::sync::mpsc::UnboundedReceiver<ClipboardCommand>,
 ) {
     tokio::sync::mpsc::unbounded_channel()
-}
-
-/// Spec 010: snapshot the OSC 52 policy at session-creation time. The
-/// resulting `ClipboardBurstState` is dropped together with the reader
-/// task on session exit; later live reloads land via
-/// `ConfigReloaded` → `ClipboardCommand::RefreshPolicy`.
-fn load_clipboard_policy_snapshot() -> scribe_common::config::ClipboardPolicyConfig {
-    scribe_config::load_config().map(|cfg| cfg.terminal.clipboard_policy).unwrap_or_default()
 }
 
 #[cfg(test)]
@@ -10261,8 +10249,11 @@ async fn handle_config_reloaded(server: &IpcServerState) {
 
     server.agent_api.refresh_policy(cfg.agent_api.clone());
 
-    let new_scrollback = usize::try_from(cfg.scrollback_lines).unwrap_or(usize::MAX);
-    session_manager.set_scrollback_lines(new_scrollback);
+    // The one writer of what a new session starts from; live sessions get the
+    // same values through the fan-out below.
+    let session_defaults = SessionDefaults::from(&cfg);
+    let new_scrollback = session_defaults.scrollback_lines;
+    session_manager.set_session_defaults(session_defaults);
 
     let term_config = build_term_config(new_scrollback);
     let sessions = live_sessions.read().await;
@@ -10496,26 +10487,6 @@ async fn apply_env_persistence_transition(
             target: "scribe_server::ipc_server",
             "env persistence enabled; per-session machinery will initialize on next EnvChanged event"
         );
-    }
-}
-
-fn load_preserve_ai_scrollback_setting() -> bool {
-    match scribe_common::config::load_config() {
-        Ok(config) => config.terminal.ai_session.preserve_ai_scrollback,
-        Err(e) => {
-            warn!("failed to load preserve_ai_scrollback setting: {e}");
-            true
-        }
-    }
-}
-
-fn load_scrollback_lines_setting() -> usize {
-    match scribe_common::config::load_config() {
-        Ok(config) => usize::try_from(config.terminal.scrollback_lines).unwrap_or(usize::MAX),
-        Err(e) => {
-            warn!("failed to load scrollback_lines setting: {e}");
-            10_000
-        }
     }
 }
 
@@ -17312,21 +17283,79 @@ mod tests {
         {
             let sessions = live_sessions.read().await;
             let session = sessions.get(&session_id).expect("session reached the live registry");
-            // Do not inherit the developer's ~/.config/scribe/config.toml.
-            // `load_shared_scrollback_state` seeds both values from the real
-            // user config, so an ambient `preserve_ai_scrollback = false`
-            // silently turns AI ED 3 suppression off and fails tests that
-            // never changed, and an ambient `scrollback_lines` moves the AI
-            // redraw trim limit. Pin the defaults their loaders fall back to
-            // when the config cannot be read.
-            session
-                .handles
-                .preserve_ai_scrollback
-                .store(true, std::sync::atomic::Ordering::Relaxed);
-            session.handles.scrollback_lines.store(10_000, std::sync::atomic::Ordering::Relaxed);
             lock_sinks(&session.handles.client_writer).set_sole(Arc::clone(writer), queue);
         }
         (session_id, live_sessions, vec![pty.slave])
+    }
+
+    /// Start one handoff-restored session from explicit `defaults`. The slave
+    /// fd keeps its reader alive and must outlive the test's assertions.
+    async fn live_session_from_defaults(
+        defaults: SessionDefaults,
+    ) -> (SessionId, LiveSessionRegistry, std::os::fd::OwnedFd) {
+        let pty = nix::pty::openpty(None, None).unwrap();
+        let session_id = SessionId::new();
+        let state = crate::handoff::HandoffState {
+            version: 5,
+            sessions: vec![crate::handoff::HandoffSession {
+                cols: 80,
+                rows: 24,
+                ..crate::handoff::HandoffSession::minimal(session_id, WorkspaceId::new())
+            }],
+            workspaces: vec![],
+            workspace_tree: None,
+            windows: vec![],
+            ci_windows: vec![],
+            transfer_ledger: vec![],
+        };
+        let manager = SessionManager::restore_with_defaults(&state, vec![pty.master], defaults);
+        let live_sessions = new_live_session_registry();
+        activate_pending_sessions(
+            &manager,
+            &Arc::new(RwLock::new(WorkspaceManager::new(vec![]))),
+            &live_sessions,
+            &new_window_shares(),
+            &Arc::new(GitRefWatcherControl::new(false)),
+        )
+        .await;
+        (session_id, live_sessions, pty.slave)
+    }
+
+    /// Session start opens no config file: the flags a session shares with its
+    /// reader are the ones the manager stamped on it. The values here match no
+    /// default, so a start that fell back to one, or to the developer's own
+    /// `config.toml`, would not produce them.
+    #[tokio::test]
+    async fn a_started_session_takes_its_config_state_from_its_stamp() {
+        let defaults = SessionDefaults {
+            scrollback_lines: 7,
+            preserve_ai_scrollback: false,
+            clipboard_policy: scribe_common::config::ClipboardPolicyConfig::default(),
+        };
+        let (session_id, live_sessions, _slave) = live_session_from_defaults(defaults).await;
+
+        let sessions = live_sessions.read().await;
+        let handles = &sessions.get(&session_id).expect("session reached the registry").handles;
+        assert_eq!(handles.scrollback_lines.load(Ordering::Relaxed), 7);
+        assert!(!handles.preserve_ai_scrollback.load(Ordering::Relaxed));
+    }
+
+    /// A `scrollback_lines` above the documented maximum reaches a new session
+    /// already clamped, so the limit its reader trims AI redraw history to is
+    /// the depth its grid was built with rather than the raw file value.
+    #[tokio::test]
+    async fn a_session_started_above_the_scrollback_cap_trims_to_the_clamp() {
+        let over_cap: scribe_common::config::ScribeConfig =
+            toml::from_str("[terminal]\nscrollback_lines = 250000\n").expect("config parses");
+        let defaults = SessionDefaults::from(&crate::config::project_config(over_cap));
+        let (session_id, live_sessions, _slave) = live_session_from_defaults(defaults).await;
+
+        let sessions = live_sessions.read().await;
+        let handles = &sessions.get(&session_id).expect("session reached the registry").handles;
+        assert_eq!(
+            handles.scrollback_lines.load(Ordering::Relaxed),
+            usize::try_from(scribe_common::config::MAX_SCROLLBACK_LINES).expect("fits usize"),
+        );
     }
 
     async fn install_flow_owner(

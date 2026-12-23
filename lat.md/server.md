@@ -1343,6 +1343,12 @@ The config also carries the feature-013 `[remote]` table; the same reload handle
 
 `github_ci.enabled` projects into [[crates/scribe-server/src/github_ci.rs#github_ci_enabled]] at startup and on every reload. This atomic eligibility gate defaults off; changing it performs no prerequisite check or network request.
 
+### Session defaults
+
+[[crates/scribe-server/src/session_manager.rs#SessionDefaults]] is what the config gives a new session: the clamped scrollback depth, `preserve_ai_scrollback`, and the OSC 52 clipboard policy.
+
+[[crates/scribe-server/src/session_manager.rs#SessionManager]] holds the current set, written at startup and by [[crates/scribe-server/src/ipc_server.rs#handle_config_reloaded]] on each applied reload, and stamps a copy on every session it creates or restores. [[crates/scribe-server/src/ipc_server.rs#start_session]] seeds the session's shared flags and its reader's clipboard policy from that stamp, so starting a session opens no config file. A tab opened while `config.toml` is unparsable therefore keeps the last applied policy instead of the struct defaults, the limit a reader trims AI redraw history to is the same clamped depth its grid was built with, and a unit test that starts a session does not read the developer's own config. A session created after the file changed but before a `ConfigReloaded` starts from the previous values and converges with every live session on that reload.
+
 ## Hook Channel
 
 Structured IPC by which AI-tool hook subprocesses report state to the server, replacing the OSC-over-`/dev/tty` path that Claude Code v2.1.139 made unusable.

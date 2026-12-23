@@ -2,7 +2,7 @@ use std::collections::HashMap;
 use std::os::fd::OwnedFd;
 use std::path::Path;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::Ordering;
 
 use alacritty_terminal::Term;
 use alacritty_terminal::event::WindowSize;
@@ -206,12 +206,52 @@ pub struct ManagedSession {
     /// image state.
     // @lat: [[terminal-images#Terminal Images#Image State Across Handoff]]
     pub image_state: Option<Box<crate::terminal_image_handoff::SessionImageHandoff>>,
+    /// What the server config gave this session when the manager built it.
+    /// `start_session` seeds the session's shared flags and its reader's OSC 52
+    /// policy from here, so starting a session never opens the config file.
+    pub defaults: SessionDefaults,
+}
+
+/// What the server config contributes to one session at the moment it is built.
+///
+/// The manager holds the current set, written at startup and by every applied
+/// config reload, and stamps a copy onto each session it creates or restores.
+/// `scrollback_lines` is the depth the session's `Term` was built with, already
+/// clamped, so the cap the reader trims to can never exceed the grid's own.
+// @lat: [[server#Configuration#Session defaults]]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SessionDefaults {
+    /// History depth of the session's grid, and the limit AI redraw trims to.
+    pub scrollback_lines: usize,
+    /// Whether an AI session's `CSI 3 J` is held back to keep its history.
+    pub preserve_ai_scrollback: bool,
+    /// The OSC 52 policy the session's PTY reader starts on.
+    pub clipboard_policy: scribe_common::config::ClipboardPolicyConfig,
+}
+
+impl SessionDefaults {
+    /// The server config's own defaults at an explicit history depth.
+    #[must_use]
+    pub fn with_scrollback(scrollback_lines: usize) -> Self {
+        Self { scrollback_lines, ..Self::from(&crate::config::ScribeConfig::default()) }
+    }
+}
+
+impl From<&crate::config::ScribeConfig> for SessionDefaults {
+    fn from(cfg: &crate::config::ScribeConfig) -> Self {
+        Self {
+            scrollback_lines: usize::try_from(cfg.scrollback_lines).unwrap_or(usize::MAX),
+            preserve_ai_scrollback: cfg.ai_terminal.preserve_ai_scrollback,
+            clipboard_policy: cfg.clipboard_policy.clone(),
+        }
+    }
 }
 
 /// The per-session values [`SessionManager::restore_from_handoff`] builds
 /// before it can assemble a [`ManagedSession`].
 struct RestoredSessionParts {
     slot: SessionSlot,
+    defaults: SessionDefaults,
     pty_fd: AsyncPtyFd,
     resize_fd: OwnedFd,
     term: Term<ScribeEventListener>,
@@ -253,6 +293,7 @@ fn restored_managed_session(
         env_window_id: handoff_session.env_window_id,
         env_envelope_id: handoff_session.env_envelope_id.clone(),
         image_state: handoff_session.image_state.clone().map(Box::new),
+        defaults: parts.defaults,
     }
 }
 
@@ -348,6 +389,8 @@ struct PreparedSessionLaunch {
     /// onto `ManagedSession` so the clean-close path can locate and delete the
     /// envelope without re-deriving the id.
     env_envelope_id: Option<String>,
+    /// The defaults the launch's `Term` was sized from.
+    defaults: SessionDefaults,
 }
 
 impl PreparedSessionLaunch {
@@ -421,6 +464,7 @@ impl PreparedSessionLaunch {
             env_window_id: None,
             env_envelope_id: self.env_envelope_id,
             image_state: None,
+            defaults: self.defaults,
         })
     }
 }
@@ -447,8 +491,8 @@ pub struct SessionManager {
     /// Serialises the `create_cap` check with the permit take, so a burst of
     /// creates under a lowered cap still admits exactly the free slots.
     admission: std::sync::Mutex<()>,
-    /// Scrollback lines used when creating new sessions.
-    scrollback_lines: AtomicUsize,
+    /// What the server config currently gives a new session.
+    session_defaults: std::sync::RwLock<SessionDefaults>,
     /// Whether shell integration env injection is enabled.
     shell_integration_enabled: std::sync::atomic::AtomicBool,
 }
@@ -460,16 +504,23 @@ impl Default for SessionManager {
 }
 
 impl SessionManager {
-    /// Create a new `SessionManager` with a specific scrollback line count.
+    /// Create a new `SessionManager` with a specific scrollback line count and
+    /// the server config's defaults for everything else a session starts from.
     #[must_use]
     pub fn with_scrollback(scrollback_lines: usize) -> Self {
+        Self::with_session_defaults(SessionDefaults::with_scrollback(scrollback_lines))
+    }
+
+    /// Create a new `SessionManager` whose sessions start from `defaults`.
+    #[must_use]
+    pub fn with_session_defaults(defaults: SessionDefaults) -> Self {
         Self {
             sessions: Arc::new(tokio::sync::RwLock::new(HashMap::new())),
             slots: Arc::new(tokio::sync::Semaphore::new(MAX_SESSIONS)),
             slot_total: MAX_SESSIONS,
             create_cap: MAX_SESSIONS,
             admission: std::sync::Mutex::new(()),
-            scrollback_lines: AtomicUsize::new(scrollback_lines),
+            session_defaults: std::sync::RwLock::new(defaults),
             shell_integration_enabled: std::sync::atomic::AtomicBool::new(true),
         }
     }
@@ -498,9 +549,17 @@ impl SessionManager {
         self.shell_integration_enabled.store(enabled, Ordering::Relaxed);
     }
 
-    /// Update the scrollback line count used for new sessions and live sessions.
-    pub fn set_scrollback_lines(&self, lines: usize) {
-        self.scrollback_lines.store(lines, Ordering::Relaxed);
+    /// Replace what the next created session starts from. Sessions that
+    /// already exist are updated by the reload fan-out, not from here.
+    pub fn set_session_defaults(&self, defaults: SessionDefaults) {
+        *self.session_defaults.write().unwrap_or_else(std::sync::PoisonError::into_inner) =
+            defaults;
+    }
+
+    /// What the next created session starts from.
+    #[must_use]
+    pub fn session_defaults(&self) -> SessionDefaults {
+        self.session_defaults.read().unwrap_or_else(std::sync::PoisonError::into_inner).clone()
     }
 
     /// Create a new PTY session in the given workspace.
@@ -593,7 +652,7 @@ impl SessionManager {
         let ai_launch_origin =
             Some(request.ai_launch.is_some() || request.shell_tool == Some(ShellTool::Pi));
         let shell_binary = shell.binary.as_str();
-        let scrollback_lines = self.scrollback_lines.load(Ordering::Relaxed);
+        let defaults = self.session_defaults();
         let ai_provider_hint = request
             .ai_launch
             .as_ref()
@@ -601,7 +660,7 @@ impl SessionManager {
             .or_else(|| command_ai_provider_hint(request.command.as_deref()));
         let (event_tx, event_rx) = mpsc::unbounded_channel();
         let event_listener = ScribeEventListener::new(session_id, event_tx);
-        let term_config = build_term_config(scrollback_lines);
+        let term_config = build_term_config(defaults.scrollback_lines);
         let geometry = session_geometry(request.size);
         let term = Term::new(term_config, &geometry.dimensions, event_listener);
         let shell_name = Path::new(shell_binary)
@@ -646,6 +705,7 @@ impl SessionManager {
             pty_options,
             geometry,
             env_envelope_id: request.env_envelope_id,
+            defaults,
         }
     }
 
@@ -690,7 +750,18 @@ impl SessionManager {
         fds: Vec<OwnedFd>,
         scrollback: usize,
     ) -> Self {
-        Self::restore_within_cap(state, fds, scrollback, MAX_SESSIONS)
+        Self::restore_with_defaults(state, fds, SessionDefaults::with_scrollback(scrollback))
+    }
+
+    /// [`Self::restore_from_handoff`] with everything a restored session
+    /// starts from, not only its history depth. Every restored session is
+    /// stamped with `defaults`, and the manager keeps them for later creates.
+    pub fn restore_with_defaults(
+        state: &HandoffState,
+        fds: Vec<OwnedFd>,
+        defaults: SessionDefaults,
+    ) -> Self {
+        Self::restore_within_cap(state, fds, defaults, MAX_SESSIONS)
     }
 
     /// [`Self::restore_from_handoff`] against an explicit slot budget. Split
@@ -699,9 +770,10 @@ impl SessionManager {
     fn restore_within_cap(
         state: &HandoffState,
         fds: Vec<OwnedFd>,
-        scrollback: usize,
+        defaults: SessionDefaults,
         cap: usize,
     ) -> Self {
+        let scrollback = defaults.scrollback_lines;
         // shell_integration_enabled defaults to true; callers may override via
         // set_shell_integration_enabled after construction.
         let mut sessions_map = HashMap::new();
@@ -774,6 +846,7 @@ impl SessionManager {
                 handoff_session,
                 RestoredSessionParts {
                     slot,
+                    defaults: defaults.clone(),
                     pty_fd,
                     resize_fd,
                     term,
@@ -801,7 +874,7 @@ impl SessionManager {
             slot_total: cap,
             create_cap: cap,
             admission: std::sync::Mutex::new(()),
-            scrollback_lines: AtomicUsize::new(scrollback),
+            session_defaults: std::sync::RwLock::new(defaults),
             shell_integration_enabled: std::sync::atomic::AtomicBool::new(true),
         }
     }
@@ -1518,7 +1591,7 @@ mod tests_session_cap {
     use scribe_common::error::ScribeError;
     use scribe_common::ids::{SessionId, WorkspaceId};
 
-    use super::{MAX_SESSIONS, SessionManager, SessionSlot};
+    use super::{MAX_SESSIONS, SessionDefaults, SessionManager, SessionSlot};
 
     /// Build a handoff payload of `count` sessions, each backed by a real PTY
     /// pair. The slave fds are returned so the caller keeps them open for the
@@ -1679,6 +1752,58 @@ mod tests_session_cap {
         assert!(manager.reserve_session_slot().is_err());
     }
 
+    /// Every session is stamped with the manager's defaults as it is built:
+    /// a restored one at restore, a created one with whatever the last applied
+    /// config left. Session start reads that stamp and nothing else, which is
+    /// what keeps it off the config file.
+    #[tokio::test]
+    async fn sessions_are_stamped_with_the_managers_current_defaults() {
+        use scribe_common::config::{ClipboardMode, ClipboardPolicyConfig};
+
+        let restored = SessionDefaults {
+            scrollback_lines: 7,
+            preserve_ai_scrollback: false,
+            clipboard_policy: ClipboardPolicyConfig {
+                write_mode: ClipboardMode::Deny,
+                ..ClipboardPolicyConfig::default()
+            },
+        };
+        let (state, masters, _slaves) = handoff_state(2);
+        let manager = SessionManager::restore_with_defaults(&state, masters, restored.clone());
+        for (session_id, _) in manager.pending_session_ids().await {
+            let session = manager.take_session(session_id).await.expect("restored session");
+            assert_eq!(session.defaults, restored);
+        }
+        assert_eq!(manager.session_defaults(), restored);
+
+        // What a reload stores is what the next launch is sized and stamped from.
+        let reloaded = SessionDefaults::with_scrollback(321);
+        manager.set_session_defaults(reloaded.clone());
+        let prepared = manager.prepare_session_launch(
+            SessionId::new(),
+            super::SessionLaunchRequest {
+                workspace_id: WorkspaceId::new(),
+                window_id: scribe_common::ids::WindowId::new(),
+                cwd: None,
+                size: None,
+                command: None,
+                ai_launch: None,
+                shell_tool: None,
+                env_envelope_id: None,
+            },
+            &super::ResolvedShell {
+                binary: "/bin/bash".into(),
+                kind: crate::shell_integration::ShellKind::Bash,
+            },
+            super::EnvLaunchContext {
+                restore_file: None,
+                persistence_enabled: false,
+                integration_enabled: false,
+            },
+        );
+        assert_eq!(prepared.defaults, reloaded);
+    }
+
     /// The cap is clamped to the slot budget and never reaches zero.
     #[test]
     fn the_session_cap_is_clamped_to_the_slot_budget() {
@@ -1697,7 +1822,12 @@ mod tests_session_cap {
     #[tokio::test]
     async fn over_cap_handoff_payload_is_truncated_at_the_cap() {
         let (state, masters, _slaves) = handoff_state(4);
-        let manager = SessionManager::restore_within_cap(&state, masters, 100, 2);
+        let manager = SessionManager::restore_within_cap(
+            &state,
+            masters,
+            SessionDefaults::with_scrollback(100),
+            2,
+        );
 
         assert_eq!(manager.pending_session_ids().await.len(), 2);
         assert!(manager.reserve_session_slot().is_err(), "truncated restore must fill the cap");
@@ -1715,7 +1845,12 @@ mod tests_session_cap {
         let exe = std::env::current_exe().expect("current exe");
         masters[1] = std::fs::File::open(exe).expect("open a regular file").into();
 
-        let manager = SessionManager::restore_within_cap(&state, masters, 100, 3);
+        let manager = SessionManager::restore_within_cap(
+            &state,
+            masters,
+            SessionDefaults::with_scrollback(100),
+            3,
+        );
 
         let restored: std::collections::HashSet<SessionId> =
             manager.pending_session_ids().await.into_iter().map(|(id, _)| id).collect();

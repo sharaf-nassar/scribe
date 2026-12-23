@@ -75,7 +75,7 @@ pub fn load_config() -> Result<ScribeConfig, ScribeError> {
 ///
 /// `load_config` is called at startup and on every `ConfigReloaded`, so this
 /// projection keeps the agent policy and limits live without a restart.
-fn project_config(full: scribe_common::config::ScribeConfig) -> ScribeConfig {
+pub(crate) fn project_config(full: scribe_common::config::ScribeConfig) -> ScribeConfig {
     let workspace_roots = full.workspaces.expanded_roots();
 
     let raw_scrollback = full.terminal.scrollback_lines;
