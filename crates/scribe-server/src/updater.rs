@@ -391,7 +391,7 @@ async fn try_install(
     )
     .await;
 
-    let (asset_path, sig_path, _stage) = download_both(client, &asset_url, &sig_url).await?;
+    let (asset_path, sig_path, stage) = download_both(client, &asset_url, &sig_url).await?;
 
     broadcast(
         &ServerMessage::UpdateProgress { state: UpdateProgressState::Verifying },
@@ -399,7 +399,8 @@ async fn try_install(
     )
     .await;
 
-    let verified_asset = verify_signature(&asset_path, &sig_path)?;
+    let verified_asset =
+        run_blocking_install_step(move || verify_signature(&asset_path, &sig_path)).await?;
 
     broadcast(
         &ServerMessage::UpdateProgress { state: UpdateProgressState::Installing },
@@ -407,9 +408,33 @@ async fn try_install(
     )
     .await;
 
-    let hot_reload_succeeded = install_update(&verified_asset)?;
+    // The staging directory moves into the step with the asset: it must
+    // outlive the install even if this task is dropped while the install is
+    // still running, and it is removed when the install returns, as before.
+    let hot_reload_succeeded = run_blocking_install_step(move || {
+        let _stage = stage;
+        install_update(&verified_asset)
+    })
+    .await?;
 
     Ok((version, hot_reload_succeeded))
+}
+
+/// Run one synchronous install stage on the blocking pool.
+///
+/// Verification reads the whole package into memory. The install then waits on
+/// the polkit prompt and all of `dpkg` (Linux), or on the bundle swap and the
+/// handoff poll (macOS). That is minutes, and it spans the hot handoff this
+/// same process has to serve, so it must not park a Tokio worker. The updater
+/// task still awaits the stage, which keeps installs one at a time.
+async fn run_blocking_install_step<T, F>(step: F) -> Result<T, ScribeError>
+where
+    F: FnOnce() -> Result<T, ScribeError> + Send + 'static,
+    T: Send + 'static,
+{
+    tokio::task::spawn_blocking(step).await.map_err(|e| ScribeError::UpdateInstallFailed {
+        reason: format!("install step did not run to completion: {e}"),
+    })?
 }
 
 // ── Core update logic ─────────────────────────────────────────────
@@ -1057,5 +1082,37 @@ async fn broadcast(msg: &ServerMessage, window_shares: &WindowShares) {
     // cold-restart, the machine it sits at instead.
     for writer in crate::ipc_server::connected_local_window_writers(window_shares).await {
         crate::ipc_server::send_message(&writer, msg).await;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// An install stage blocks for minutes and spans the hot handoff this
+    /// process serves, so the runtime must keep running tasks meanwhile. On
+    /// this single-threaded test runtime a stage run inline would never see
+    /// the signal that only another task can send.
+    #[tokio::test]
+    async fn an_install_stage_leaves_the_runtime_free_to_run_other_tasks() {
+        let (served, waiting) = std::sync::mpsc::channel::<()>();
+        tokio::spawn(async move { served.send(()).is_ok() });
+
+        let stage = run_blocking_install_step(move || {
+            waiting
+                .recv_timeout(Duration::from_secs(5))
+                .map_err(|e| ScribeError::UpdateInstallFailed { reason: e.to_string() })
+        });
+
+        assert!(stage.await.is_ok(), "the runtime stalled behind the install stage");
+    }
+
+    /// A stage that dies must surface as a failed install, not take the
+    /// updater task down with it.
+    #[tokio::test]
+    async fn an_install_stage_that_panics_is_reported_as_a_failed_install() {
+        let outcome = run_blocking_install_step::<(), _>(|| panic!("stage died")).await;
+
+        assert!(matches!(outcome, Err(ScribeError::UpdateInstallFailed { .. })));
     }
 }
