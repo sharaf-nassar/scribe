@@ -154,6 +154,21 @@ fn the_next_step_follows_from_how_the_attempt_ended() {
     }
 }
 
+/// The config file that changed is on this machine. Sent over a remote link
+/// the announcement only asked the host to re-read its own, and a host now
+/// drops it from a peer.
+// @lat: [[test#GPUI Client Headless Suites#Config live reload#A remote window keeps its reload to itself]]
+#[test]
+fn a_remote_window_does_not_announce_its_config_reload_to_the_host() {
+    let mut backend = suspend_test_backend();
+    crate::announce_config_reload(&backend.shared, &backend.sink);
+    assert!(matches!(backend.ipc.out_rx.try_recv(), Some(ClientMessage::ConfigReloaded)));
+
+    backend.shared.remote_target = Some(Arc::new(target()));
+    crate::announce_config_reload(&backend.shared, &backend.sink);
+    assert!(backend.ipc.out_rx.try_recv().is_none());
+}
+
 #[test]
 fn a_failed_dial_is_classed_by_whose_failure_it_was() {
     let failure = |kind| Failure::from(LanDialError::new(kind, "why".to_owned()));
