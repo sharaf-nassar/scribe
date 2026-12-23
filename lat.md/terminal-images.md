@@ -1229,6 +1229,11 @@ codes for a row, each category takes the one that names it:
 | `image_not_found` | `ENOENT` |
 | `policy_disabled`, `capability_mismatch`, `renderer_unavailable`, `evicted` | no reply |
 
+`invalid_dimensions` means dimensions that were given and cannot be accepted.
+A raw transmit that omits `s=` or `v=` altogether — which is what a
+continuation chunk with no transfer in flight looks like — has a malformed
+control set and answers `EINVAL`.
+
 The status is chosen from the category itself, never from the framer's coarser
 vocabulary. A failure boundary carries both: the
 [[crates/scribe-pty/src/graphics_framing.rs#GraphicsFailure]] record with one
