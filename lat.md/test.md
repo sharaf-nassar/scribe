@@ -4941,6 +4941,12 @@ One sample of every `ClientMessage` variant is classified, and the local-only an
 
 An `AgentRequest` first frame uses the bounded local transient pool and never registers a fake window, while remote transports still reject non-`Hello` first frames.
 
+### The settings keystore probe registers no window
+
+An `EnvPreflight` first frame is a transient action: it is answered with one `EnvPreflightResult` and leaves `window_shares` empty.
+
+The settings window sends the probe on a fresh socket with no `Hello`. It used to fall through to the legacy no-`Hello` claim, which registered a single-controller window for as long as the keystore took to answer. The test stubs the keystore probe so it never touches the runner's real secret store.
+
 ### Deferred restart uses the installed bundle
 
 A helper launched by a process still owned by `Scribe.app.prev` resolves the executable in `Scribe.app`, preventing an approved fallback from registering the removed predecessor bundle's agents.
