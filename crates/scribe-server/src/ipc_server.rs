@@ -4,6 +4,7 @@ mod mobile_control;
 mod remote_input;
 mod remote_policy;
 mod session_access;
+mod session_handles;
 mod session_layout;
 mod session_project;
 
@@ -95,6 +96,7 @@ use crate::workspace_manager::{
 };
 use crate::workspace_transfer::RecordedWorkspaceMove;
 use remote_policy::{RemoteAccess, remote_access};
+use session_handles::SessionHandles;
 
 /// Buffer size for PTY reads. 64 KiB balances throughput and latency.
 const PTY_READ_BUF_SIZE: usize = 64 * 1024;
@@ -1383,35 +1385,16 @@ struct PtyReaderState {
     window_id: WindowId,
     child_pid: u32,
     pty_read: ReadHalf<scribe_pty::async_fd::AsyncPtyFd>,
-    /// Shared exit funnel (spec 017 US1-3). The reader arbitrates its own
-    /// EOF/read-error exit against explicit closes and the child-exit watcher
-    /// through this gate's CAS.
-    exit_gate: Arc<SessionExitGate>,
+    /// The session's shared handles, the same set its [`LiveSession`] holds.
+    handles: SessionHandles,
     /// Cancellation arm raced against the PTY read. The master fd is
     /// duplicated into the resize fd and the `LiveSession`'s `Pty`, so a
     /// SIGHUP-trapping child would otherwise park this task on a `read()`
     /// that can never EOF.
     cancel: CancelWaiter,
-    pty_write: Arc<Mutex<WriteHalf<scribe_pty::async_fd::AsyncPtyFd>>>,
-    term: Arc<Mutex<alacritty_terminal::Term<scribe_pty::event_listener::ScribeEventListener>>>,
-    /// Monotonic cursor over what `term` has consumed. Advanced in the same
-    /// `Term` critical section as every feed, so an attach can pair a snapshot
-    /// with the exact output it contains.
-    term_commit: SessionCommit,
-    /// Exactly one authoritative terminal-image seam for this session. The
-    /// reader is its only mutator; the handle is shared with [`LiveSession`]
-    /// so the handoff serializer can export the committed scene.
-    terminal_images: SessionImageState,
-    /// This session's latched image capability and master-switch state.
-    image_sharing: SharedImageSharing,
-    /// The find overlay's cached scrollback snapshot, dropped by every feed
-    /// this task performs (spec 017 US8-2).
-    search_cache: SessionSearchCache,
     ansi_processor: AnsiProcessor,
     osc_parser: VteParser,
     event_rx: tokio::sync::mpsc::UnboundedReceiver<SessionEvent>,
-    client_writer: ClientWriter,
-    attachment: SessionAttachment,
     workspace_manager: Arc<RwLock<WorkspaceManager>>,
     live_sessions: LiveSessionRegistry,
     git_ref_watcher: Arc<GitRefWatcherControl>,
@@ -1463,14 +1446,6 @@ struct PtyReaderState {
     /// Latest known terminal cell size in pixels for winsize replies.
     cell_width: u16,
     cell_height: u16,
-    /// When `true`, suppress `CSI 3 J` in AI sessions to preserve scrollback.
-    preserve_ai_scrollback: Arc<AtomicBool>,
-    /// Shared scrollback limit for trimming duplicate AI redraw history.
-    scrollback_lines: Arc<AtomicUsize>,
-    /// Whether a client's last focus report named this session as focused,
-    /// shared with [`LiveSession`]. Read when the application enables focus
-    /// reporting so it learns the state it missed.
-    has_focus: Arc<AtomicBool>,
     /// `FOCUS_IN_OUT` as of the previous chunk, so the reader can deliver the
     /// current focus state exactly once per DECSET 1004 enable.
     focus_mode_was_active: bool,
@@ -1623,39 +1598,16 @@ enum CwdSource {
 /// any client connection — the `client_writer` is set/cleared as clients
 /// attach and detach.
 pub struct LiveSession {
-    pty_write: Arc<Mutex<WriteHalf<scribe_pty::async_fd::AsyncPtyFd>>>,
-    input_authority: crate::session_control::SharedAuthority,
-    input_handoff: Arc<Mutex<()>>,
-    resize_fd: Arc<OwnedFd>,
-    pub(crate) term:
-        Arc<Mutex<alacritty_terminal::Term<scribe_pty::event_listener::ScribeEventListener>>>,
-    /// Monotonic cursor over what `term` has consumed — read under the `Term`
-    /// lock alongside a replay snapshot so the attach knows which buffered
-    /// frames that snapshot already reflects.
-    pub(crate) term_commit: SessionCommit,
+    /// The handles this entry shares with the session's PTY reader task.
+    pub(crate) handles: SessionHandles,
     /// Payload-free Alacritty observation shared with the PTY reader and every
     /// production resize call for this session.
     terminal_grid_observer: TerminalGridObserverHandle,
-    /// The reader's authoritative image seam, reachable here so a hot reload
-    /// can export this session's committed scene, paused framing, and
-    /// in-flight transfer into the successor's payload.
-    terminal_images: SessionImageState,
-    /// Scrollback snapshot the open find overlay's query edits are reading
-    /// (spec 017 US8-2), so a multi-keystroke query snapshots once.
-    search_cache: SessionSearchCache,
     child_pid: u32,
     /// Per-boot identity token for `child_pid` (spec 017 US7-2). Checked
     /// before [`signal_if_handoff_session`] hangs the child up, and forwarded
     /// to the next server on handoff.
     child_identity: Option<crate::child_identity::ChildIdentity>,
-    /// `pub(crate)` so `hook_ingress` can clone the writer when routing
-    /// inbound `HookEvent`s through `send_metadata_event`.
-    pub(crate) client_writer: ClientWriter,
-    /// Server-owned image capability, latched independently of viewer count so
-    /// detach, reattach, and controller changes cannot change what the running
-    /// application was already told.
-    pub(crate) image_sharing: SharedImageSharing,
-    attachment: SessionAttachment,
     workspace_id: WorkspaceId,
     shell_name: String,
     /// Last-known terminal title (OSC 0/2), persisted for reconnect.
@@ -1707,14 +1659,6 @@ pub struct LiveSession {
     /// [`PtyGuard::teardown`], and by `defuse_for_handoff`, which leaks it via
     /// [`PtyGuard::defuse`] so a hot-reload never hangs up on a child.
     pty: Option<PtyGuard>,
-    /// Shared runtime flag updated by config reloads.
-    preserve_ai_scrollback: Arc<AtomicBool>,
-    /// Shared runtime scrollback limit updated by config reloads.
-    scrollback_lines: Arc<AtomicUsize>,
-    /// Whether a client's last focus report named this session as focused.
-    /// Shared with the reader task, which delivers the state to the PTY when
-    /// the application enables focus reporting (DECSET 1004).
-    has_focus: Arc<AtomicBool>,
     /// The window that requested this session at create time, or the same
     /// stable owner carried through handoff. Stashed on the session itself
     /// (rather than re-derived from the workspace manager) so the clean-close
@@ -1742,10 +1686,6 @@ pub struct LiveSession {
     /// they reach `handle_clipboard_prompt_response` /
     /// `handle_clipboard_bridge_read_reply` on the owning reader task.
     pub(crate) clipboard_command_tx: tokio::sync::mpsc::UnboundedSender<ClipboardCommand>,
-    /// Shared exit funnel (spec 017 US1-3): the reader's cancellation signal,
-    /// its retained `JoinHandle`, and the CAS that elects the one path allowed
-    /// to publish `SessionExited` and unwire this session.
-    exit_gate: Arc<SessionExitGate>,
     /// This session's reservation against the global session cap (spec 017
     /// US7-1), carried over from its [`ManagedSession`]. Never read — the
     /// registry entry owning it *is* the accounting, and its `Drop` returns
@@ -1798,10 +1738,10 @@ impl LiveSession {
     fn grid_target(&self, session_id: SessionId) -> TerminalGridTarget {
         TerminalGridTarget {
             session_id,
-            term: Arc::clone(&self.term),
-            images: Arc::clone(&self.terminal_images),
-            client_writer: Arc::clone(&self.client_writer),
-            sharing: Arc::clone(&self.image_sharing),
+            term: Arc::clone(&self.handles.term),
+            images: Arc::clone(&self.handles.terminal_images),
+            client_writer: Arc::clone(&self.handles.client_writer),
+            sharing: Arc::clone(&self.handles.image_sharing),
         }
     }
 
@@ -1818,19 +1758,19 @@ impl LiveSession {
 
         AttachSessionData {
             session_id,
-            input_authority: Arc::clone(&self.input_authority),
+            input_authority: Arc::clone(&self.handles.input_authority),
             workspace_id: self.workspace_id,
             shell_name: self.shell_name.clone(),
             ai_launch_origin: self.ai_launch_origin,
-            client_writer: Arc::clone(&self.client_writer),
-            attachment: Arc::clone(&self.attachment),
-            term: Arc::clone(&self.term),
-            term_commit: Arc::clone(&self.term_commit),
-            terminal_images: Arc::clone(&self.terminal_images),
-            image_sharing: Arc::clone(&self.image_sharing),
-            resize_fd: Arc::clone(&self.resize_fd),
+            client_writer: Arc::clone(&self.handles.client_writer),
+            attachment: Arc::clone(&self.handles.attachment),
+            term: Arc::clone(&self.handles.term),
+            term_commit: Arc::clone(&self.handles.term_commit),
+            terminal_images: Arc::clone(&self.handles.terminal_images),
+            image_sharing: Arc::clone(&self.handles.image_sharing),
+            resize_fd: Arc::clone(&self.handles.resize_fd),
             target_dims,
-            exit_gate: Arc::clone(&self.exit_gate),
+            exit_gate: Arc::clone(&self.handles.exit_gate),
         }
     }
 
@@ -1845,9 +1785,9 @@ impl LiveSession {
     /// session value itself has been dropped.
     fn exit_handles(&self) -> SessionExitHandles {
         SessionExitHandles {
-            exit_gate: Arc::clone(&self.exit_gate),
-            client_writer: Arc::clone(&self.client_writer),
-            attachment: Arc::clone(&self.attachment),
+            exit_gate: Arc::clone(&self.handles.exit_gate),
+            client_writer: Arc::clone(&self.handles.client_writer),
+            attachment: Arc::clone(&self.handles.attachment),
         }
     }
 }
@@ -6703,7 +6643,7 @@ fn detach_one_session(
     writer: &SharedWriter,
 ) -> Option<SessionAttachment> {
     let now_empty = {
-        let mut client_writer = lock_sinks(&session.client_writer);
+        let mut client_writer = lock_sinks(&session.handles.client_writer);
         if !client_writer.detach(writer) {
             return None;
         }
@@ -6712,7 +6652,7 @@ fn detach_one_session(
     info!(%id, "session detached (client disconnected)");
     if now_empty {
         lock_resize_pacer(&session.resize_pacer).discard_pending();
-        return Some(Arc::clone(&session.attachment));
+        return Some(Arc::clone(&session.handles.attachment));
     }
     None
 }
@@ -8100,6 +8040,7 @@ async fn commit_workspace_transfer(
         if let Some(session) = sessions.get_mut(&session_id) {
             session.env_window_id = target_window_id;
             session
+                .handles
                 .input_authority
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -8107,7 +8048,7 @@ async fn commit_workspace_transfer(
             if sever_transfer_sinks(session, &viewers) {
                 lock_resize_pacer(&session.resize_pacer).discard_pending();
             }
-            attachments.push((session_id, Arc::clone(&session.attachment)));
+            attachments.push((session_id, Arc::clone(&session.handles.attachment)));
         }
     }
     Ok(TransferCommit { moved, viewers, attachments })
@@ -8117,7 +8058,7 @@ fn sever_transfer_sinks<'a>(
     session: &LiveSession,
     viewers: impl IntoIterator<Item = &'a TransferViewer>,
 ) -> bool {
-    let mut sinks = lock_sinks(&session.client_writer);
+    let mut sinks = lock_sinks(&session.handles.client_writer);
     for (writer, _, _) in viewers {
         sinks.detach(writer);
     }
@@ -8412,7 +8353,7 @@ async fn commit_tab_transfer(
             if sever_transfer_sinks(session, &viewers) {
                 lock_resize_pacer(&session.resize_pacer).discard_pending();
             }
-            attachments.push((session_id, Arc::clone(&session.attachment)));
+            attachments.push((session_id, Arc::clone(&session.handles.attachment)));
         }
     }
     Ok(TransferCommit { moved, viewers, attachments })
@@ -8817,12 +8758,13 @@ fn commit_cross_window_move(
         if let Some(session) = sessions.get_mut(&session_id) {
             session.env_window_id = destination;
             session
+                .handles
                 .input_authority
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .revoke();
             sever_moved_session_routes(session, source_viewers.iter().chain(&target_viewers));
-            attachments.push((session_id, Arc::clone(&session.attachment)));
+            attachments.push((session_id, Arc::clone(&session.handles.attachment)));
         }
     }
     if committed.source_closed {
@@ -9225,67 +9167,6 @@ async fn initial_client_writer(writer: Option<&SharedWriter>) -> ClientWriter {
     Arc::new(std::sync::Mutex::new(sinks))
 }
 
-/// The handles a session's two halves — the [`LiveSession`] registry entry and
-/// the PTY reader task — both need, created once at startup so
-/// [`start_session`] only has to wire them together.
-///
-/// Everything here is either shared state (cloned into both halves) or one end
-/// of a channel that connects them, so building it in one place keeps the
-/// split itself readable and keeps [`start_session`] a wiring step.
-struct SharedSessionHandles {
-    /// The reader half of the session's PTY. Not shared — it is moved straight
-    /// into the reader task — but the split that produces it also produces
-    /// `pty_write`, so both ends are made here rather than one being made
-    /// twice over.
-    pty_read: tokio::io::ReadHalf<scribe_pty::async_fd::AsyncPtyFd>,
-    pty_write: Arc<Mutex<WriteHalf<scribe_pty::async_fd::AsyncPtyFd>>>,
-    /// Server-owned image capability, cloned into both halves.
-    image_sharing: SharedImageSharing,
-    client_writer: ClientWriter,
-    term_commit: SessionCommit,
-    search_cache: SessionSearchCache,
-    attachment: SessionAttachment,
-    clipboard_command_tx: tokio::sync::mpsc::UnboundedSender<ClipboardCommand>,
-    clipboard_command_rx: tokio::sync::mpsc::UnboundedReceiver<ClipboardCommand>,
-    preserve_ai_scrollback: Arc<AtomicBool>,
-    scrollback_lines: Arc<AtomicUsize>,
-    /// Whether a client's last focus report named this session as focused.
-    /// Written by `handle_focus_changed`, read by the reader when the
-    /// application enables focus reporting (DECSET 1004).
-    has_focus: Arc<AtomicBool>,
-    exit_gate: Arc<SessionExitGate>,
-}
-
-impl SharedSessionHandles {
-    async fn new(
-        pty_fd: scribe_pty::async_fd::AsyncPtyFd,
-        initial_attachment: InitialAttachment<'_>,
-    ) -> Self {
-        // Seed the session's attached-sink set with the initial client (if any) so
-        // the reader task keeps running detached when empty. A single sink here is
-        // byte-identical to the pre-015 `Some(writer)` slot.
-        let client_writer = initial_client_writer(initial_attachment.writer).await;
-        let (pty_read, pty_write) = tokio::io::split(pty_fd);
-        let (clipboard_command_tx, clipboard_command_rx) = new_clipboard_command_channel();
-        let (preserve_ai_scrollback, scrollback_lines) = load_shared_scrollback_state();
-        Self {
-            pty_read,
-            pty_write: Arc::new(Mutex::new(pty_write)),
-            image_sharing: new_session_image_sharing(),
-            client_writer,
-            term_commit: Arc::default(),
-            search_cache: Arc::default(),
-            attachment: Arc::new(Mutex::new(initial_attachment.attached_ids.map(Arc::clone))),
-            clipboard_command_tx,
-            clipboard_command_rx,
-            preserve_ai_scrollback,
-            scrollback_lines,
-            has_focus: Arc::new(AtomicBool::new(false)),
-            exit_gate: Arc::new(SessionExitGate::new()),
-        }
-    }
-}
-
 /// A fresh session's image capability: `text-only-unlatched` under the current
 /// master switch, until the first capable viewer latches it.
 fn new_session_image_sharing() -> SharedImageSharing {
@@ -9307,31 +9188,41 @@ async fn start_session(
         context, ai_state, ai_provider_hint, ai_launch_origin, shell_tool, prompt_state, cell_width, cell_height,
         env_window_id, env_envelope_id, image_state, cwd_reported, ..
     } = session;
-    let shared = SharedSessionHandles::new(pty_fd, initial_attachment).await;
+    let (pty_read, pty_write) = tokio::io::split(pty_fd);
     let (terminal_images, terminal_grid_observer) =
         new_session_image_seam(session_id, cell_width, cell_height, image_state.as_deref());
-    #[rustfmt::skip]
+    let handles =
+        SessionHandles::new(pty_write, resize_fd, term, terminal_images, initial_attachment).await;
+    let (clipboard_command_tx, clipboard_command_rx) = new_clipboard_command_channel();
     let live = LiveSession {
-        pty_write: Arc::clone(&shared.pty_write), resize_fd: Arc::new(resize_fd),
-        input_authority: Arc::default(), input_handoff: Arc::default(),
-        term: Arc::clone(&term), term_commit: Arc::clone(&shared.term_commit),
-        terminal_grid_observer: terminal_grid_observer.clone(),
-        terminal_images: Arc::clone(&terminal_images), search_cache: Arc::clone(&shared.search_cache),
-        child_pid, child_identity,
-        client_writer: Arc::clone(&shared.client_writer),
-        image_sharing: Arc::clone(&shared.image_sharing), attachment: Arc::clone(&shared.attachment),
-        workspace_id, shell_name, title, icon_title, task_label, cwd,
+        handles: handles.clone(),
+        terminal_grid_observer,
+        child_pid,
+        child_identity,
+        workspace_id,
+        shell_name,
+        title,
+        icon_title,
+        task_label,
+        cwd,
         cwd_source: if cwd_reported { CwdSource::RestoredReport } else { CwdSource::Unconfirmed },
         git_branch_cache: GitBranchCache::default(),
-        context, ai_state, ai_state_revision: 0, ai_provider_hint, ai_launch_origin, shell_tool,
-        prompt_state, focused_issue: None,
-        cell_width, cell_height, resize_pacer: std::sync::Mutex::default(),
+        context,
+        ai_state,
+        ai_state_revision: 0,
+        ai_provider_hint,
+        ai_launch_origin,
+        shell_tool,
+        prompt_state,
+        focused_issue: None,
+        cell_width,
+        cell_height,
+        resize_pacer: std::sync::Mutex::default(),
         pty,
-        preserve_ai_scrollback: Arc::clone(&shared.preserve_ai_scrollback),
-        scrollback_lines: Arc::clone(&shared.scrollback_lines), has_focus: Arc::clone(&shared.has_focus),
-        env_window_id: env_window_id.unwrap_or(window_id), env_envelope_id,
-        clipboard_command_tx: shared.clipboard_command_tx,
-        exit_gate: Arc::clone(&shared.exit_gate), _slot: slot,
+        env_window_id: env_window_id.unwrap_or(window_id),
+        env_envelope_id,
+        clipboard_command_tx,
+        _slot: slot,
     };
     let ai_provider = register_session(&runtime, session_id, child_pidfd, child_pid, live).await;
     spawn_pty_reader(
@@ -9341,25 +9232,14 @@ async fn start_session(
             ai_provider,
             cell_width,
             cell_height,
-            pty_read: shared.pty_read,
-            pty_write: shared.pty_write,
-            term,
-            term_commit: shared.term_commit,
-            search_cache: shared.search_cache,
+            pty_read,
+            handles,
             ansi_processor,
             osc_parser,
             event_rx,
-            clipboard_command_rx: shared.clipboard_command_rx,
-            client_writer: shared.client_writer,
-            terminal_images,
-            image_sharing: shared.image_sharing,
-            attachment: shared.attachment,
-            preserve_ai_scrollback: shared.preserve_ai_scrollback,
-            scrollback_lines: shared.scrollback_lines,
-            has_focus: shared.has_focus,
+            clipboard_command_rx,
         },
         runtime,
-        &shared.exit_gate,
     );
 }
 
@@ -9386,9 +9266,10 @@ async fn register_session(
     ai_provider
 }
 
-/// The `ManagedSession`-derived inputs a PTY reader task needs. Bundled so
-/// [`spawn_pty_reader`] owns the derived per-task state (filters, OSC 52
-/// bookkeeping, scrollback epoch) instead of inflating [`start_session`].
+/// What only the PTY reader task takes from a starting session, beside its
+/// clone of the shared [`SessionHandles`]. Bundled so [`spawn_pty_reader`] owns
+/// the derived per-task state (filters, OSC 52 bookkeeping, scrollback epoch)
+/// instead of inflating [`start_session`].
 struct PtyReaderInputs {
     ids: StartSessionIds,
     child_pid: u32,
@@ -9396,21 +9277,11 @@ struct PtyReaderInputs {
     cell_width: u16,
     cell_height: u16,
     pty_read: ReadHalf<scribe_pty::async_fd::AsyncPtyFd>,
-    pty_write: Arc<Mutex<WriteHalf<scribe_pty::async_fd::AsyncPtyFd>>>,
-    term: Arc<Mutex<alacritty_terminal::Term<scribe_pty::event_listener::ScribeEventListener>>>,
-    term_commit: SessionCommit,
-    search_cache: SessionSearchCache,
+    handles: SessionHandles,
     ansi_processor: AnsiProcessor,
     osc_parser: VteParser,
     event_rx: tokio::sync::mpsc::UnboundedReceiver<SessionEvent>,
     clipboard_command_rx: tokio::sync::mpsc::UnboundedReceiver<ClipboardCommand>,
-    client_writer: ClientWriter,
-    terminal_images: SessionImageState,
-    image_sharing: SharedImageSharing,
-    attachment: SessionAttachment,
-    preserve_ai_scrollback: Arc<AtomicBool>,
-    scrollback_lines: Arc<AtomicUsize>,
-    has_focus: Arc<AtomicBool>,
 }
 
 /// Build one session's image seam, sized to its cells and carrying whatever a
@@ -9473,29 +9344,18 @@ fn stage_restored_image_state(
 /// store, so a close can only reach the gate handle-less by racing on another
 /// worker — and that close has already cancelled the gate, so the reader ends
 /// regardless.
-fn spawn_pty_reader(
-    inputs: PtyReaderInputs,
-    runtime: SessionRuntimeContext<'_>,
-    exit_gate: &Arc<SessionExitGate>,
-) {
+fn spawn_pty_reader(inputs: PtyReaderInputs, runtime: SessionRuntimeContext<'_>) {
+    let exit_gate = Arc::clone(&inputs.handles.exit_gate);
     let state = PtyReaderState {
         session_id: inputs.ids.session,
         window_id: inputs.ids.window,
         child_pid: inputs.child_pid,
         pty_read: inputs.pty_read,
         cancel: exit_gate.subscribe(),
-        exit_gate: Arc::clone(exit_gate),
-        pty_write: inputs.pty_write,
-        term: inputs.term,
-        term_commit: inputs.term_commit,
-        terminal_images: inputs.terminal_images,
-        image_sharing: inputs.image_sharing,
-        search_cache: inputs.search_cache,
+        handles: inputs.handles,
         ansi_processor: inputs.ansi_processor,
         osc_parser: inputs.osc_parser,
         event_rx: inputs.event_rx,
-        client_writer: inputs.client_writer,
-        attachment: inputs.attachment,
         workspace_manager: Arc::clone(runtime.workspace_manager),
         live_sessions: Arc::clone(runtime.live_sessions),
         git_ref_watcher: Arc::clone(runtime.git_ref_watcher),
@@ -9512,9 +9372,6 @@ fn spawn_pty_reader(
         ai_provider: inputs.ai_provider,
         cell_width: inputs.cell_width,
         cell_height: inputs.cell_height,
-        preserve_ai_scrollback: inputs.preserve_ai_scrollback,
-        scrollback_lines: inputs.scrollback_lines,
-        has_focus: inputs.has_focus,
         focus_mode_was_active: false,
         preserved_ai_scrollback: PreservedAiScrollback::default(),
         pending_ai_scrollback_baseline: false,
@@ -9730,8 +9587,11 @@ async fn prepare_legacy_input(
     let mut sessions = live_sessions.write().await;
     let session = sessions.get_mut(&session_id)?;
     let current = {
-        let authority =
-            session.input_authority.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let authority = session
+            .handles
+            .input_authority
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         if !authority.permits(None, std::time::Instant::now())
             || generation.is_some_and(|value| value != authority.generation())
         {
@@ -9747,12 +9607,12 @@ async fn prepare_legacy_input(
 
 fn legacy_input_handles(session: &LiveSession, generation: u64) -> LegacyInputHandles {
     LegacyInputHandles {
-        exit: Arc::clone(&session.exit_gate),
+        exit: Arc::clone(&session.handles.exit_gate),
         generation,
-        writer: Arc::clone(&session.pty_write),
-        authority: Arc::clone(&session.input_authority),
-        handoff: Arc::clone(&session.input_handoff),
-        term: Arc::clone(&session.term),
+        writer: Arc::clone(&session.handles.pty_write),
+        authority: Arc::clone(&session.handles.input_authority),
+        handoff: Arc::clone(&session.handles.input_handoff),
+        term: Arc::clone(&session.handles.term),
     }
 }
 
@@ -9862,9 +9722,9 @@ async fn prepare_focus_event(
     }
     let sessions = live_sessions.read().await;
     let session = sessions.get(&session_id)?;
-    session.has_focus.store(focused, Ordering::Relaxed);
+    session.handles.has_focus.store(focused, Ordering::Relaxed);
     let authority =
-        session.input_authority.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        session.handles.input_authority.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
     authority
         .permits(None, std::time::Instant::now())
         .then(|| legacy_input_handles(session, authority.generation()))
@@ -10429,6 +10289,7 @@ async fn handle_resize(
         // the restore that ends the override clears paced state, so a held
         // request would be lost instead of becoming the restore target.
         let deferred = session
+            .handles
             .input_authority
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -10511,7 +10372,7 @@ async fn apply_session_resize(
             warn!(%session_id, "Resize for unknown session");
             return false;
         };
-        (session.grid_target(session_id), Arc::clone(&session.resize_fd))
+        (session.grid_target(session_id), Arc::clone(&session.handles.resize_fd))
     };
     if desktop_resize_deferred(session_id, size, live_sessions).await {
         return false;
@@ -10536,6 +10397,7 @@ async fn desktop_resize_deferred(
     let sessions = live_sessions.read().await;
     sessions.get(&session_id).is_some_and(|session| {
         session
+            .handles
             .input_authority
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -10602,11 +10464,11 @@ async fn repair_session(
             .get(&session_id)
             .ok_or_else(|| std::io::Error::new(std::io::ErrorKind::NotFound, "unknown session"))?;
         (
-            Arc::clone(&session.term),
-            Arc::clone(&session.term_commit),
-            Arc::clone(&session.client_writer),
-            Arc::clone(&session.terminal_images),
-            Arc::clone(&session.image_sharing),
+            Arc::clone(&session.handles.term),
+            Arc::clone(&session.handles.term_commit),
+            Arc::clone(&session.handles.client_writer),
+            Arc::clone(&session.handles.terminal_images),
+            Arc::clone(&session.handles.image_sharing),
         )
     };
     let order = Arc::clone(&lock_sinks(&sinks).replay_order);
@@ -10663,9 +10525,9 @@ async fn handle_search_request(
         warn!(%session_id, "SearchRequest for unknown session");
         return;
     };
-    let term = Arc::clone(&session.term);
-    let term_commit = Arc::clone(&session.term_commit);
-    let cache = Arc::clone(&session.search_cache);
+    let term = Arc::clone(&session.handles.term);
+    let term_commit = Arc::clone(&session.handles.term_commit);
+    let cache = Arc::clone(&session.handles.search_cache);
     drop(sessions);
 
     // Only the snapshot needs the `Term` (spec 017 US8-1). The scan is a
@@ -10716,7 +10578,7 @@ async fn handle_search_closed(session_id: SessionId, context: &ClientDispatchCon
 
     let sessions = context.server.live_sessions.read().await;
     if let Some(session) = sessions.get(&session_id) {
-        session.search_cache.invalidate();
+        session.handles.search_cache.invalidate();
     }
 }
 
@@ -10894,16 +10756,16 @@ async fn handle_subscribe(
             let mut wm = workspace_manager.write().await;
             let named = wm.on_cwd_changed(session_id, &cwd);
             send_to_client(
-                &session.client_writer,
+                &session.handles.client_writer,
                 None,
                 &ServerMessage::CwdChanged { session_id, cwd },
             );
             if let Some(msg) = named {
-                send_to_client(&session.client_writer, None, &msg);
+                send_to_client(&session.handles.client_writer, None, &msg);
                 changed = true;
             }
         } else if let Some(cwd) = session.cwd.as_ref()
-            && let Some(sink) = lock_sinks(&session.client_writer)
+            && let Some(sink) = lock_sinks(&session.handles.client_writer)
                 .sinks
                 .iter_mut()
                 .find(|sink| Arc::ptr_eq(&sink.writer, writer))
@@ -11471,7 +11333,7 @@ async fn detach_writer_from_window_sessions(
     let sessions = server.live_sessions.read().await;
     for session_id in session_ids {
         if let Some(session) = sessions.get(&session_id) {
-            lock_sinks(&session.client_writer).detach(writer);
+            lock_sinks(&session.handles.client_writer).detach(writer);
         }
     }
 }
@@ -11562,7 +11424,7 @@ async fn admit_image_capable_sessions(
     let sessions = context.server.live_sessions.read().await;
     for (idx, session_id) in session_ids.into_iter().enumerate() {
         let refusal = sessions.get(&session_id).and_then(|session| {
-            let mut sharing = lock_image_sharing(&session.image_sharing);
+            let mut sharing = lock_image_sharing(&session.handles.image_sharing);
             match sharing.admit(viewer) {
                 Ok(()) => {
                     sharing.latch(viewer);
@@ -11675,7 +11537,7 @@ async fn handle_config_reloaded(server: &IpcServerState) {
             let named_msg =
                 wm.seed_session_project(session_id, session.cwd.as_deref().or(fallback.as_deref()));
             if let Some(msg) = named_msg {
-                send_to_client(&session.client_writer, None, &msg);
+                send_to_client(&session.handles.client_writer, None, &msg);
                 changed_windows.extend(wm.window_for_session(session_id));
             }
         }
@@ -11737,7 +11599,9 @@ fn apply_image_master_switch(enabled: bool, sessions: &HashMap<SessionId, LiveSe
     let releasing = sessions
         .values()
         .filter(|session| {
-            lock_image_sharing(&session.image_sharing).set_master_enabled(enabled).releases_state()
+            lock_image_sharing(&session.handles.image_sharing)
+                .set_master_enabled(enabled)
+                .releases_state()
         })
         .count();
     info!(
@@ -11765,9 +11629,9 @@ impl LiveSession {
     fn stage_for_reload(&self, session_id: SessionId) -> ReloadTarget {
         ReloadTarget {
             session_id,
-            term: Arc::clone(&self.term),
-            scrollback_lines: Arc::clone(&self.scrollback_lines),
-            preserve_ai_scrollback: Arc::clone(&self.preserve_ai_scrollback),
+            term: Arc::clone(&self.handles.term),
+            scrollback_lines: Arc::clone(&self.handles.scrollback_lines),
+            preserve_ai_scrollback: Arc::clone(&self.handles.preserve_ai_scrollback),
             clipboard_command_tx: self.clipboard_command_tx.clone(),
         }
     }
@@ -12480,10 +12344,10 @@ async fn handle_transient_agent_request(
             lookup_session: move |session_id| async move {
                 let sessions = live_sessions.read().await;
                 sessions.get(&session_id).map(|session| crate::agent_api::AgentSessionTarget {
-                    term: Arc::clone(&session.term),
-                    pty_write: Arc::clone(&session.pty_write),
-                    input_authority: Arc::clone(&session.input_authority),
-                    input_handoff: Arc::clone(&session.input_handoff),
+                    term: Arc::clone(&session.handles.term),
+                    pty_write: Arc::clone(&session.handles.pty_write),
+                    input_authority: Arc::clone(&session.handles.input_authority),
+                    input_handoff: Arc::clone(&session.handles.input_handoff),
                     title: session.title.clone(),
                     cwd: session.cwd.clone(),
                 })
@@ -12787,13 +12651,13 @@ async fn select_pty_read_or_clipboard(
         tokio::pin!(sleep);
         tokio::select! {
             () = &mut sleep => {
-                let images_handle = Arc::clone(&state.terminal_images);
+                let images_handle = Arc::clone(&state.handles.terminal_images);
                 let mut images = images_handle.lock().await;
-                let span = stop_term_sync(&state.term, &images.grid_observer(), &mut state.ansi_processor).await;
-                state.search_cache.invalidate();
-                state.term_commit.advance(1);
+                let span = stop_term_sync(&state.handles.term, &images.grid_observer(), &mut state.ansi_processor).await;
+                state.handles.search_cache.invalidate();
+                state.handles.term_commit.advance(1);
                 crate::state_dump::mark_dirty();
-                publish_grid_span(state.session_id, &mut images, &span, &state.client_writer, &state.image_sharing);
+                publish_grid_span(state.session_id, &mut images, &span, &state.handles.client_writer, &state.handles.image_sharing);
                 images.set_presentation_pending(false);
                 drop(images);
                 maybe_capture_preserved_ai_scrollback_baseline(state).await;
@@ -12879,7 +12743,7 @@ async fn release_images_if_disabled(state: &mut PtyReaderState) {
     if images_master_enabled() {
         return;
     }
-    let mut images = state.terminal_images.lock().await;
+    let mut images = state.handles.terminal_images.lock().await;
     let held = images.state();
     match images.release_for_policy_disable() {
         Ok(None) => {}
@@ -12929,13 +12793,14 @@ async fn process_pty_chunk(state: &mut PtyReaderState, bytes: &[u8]) {
     let trimmed = if suppressed_ed3 { handle_suppressed_ai_ed3(state).await } else { None };
 
     if let Some((rows, trimmed_commit)) = trimmed {
-        send_trim_scrollback(&state.client_writer, state.session_id, rows, trimmed_commit);
+        send_trim_scrollback(&state.handles.client_writer, state.session_id, rows, trimmed_commit);
     }
 
     // The chunk's own cursor value: what the counter reaches once step 2 feeds it
     // into the Term. Stamping the client-bound frames with it BEFORE the feed is
     // safe because the reader task is the only writer of this session's cursor.
-    let chunk_commit = state.term_commit.get().saturating_add(chunk_len(effective.as_ref()));
+    let chunk_commit =
+        state.handles.term_commit.get().saturating_add(chunk_len(effective.as_ref()));
 
     if capture_baseline_after_feed {
         state.pending_ai_scrollback_baseline = true;
@@ -12946,12 +12811,12 @@ async fn process_pty_chunk(state: &mut PtyReaderState, bytes: &[u8]) {
     // The observer splits processor calls only at completed image boundaries;
     // client delivery remains one unchanged read.
     let session_id = state.session_id;
-    let images_handle = Arc::clone(&state.terminal_images);
+    let images_handle = Arc::clone(&state.handles.terminal_images);
     let mut images = images_handle.lock().await;
-    let client_writer = &state.client_writer;
-    let term = &state.term;
-    let term_commit = &state.term_commit;
-    let search_cache = &state.search_cache;
+    let client_writer = &state.handles.client_writer;
+    let term = &state.handles.term;
+    let term_commit = &state.handles.term_commit;
+    let search_cache = &state.handles.search_cache;
     let ansi_processor = &mut state.ansi_processor;
     let image_result = process_pty_reader_ingress(
         &mut images,
@@ -12992,7 +12857,7 @@ async fn process_pty_chunk(state: &mut PtyReaderState, bytes: &[u8]) {
     for reply in replies {
         debug!(session_id = %state.session_id, sequence = reply.sequence.0,
             bytes = reply.bytes.len(), "writing terminal image reply to PTY");
-        write_term_response(&state.pty_write, state.session_id, &reply.bytes).await;
+        write_term_response(&state.handles.pty_write, state.session_id, &reply.bytes).await;
     }
 
     maybe_capture_preserved_ai_scrollback_baseline(state).await;
@@ -13021,7 +12886,7 @@ fn publish_image_commit(
     commit: &SessionTerminalCommit,
 ) -> Vec<PtyImageReply> {
     let (enabled, required) = {
-        let sharing = lock_image_sharing(&state.image_sharing);
+        let sharing = lock_image_sharing(&state.handles.image_sharing);
         (sharing.images_enabled(), sharing.effective())
     };
     let replies = plan_pty_replies(commit, enabled);
@@ -13056,7 +12921,8 @@ fn publish_image_commit(
             .into_iter()
             .map(|message| ServerMessage::TerminalImageLive { session_id, message })
             .collect();
-        let viewers = send_image_records(&state.client_writer, session_id, required, &frames);
+        let viewers =
+            send_image_records(&state.handles.client_writer, session_id, required, &frames);
         debug!(
             %session_id,
             records = frames.len(),
@@ -13064,7 +12930,7 @@ fn publish_image_commit(
             "fanned terminal image records to capable viewers"
         );
     }
-    deliver_image_replay(&state.client_writer, state.session_id, images, required);
+    deliver_image_replay(&state.handles.client_writer, state.session_id, images, required);
     replies
 }
 
@@ -13256,7 +13122,7 @@ async fn clear_stale_mouse_modes_at_prompt(state: &mut PtyReaderState) {
         return;
     }
     let resets = {
-        let term_guard = state.term.lock().await;
+        let term_guard = state.handles.term.lock().await;
         stale_mouse_mode_resets(*term_guard.mode())
     };
     let Some(resets) = resets else { return };
@@ -13265,14 +13131,14 @@ async fn clear_stale_mouse_modes_at_prompt(state: &mut PtyReaderState) {
         "prompt returned with mouse-reporting modes active; injecting DECRST"
     );
     let commit = feed_term(
-        &state.term,
-        &state.term_commit,
-        &state.search_cache,
+        &state.handles.term,
+        &state.handles.term_commit,
+        &state.handles.search_cache,
         &mut state.ansi_processor,
         &resets,
     )
     .await;
-    send_pty_output(&state.client_writer, state.session_id, &resets, commit);
+    send_pty_output(&state.handles.client_writer, state.session_id, &resets, commit);
 }
 
 /// Deliver the session's current focus state when the application newly
@@ -13286,20 +13152,21 @@ async fn clear_stale_mouse_modes_at_prompt(state: &mut PtyReaderState) {
 /// state at enable time mirrors tmux.
 async fn deliver_focus_state_when_reporting_enables(state: &mut PtyReaderState) {
     let active = {
-        let term_guard = state.term.lock().await;
+        let term_guard = state.handles.term.lock().await;
         term_guard.mode().contains(alacritty_terminal::term::TermMode::FOCUS_IN_OUT)
     };
     if !focus_mode_newly_enabled(&mut state.focus_mode_was_active, active) {
         return;
     }
-    let focused = state.has_focus.load(Ordering::Relaxed) || mobile_input_active(state).await;
+    let focused =
+        state.handles.has_focus.load(Ordering::Relaxed) || mobile_input_active(state).await;
     let event = if focused { FOCUS_GAINED } else { FOCUS_LOST };
     debug!(
         session_id = %state.session_id,
         focused,
         "focus reporting enabled; delivering current focus state"
     );
-    let mut pty_write = state.pty_write.lock().await;
+    let mut pty_write = state.handles.pty_write.lock().await;
     if let Err(e) = pty_write.write_all(event).await {
         debug!("initial focus event write failed: {e}");
     }
@@ -13375,7 +13242,7 @@ fn stale_mouse_mode_resets(mode: alacritty_terminal::term::TermMode) -> Option<V
 
 fn apply_pty_filters<'a>(state: &mut PtyReaderState, bytes: &'a [u8]) -> Cow<'a, [u8]> {
     let chunk_has_ed3_provider = chunk_mentions_ed3_provider(&state.osc_events);
-    let preserve = state.preserve_ai_scrollback.load(Ordering::Relaxed);
+    let preserve = state.handles.preserve_ai_scrollback.load(Ordering::Relaxed);
     if !preserve {
         reset_preserved_ai_scrollback_epoch(state);
     }
@@ -13421,15 +13288,15 @@ fn apply_pty_filters<'a>(state: &mut PtyReaderState, bytes: &'a [u8]) -> Cow<'a,
 /// `TrimScrollback` frame can be tagged with it).
 async fn handle_suppressed_ai_ed3(state: &mut PtyReaderState) -> Option<(usize, u64)> {
     let current_history = {
-        let term_guard = state.term.lock().await;
+        let term_guard = state.handles.term.lock().await;
         term_guard.grid().history_size()
     };
     let kept_rows = state.preserved_ai_scrollback.trim_target(current_history)?;
     let commit = trim_term_scrollback(
-        &state.term,
-        &state.term_commit,
+        &state.handles.term,
+        &state.handles.term_commit,
         kept_rows,
-        state.scrollback_lines.load(Ordering::Relaxed),
+        state.handles.scrollback_lines.load(Ordering::Relaxed),
     )
     .await;
     Some((kept_rows, commit))
@@ -13441,7 +13308,7 @@ async fn maybe_capture_preserved_ai_scrollback_baseline(state: &mut PtyReaderSta
     }
 
     let history = {
-        let term_guard = state.term.lock().await;
+        let term_guard = state.handles.term.lock().await;
         term_guard.grid().history_size()
     };
     state.preserved_ai_scrollback.set_baseline(history);
@@ -13489,8 +13356,8 @@ async fn finalize_pty_reader(state: PtyReaderState, stop: ReaderStop) {
     info!(session_id = %state.session_id, ?stop, "PTY reader task exited");
     // Release the watcher's drain wait before anything else, whichever way the
     // loop ended: it is parked on this until the PTY stops producing.
-    state.exit_gate.mark_reader_done();
-    if stop.ends_master_stream() && state.exit_gate.has_watcher() {
+    state.handles.exit_gate.mark_reader_done();
+    if stop.ends_master_stream() && state.handles.exit_gate.has_watcher() {
         debug!(
             session_id = %state.session_id,
             "PTY master stream ended with a child-exit watcher armed — deferring session exit"
@@ -13498,11 +13365,11 @@ async fn finalize_pty_reader(state: PtyReaderState, stop: ReaderStop) {
         return;
     }
     finalize_session_exit(
-        &state.exit_gate,
+        &state.handles.exit_gate,
         SessionExitContext {
             session_id: state.session_id,
-            client_writer: &state.client_writer,
-            attachment: &state.attachment,
+            client_writer: &state.handles.client_writer,
+            attachment: &state.handles.attachment,
             live_sessions: &state.live_sessions,
             window_shares: &state.window_shares,
             workspace_manager: &state.workspace_manager,
@@ -13789,7 +13656,7 @@ async fn handle_session_event(
             send_metadata_event(
                 event,
                 state.session_id,
-                &state.client_writer,
+                &state.handles.client_writer,
                 MetadataRuntime {
                     workspace_manager: &state.workspace_manager,
                     live_sessions: &state.live_sessions,
@@ -13806,22 +13673,25 @@ async fn handle_session_event(
             handle_clipboard_load(state, kind, format).await;
         }
         SessionEvent::ColorRequest(index, format) => {
-            let color = current_term_color(&state.term, index).await;
+            let color = current_term_color(&state.handles.term, index).await;
             let response = format(color);
-            write_term_response(&state.pty_write, state.session_id, response.as_bytes()).await;
+            write_term_response(&state.handles.pty_write, state.session_id, response.as_bytes())
+                .await;
         }
         SessionEvent::PtyWrite(text) => {
             // The authoritative Term answers DA1 for this session; Sixel
             // discovery is attribute 4 appended to that same reply, exactly
             // once and only while the capability is actually live.
-            let sixel_enabled = lock_image_sharing(&state.image_sharing).images_enabled();
+            let sixel_enabled = lock_image_sharing(&state.handles.image_sharing).images_enabled();
             let response = augment_device_attributes(&text, sixel_enabled);
-            write_term_response(&state.pty_write, state.session_id, response.as_bytes()).await;
+            write_term_response(&state.handles.pty_write, state.session_id, response.as_bytes())
+                .await;
         }
         SessionEvent::TextAreaSizeRequest(format) => {
             let size = current_window_size(state).await;
             let response = format(size);
-            write_term_response(&state.pty_write, state.session_id, response.as_bytes()).await;
+            write_term_response(&state.handles.pty_write, state.session_id, response.as_bytes())
+                .await;
         }
     }
 }
@@ -13865,7 +13735,7 @@ async fn clipboard_route_window(state: &PtyReaderState) -> WindowId {
 /// dispatch — both checks must succeed before a `ServerMessage::Clipboard*`
 /// variant goes on the wire.
 fn session_has_attached_client(state: &PtyReaderState) -> bool {
-    !lock_sinks(&state.client_writer).is_empty()
+    !lock_sinks(&state.handles.client_writer).is_empty()
 }
 
 /// Feature 015 (T030, D7/FR-013): route a session-initiated OSC 52 request to the
@@ -14034,9 +13904,9 @@ fn defer_clipboard_write_during_prompt(
 
 async fn mobile_input_active(state: &PtyReaderState) -> bool {
     let sessions = state.live_sessions.read().await;
-    sessions
-        .get(&state.session_id)
-        .is_some_and(|session| !crate::session_control::permits_legacy(&session.input_authority))
+    sessions.get(&state.session_id).is_some_and(|session| {
+        !crate::session_control::permits_legacy(&session.handles.input_authority)
+    })
 }
 
 /// Handle an OSC 52 `ClipboardLoad` event (spec 010 contract C4 read arm).
@@ -14173,7 +14043,7 @@ fn defer_clipboard_read_during_prompt(
 /// where the PTY-side program must not block on a never-emitted reply.
 fn spawn_empty_pty_reply(state: &PtyReaderState, formatter: &ClipboardReplyFormatter) {
     let response = formatter("");
-    let pty_write = Arc::clone(&state.pty_write);
+    let pty_write = Arc::clone(&state.handles.pty_write);
     let session_id = state.session_id;
     let bytes = response.into_bytes();
     tokio::spawn(async move {
@@ -14230,7 +14100,7 @@ async fn apply_clipboard_read_decision(
     } else {
         // Deny: PTY-side program sees an empty OSC 52 reply (UX-002).
         let response = formatter("");
-        write_term_response(&state.pty_write, state.session_id, response.as_bytes()).await;
+        write_term_response(&state.handles.pty_write, state.session_id, response.as_bytes()).await;
     }
 }
 
@@ -14401,10 +14271,14 @@ async fn handle_clipboard_bridge_read_reply(
         .read()
         .await
         .get(&state.session_id)
-        .map(|session| Arc::clone(&session.input_authority));
-    if let Err(error) =
-        write_clipboard_reply(&state.pty_write, authority, &formatter, &payload.unwrap_or_default())
-            .await
+        .map(|session| Arc::clone(&session.handles.input_authority));
+    if let Err(error) = write_clipboard_reply(
+        &state.handles.pty_write,
+        authority,
+        &formatter,
+        &payload.unwrap_or_default(),
+    )
+    .await
     {
         debug!(session_id = %state.session_id, %error, "clipboard reply write failed");
     }
@@ -14580,7 +14454,7 @@ fn theme_color_to_rgb(color: [f32; 4]) -> alacritty_terminal::vte::ansi::Rgb {
 }
 
 async fn current_window_size(state: &PtyReaderState) -> alacritty_terminal::event::WindowSize {
-    let term_guard = state.term.lock().await;
+    let term_guard = state.handles.term.lock().await;
     let rows = term_guard.grid().screen_lines();
     let cols = term_guard.grid().columns();
     alacritty_terminal::event::WindowSize {
@@ -14649,7 +14523,7 @@ async fn check_proc_cwd(state: &mut PtyReaderState) {
     send_metadata_event(
         event,
         state.session_id,
-        &state.client_writer,
+        &state.handles.client_writer,
         MetadataRuntime {
             workspace_manager: &state.workspace_manager,
             live_sessions: &state.live_sessions,
@@ -15362,9 +15236,9 @@ impl LiveSession {
         };
         (
             handoff,
-            Arc::clone(&self.term),
-            Arc::clone(&self.terminal_images),
-            Arc::clone(&self.resize_fd),
+            Arc::clone(&self.handles.term),
+            Arc::clone(&self.handles.terminal_images),
+            Arc::clone(&self.handles.resize_fd),
         )
     }
 }
@@ -15518,7 +15392,10 @@ pub async fn shutdown_pty_readers(live_sessions: &LiveSessionRegistry) {
     // its way out, and the join must not be holding anything when it takes it.
     let gates: Vec<(SessionId, Arc<SessionExitGate>)> = {
         let sessions = live_sessions.read().await;
-        sessions.iter().map(|(&sid, session)| (sid, Arc::clone(&session.exit_gate))).collect()
+        sessions
+            .iter()
+            .map(|(&sid, session)| (sid, Arc::clone(&session.handles.exit_gate)))
+            .collect()
     };
     if gates.is_empty() {
         return;
@@ -15619,7 +15496,7 @@ async fn forward_env_status(
 ) {
     let client_writer = {
         let sessions = live_sessions.read().await;
-        sessions.get(&session_id).map(|s| Arc::clone(&s.client_writer))
+        sessions.get(&session_id).map(|s| Arc::clone(&s.handles.client_writer))
     };
     let Some(client_writer) = client_writer else {
         // Session closed between the persist task's transition emit and
@@ -17896,7 +17773,10 @@ mod tests {
         let (id, sessions, _slaves) = live_session_with_sink(80, 24, &writer).await;
         let (term, sinks) = {
             let registry = sessions.read().await;
-            (Arc::clone(&registry[&id].term), Arc::clone(&registry[&id].client_writer))
+            (
+                Arc::clone(&registry[&id].handles.term),
+                Arc::clone(&registry[&id].handles.client_writer),
+            )
         };
         let other = bare_output_sink();
         let peer = Arc::new(Mutex::new(ClientSink::new(other.clone())));
@@ -17936,7 +17816,10 @@ mod tests {
         let (id, sessions, _slaves) = live_session_with_sink(80, 24, &writer).await;
         let (term, sinks) = {
             let registry = sessions.read().await;
-            (Arc::clone(&registry[&id].term), Arc::clone(&registry[&id].client_writer))
+            (
+                Arc::clone(&registry[&id].handles.term),
+                Arc::clone(&registry[&id].handles.client_writer),
+            )
         };
         // Hold capture while the reader publishes a chunk ahead of feeding it.
         let guard = term.lock().await;
@@ -18171,9 +18054,12 @@ mod tests {
             // never changed, and an ambient `scrollback_lines` moves the AI
             // redraw trim limit. Pin the defaults their loaders fall back to
             // when the config cannot be read.
-            session.preserve_ai_scrollback.store(true, std::sync::atomic::Ordering::Relaxed);
-            session.scrollback_lines.store(10_000, std::sync::atomic::Ordering::Relaxed);
-            lock_sinks(&session.client_writer).set_sole(Arc::clone(writer), queue);
+            session
+                .handles
+                .preserve_ai_scrollback
+                .store(true, std::sync::atomic::Ordering::Relaxed);
+            session.handles.scrollback_lines.store(10_000, std::sync::atomic::Ordering::Relaxed);
+            lock_sinks(&session.handles.client_writer).set_sole(Arc::clone(writer), queue);
         }
         (session_id, live_sessions, vec![pty.slave])
     }
@@ -18300,7 +18186,8 @@ mod tests {
         let shares = install_flow_owner(session_id, &live_sessions, &writer).await;
         let workspace_manager = Arc::new(RwLock::new(WorkspaceManager::new(Vec::new())));
         let git_ref_watcher = Arc::new(GitRefWatcherControl::new(false));
-        let client_writer = Arc::clone(&live_sessions.read().await[&session_id].client_writer);
+        let client_writer =
+            Arc::clone(&live_sessions.read().await[&session_id].handles.client_writer);
 
         set_focused_issue(session_id, Some(String::from("scribe-lpi2.8")), &live_sessions, &shares)
             .await;
@@ -18558,7 +18445,7 @@ mod tests {
         use alacritty_terminal::grid::Dimensions as _;
         let term = {
             let sessions = live_sessions.read().await;
-            Arc::clone(&sessions.get(&session_id).expect("session is still live").term)
+            Arc::clone(&sessions.get(&session_id).expect("session is still live").handles.term)
         };
         let guard = term.lock().await;
         (guard.grid().columns(), guard.grid().screen_lines())
@@ -18587,7 +18474,7 @@ mod tests {
             AgentApiCapability::Unsupported,
         ));
         server.window_shares.write().await.insert(window_id, share);
-        let authority = Arc::clone(&server.live_sessions.read().await[&id].input_authority);
+        let authority = Arc::clone(&server.live_sessions.read().await[&id].handles.input_authority);
         let generation = authority.lock().unwrap().generation();
         let attached = Arc::new(Mutex::new(HashSet::new()));
         let mut remote = ClientDispatchContext {
@@ -20139,8 +20026,9 @@ mod tests {
         let live = live_sessions.read().await;
         for &session_id in session_ids {
             if let Some(session) = live.get(&session_id) {
-                lock_sinks(&session.client_writer).set_sole(Arc::clone(writer), queue.clone());
-                *session.attachment.lock().await = Some(Arc::clone(&attached_ids));
+                lock_sinks(&session.handles.client_writer)
+                    .set_sole(Arc::clone(writer), queue.clone());
+                *session.handles.attachment.lock().await = Some(Arc::clone(&attached_ids));
             }
         }
         drop(live);
@@ -20259,7 +20147,7 @@ mod tests {
         let mut fixture = transfer_fixture([None, None]).await;
         let server = &fixture.server;
         let id = fixture.left_session;
-        let sinks = Arc::clone(&server.live_sessions.read().await[&id].client_writer);
+        let sinks = Arc::clone(&server.live_sessions.read().await[&id].handles.client_writer);
         let (viewer, mut dormant) = ci_test_writer();
         let (other, mut bystander) = ci_test_writer();
         let (joining, mut before_welcome) = ci_test_writer();
@@ -20679,7 +20567,7 @@ mod tests {
         let queue = writer.lock().await.queue();
         let live = fixture.server.live_sessions.read().await;
         for session_id in [fixture.left_session, fixture.right_session] {
-            let mut sinks = lock_sinks(&live[&session_id].client_writer);
+            let mut sinks = lock_sinks(&live[&session_id].handles.client_writer);
             sinks.begin_attach(&writer, queue.clone(), true);
             sinks.finish_attach(&writer, 0, session_id);
         }
@@ -20768,8 +20656,10 @@ mod tests {
             assert_eq!(sessions[&fixture.right_session].env_window_id, fixture.source_window);
             // Severance: the moved session lost every source sink; the
             // staying session kept its controller sink.
-            assert!(lock_sinks(&sessions[&fixture.left_session].client_writer).is_empty());
-            assert!(!lock_sinks(&sessions[&fixture.right_session].client_writer).is_empty());
+            assert!(lock_sinks(&sessions[&fixture.left_session].handles.client_writer).is_empty());
+            assert!(
+                !lock_sinks(&sessions[&fixture.right_session].handles.client_writer).is_empty()
+            );
         }
         // The requester's attached set no longer addresses the moved session.
         let attached = fixture.attached_ids.lock().await.clone();
@@ -21007,7 +20897,7 @@ mod tests {
         let live = fixture.server.live_sessions.read().await;
         for session in &fixture.sessions[..3] {
             assert_eq!(live[session].env_window_id, fixture.source_window);
-            assert!(!lock_sinks(&live[session].client_writer).is_empty());
+            assert!(!lock_sinks(&live[session].handles.client_writer).is_empty());
         }
         assert_eq!(live[&fixture.sessions[0]].workspace_id, fixture.workspaces[2]);
         assert_eq!(live[&fixture.sessions[1]].workspace_id, fixture.workspaces[2]);
@@ -21124,7 +21014,7 @@ mod tests {
             let live = fixture.server.live_sessions.read().await;
             assert_eq!(live[&fixture.sessions[0]].env_window_id, fixture.target_window);
             assert_eq!(live[&fixture.sessions[0]].workspace_id, fixture.workspaces[2]);
-            assert!(lock_sinks(&live[&fixture.sessions[0]].client_writer).is_empty());
+            assert!(lock_sinks(&live[&fixture.sessions[0]].handles.client_writer).is_empty());
         }
         // Each SingleController window gets exactly one full SessionList (no
         // roster frame in that mode).
@@ -21312,8 +21202,8 @@ mod tests {
         assert_eq!(sessions.len(), 4, "the move creates no replacement session");
         assert_eq!(sessions[&fixture.sessions[0]].workspace_id, fixture.workspaces[0]);
         assert_eq!(sessions[&fixture.sessions[0]].env_window_id, fixture.target_window);
-        assert!(lock_sinks(&sessions[&fixture.sessions[0]].client_writer).is_empty());
-        assert!(!lock_sinks(&sessions[&fixture.sessions[1]].client_writer).is_empty());
+        assert!(lock_sinks(&sessions[&fixture.sessions[0]].handles.client_writer).is_empty());
+        assert!(!lock_sinks(&sessions[&fixture.sessions[1]].handles.client_writer).is_empty());
         drop(sessions);
         assert!(!fixture.source_attached.lock().await.contains(&fixture.sessions[0]));
         assert!(fixture.source_attached.lock().await.contains(&fixture.sessions[1]));
@@ -21352,8 +21242,8 @@ mod tests {
         assert_eq!(sessions[&fixture.sessions[2]].workspace_id, fixture.workspaces[2]);
         assert_eq!(sessions[&fixture.sessions[0]].env_window_id, fixture.target_window);
         assert_eq!(sessions[&fixture.sessions[2]].env_window_id, fixture.source_window);
-        assert!(lock_sinks(&sessions[&fixture.sessions[0]].client_writer).is_empty());
-        assert!(lock_sinks(&sessions[&fixture.sessions[2]].client_writer).is_empty());
+        assert!(lock_sinks(&sessions[&fixture.sessions[0]].handles.client_writer).is_empty());
+        assert!(lock_sinks(&sessions[&fixture.sessions[2]].handles.client_writer).is_empty());
         drop(sessions);
         assert!(fixture.server.window_shares.read().await.contains_key(&fixture.source_window));
         assert!(fixture.server.window_shares.read().await.contains_key(&fixture.target_window));
@@ -21567,7 +21457,7 @@ mod tests {
         let queue = writer.lock().await.queue();
         let live = fixture.server.live_sessions.read().await;
         for &session_id in session_ids {
-            let mut sinks = lock_sinks(&live[&session_id].client_writer);
+            let mut sinks = lock_sinks(&live[&session_id].handles.client_writer);
             sinks.begin_attach(&writer, queue.clone(), true);
             sinks.finish_attach(&writer, 0, session_id);
         }
@@ -21639,18 +21529,18 @@ mod tests {
         let live = fixture.server.live_sessions.read().await;
         for moved in [fixture.sessions[0], fixture.sessions[2]] {
             assert!(
-                lock_sinks(&live[&moved].client_writer).is_empty(),
+                lock_sinks(&live[&moved].handles.client_writer).is_empty(),
                 "a moved session kept a sink from the window it left"
             );
             assert!(
                 lock_resize_pacer(&live[&moved].resize_pacer).pending.is_none(),
                 "a moved session kept the old window's pending resize"
             );
-            assert!(live[&moved].attachment.lock().await.is_none());
+            assert!(live[&moved].handles.attachment.lock().await.is_none());
         }
         for stayed in [fixture.sessions[1], fixture.sessions[3]] {
             assert!(
-                !lock_sinks(&live[&stayed].client_writer).is_empty(),
+                !lock_sinks(&live[&stayed].handles.client_writer).is_empty(),
                 "a session that stayed lost its window's sink"
             );
         }
@@ -21786,11 +21676,11 @@ mod tests {
 
         let live = fixture.server.live_sessions.read().await;
         assert!(
-            !lock_sinks(&live[&moved].client_writer).is_empty(),
+            !lock_sinks(&live[&moved].handles.client_writer).is_empty(),
             "a stale source disconnect detached the destination's sink"
         );
         assert!(
-            live[&moved].attachment.lock().await.is_some(),
+            live[&moved].handles.attachment.lock().await.is_some(),
             "a stale source disconnect cleared the destination's attachment"
         );
         drop(live);
@@ -22114,12 +22004,15 @@ mod tests {
         let live_sessions = &fixture.server.live_sessions;
         let handles = |sessions: &HashMap<SessionId, LiveSession>, id: SessionId| {
             let session = &sessions[&id];
-            (Arc::clone(&session.scrollback_lines), Arc::clone(&session.preserve_ai_scrollback))
+            (
+                Arc::clone(&session.handles.scrollback_lines),
+                Arc::clone(&session.handles.preserve_ai_scrollback),
+            )
         };
         let (busy_term, left, right) = {
             let sessions = live_sessions.read().await;
             (
-                Arc::clone(&sessions[&fixture.left_session].term),
+                Arc::clone(&sessions[&fixture.left_session].handles.term),
                 handles(&sessions, fixture.left_session),
                 handles(&sessions, fixture.right_session),
             )

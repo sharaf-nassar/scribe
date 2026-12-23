@@ -65,9 +65,9 @@ pub(super) async fn reclaim_desktop(
         let sessions = context.server.live_sessions.read().await;
         sessions.get(&session_id).map(|session| {
             (
-                Arc::clone(&session.pty_write),
-                Arc::clone(&session.input_authority),
-                Arc::clone(&session.input_handoff),
+                Arc::clone(&session.handles.pty_write),
+                Arc::clone(&session.handles.input_authority),
+                Arc::clone(&session.handles.input_handoff),
             )
         })
     };
@@ -101,6 +101,7 @@ pub(super) async fn notify_desktop_window(server: &IpcServerState, window_id: su
             .filter_map(|session_id| {
                 let session = sessions.get(&session_id)?;
                 let authority = session
+                    .handles
                     .input_authority
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -157,8 +158,11 @@ fn connected_devices(
             // A session that ended leaves its device connected but browsing.
             let open = device.session.and_then(|id| Some((id, sessions.get(&id)?)));
             let role = open.map_or(SessionDeviceRole::Viewing, |(_, live)| {
-                let authority =
-                    live.input_authority.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+                let authority = live
+                    .handles
+                    .input_authority
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
                 if authority.holder(now).is_some_and(|lease| lease.connection == connection) {
                     SessionDeviceRole::Controlling
                 } else if authority.pending(now).is_some_and(|ask| ask.connection == connection) {
@@ -585,7 +589,7 @@ async fn read_pixels(
     }
     let images = {
         let sessions = server.live_sessions.read().await;
-        Arc::clone(&sessions.get(&id).ok_or(Refusal::SessionNotFound)?.terminal_images)
+        Arc::clone(&sessions.get(&id).ok_or(Refusal::SessionNotFound)?.handles.terminal_images)
     };
     let images = images.lock().await;
     if images.scene_revision() != pull.revision {
@@ -653,7 +657,11 @@ async fn capture_frame(
     let (term, images, gate) = {
         let sessions = server.live_sessions.read().await;
         let live = sessions.get(&id).ok_or(Refusal::SessionNotFound)?;
-        (Arc::clone(&live.term), Arc::clone(&live.terminal_images), Arc::clone(&live.exit_gate))
+        (
+            Arc::clone(&live.handles.term),
+            Arc::clone(&live.handles.terminal_images),
+            Arc::clone(&live.handles.exit_gate),
+        )
     };
     let mut stopped = gate.subscribe();
     let capture = async {
