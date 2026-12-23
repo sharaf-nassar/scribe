@@ -9,8 +9,9 @@ use gpui::Modifiers;
 use scribe_common::config::KeybindingsConfig;
 
 use super::{
-    Bindings, KeyAction, Keybinding, LayoutAction, OVERLAY_CHORDS, translate_key_action,
-    translate_layout_shortcut, translate_overlay_chord, translate_terminal_shortcut,
+    Bindings, KeyAction, Keybinding, LayoutAction, OVERLAY_CHORDS, TEST_SEAM_CHORDS,
+    TestSeamChords, translate_key_action, translate_layout_shortcut, translate_overlay_chord,
+    translate_terminal_shortcut,
 };
 use crate::input::{KeyInput, KeyLocation, KeyState, KeyToken, NamedKey};
 
@@ -284,14 +285,37 @@ fn pressed_combo(combo: &str) -> KeyInput {
 fn overlay_chords_stay_clear_of_the_default_bindings() {
     let bindings = Bindings::parse(&KeybindingsConfig::default());
 
-    for (combo, chord) in OVERLAY_CHORDS {
+    for (combo, chord) in OVERLAY_CHORDS.into_iter().chain(TEST_SEAM_CHORDS) {
         let input = pressed_combo(combo);
         assert_eq!(
             translate_key_action(&input, &bindings),
             None,
             "{combo} collides with a default binding, so overlay {chord:?} is unreachable",
         );
-        assert_eq!(translate_overlay_chord(&input, &bindings), Some(chord));
+        assert_eq!(translate_overlay_chord(&input, &bindings, TestSeamChords::Armed), Some(chord));
+    }
+}
+
+#[test]
+fn test_seam_chords_are_claimed_only_when_armed() {
+    let bindings = Bindings::parse(&KeybindingsConfig::default());
+
+    // Unarmed, a seam chord is neither an overlay nor a bound action, so the
+    // caller falls through to the terminal encoder and the PTY gets the key.
+    for (combo, chord) in TEST_SEAM_CHORDS {
+        let input = pressed_combo(combo);
+        assert_eq!(
+            translate_overlay_chord(&input, &bindings, TestSeamChords::Off),
+            None,
+            "{combo} is swallowed by test seam {chord:?} on an ordinary launch",
+        );
+        assert_eq!(translate_key_action(&input, &bindings), None);
+    }
+
+    // The user-facing overlays do not depend on the switch.
+    for (combo, chord) in OVERLAY_CHORDS {
+        let input = pressed_combo(combo);
+        assert_eq!(translate_overlay_chord(&input, &bindings, TestSeamChords::Off), Some(chord));
     }
 }
 
@@ -307,7 +331,7 @@ fn tab_and_window_chords_are_never_claimed_by_an_overlay() {
     for (set, expected) in cases {
         let input = pressed_first(set);
         assert_eq!(
-            translate_overlay_chord(&input, &bindings),
+            translate_overlay_chord(&input, &bindings, TestSeamChords::Armed),
             None,
             "the {expected:?} chord is swallowed by a shell overlay before it can dispatch",
         );
@@ -323,7 +347,7 @@ fn a_rebind_onto_an_overlay_chord_wins() {
     let bindings = Bindings::parse(&config);
 
     let input = pressed_combo("ctrl+shift+d");
-    assert_eq!(translate_overlay_chord(&input, &bindings), None);
+    assert_eq!(translate_overlay_chord(&input, &bindings, TestSeamChords::Armed), None);
     assert_eq!(
         translate_key_action(&input, &bindings),
         Some(KeyAction::Layout(LayoutAction::CloseTab)),
@@ -335,7 +359,7 @@ fn overlay_chords_ignore_key_release() {
     let bindings = Bindings::parse(&KeybindingsConfig::default());
     let binding = Keybinding::parse("ctrl+shift+d").expect("valid combo");
     let released = input_for(&binding, KeyState::Released);
-    assert_eq!(translate_overlay_chord(&released, &bindings), None);
+    assert_eq!(translate_overlay_chord(&released, &bindings, TestSeamChords::Armed), None);
 }
 
 #[test]
