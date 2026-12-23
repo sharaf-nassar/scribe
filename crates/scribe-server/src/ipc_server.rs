@@ -931,9 +931,9 @@ struct PtyReaderState {
     /// a session being handed to a successor stops consuming its PTY (see
     /// [`crate::session_exit::ReaderPause`]).
     pause: PauseWaiter,
-    /// When the settle that precedes a park must end; `None` while no pause
-    /// is in progress. See [`settle_then_park`].
-    pause_settle_until: Option<tokio::time::Instant>,
+    /// Where this reader is in the settle that precedes a park. See
+    /// [`settle_then_park`].
+    pause_settle: PauseSettle,
     ansi_processor: AnsiProcessor,
     osc_parser: VteParser,
     event_rx: tokio::sync::mpsc::UnboundedReceiver<SessionEvent>,
@@ -8097,7 +8097,7 @@ fn spawn_pty_reader(inputs: PtyReaderInputs, runtime: SessionRuntimeContext<'_>)
         pty_read: inputs.pty_read,
         cancel: exit_gate.subscribe(),
         pause: exit_gate.subscribe_pause(),
-        pause_settle_until: None,
+        pause_settle: PauseSettle::Idle,
         handles: inputs.handles,
         ansi_processor: inputs.ansi_processor,
         osc_parser: inputs.osc_parser,
@@ -11404,7 +11404,9 @@ async fn next_pty_read_action(state: &mut PtyReaderState, buf: &mut [u8]) -> Pty
     if state.pause.is_requested() {
         return settle_then_park(state, buf).await;
     }
-    state.pause_settle_until = None;
+    // The one place the settle is re-armed: the reader has seen for itself
+    // that no pause is in force.
+    state.pause_settle = PauseSettle::Idle;
 
     let Some(read_result) = select_pty_read_or_clipboard(state, buf).await else {
         return PtyReadAction::Continue;
@@ -11432,6 +11434,40 @@ const PAUSE_SETTLE_QUIET_GAP: std::time::Duration = std::time::Duration::from_mi
 /// The most time a reader spends settling before it parks regardless. Well
 /// inside [`READER_PAUSE_TIMEOUT`], so settling never looks like a wedge.
 const PAUSE_SETTLE_MAX: std::time::Duration = std::time::Duration::from_millis(100);
+
+/// Where a reader is in the settle that precedes a park.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PauseSettle {
+    /// The reader last saw no pause in force.
+    Idle,
+    /// Settling: output still arriving may be read until this instant.
+    Until(tokio::time::Instant),
+    /// The reader has parked, and so acknowledged, since it last saw no pause
+    /// in force. It may not read again until it has.
+    ///
+    /// A handoff accepts an acknowledgement left over from an earlier attempt
+    /// (see `SessionExitGate::reader_quiesced`): the next attempt can raise
+    /// its pause after this reader saw the resume but before it took its
+    /// acknowledgement down, find the stale one, and snapshot. That is only
+    /// sound if the reader then parks again without reading, so having parked
+    /// spends the settle, and leaving the park does not give it back.
+    Spent,
+}
+
+impl PauseSettle {
+    /// How long the reader may still take arriving output before it parks,
+    /// starting the settle if this is its first step.
+    fn remaining(&mut self, now: tokio::time::Instant) -> std::time::Duration {
+        match *self {
+            Self::Idle => {
+                *self = Self::Until(now + PAUSE_SETTLE_MAX);
+                PAUSE_SETTLE_MAX
+            }
+            Self::Until(end) => end.saturating_duration_since(now),
+            Self::Spent => std::time::Duration::ZERO,
+        }
+    }
+}
 
 /// Bring this reader to rest for a handoff pause: take the output that is
 /// already arriving, apply what a synchronized update is holding back, then
@@ -11478,9 +11514,7 @@ const PAUSE_SETTLE_MAX: std::time::Duration = std::time::Duration::from_millis(1
 /// close or shutdown that lands during a pause stops the reader through the
 /// ordinary exit funnel instead of waiting on a resume that may never come.
 async fn settle_then_park(state: &mut PtyReaderState, buf: &mut [u8]) -> PtyReadAction {
-    let now = tokio::time::Instant::now();
-    let settle_until = *state.pause_settle_until.get_or_insert(now + PAUSE_SETTLE_MAX);
-    let settle_left = settle_until.saturating_duration_since(now);
+    let settle_left = state.pause_settle.remaining(tokio::time::Instant::now());
     if !settle_left.is_zero() {
         let quiet_gap = settle_left.min(PAUSE_SETTLE_QUIET_GAP);
         let read = tokio::select! {
@@ -11497,13 +11531,15 @@ async fn settle_then_park(state: &mut PtyReaderState, buf: &mut [u8]) -> PtyRead
         flush_pending_sync_update(state).await;
     }
 
+    // Spent before the acknowledgement goes up and not restored on the way
+    // out: see `PauseSettle::Spent`.
+    state.pause_settle = PauseSettle::Spent;
     state.handles.exit_gate.set_reader_parked(true);
     let action = tokio::select! {
         () = state.cancel.cancelled() => PtyReadAction::End(ReaderStop::Cancelled),
         () = state.pause.resumed() => PtyReadAction::Continue,
     };
     state.handles.exit_gate.set_reader_parked(false);
-    state.pause_settle_until = None;
     action
 }
 
@@ -21438,6 +21474,32 @@ mod tests {
             .expect("the released walk returns");
         let recovered = bounded_git_walk(&parked, dead, HEALTHY, |_| Some("main".to_owned())).await;
         assert_eq!(recovered.as_deref(), Some("main"));
+    }
+
+    /// A reader that has parked may not settle again until it has itself seen
+    /// the pause lifted: a later handoff attempt can accept the acknowledgement
+    /// it left up, and whatever it read after that would miss the snapshot.
+    // @lat: [[server#Server#Handoff#Reader Pause]]
+    #[tokio::test(start_paused = true)]
+    async fn a_parked_reader_cannot_settle_again_until_it_saw_the_pause_lift() {
+        let now = tokio::time::Instant::now();
+        let mut settle = PauseSettle::Idle;
+
+        // A first step starts the settle; later steps count it down.
+        assert_eq!(settle.remaining(now), PAUSE_SETTLE_MAX);
+        assert_eq!(settle.remaining(now + PAUSE_SETTLE_MAX / 4), PAUSE_SETTLE_MAX * 3 / 4);
+        assert_eq!(settle.remaining(now + PAUSE_SETTLE_MAX * 2), std::time::Duration::ZERO);
+
+        // Parked with most of the cap unused, then asked again at once.
+        let mut parked_early = PauseSettle::Until(now + PAUSE_SETTLE_MAX);
+        assert!(!parked_early.remaining(now).is_zero());
+        parked_early = PauseSettle::Spent;
+        assert_eq!(
+            parked_early.remaining(now),
+            std::time::Duration::ZERO,
+            "time left on the cap must not let a parked reader read again"
+        );
+        assert_eq!(parked_early, PauseSettle::Spent, "asking again must not re-arm it");
     }
 
     /// With no handoff in sight the drain wait is exactly the grace it always

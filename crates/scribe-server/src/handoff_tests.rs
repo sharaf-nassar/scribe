@@ -1255,6 +1255,33 @@ async fn a_pause_applies_a_synchronized_update_the_reader_was_still_buffering() 
 
 // @lat: [[server#Server#Handoff#Reader Pause]]
 #[tokio::test]
+async fn a_second_attempt_right_after_a_failed_one_finds_the_reader_still_at_rest() {
+    let fx = LiveReaderFixture::start().await;
+    let base = fx.commit().await;
+    let first =
+        ipc_server::pause_pty_readers_for_handoff(&fx.registry, std::time::Duration::from_secs(5))
+            .await;
+    assert!(fx.attach.exit_gate.is_reader_parked());
+
+    // Output is waiting when the first attempt fails and the next one begins
+    // before the reader has run again. Its acknowledgement is still up, the
+    // second attempt takes it, and that is only right if the reader reads
+    // nothing: not now, and not in a fresh settle either.
+    fx.child_writes(b"between-attempts");
+    std::thread::sleep(std::time::Duration::from_millis(30));
+    drop(first);
+    let second = crate::session_exit::ReaderPause::request(vec![Arc::clone(&fx.attach.exit_gate)]);
+    assert_eq!(second.wait_parked(std::time::Duration::from_secs(5)).await, 0);
+
+    LiveReaderFixture::let_a_live_reader_run().await;
+    assert_eq!(fx.commit().await, base, "the reader must have read nothing between attempts");
+
+    drop(second);
+    fx.wait_for_commit(base + 16).await;
+}
+
+// @lat: [[server#Server#Handoff#Reader Pause]]
+#[tokio::test]
 async fn a_pause_lets_a_sequence_split_across_reads_finish_before_parking() {
     let fx = LiveReaderFixture::start().await;
     let base = fx.commit().await;

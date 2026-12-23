@@ -229,8 +229,11 @@ impl SessionExitGate {
     /// acknowledged a pause, or its loop has ended.
     ///
     /// An acknowledgement left over from an earlier pause is still sound. A
-    /// reader leaving the park re-checks the request before its next read, so
-    /// with the request raised it parks again without having read anything.
+    /// reader leaving the park re-checks the request before its next read,
+    /// and one that has parked does not settle again until it has itself seen
+    /// the pause lifted, so with the request raised it parks again without
+    /// having read anything. That second half is the reader's to keep; see
+    /// `PauseSettle::Spent` in `ipc_server`.
     async fn reader_quiesced(&self) {
         let mut parked = self.parked.subscribe();
         let mut done = self.reader_done.subscribe();
