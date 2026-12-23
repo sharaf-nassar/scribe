@@ -568,17 +568,8 @@ async fn accept_handoff_peer(
     loop {
         let mut guard = listen_async.readable().await.map_err(|e| ScribeError::Io { source: e })?;
 
-        match rustix::net::accept(listen_async.get_ref()) {
-            Ok(peer_fd) => {
-                // accept(2) does not copy the listener's close-on-exec flag,
-                // so set it here to keep the peer socket out of every shell
-                // and helper forked while the handoff is in flight. A failure
-                // only leaves the fd inheritable; it must not end the listener.
-                if let Err(e) = set_cloexec_if_needed(&peer_fd) {
-                    warn!("handoff peer socket left inheritable: {e}");
-                }
-                break Ok(peer_fd);
-            }
+        match accept_cloexec(listen_async.get_ref()) {
+            Ok(peer_fd) => break Ok(peer_fd),
             Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
                 guard.clear_ready();
             }
@@ -594,6 +585,32 @@ async fn accept_handoff_peer(
             }
         }
     }
+}
+
+/// Accept one handoff peer with close-on-exec set, so the socket that is
+/// about to carry every session's state stays out of each shell and helper
+/// forked while the handoff is in flight.
+///
+/// accept(2) does not copy the listener's flag. Linux sets it in the same
+/// call (`accept4`), which leaves no instant at which a fork on another
+/// thread could inherit the descriptor.
+#[cfg(target_os = "linux")]
+pub(crate) fn accept_cloexec(listener: &OwnedFd) -> rustix::io::Result<OwnedFd> {
+    rustix::net::accept_with(listener, rustix::net::SocketFlags::CLOEXEC)
+}
+
+/// Accept one handoff peer and set close-on-exec on it.
+///
+/// There is no `accept4` here, so the flag follows in a second call and a
+/// fork between the two can still inherit the descriptor. A failure to set it
+/// only leaves the fd inheritable; it must not end the listener.
+#[cfg(not(target_os = "linux"))]
+pub(crate) fn accept_cloexec(listener: &OwnedFd) -> rustix::io::Result<OwnedFd> {
+    let peer_fd = rustix::net::accept(listener)?;
+    if let Err(e) = set_cloexec_if_needed(&peer_fd) {
+        warn!("handoff peer socket left inheritable: {e}");
+    }
+    Ok(peer_fd)
 }
 
 /// Whether a failed `accept` is worth retrying on the same listener: the

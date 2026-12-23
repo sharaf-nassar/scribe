@@ -1438,6 +1438,25 @@ fn a_refused_peer_returns_the_handoff_listener_to_service_without_blocking() {
     drop(std::fs::remove_dir_all(&dir));
 }
 
+/// The accepted peer must never be inheritable. This holds on every
+/// platform; that Linux gets there in one call rather than two is not
+/// something a test can observe.
+#[tokio::test]
+async fn an_accepted_handoff_peer_is_close_on_exec() {
+    use nix::fcntl::{FcntlArg, FdFlag, fcntl};
+
+    let dir = handoff_test_dir("cloexec");
+    let path = dir.join("handoff.sock");
+    let listener = crate::handoff::prepare_handoff_listener(&path).unwrap();
+    let _client = std::os::unix::net::UnixStream::connect(&path).unwrap();
+
+    let peer = crate::handoff::accept_cloexec(listener.get_ref()).unwrap();
+
+    let flags = FdFlag::from_bits_truncate(fcntl(&peer, FcntlArg::F_GETFD).unwrap());
+    assert!(flags.contains(FdFlag::FD_CLOEXEC), "the handoff peer socket must not be inheritable");
+    drop(std::fs::remove_dir_all(&dir));
+}
+
 // @lat: [[server#Server#Handoff#Sender Bounds]]
 #[tokio::test]
 async fn a_handoff_listener_that_cannot_start_is_not_a_completed_handoff() {
