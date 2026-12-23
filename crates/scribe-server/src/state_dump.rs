@@ -210,6 +210,11 @@ pub fn spawn_dump_task(
         let mut dumped_generation = DUMP_GENERATION.load(Ordering::Relaxed).wrapping_sub(1);
         loop {
             tokio::time::sleep(DUMP_INTERVAL).await;
+            // Every tick, dirty or not: a cold start is not the only time a
+            // set-aside dump can come of age. A server that runs for weeks,
+            // or is only ever upgraded hot, never passes through the load
+            // path again, and the retention has to hold there too.
+            expire_stale_rejected_dump();
             // Sampled before collection: a mutation landing mid-dump keeps the
             // generation ahead, so the next tick re-dumps rather than losing it.
             let generation = DUMP_GENERATION.load(Ordering::Relaxed);
@@ -245,7 +250,7 @@ pub async fn load_recovered_sessions() -> HashMap<String, SessionReplay> {
     let Some(path) = dump_path() else {
         return HashMap::new();
     };
-    expire_rejected_dump(&rejected_dump_path(&path), std::time::SystemTime::now());
+    expire_stale_rejected_dump();
     let sealed = match tokio::fs::read(&path).await {
         Ok(bytes) => bytes,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return HashMap::new(),
@@ -342,6 +347,15 @@ fn set_aside_rejected_dump(path: &Path, reason: &str) {
             "state dump rejected; no scrollback recovered, dump kept for diagnosis"
         ),
         Err(error) => warn!(reason, %error, "state dump rejected and could not be set aside"),
+    }
+}
+
+/// Apply [`REJECTED_DUMP_RETENTION`] to this install's set-aside dump, if it
+/// has one. One `stat` when there is nothing to do, so the dump task can call
+/// it on every tick.
+fn expire_stale_rejected_dump() {
+    if let Some(path) = dump_path() {
+        expire_rejected_dump(&rejected_dump_path(&path), std::time::SystemTime::now());
     }
 }
 
