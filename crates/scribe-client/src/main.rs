@@ -19970,10 +19970,12 @@ where
 
 /// Route one inbound message onto the live client state.
 ///
-/// Every arm below is a variant this client actually implements; the trailing
-/// arm hands everything else to [`unhandled_server_message`], which names the
-/// variant from the exhaustive table in [`server_message_variant`] and counts
-/// the drop instead of discarding it in silence. Session-scoped output arms
+/// Every arm but the last is a variant this client actually implements. The
+/// trailing arm names the variants a window deliberately drops and hands them
+/// to [`unhandled_server_message`], which counts the drop instead of discarding
+/// it in silence. There is no wildcard, so the match is exhaustive and a new
+/// `ServerMessage` variant is a compile error until it is routed or added to
+/// that arm. Session-scoped output arms
 /// gate on `attached` inside the arm rather than in a match guard, so a frame
 /// for a background pane stays a deliberate no-op instead of being reported as
 /// an unhandled message. The terminal-chrome family is named here but handled
@@ -20255,7 +20257,17 @@ async fn dispatch_server_message(
         | ServerMessage::MirrorScroll { session_id, .. } => {
             tracing::debug!(%session_id, "stream-bound mirror message reached a window");
         }
-        other => unhandled_server_message(&other),
+        // Deliberately not acted on by a window: these are replies to the
+        // settings window's and the CLI's own transient connections. They are
+        // named rather than caught by a wildcard so a new `ServerMessage`
+        // variant fails to compile here until someone decides where it goes.
+        other @ (ServerMessage::AgentRequestAccepted { .. }
+        | ServerMessage::AgentResponse(_)
+        | ServerMessage::EnvPreflightResult { .. }
+        | ServerMessage::ReleaseList { .. }
+        | ServerMessage::TrustedDeviceList { .. }
+        | ServerMessage::TrustedNetworkList { .. }
+        | ServerMessage::UpdateCheckResult { .. }) => unhandled_server_message(&other),
     }
     Ok(())
 }

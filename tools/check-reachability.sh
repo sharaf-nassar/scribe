@@ -255,6 +255,21 @@ die "reachability: server_message_variant does not name: @unnamed\n" if @unnamed
 
 my $reader = fn_body($main_code, 'dispatch_server_message');
 my %handled_message = map { $_ => 1 } ($reader =~ /ServerMessage::(\w+)/g);
+
+# The reader has no wildcard arm: the variants it deliberately drops are named
+# in `other @ (ServerMessage::A { .. } | ...) => unhandled_server_message(..)`
+# so rustc forces a decision for every new variant. Being named in that arm is
+# the opposite of being handled, so take those names back out. Once nothing is
+# dropped the arm is deleted, and its absence means the unhandled set is empty.
+if (my ($dropped) = $reader =~ /\bother\s*@\s*\(((?:[^()]|\([^()]*\))*)\)\s*=>\s*\{?\s*unhandled_server_message/s) {
+    delete @handled_message{ $dropped =~ /ServerMessage::(\w+)/g };
+} elsif ($reader =~ /\bunhandled_server_message\b/
+    && $reader !~ /\bother\s*=>\s*\{?\s*unhandled_server_message/)
+{
+    # Neither the named arm nor the older `other =>` wildcard (which names
+    # nothing, so there is nothing to take back out).
+    die "reachability: could not read the unhandled ServerMessage arm\n";
+}
 for my $variant (@server_messages) {
     printf "server-message\t%s\t%s\n", $variant,
         ($handled_message{$variant} ? 'handled' : 'unhandled');

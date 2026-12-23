@@ -524,6 +524,18 @@ compare_sets(
 my $main_code = strip_noise(slurp("$root/crates/scribe-client/src/main.rs"));
 my $reader = fn_body($main_code, 'dispatch_server_message');
 my %handled = map { $_ => 1 } ($reader =~ /ServerMessage::(\w+)/g);
+# The reader names the variants it deliberately drops instead of catching them
+# with a wildcard (see tools/check-reachability.sh); being named in that arm is
+# not being handled.
+if (my ($dropped) = $reader =~ /\bother\s*@\s*\(((?:[^()]|\([^()]*\))*)\)\s*=>\s*\{?\s*unhandled_server_message/s) {
+    delete @handled{ $dropped =~ /ServerMessage::(\w+)/g };
+} elsif ($reader =~ /\bunhandled_server_message\b/
+    && $reader !~ /\bother\s*=>\s*\{?\s*unhandled_server_message/)
+{
+    # Neither the named arm nor the older `other =>` wildcard (which names
+    # nothing, so there is nothing to take back out).
+    die "parity: could not read the unhandled ServerMessage arm\n";
+}
 for my $row (@{ $rows{'Server messages'} // [] }) {
     next if $handled{ $row->{name} };
     next if $row->{cell} =~ /^\x{2014}/;
