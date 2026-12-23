@@ -274,7 +274,7 @@ async fn mobile_typing_acknowledges_the_waiting_prompt_in_the_session_list() {
     assert!(matches!(typed, Response::Input { outcome: InputOutcome::Written, .. }));
     assert_eq!(phone.pty_bytes(1), b"y");
     assert_eq!(phone.listed_state().await, None);
-    assert_eq!(sessions.read().await[&session_id].ai_provider_hint, Some(AiProvider::Pi));
+    assert_eq!(sessions.read().await[&session_id].meta.ai_provider_hint, Some(AiProvider::Pi));
 
     persist_session_metadata(&report(AiState::PermissionPrompt), session_id, &sessions).await;
     assert!(matches!(phone.text(0, 1, "stale", false).await, Response::Refused { .. }));
@@ -325,7 +325,7 @@ async fn mobile_wheel_requires_control_and_live_fullscreen_mouse_tracking() {
         matches!(phone.read().await, Response::Frame { frame, .. } if frame.modes.wheel && frame.available_history == 0)
     );
     let session_id = phone.fixture.left_session;
-    phone.fixture.server.live_sessions.write().await.get_mut(&session_id).unwrap().ai_state =
+    phone.fixture.server.live_sessions.write().await.get_mut(&session_id).unwrap().meta.ai_state =
         Some(AiProcessState::new(AiState::WaitingForInput));
     let wheel = |up| InputAction::Wheel { column: 5, row: 7, up };
     assert!(matches!(phone.input(0, 1, wheel(true)).await, Response::Refused { .. }));
@@ -360,7 +360,7 @@ async fn mobile_paste_is_bracketed_on_request_and_never_carries_an_escape() {
     opt_in(&mut phone.fixture).await;
     let epoch = phone.ready_claim().await.epoch.unwrap();
     let session_id = phone.fixture.left_session;
-    phone.fixture.server.live_sessions.write().await.get_mut(&session_id).unwrap().ai_state =
+    phone.fixture.server.live_sessions.write().await.get_mut(&session_id).unwrap().meta.ai_state =
         Some(AiProcessState::new(AiState::PermissionPrompt));
     let paste = |text: &str| InputAction::Paste { text: text.into() };
     let plain = phone.input(epoch, 1, paste("one\ntwo")).await;

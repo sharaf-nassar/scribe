@@ -44,9 +44,9 @@ use scribe_common::protocol::{
     BeadsEpicGraphOutcome, BeadsIssueWrite, BeadsIssueWriteGuards, BeadsIssueWriteResult,
     CiRunDelta, ClientMessage, ControllerInfo, LanPeerInfo, LanRefusal, MAX_CI_TRACKED_HEADS,
     ParticipantInfo, PromptMarkKind, REMOTE_PROTOCOL_VERSION, RemotePeerInfo, SearchMatch,
-    ServerMessage, SessionInfo, ShellTool, TerminalSize, TrustedDeviceInfo, TrustedNetworkInfo,
-    WindowInfo, WorkspaceListEntry, WorkspaceMoveOperation, WorkspaceMoveRefusal,
-    WorkspaceMoveResult, WorkspaceTransferRefusal, WorkspaceTransferResult, WorkspaceTreeNode,
+    ServerMessage, ShellTool, TerminalSize, TrustedDeviceInfo, TrustedNetworkInfo, WindowInfo,
+    WorkspaceListEntry, WorkspaceMoveOperation, WorkspaceMoveRefusal, WorkspaceMoveResult,
+    WorkspaceTransferRefusal, WorkspaceTransferResult, WorkspaceTreeNode,
 };
 use scribe_common::screen::{ScreenCell, ScreenSnapshot};
 use scribe_common::socket::current_uid;
@@ -83,6 +83,7 @@ use crate::session_manager::{
     ManagedSession, SessionLaunchRequest, SessionManager, SessionSlot, build_term_config,
     snapshot_term,
 };
+use crate::session_meta::{CwdSource, HandoffIdentity, SessionListing, SessionMeta};
 use crate::terminal_image_replay;
 use crate::terminal_image_sharing::{
     PtyImageReply, SessionImageSharing, augment_device_attributes, effective_connection_subset,
@@ -1529,14 +1530,6 @@ fn lock_resize_pacer(
     pacer.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
-/// Only a report from this process can suppress the next matching OSC 7.
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum CwdSource {
-    Unconfirmed,
-    RestoredReport,
-    Report,
-}
-
 /// A running session in the server-wide registry. Lives independently of
 /// any client connection — the `client_writer` is set/cleared as clients
 /// attach and detach.
@@ -1552,43 +1545,20 @@ pub struct LiveSession {
     /// to the next server on handoff.
     child_identity: Option<crate::child_identity::ChildIdentity>,
     workspace_id: WorkspaceId,
-    shell_name: String,
-    /// Last-known terminal title (OSC 0/2), persisted for reconnect.
-    title: Option<String>,
-    /// Last-known icon/tab title (OSC 0/1), persisted for reconnect.
-    icon_title: Option<String>,
-    /// Last-known provider task label, persisted separately from OSC 0/2 titles.
-    task_label: Option<String>,
-    /// Last-known working directory (OSC 7), persisted for reconnect.
-    cwd: Option<std::path::PathBuf>,
-    cwd_source: CwdSource,
+    /// Title, labels, directory, AI and prompt state, launch identity and
+    /// cell size: what the session keeps for reconnect, `SessionList` and the
+    /// next handoff. Received whole from its [`ManagedSession`].
+    meta: SessionMeta,
     /// Memoized `.git/HEAD` walk for the directory the session is in, shared
     /// by the metadata pipeline and `ListSessions`.
     git_branch_cache: GitBranchCache,
-    /// Last-known remote/tmux context reported by shell integration.
-    context: Option<scribe_common::protocol::SessionContext>,
-    /// Last-known AI process state (OSC 1337), persisted for reconnect.
-    ai_state: Option<scribe_common::ai_state::AiProcessState>,
-    /// A pending mobile write must not acknowledge a newer prompt, even an identical one.
+    /// A pending mobile write must not acknowledge a newer prompt, even an
+    /// identical one.
     ai_state_revision: u64,
-    /// Launch-time AI provider hint used when the session CLI does not emit
-    /// explicit provider metadata.
-    ai_provider_hint: Option<AiProvider>,
-    ai_launch_origin: Option<bool>,
-    /// Launch-only tool identity retained for `SessionList` and handoff restore.
-    shell_tool: Option<ShellTool>,
-    /// Prompt history for the running conversation, retained alongside
-    /// `ai_state` so a client that attaches after the prompts were submitted
-    /// still gets a prompt bar. Cleared with `ai_state`: the provider exiting
-    /// ends the conversation the history belongs to.
-    prompt_state: Option<scribe_common::protocol::SessionPromptState>,
     /// The Beads issue the live agent is currently working on. This is
     /// ephemeral session state: hook ingress owns writes, and teardown clears
     /// it rather than persisting it through reconnect or handoff.
     focused_issue: Option<String>,
-    /// Latest known terminal cell size in pixels.
-    cell_width: u16,
-    cell_height: u16,
     /// Paces controller-driven grid applies for this session (spec 017 US7-3),
     /// so a drag's report stream costs at most four reflows per second.
     ///
@@ -1694,8 +1664,8 @@ impl LiveSession {
         target_dims: Option<TerminalSize>,
     ) -> AttachSessionData {
         if let Some(size) = target_dims.filter(|size| size.has_pixels()) {
-            self.cell_width = size.cell_width;
-            self.cell_height = size.cell_height;
+            self.meta.cell_width = size.cell_width;
+            self.meta.cell_height = size.cell_height;
             self.terminal_grid_observer.set_cell_size(size.cell_width, size.cell_height);
         }
 
@@ -1703,8 +1673,8 @@ impl LiveSession {
             session_id,
             input_authority: Arc::clone(&self.handles.input_authority),
             workspace_id: self.workspace_id,
-            shell_name: self.shell_name.clone(),
-            ai_launch_origin: self.ai_launch_origin,
+            shell_name: self.meta.shell_name.clone(),
+            ai_launch_origin: self.meta.ai_launch_origin,
             client_writer: Arc::clone(&self.handles.client_writer),
             attachment: Arc::clone(&self.handles.attachment),
             term: Arc::clone(&self.handles.term),
@@ -8129,7 +8099,7 @@ async fn commit_tab_transfer(
         return Err(WorkspaceTransferRefusal::NotWorkspaceOwner);
     }
 
-    let root_cwd = sessions.get(&tab_session_id).and_then(|session| session.cwd.clone());
+    let root_cwd = sessions.get(&tab_session_id).and_then(|session| session.meta.cwd.clone());
     let (target_workspace, moved) = wm.transfer_tab(
         TabTransferRequest {
             source_window,
@@ -8761,8 +8731,8 @@ async fn announce_created_session(
     let created = ServerMessage::SessionCreated {
         session_id,
         workspace_id,
-        shell_name: session.shell_name.clone(),
-        ai_launch_origin: session.ai_launch_origin,
+        shell_name: session.meta.shell_name.clone(),
+        ai_launch_origin: session.meta.ai_launch_origin,
         // The session keeps the id its request named, so this is that
         // request's echo: only this genuine create answer carries one.
         create_launch_id: session.env_envelope_id.clone(),
@@ -8770,7 +8740,7 @@ async fn announce_created_session(
     send_message(context.writer, &created).await;
     let info = {
         let mut wm = context.server.workspace_manager.write().await;
-        if let Some(cwd) = &session.cwd {
+        if let Some(cwd) = &session.meta.cwd {
             wm.on_cwd_changed(session_id, cwd);
         }
         wm.workspace_info(workspace_id)
@@ -8785,7 +8755,7 @@ async fn announce_created_session(
         };
         send_message(context.writer, &message).await;
     }
-    if let Some(cwd) = &session.cwd {
+    if let Some(cwd) = &session.meta.cwd {
         send_message(context.writer, &ServerMessage::CwdChanged { session_id, cwd: cwd.clone() })
             .await;
         ci_replay::refresh_window(context.server, context.window_id).await;
@@ -9005,13 +8975,15 @@ async fn start_session(
 ) {
     let StartSessionIds { session: session_id, workspace: workspace_id, window: window_id } = ids;
     crate::state_dump::mark_dirty();
+    // Exhaustive on purpose: a field added to `ManagedSession` must be placed
+    // here rather than silently dropped. The caller's ids name the workspace.
     #[rustfmt::skip]
     let ManagedSession {
         slot, pty_fd, resize_fd, child_pid, child_pidfd, child_identity, term, ansi_processor,
-        osc_parser, event_rx, shell_name, pty, task_label, title, icon_title, cwd,
-        context, ai_state, ai_provider_hint, ai_launch_origin, shell_tool, prompt_state, cell_width, cell_height,
-        env_window_id, env_envelope_id, image_state, cwd_reported, ..
+        osc_parser, event_rx, workspace_id: _, pty, meta, env_window_id, env_envelope_id,
+        image_state,
     } = session;
+    let (cell_width, cell_height) = (meta.cell_width, meta.cell_height);
     let (pty_read, pty_write) = tokio::io::split(pty_fd);
     let (terminal_images, terminal_grid_observer) =
         new_session_image_seam(session_id, cell_width, cell_height, image_state.as_deref());
@@ -9024,23 +8996,10 @@ async fn start_session(
         child_pid,
         child_identity,
         workspace_id,
-        shell_name,
-        title,
-        icon_title,
-        task_label,
-        cwd,
-        cwd_source: if cwd_reported { CwdSource::RestoredReport } else { CwdSource::Unconfirmed },
+        meta,
         git_branch_cache: GitBranchCache::default(),
-        context,
-        ai_state,
         ai_state_revision: 0,
-        ai_provider_hint,
-        ai_launch_origin,
-        shell_tool,
-        prompt_state,
         focused_issue: None,
-        cell_width,
-        cell_height,
         resize_pacer: std::sync::Mutex::default(),
         pty,
         env_window_id: env_window_id.unwrap_or(window_id),
@@ -9080,9 +9039,9 @@ async fn register_session(
     child_pid: u32,
     live: LiveSession,
 ) -> Option<AiProvider> {
-    let ai_provider = live.ai_state.as_ref().map(|state| state.provider).or(live.ai_provider_hint);
+    let ai_provider = live.meta.effective_ai_provider();
     let exit_handles = live.exit_handles();
-    if let Some(cwd) = live.cwd.as_deref() {
+    if let Some(cwd) = live.meta.cwd.as_deref() {
         observe_git_repository(runtime.git_ref_watcher, cwd);
     }
     runtime.live_sessions.write().await.insert(session_id, live);
@@ -9523,14 +9482,14 @@ async fn legacy_input_bytes<'a>(
 }
 
 fn dismiss_persisted_attention_state(session: &mut LiveSession) {
-    let Some(ai_state) = session.ai_state.as_ref() else { return };
+    let Some(ai_state) = session.meta.ai_state.as_ref() else { return };
     let provider = ai_state.provider;
     if matches!(
         ai_state.state,
         AiState::IdlePrompt | AiState::WaitingForInput | AiState::PermissionPrompt
     ) {
-        session.ai_provider_hint = Some(provider);
-        session.ai_state = None;
+        session.meta.ai_provider_hint = Some(provider);
+        session.meta.ai_state = None;
     }
 }
 
@@ -10067,8 +10026,8 @@ async fn apply_authoritative_grid(server: &IpcServerState, window_id: WindowId) 
             TerminalSize {
                 rows,
                 cols,
-                cell_width: session.cell_width,
-                cell_height: session.cell_height,
+                cell_width: session.meta.cell_width,
+                cell_height: session.meta.cell_height,
             }
         };
         let reflowed = apply_session_resize(session_id, size, &server.live_sessions).await;
@@ -10108,8 +10067,8 @@ async fn handle_resize(
             warn!(%session_id, "Resize for unknown session");
             return;
         };
-        session.cell_width = size.cell_width.max(1);
-        session.cell_height = size.cell_height.max(1);
+        session.meta.cell_width = size.cell_width.max(1);
+        session.meta.cell_height = size.cell_height.max(1);
         // A request during a mobile geometry override never enters the pacer:
         // the restore that ends the override clears paced state, so a held
         // request would be lost instead of becoming the restore target.
@@ -10573,11 +10532,11 @@ async fn handle_subscribe(
         }
         let mut sessions = live_sessions.write().await;
         let Some(session) = sessions.get_mut(&session_id) else { continue };
-        if session.cwd_source == CwdSource::Unconfirmed
+        if session.meta.cwd_source == CwdSource::Unconfirmed
             && let Some(cwd) = process_cwd(session.child_pid)
-            && session.cwd.as_ref() != Some(&cwd)
+            && session.meta.cwd.as_ref() != Some(&cwd)
         {
-            session.cwd = Some(cwd.clone());
+            session.meta.cwd = Some(cwd.clone());
             let mut wm = workspace_manager.write().await;
             let named = wm.on_cwd_changed(session_id, &cwd);
             send_to_client(
@@ -10589,7 +10548,7 @@ async fn handle_subscribe(
                 send_to_client(&session.handles.client_writer, None, &msg);
                 changed = true;
             }
-        } else if let Some(cwd) = session.cwd.as_ref()
+        } else if let Some(cwd) = session.meta.cwd.as_ref()
             && let Some(sink) = lock_sinks(&session.handles.client_writer)
                 .sinks
                 .iter_mut()
@@ -10684,7 +10643,7 @@ async fn handle_list_sessions(
         .iter()
         .filter_map(|&id| {
             let session = sessions.get(&id)?;
-            let cwd = session.cwd.as_ref()?;
+            let cwd = session.meta.cwd.as_ref()?;
             matches!(session.git_branch_cache.fresh(cwd), BranchLookup::Miss)
                 .then(|| (id, cwd.clone()))
         })
@@ -10699,31 +10658,21 @@ async fn handle_list_sessions(
         wm = workspace_manager.read().await;
         ids = listed_session_ids(&sessions, &wm, window_id);
     }
-    let build_info = |sid: SessionId, s: &LiveSession| SessionInfo {
-        session_id: sid,
-        workspace_id: s.workspace_id,
-        launch_id: list_session_launch_id(
-            is_remote,
-            window_id,
-            s.env_window_id,
-            s.env_envelope_id.as_deref(),
-        ),
-        shell_name: s.shell_name.clone(),
-        title: s.title.clone(),
-        icon_title: s.icon_title.clone(),
-        context: s.context.clone(),
-        task_label: s.task_label.clone(),
-        codex_task_label: s.task_label.clone(),
-        cwd: s.cwd.clone(),
-        git_branch: s.cwd.as_deref().and_then(|cwd| match s.git_branch_cache.fresh(cwd) {
-            BranchLookup::Hit(branch) => branch,
-            BranchLookup::Miss => None,
-        }),
-        ai_state: s.ai_state.clone(),
-        ai_provider_hint: s.ai_state.as_ref().map(|state| state.provider).or(s.ai_provider_hint),
-        ai_launch_origin: s.ai_launch_origin,
-        shell_tool: s.shell_tool,
-        prompt_state: s.prompt_state.clone(),
+    let build_info = |sid: SessionId, s: &LiveSession| {
+        s.meta.session_info(SessionListing {
+            session_id: sid,
+            workspace_id: s.workspace_id,
+            launch_id: list_session_launch_id(
+                is_remote,
+                window_id,
+                s.env_window_id,
+                s.env_envelope_id.as_deref(),
+            ),
+            git_branch: s.meta.cwd.as_deref().and_then(|cwd| match s.git_branch_cache.fresh(cwd) {
+                BranchLookup::Hit(branch) => branch,
+                BranchLookup::Miss => None,
+            }),
+        })
     };
 
     let infos: Vec<_> = ids
@@ -10884,7 +10833,7 @@ pub fn spawn_ci_view_sweeper(
                     .read()
                     .await
                     .values()
-                    .filter_map(|session| session.cwd.clone())
+                    .filter_map(|session| session.meta.cwd.clone())
                     .collect();
                 let watcher = Arc::clone(&watcher);
                 tokio::task::spawn_blocking(move || watcher.retain_cwds(&cwds));
@@ -11358,9 +11307,12 @@ async fn handle_config_reloaded(server: &IpcServerState) {
         let mut wm = workspace_manager.write().await;
         wm.set_roots(cfg.workspace_roots.clone());
         for (&session_id, session) in sessions.iter() {
-            let fallback = session.cwd.is_none().then(|| process_cwd(session.child_pid)).flatten();
-            let named_msg =
-                wm.seed_session_project(session_id, session.cwd.as_deref().or(fallback.as_deref()));
+            let fallback =
+                session.meta.cwd.is_none().then(|| process_cwd(session.child_pid)).flatten();
+            let named_msg = wm.seed_session_project(
+                session_id,
+                session.meta.cwd.as_deref().or(fallback.as_deref()),
+            );
             if let Some(msg) = named_msg {
                 send_to_client(&session.handles.client_writer, None, &msg);
                 changed_windows.extend(wm.window_for_session(session_id));
@@ -11371,7 +11323,7 @@ async fn handle_config_reloaded(server: &IpcServerState) {
     crate::github_ci::set_github_ci_enabled(cfg.github_ci.enabled);
     let github_ci_changed = server.git_ref_watcher.set_enabled(cfg.github_ci.enabled);
     let github_ci_cwds: Vec<_> = if github_ci_changed && cfg.github_ci.enabled {
-        sessions.values().filter_map(|session| session.cwd.clone()).collect()
+        sessions.values().filter_map(|session| session.meta.cwd.clone()).collect()
     } else {
         Vec::new()
     };
@@ -12058,8 +12010,8 @@ impl AgentPromptDelivery {
             if let Some(origin) = self.origin_session_id.and_then(|id| sessions.get(&id)) {
                 context.origin_title = Some(session_display_title(origin));
                 context.origin_cwd =
-                    origin.cwd.as_ref().map(|cwd| cwd.to_string_lossy().into_owned());
-                context.origin_task_label = origin.task_label.clone();
+                    origin.meta.cwd.as_ref().map(|cwd| cwd.to_string_lossy().into_owned());
+                context.origin_task_label = origin.meta.task_label.clone();
             }
             if let AgentPromptSubject::Session(session_id) = &self.subject {
                 context.target_description = sessions.get(session_id).map(describe_target_session);
@@ -12083,13 +12035,13 @@ impl AgentPromptDelivery {
 /// when no OSC title has landed yet, so a session Scribe *did* resolve never
 /// renders as the dialog's unknown-session case.
 fn session_display_title(session: &LiveSession) -> String {
-    session.title.clone().unwrap_or_else(|| session.shell_name.clone())
+    session.meta.title.clone().unwrap_or_else(|| session.meta.shell_name.clone())
 }
 
 /// "<title> — <cwd>" for the session a screen read or input write is aimed at.
 fn describe_target_session(session: &LiveSession) -> String {
     let mut description = session_display_title(session);
-    if let Some(cwd) = session.cwd.as_ref() {
+    if let Some(cwd) = session.meta.cwd.as_ref() {
         description.push_str(" — ");
         description.push_str(&cwd.to_string_lossy());
     }
@@ -12203,8 +12155,8 @@ async fn handle_transient_agent_request(
                     pty_write: Arc::clone(&session.handles.pty_write),
                     input_authority: Arc::clone(&session.handles.input_authority),
                     input_handoff: Arc::clone(&session.handles.input_handoff),
-                    title: session.title.clone(),
-                    cwd: session.cwd.clone(),
+                    title: session.meta.title.clone(),
+                    cwd: session.meta.cwd.clone(),
                 })
             },
             run_action: move |window_id, action| async move {
@@ -12247,11 +12199,11 @@ fn copy_live_session_for_agent(
         session_id,
         window_id: window.unwrap_or(session.env_window_id),
         workspace_id: session.workspace_id,
-        title: session.title.clone(),
-        cwd: session.cwd.clone(),
-        ai_state: session.ai_state.clone(),
-        ai_provider_hint: session.ai_provider_hint,
-        task_label: session.task_label.clone(),
+        title: session.meta.title.clone(),
+        cwd: session.meta.cwd.clone(),
+        ai_state: session.meta.ai_state.clone(),
+        ai_provider_hint: session.meta.ai_provider_hint,
+        task_label: session.meta.task_label.clone(),
         tab_id: None,
     }
 }
@@ -14688,7 +14640,7 @@ async fn merge_partial_ai_state(
     let ServerMessage::AiStateChanged { ai_state, .. } = server_msg else {
         return;
     };
-    let prev = live_sessions.read().await.get(&session_id).and_then(|s| s.ai_state.clone());
+    let prev = live_sessions.read().await.get(&session_id).and_then(|s| s.meta.ai_state.clone());
     if let Some(prev) = prev {
         ai_state.merge_partial_from_previous(&prev);
     }
@@ -14724,7 +14676,7 @@ async fn send_ai_context_change(
         let Some(session) = sessions.get_mut(&session_id) else {
             return;
         };
-        let Some(ai_state) = session.ai_state.as_mut() else {
+        let Some(ai_state) = session.meta.ai_state.as_mut() else {
             return;
         };
         if ai_state.provider != provider {
@@ -14749,13 +14701,13 @@ async fn persist_session_metadata(
     match server_msg {
         ServerMessage::TitleChanged { title, .. } => {
             update_live_session(session_id, live_sessions, |session| {
-                session.title = (!title.trim().is_empty()).then(|| title.clone());
+                session.meta.title = (!title.trim().is_empty()).then(|| title.clone());
             })
             .await;
         }
         ServerMessage::IconTitleChanged { title, .. } => {
             update_live_session(session_id, live_sessions, |session| {
-                session.icon_title = (!title.trim().is_empty()).then(|| title.clone());
+                session.meta.icon_title = (!title.trim().is_empty()).then(|| title.clone());
             })
             .await;
         }
@@ -14763,31 +14715,31 @@ async fn persist_session_metadata(
             if !task_label.trim().is_empty() =>
         {
             update_live_session(session_id, live_sessions, |session| {
-                session.task_label = Some(task_label.clone());
+                session.meta.task_label = Some(task_label.clone());
             })
             .await;
         }
         ServerMessage::TaskLabelChanged { task_label, .. } if !task_label.trim().is_empty() => {
             update_live_session(session_id, live_sessions, |session| {
-                session.task_label = Some(task_label.clone());
+                session.meta.task_label = Some(task_label.clone());
             })
             .await;
         }
         ServerMessage::CodexTaskLabelCleared { .. } => {
             update_live_session(session_id, live_sessions, |session| {
-                session.task_label = None;
+                session.meta.task_label = None;
             })
             .await;
         }
         ServerMessage::TaskLabelCleared { .. } => {
             update_live_session(session_id, live_sessions, |session| {
-                session.task_label = None;
+                session.meta.task_label = None;
             })
             .await;
         }
         ServerMessage::SessionContextChanged { context, .. } => {
             update_live_session(session_id, live_sessions, |session| {
-                session.context = Some(context.clone());
+                session.meta.context = Some(context.clone());
             })
             .await;
         }
@@ -14800,19 +14752,20 @@ async fn persist_session_metadata(
         }
         ServerMessage::AiStateCleared { .. } => {
             update_live_session(session_id, live_sessions, |session| {
-                session.ai_state = None;
-                session.ai_provider_hint = None;
-                session.task_label = None;
+                session.meta.ai_state = None;
+                session.meta.ai_provider_hint = None;
+                session.meta.task_label = None;
                 // Same boundary the client's `AiChrome::forget` uses: the
                 // provider exiting must take the prompt bar with it, or the
                 // next client to attach paints a bar for a dead conversation.
-                session.prompt_state = None;
+                session.meta.prompt_state = None;
             })
             .await;
         }
         ServerMessage::PromptReceived { text, .. } => {
             update_live_session(session_id, live_sessions, |session| {
                 session
+                    .meta
                     .prompt_state
                     .get_or_insert_with(Default::default)
                     .record_prompt(text, std::time::SystemTime::now());
@@ -14836,14 +14789,15 @@ fn retain_ai_state(
     ai_state: &scribe_common::ai_state::AiProcessState,
     at: std::time::SystemTime,
 ) {
-    if session.ai_state.as_ref().is_some_and(|prev| ai_state.switched_conversation_from(prev)) {
-        session.prompt_state = None;
+    if session.meta.ai_state.as_ref().is_some_and(|prev| ai_state.switched_conversation_from(prev))
+    {
+        session.meta.prompt_state = None;
     }
-    if let Some(prompts) = session.prompt_state.as_mut() {
+    if let Some(prompts) = session.meta.prompt_state.as_mut() {
         prompts.note_prompt_progress(&ai_state.state, at);
     }
     session.ai_state_revision = session.ai_state_revision.wrapping_add(1);
-    session.ai_state = Some(ai_state.clone());
+    session.meta.ai_state = Some(ai_state.clone());
 }
 
 async fn update_live_session(
@@ -14865,11 +14819,11 @@ async fn update_live_session(
 /// lock — is waste for such a repeat, and a report that does get through is
 /// the invalidation signal for anything caching per-CWD state.
 fn record_cwd_report(session: &mut LiveSession, cwd: &Path) -> bool {
-    if session.cwd_source == CwdSource::Report && session.cwd.as_deref() == Some(cwd) {
+    if session.meta.cwd_source == CwdSource::Report && session.meta.cwd.as_deref() == Some(cwd) {
         return false;
     }
-    session.cwd = Some(cwd.to_path_buf());
-    session.cwd_source = CwdSource::Report;
+    session.meta.cwd = Some(cwd.to_path_buf());
+    session.meta.cwd_source = CwdSource::Report;
     true
 }
 
@@ -14973,7 +14927,9 @@ pub async fn send_metadata_event(
     let synthesize_ai_cleared =
         matches!(&event, MetadataEvent::PromptMark { kind: PromptMarkKind::PromptStart, .. })
             && live_sessions.read().await.get(&session_id).is_some_and(|s| {
-                s.ai_state.is_some() || s.ai_provider_hint.is_some() || s.prompt_state.is_some()
+                s.meta.ai_state.is_some()
+                    || s.meta.ai_provider_hint.is_some()
+                    || s.meta.prompt_state.is_some()
             });
 
     let Some((mut server_msg, cwd_for_workspace)) = convert_metadata_event(event, session_id)
@@ -15101,38 +15057,14 @@ impl LiveSession {
     /// handoff walk can await the Term and image-seam locks with the registry
     /// guard already released.
     fn stage_for_handoff(&self, session_id: SessionId) -> StagedHandoffSession {
-        let handoff = HandoffSession {
+        let handoff = self.meta.to_handoff(HandoffIdentity {
             session_id,
             workspace_id: self.workspace_id,
             child_pid: self.child_pid,
             child_identity: self.child_identity,
-            cols: 0,
-            rows: 0,
-            cell_width: self.cell_width,
-            cell_height: self.cell_height,
-            snapshot: None,
-            session_replay: None,
-            title: self.title.clone(),
-            icon_title: self.icon_title.clone(),
-            shell_name: self.shell_name.clone(),
-            task_label: self.task_label.clone(),
-            codex_task_label: self.task_label.clone(),
-            cwd: self.cwd.clone(),
-            cwd_reported: Some(self.cwd_source != CwdSource::Unconfirmed),
-            context: self.context.clone(),
-            ai_state: self.ai_state.clone(),
-            ai_provider_hint: self
-                .ai_state
-                .as_ref()
-                .map(|state| state.provider)
-                .or(self.ai_provider_hint),
-            ai_launch_origin: self.ai_launch_origin,
-            shell_tool: self.shell_tool,
-            prompt_state: self.prompt_state.clone(),
-            env_window_id: Some(self.env_window_id),
+            env_window_id: self.env_window_id,
             env_envelope_id: self.env_envelope_id.clone(),
-            image_state: None,
-        };
+        });
         (
             handoff,
             Arc::clone(&self.handles.term),
@@ -15254,7 +15186,7 @@ pub async fn activate_pending_sessions(
             // payloads that predate those handoff fields.
             let window_id = {
                 let mut wm = workspace_manager.write().await;
-                wm.seed_session_project(session_id, session.cwd.as_deref());
+                wm.seed_session_project(session_id, session.meta.cwd.as_deref());
                 wm.window_for_session(session_id).unwrap_or_else(WindowId::new)
             };
             // Boxed for the same future-size budget as `handle_create_session`'s
@@ -15640,7 +15572,7 @@ mod tests {
     use super::*;
     use scribe_common::ai_state::{AiProcessState, AiProvider, AiState};
     use scribe_common::framing::{MAX_MESSAGE_SIZE, read_message};
-    use scribe_common::protocol::{CiRunState, CiRunStatus};
+    use scribe_common::protocol::{CiRunState, CiRunStatus, SessionInfo};
     use scribe_common::terminal_images::{
         BoundedImageBytes, TerminalImageDataChunk, TerminalImageGeneration,
         TerminalImageRejectionReason, TerminalOutputSequence,
@@ -17593,9 +17525,9 @@ mod tests {
         {
             let mut sessions = live_sessions.write().await;
             let session = sessions.get_mut(&session_id).expect("live session");
-            session.title = Some(String::from("nvim"));
-            session.cwd = Some(std::path::PathBuf::from("/home/dev/scribe"));
-            session.task_label = Some(String::from("fix the consent dialog"));
+            session.meta.title = Some(String::from("nvim"));
+            session.meta.cwd = Some(std::path::PathBuf::from("/home/dev/scribe"));
+            session.meta.task_label = Some(String::from("fix the consent dialog"));
         }
 
         let window_id = WindowId::new();
@@ -18609,7 +18541,7 @@ mod tests {
 
         {
             let mut sessions = live_sessions.write().await;
-            sessions.get_mut(&session_id).unwrap().ai_launch_origin = Some(true);
+            sessions.get_mut(&session_id).unwrap().meta.ai_launch_origin = Some(true);
             dismiss_persisted_attention_state(sessions.get_mut(&session_id).unwrap());
         }
         persist_session_metadata(
@@ -18621,11 +18553,11 @@ mod tests {
 
         let sessions = live_sessions.read().await;
         let retained = sessions.get(&session_id).unwrap();
-        assert_eq!(retained.ai_launch_origin, Some(true));
-        assert!(retained.ai_state.is_none());
-        assert!(retained.ai_provider_hint.is_none());
-        assert!(retained.prompt_state.is_none());
-        assert!(retained.task_label.is_none());
+        assert_eq!(retained.meta.ai_launch_origin, Some(true));
+        assert!(retained.meta.ai_state.is_none());
+        assert!(retained.meta.ai_provider_hint.is_none());
+        assert!(retained.meta.prompt_state.is_none());
+        assert!(retained.meta.task_label.is_none());
     }
 
     #[tokio::test]
@@ -18642,7 +18574,7 @@ mod tests {
         )
         .await;
         assert_eq!(
-            live_sessions.read().await.get(&session_id).unwrap().title.as_deref(),
+            live_sessions.read().await.get(&session_id).unwrap().meta.title.as_deref(),
             Some("editor")
         );
 
@@ -18661,8 +18593,8 @@ mod tests {
         {
             let sessions = live_sessions.read().await;
             let retained = sessions.get(&session_id).unwrap();
-            assert_eq!(retained.title.as_deref(), Some("newer window"));
-            assert_eq!(retained.icon_title.as_deref(), Some("icon"));
+            assert_eq!(retained.meta.title.as_deref(), Some("newer window"));
+            assert_eq!(retained.meta.icon_title.as_deref(), Some("icon"));
         }
 
         persist_session_metadata(
@@ -18671,7 +18603,7 @@ mod tests {
             &live_sessions,
         )
         .await;
-        assert!(live_sessions.read().await.get(&session_id).unwrap().icon_title.is_none());
+        assert!(live_sessions.read().await.get(&session_id).unwrap().meta.icon_title.is_none());
 
         persist_session_metadata(
             &ServerMessage::TitleChanged { session_id, title: String::new() },
@@ -18679,7 +18611,7 @@ mod tests {
             &live_sessions,
         )
         .await;
-        assert!(live_sessions.read().await.get(&session_id).unwrap().title.is_none());
+        assert!(live_sessions.read().await.get(&session_id).unwrap().meta.title.is_none());
     }
 
     /// The grid a frame repaints the pane at, or `None` for any other frame.
@@ -20454,8 +20386,8 @@ mod tests {
                 ServerMessage::CwdChanged { session_id, cwd } if session_id == fixture.right_session && cwd == reported));
         }
         let mut sessions = server.live_sessions.write().await;
-        assert_eq!(sessions[&id].cwd.as_ref(), Some(&expected));
-        assert_eq!(sessions[&fixture.right_session].cwd.as_ref(), Some(&reported));
+        assert_eq!(sessions[&id].meta.cwd.as_ref(), Some(&expected));
+        assert_eq!(sessions[&fixture.right_session].meta.cwd.as_ref(), Some(&reported));
         assert_eq!(sessions[&id].stage_for_handoff(id).0.cwd_reported, Some(false));
         let right = fixture.right_session;
         assert_eq!(sessions[&right].stage_for_handoff(right).0.cwd_reported, Some(true));
@@ -20542,7 +20474,7 @@ mod tests {
         let id = fixture.left_session;
         let old = PathBuf::from("/work/old");
         let new = PathBuf::from("/work/new/src");
-        server.live_sessions.write().await.get_mut(&id).unwrap().cwd = Some(old.clone());
+        server.live_sessions.write().await.get_mut(&id).unwrap().meta.cwd = Some(old.clone());
         let mut wm = server.workspace_manager.write().await;
         wm.set_roots(vec![PathBuf::from("/work")]);
         wm.on_cwd_changed(id, &old);
@@ -20558,7 +20490,7 @@ mod tests {
         );
         let change = async {
             let mut sessions = server.live_sessions.write().await;
-            sessions.get_mut(&id).unwrap().cwd = Some(new.clone());
+            sessions.get_mut(&id).unwrap().meta.cwd = Some(new.clone());
             server.workspace_manager.write().await.on_cwd_changed(id, &new);
         };
         tokio::join!(biased; list, change, async { drop(wm) });

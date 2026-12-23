@@ -280,11 +280,11 @@ async fn restore_from_handoff_populates_session_manager() {
     assert_eq!(pending[0].0, expected_id);
 
     let restored = sm.take_session(expected_id).await.unwrap();
-    assert_eq!(restored.shell_name, "zsh");
-    assert_eq!(restored.title.as_deref(), Some("window"));
-    assert_eq!(restored.icon_title.as_deref(), Some("icon"));
+    assert_eq!(restored.meta.shell_name, "zsh");
+    assert_eq!(restored.meta.title.as_deref(), Some("window"));
+    assert_eq!(restored.meta.icon_title.as_deref(), Some("icon"));
     assert_eq!(
-        restored.context.as_ref().and_then(|context| context.host.as_deref()),
+        restored.meta.context.as_ref().and_then(|context| context.host.as_deref()),
         Some("builder")
     );
 }
@@ -633,8 +633,10 @@ async fn handoff_restores_cwd_authority_from_current_and_prior_senders() {
         let decoded: HandoffState = rmp_serde::from_slice(&bytes).unwrap();
         let manager = SessionManager::restore_from_handoff(&decoded, masters, 100);
         let restored = manager.take_session(id).await.unwrap();
-        assert_eq!(restored.cwd.as_deref(), Some(std::path::Path::new("/work/nested")));
-        assert_eq!(restored.cwd_reported, reported.unwrap_or(true));
+        assert_eq!(restored.meta.cwd.as_deref(), Some(std::path::Path::new("/work/nested")));
+        let restored_as_reported =
+            restored.meta.cwd_source == crate::session_meta::CwdSource::RestoredReport;
+        assert_eq!(restored_as_reported, reported.unwrap_or(true));
     }
 }
 
@@ -667,7 +669,7 @@ async fn handoff_ai_launch_origin_round_trips_and_restores_independently_of_hint
         let restored: HandoffState = rmp_serde::from_slice(&bytes).unwrap();
         assert_eq!(restored.sessions[0].ai_launch_origin, origin);
         let manager = SessionManager::restore_from_handoff(&restored, masters, 100);
-        assert_eq!(manager.take_session(session_id).await.unwrap().ai_launch_origin, origin);
+        assert_eq!(manager.take_session(session_id).await.unwrap().meta.ai_launch_origin, origin);
     }
 }
 

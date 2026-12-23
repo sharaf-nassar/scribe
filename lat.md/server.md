@@ -204,6 +204,14 @@ New and handoff-restored terminal cores are created with kitty keyboard protocol
 
 Sessions move from the SessionManager (pending) to the LiveSessionRegistry (active) via `activate_pending_sessions`. Each activated session gets a PTY reader task spawned.
 
+### Retained Session Metadata
+
+[[crates/scribe-server/src/session_meta.rs#SessionMeta]] is the metadata a session keeps for reconnect, `SessionList` and the next handoff, held as one value by `ManagedSession` and `LiveSession`.
+
+It holds the shell name, titles, task label, working directory and its source, remote context, AI state, provider hint, launch origin, tool identity, prompt history and cell size. [[crates/scribe-server/src/ipc_server.rs#start_session]] moves it whole, and destructures `ManagedSession` exhaustively so a new field cannot be dropped on the way into the registry. The env coordinates stay outside it: they are routing that a re-home rewrites.
+
+The wire structs keep their flat named-map shape, so the mappings are the only places a carried field is spelled out, and they sit side by side: [[crates/scribe-server/src/session_meta.rs#SessionMeta#from_handoff]] (legacy Codex label fallback, the restored-CWD authority rule, the one-pixel cell clamp), [[crates/scribe-server/src/session_meta.rs#SessionMeta#to_handoff]] and [[crates/scribe-server/src/session_meta.rs#SessionMeta#session_info]] (legacy label mirror, effective provider as the hint). [[crates/scribe-server/src/session_meta.rs#SessionMeta#effective_ai_provider]] is the single statement of "live AI state's provider, else the launch hint". Adding a retained field means the struct, the wire struct it travels in, and those mappings; the golden handoff bytes pin the result.
+
 ### PTY Reader Task
 
 The reader task runs three processing paths per read cycle: raw byte forwarding, ANSI processing through the alacritty_terminal state machine, and metadata extraction via the OSC interceptor.

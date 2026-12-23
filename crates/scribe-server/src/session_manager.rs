@@ -17,12 +17,10 @@ use tracing::info;
 use vte::Parser as VteParser;
 use vte::ansi::Processor as AnsiProcessor;
 
-use scribe_common::ai_state::{AiProcessState, AiProvider};
+use scribe_common::ai_state::AiProvider;
 use scribe_common::error::ScribeError;
 use scribe_common::ids::{SessionId, WindowId, WorkspaceId};
-use scribe_common::protocol::{
-    AiLaunchSpec, AiResumeMode, SessionContext, ShellTool, TerminalSize,
-};
+use scribe_common::protocol::{AiLaunchSpec, AiResumeMode, ShellTool, TerminalSize};
 use scribe_common::screen::{
     CellFlags as ScreenCellFlags, CursorStyle as ScreenCursorStyle, DecPrivateMode, ScreenCell,
     ScreenColor, ScreenSnapshot,
@@ -33,6 +31,7 @@ use scribe_pty::event_listener::{ScribeEventListener, SessionEvent};
 
 use crate::handoff::{HandoffSession, HandoffState};
 use crate::pty_guard::PtyGuard;
+use crate::session_meta::{CwdSource, SessionMeta};
 use crate::shell_integration::{self, ShellKind};
 
 /// Maximum number of live PTY sessions across all clients.
@@ -175,7 +174,6 @@ pub struct ManagedSession {
     pub osc_parser: VteParser,
     pub event_rx: mpsc::UnboundedReceiver<SessionEvent>,
     pub workspace_id: WorkspaceId,
-    pub shell_name: String,
     /// Keep the Pty object alive so the child process is not killed by SIGHUP
     /// when Pty's Drop impl runs. The Pty owns the child process handle.
     /// Owns the child process. Moved into `SessionHandle` by the IPC server.
@@ -185,31 +183,10 @@ pub struct ManagedSession {
     /// `None` for sessions restored from a hot-reload handoff — the child stays
     /// alive because it holds the slave fd; we only need the master fd.
     pub pty: Option<PtyGuard>,
-    /// Title from handoff, used to restore tab name. `None` for fresh sessions.
-    pub title: Option<String>,
-    /// Icon/tab title from handoff. `None` for fresh sessions.
-    pub icon_title: Option<String>,
-    /// Provider task label from handoff. `None` when unset for the session.
-    pub task_label: Option<String>,
-    /// Effective PTY launch directory or the CWD restored from handoff.
-    pub cwd: Option<std::path::PathBuf>,
-    pub cwd_reported: bool,
-    /// Remote/tmux context from handoff. `None` for fresh sessions.
-    pub context: Option<SessionContext>,
-    /// AI state from handoff. `None` for fresh sessions.
-    pub ai_state: Option<AiProcessState>,
-    /// Launch-time AI provider hint derived from the session command.
-    pub ai_provider_hint: Option<AiProvider>,
-    pub ai_launch_origin: Option<bool>,
-    /// Launch-only tool identity retained across warm and handoff restore.
-    pub shell_tool: Option<ShellTool>,
-    /// Prompt history from handoff, kept next to `ai_state` so a restored
-    /// session still answers `SessionList` with the bar the client had.
-    /// `None` for fresh sessions.
-    pub prompt_state: Option<scribe_common::protocol::SessionPromptState>,
-    /// Latest known terminal cell size in pixels for PTY winsize replies.
-    pub cell_width: u16,
-    pub cell_height: u16,
+    /// The session's retained metadata, moved whole into the live registry
+    /// entry. A fresh session starts with its launch identity and directory
+    /// only; a handoff-restored one starts with what its predecessor carried.
+    pub meta: SessionMeta,
     /// Stable env-envelope owner carried by handoff. `None` for fresh sessions
     /// and older handoffs; `start_session` then uses its existing window id.
     pub env_window_id: Option<WindowId>,
@@ -271,24 +248,8 @@ fn restored_managed_session(
         osc_parser: parts.osc_parser,
         event_rx: parts.event_rx,
         workspace_id: handoff_session.workspace_id,
-        shell_name: handoff_session.shell_name.clone(),
         pty: None,
-        title: handoff_session.title.clone(),
-        icon_title: handoff_session.icon_title.clone(),
-        task_label: handoff_session
-            .task_label
-            .clone()
-            .or_else(|| handoff_session.codex_task_label.clone()),
-        cwd: handoff_session.cwd.clone(),
-        cwd_reported: handoff_session.cwd.is_some() && handoff_session.cwd_reported.unwrap_or(true),
-        context: handoff_session.context.clone(),
-        ai_state: handoff_session.ai_state.clone(),
-        ai_provider_hint: handoff_session.ai_provider_hint,
-        ai_launch_origin: handoff_session.ai_launch_origin,
-        shell_tool: handoff_session.shell_tool,
-        prompt_state: handoff_session.prompt_state.clone(),
-        cell_width: handoff_session.cell_width.max(1),
-        cell_height: handoff_session.cell_height.max(1),
+        meta: SessionMeta::from_handoff(handoff_session),
         env_window_id: handoff_session.env_window_id,
         env_envelope_id: handoff_session.env_envelope_id.clone(),
         image_state: handoff_session.image_state.clone().map(Box::new),
@@ -440,21 +401,23 @@ impl PreparedSessionLaunch {
             osc_parser,
             event_rx: self.event_rx,
             workspace_id: self.workspace_id,
-            shell_name: self.shell_name,
             pty: Some(pty),
-            title: None,
-            icon_title: None,
-            task_label: None,
-            cwd: self.pty_options.working_directory.filter(|path| path.is_absolute()),
-            cwd_reported: false,
-            context: None,
-            ai_state: None,
-            ai_provider_hint: self.ai_provider_hint,
-            ai_launch_origin: self.ai_launch_origin,
-            shell_tool: self.shell_tool,
-            prompt_state: None,
-            cell_width: self.geometry.cell_width,
-            cell_height: self.geometry.cell_height,
+            meta: SessionMeta {
+                shell_name: self.shell_name,
+                title: None,
+                icon_title: None,
+                task_label: None,
+                cwd: self.pty_options.working_directory.filter(|path| path.is_absolute()),
+                cwd_source: CwdSource::Unconfirmed,
+                context: None,
+                ai_state: None,
+                ai_provider_hint: self.ai_provider_hint,
+                ai_launch_origin: self.ai_launch_origin,
+                shell_tool: self.shell_tool,
+                prompt_state: None,
+                cell_width: self.geometry.cell_width,
+                cell_height: self.geometry.cell_height,
+            },
             env_window_id: None,
             env_envelope_id: self.env_envelope_id,
             image_state: None,
