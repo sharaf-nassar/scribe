@@ -434,6 +434,10 @@ The claim is carried on [[crates/scribe-client/src/main.rs#WindowBackend]], one 
 
 [[crates/scribe-client/src/main.rs#open_claimed_window]] is also the target bootstrap for workspace tear-out. It prepares the named backend with `initial_session: false`, opens GPUI at the requested size and placement, and launches the IPC thread only after the platform window succeeds. A failed open therefore never claims the committed target; the server continues offering that `WindowId` through the same restored-window path on the next client bootstrap.
 
+A deliberate new window uses the same order through [[crates/scribe-client/src/main.rs#PreparedWindowBackend#launch_if_opened]]: its backend dials only once the platform window exists, so a failed open leaves no server window holding a shell nobody can see, and a `NewWindow` action is reported failed once.
+
+The process bootstrap is the exception and still dials first, because the handshake and first shell overlap GPUI's GPU bring-up. If that first window fails to open, [[crates/scribe-client/src/main.rs#run_terminal_app]] quits from a foreground task and `main` exits non-zero after releasing the terminal singleton; without it the windowless process held the singleton and swallowed every later launch.
+
 The two fan-outs are mutually exclusive by construction. `other_windows` restores windows the server still holds sessions for; the `--restore-child` processes restore snapshots after the server itself died. Whichever one fires zeroes the other's count, so no window is ever opened twice.
 
 ### Hot Restart Reattach
