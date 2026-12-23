@@ -420,7 +420,16 @@ async fn accept_handoff_peer(
         let mut guard = listen_async.readable().await.map_err(|e| ScribeError::Io { source: e })?;
 
         match rustix::net::accept(listen_async.get_ref()) {
-            Ok(peer_fd) => break Ok(peer_fd),
+            Ok(peer_fd) => {
+                // accept(2) does not copy the listener's close-on-exec flag,
+                // so set it here to keep the peer socket out of every shell
+                // and helper forked while the handoff is in flight. A failure
+                // only leaves the fd inheritable; it must not end the listener.
+                if let Err(e) = set_cloexec_if_needed(&peer_fd) {
+                    warn!("handoff peer socket left inheritable: {e}");
+                }
+                break Ok(peer_fd);
+            }
             Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
                 guard.clear_ready();
             }
