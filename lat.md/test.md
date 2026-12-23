@@ -2268,10 +2268,14 @@ server that keeps writing after its bind-ready line, then runs
 the state-dir `upgrade.log` — `readlink` reports `(deleted)` if the log was
 unlinked underneath it. `just test-install-vulkan-guard` runs the harness in a
 disposable Debian container. The same offline fixture runs both AI-hook
-installers, requires unmatched Claude and Codex `SessionEnd` registrations and
-Codex's trusted-hash state, then drives malformed payloads through both
-adapters with a failing `python3` shim to prove each emits `state_cleared`
-without parsing the payload. Beads diagnostics run with a sanitized PATH,
+installers the way their callers do, with `--hook-source` and no
+`SCRIBE_INSTALL_PREFIX`, requires unmatched Claude and Codex `SessionEnd`
+registrations and Codex's trusted-hash state, then drives malformed payloads
+through both adapters with a failing `python3` shim to prove each emits
+`state_cleared` without parsing the payload. A second Claude run passes a
+relative `--hook-source=dist` and requires every registered command and the
+`statusLine` to name the absolute `dist` directory, while a run with neither
+flag nor variable must fall back to a packaged location. Beads diagnostics run with a sanitized PATH,
 proving lookup finds the target user's executable `~/.local/bin/bd` without
 running it; a forced miss must remain nonfatal and explain that boards stay
 hidden until `bd` is installed.

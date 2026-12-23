@@ -10,16 +10,44 @@ set -euo pipefail
 #
 # All Scribe hook commands resolve at runtime to:
 #   <install_prefix>/ai-hook-claude.sh <event-name>
-# where <install_prefix> is /usr/share/scribe, /usr/share/scribe-dev, the
-# macOS bundle Resources directory, or whatever
-# SCRIBE_INSTALL_PREFIX points to.
+# where <install_prefix> is the --hook-source directory, else whatever
+# SCRIBE_INSTALL_PREFIX points to, else /usr/share/scribe,
+# /usr/share/scribe-dev or the macOS bundle Resources directory.
 #
 # Idempotent: safe to run multiple times. Removes Scribe-owned hooks
 # installed by previous versions before rewriting. Non-Scribe hooks
 # (quill, plugins, the user's own) are preserved untouched.
 #
 # Usage:
-#   setup-claude-hooks.sh
+#   setup-claude-hooks.sh [--hook-source DIR]
+
+# Same parsing as setup-codex-hooks.sh: postinst, the macOS startup repair
+# and `just setup-claude` all name the install prefix with --hook-source.
+HOOK_SOURCE=""
+while [[ $# -gt 0 ]]; do
+    case "$1" in
+        --hook-source)
+            HOOK_SOURCE="${2:-}"
+            shift 2
+            ;;
+        --hook-source=*)
+            HOOK_SOURCE="${1#--hook-source=}"
+            shift
+            ;;
+        *)
+            shift
+            ;;
+    esac
+done
+
+if [[ -n "$HOOK_SOURCE" ]]; then
+    if [[ "$HOOK_SOURCE" != /* ]]; then
+        if RESOLVED_HOOK_SOURCE=$(cd "$HOOK_SOURCE" 2>/dev/null && pwd -P); then
+            HOOK_SOURCE="$RESOLVED_HOOK_SOURCE"
+        fi
+    fi
+    export SCRIBE_INSTALL_PREFIX="$HOOK_SOURCE"
+fi
 
 CLAUDE_DIR="${HOME}/.claude"
 SETTINGS="${CLAUDE_DIR}/settings.json"
