@@ -90,29 +90,47 @@ falls back to when the config is unreadable. Landed as commit `05cc12b`, bead
 `scribe-boug`; verified by five consecutive passes with
 `preserve_ai_scrollback = false` still set on disk.
 
+## Session start no longer reads the config file
+
+The pins above were a convention: every helper had to remember them, and two
+of the three other values the same path read were never pinned. The cause is
+now removed instead. `SessionManager` carries the config's per-session values
+as `SessionDefaults` (clamped scrollback depth, `preserve_ai_scrollback`, the
+OSC 52 clipboard policy), written at startup and by each applied
+`ConfigReloaded`, and stamps a copy on every session it creates or restores.
+`start_session` seeds the session's shared flags and its reader's clipboard
+policy from that stamp. `load_shared_scrollback_state`,
+`load_preserve_ai_scrollback_setting`, `load_scrollback_lines_setting` and
+`load_clipboard_policy_snapshot` are deleted, and both pins in
+`live_session_with_sink` went with them: a session built by
+`SessionManager::restore_from_handoff(.., scrollback)` starts from the config
+struct's own defaults at that depth, whatever is on disk.
+
+A test that needs other values passes them explicitly through
+`SessionManager::restore_with_defaults` (see `live_session_from_defaults` in
+`ipc_server.rs`).
+
 ## Remaining ambient reads
 
-The session-start path reads three more values from the user config:
-`terminal.scrollback_lines` (the other half of `load_shared_scrollback_state`),
-the OSC 52 clipboard policy (`load_clipboard_policy_snapshot`) and
-`terminal.env_persistence.enabled` (`env_persistence_enabled` in
-`session_manager.rs`).
+One read is left on the path a test can reach:
+`terminal.env_persistence.enabled`, read by `env_persistence_enabled` inside
+`SessionManager::create_session`. It is deliberately still a disk read. It is
+one half of a pair with the `EnvChanged` gate in `hook_ingress.rs`, which
+re-reads the file on every event so that disabling the feature stops persist
+writes even if no client sends `ConfigReloaded`; both fail safe to `false`.
+Serving the spawn half from the last applied config while the ingress half
+reads the file would let them disagree about one shell, so they move together
+or not at all.
 
-- `scrollback_lines` is pinned beside `preserve_ai_scrollback` in
-  `live_session_with_sink`, to the `10_000` its loader falls back to.
-- The clipboard policy belongs to the PTY reader task. A helper can reach it
-  only by queueing `ClipboardCommand::RefreshPolicy`, which the reader applies
-  at no fixed point relative to the first PTY bytes and which also runs the
-  image release check, so it is not pinned.
-- `env_persistence.enabled` is read inside `SessionManager::create_session`,
-  where a helper has nothing to pin. The helpers restore sessions from a
-  handoff and never get there. The one test that creates sessions through
-  dispatch does so as a remote desktop, whose restore selector is stripped
-  first, so the value reaches only the launch setup of the `/bin/cat` it spawns.
+Three tests create sessions through dispatch and so reach it:
+`a_create_answer_and_a_create_refusal_name_the_request_they_answer`,
+`a_fresh_remote_window_can_create_its_first_terminal_then_tabs_and_panes` and
+`explicit_close_forgets_the_sessions_env_store_state`. None names an env
+envelope, so the value only chooses the `SCRIBE_ENV_PERSIST` variable of the
+short-lived process each one spawns, and none asserts on it.
 
-No server test depends on any of the three. To check that on Linux, where the
-config directory follows `XDG_CONFIG_HOME`, run the suite against a hostile
-config:
+To check on Linux, where the config directory follows `XDG_CONFIG_HOME`, run
+the suite against a hostile config:
 
 ```bash
 mkdir -p /tmp/hostile/scribe
@@ -121,8 +139,18 @@ printf '[terminal]\nscrollback_lines = 1\npreserve_ai_scrollback = false\n\n[ter
 XDG_CONFIG_HOME=/tmp/hostile cargo test -p scribe-server
 ```
 
-Removing the `preserve_ai_scrollback` pin makes that run fail on the test from
-this incident, which is how to tell the hostile config is being read.
+It passes with no pin in any helper. To see exactly which tests still open the
+file, trace the test binary that run built (single-threaded, so each open
+lands under the test that made it):
+
+```bash
+cd crates/scribe-server
+XDG_CONFIG_HOME=/tmp/hostile strace -f -qq -e trace=openat \
+  -P /tmp/hostile/scribe/config.toml \
+  ../../target/debug/deps/scribe_server-<hash> --test-threads=1
+```
+
+On 2026-12-23 that showed eight opens, all from the three tests above.
 
 ## Rule
 
@@ -130,5 +158,6 @@ A unit test that constructs production objects inherits every ambient input
 those objects read. Before blaming load, timing, or the last commit, check
 whether the assertion depends on machine state — then reproduce on a clean
 checkout, which separates "my change broke it" from "this machine changed"
-in one step. Any new helper that builds a live session must pin the
-config-derived state it asserts on.
+in one step. Production code that a unit test can reach should be handed its
+config, not fetch it: a new per-session setting belongs on `SessionDefaults`,
+and a test that cares about it passes the value in.

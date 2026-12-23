@@ -1,11 +1,11 @@
 //! The handles a session's registry entry and its PTY reader task share.
 
 use super::{
-    Arc, AtomicBool, AtomicUsize, ClientWriter, InitialAttachment, Mutex, OwnedFd,
+    Arc, AtomicBool, AtomicUsize, ClientWriter, InitialAttachment, Mutex, Ordering, OwnedFd,
     SessionAttachment, SessionCommit, SessionExitGate, SessionImageState, SessionSearchCache,
-    SharedImageSharing, WriteHalf, initial_client_writer, load_shared_scrollback_state,
-    new_session_image_sharing,
+    SharedImageSharing, WriteHalf, initial_client_writer, new_session_image_sharing,
 };
+use crate::session_manager::SessionDefaults;
 
 /// One session's shared state, created once when the session starts. The
 /// [`LiveSession`](super::LiveSession) registry entry and the PTY reader task
@@ -68,6 +68,9 @@ pub struct SessionHandles {
 
 impl SessionHandles {
     /// Wrap the parts a session already owns and create the rest.
+    ///
+    /// The two config-backed flags start cleared; [`Self::seeded_from`] gives
+    /// them the values the session was built with before any clone is taken.
     pub(super) fn new(
         pty_write: WriteHalf<scribe_pty::async_fd::AsyncPtyFd>,
         resize_fd: OwnedFd,
@@ -79,7 +82,6 @@ impl SessionHandles {
         // the reader task keeps running detached when empty. A single sink here is
         // byte-identical to the pre-015 `Some(writer)` slot.
         let client_writer = initial_client_writer(initial_attachment.writer);
-        let (preserve_ai_scrollback, scrollback_lines) = load_shared_scrollback_state();
         Self {
             pty_write: Arc::new(Mutex::new(pty_write)),
             input_authority: Arc::default(),
@@ -94,8 +96,17 @@ impl SessionHandles {
             attachment: Arc::new(Mutex::new(initial_attachment.attached_ids.map(Arc::clone))),
             exit_gate: Arc::new(SessionExitGate::new()),
             has_focus: Arc::new(AtomicBool::new(false)),
-            preserve_ai_scrollback,
-            scrollback_lines,
+            preserve_ai_scrollback: Arc::default(),
+            scrollback_lines: Arc::default(),
         }
+    }
+
+    /// Start the config-backed flags from what the session manager stamped on
+    /// this session. Config reloads swap both in place afterwards.
+    #[must_use]
+    pub(super) fn seeded_from(self, defaults: &SessionDefaults) -> Self {
+        self.preserve_ai_scrollback.store(defaults.preserve_ai_scrollback, Ordering::Relaxed);
+        self.scrollback_lines.store(defaults.scrollback_lines, Ordering::Relaxed);
+        self
     }
 }

@@ -202,8 +202,8 @@ async fn run_normal_server(launchd_slot: Option<LaunchdSlot>) -> Result<(), Scri
     );
 
     let session_manager = {
-        let sm = session_manager::SessionManager::with_scrollback(
-            usize::try_from(cfg.scrollback_lines).unwrap_or(usize::MAX),
+        let sm = session_manager::SessionManager::with_session_defaults(
+            session_manager::SessionDefaults::from(&cfg),
         )
         .with_session_cap(fd_budget::session_cap());
         sm.set_shell_integration_enabled(cfg.shell_integration_enabled);
@@ -329,13 +329,14 @@ async fn run_upgrade_receiver(
         "handoff received — reconstructing sessions"
     );
 
-    // Reconstruct managers from handoff state.
-    let scrollback = usize::try_from(cfg.scrollback_lines).unwrap_or(usize::MAX);
+    // Reconstruct managers from handoff state. Each restored session starts
+    // from the config this process loaded, exactly as a fresh one would.
+    let session_defaults = session_manager::SessionDefaults::from(&cfg);
 
     // The create cap never drops a restored session: every handed-off session
     // is kept (up to `MAX_SESSIONS`), and only fresh creates wait for room.
     let session_manager = Arc::new(
-        session_manager::SessionManager::restore_from_handoff(&state, fds, scrollback)
+        session_manager::SessionManager::restore_with_defaults(&state, fds, session_defaults)
             .with_session_cap(fd_budget::session_cap()),
     );
     // Read back from the manager rather than from the payload: the restore
