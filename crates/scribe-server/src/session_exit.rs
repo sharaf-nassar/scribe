@@ -56,11 +56,12 @@
 //! the funnel. The master fds it passes share one open file description with
 //! the ones this process keeps, so any byte this process reads after a
 //! session's snapshot is a byte the successor never sees. [`ReaderPause`]
-//! raises a pause on every gate; each reader parks between chunks without
-//! issuing another `read()`, acknowledges, and stays parked until it is
-//! resumed (the handoff failed and this server keeps serving) or the process
-//! exits (the handoff succeeded). Unread output waits in the kernel's PTY
-//! buffer for whichever server reads next.
+//! raises a pause on every gate; each reader takes the output that is
+//! already arriving, parks between chunks without issuing another `read()`,
+//! acknowledges, and stays parked until it is resumed (the handoff failed and
+//! this server keeps serving) or the process exits (the handoff succeeded).
+//! Unread output waits in the kernel's PTY buffer for whichever server reads
+//! next, so for as long as the pause lasts no pane shows new output.
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};

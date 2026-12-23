@@ -14323,8 +14323,9 @@ pub async fn shutdown_pty_readers(live_sessions: &LiveSessionRegistry) {
 /// How long a handoff waits for the PTY readers to park before it snapshots
 /// regardless.
 ///
-/// A reader acknowledges on its next loop turn, so this only bites when one is
-/// wedged somewhere the pause cannot reach. Proceeding there costs that one
+/// A reader acknowledges once it has settled, at most [`PAUSE_SETTLE_MAX`]
+/// after its current chunk, so this only bites when one is wedged somewhere
+/// the pause cannot reach. Proceeding there costs that one
 /// session the output it reads after its snapshot — the behaviour every
 /// session had before the pause existed — which beats stalling the upgrade.
 pub const READER_PAUSE_TIMEOUT: std::time::Duration = READER_JOIN_TIMEOUT;
