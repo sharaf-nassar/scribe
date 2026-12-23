@@ -326,13 +326,15 @@ After attention dismissal leaves only a provider hint, prompt history, or task l
 
 On a CWD change that survives suppression, the server walks up from the working directory (depth limit 50) looking for `.git/HEAD`. It extracts the branch name from `ref: refs/heads/...` or returns the first 8 characters of a detached HEAD commit.
 
+The walk is blocking filesystem I/O, so async callers reach it through [[crates/scribe-server/src/ipc_server.rs#detect_git_branch_bounded]]: it runs on the blocking pool under a 2 s deadline. A directory on a mount that no longer answers (a hard NFS mount, an sshfs without keepalives) therefore costs a lookup the deadline once, never a Tokio worker, and the caller caches the "no branch" answer like any other. The walk itself cannot be cancelled, so [[crates/scribe-server/src/ipc_server.rs#ParkedGitWalks]] remembers it by directory: while it is still parked, every lookup of that directory answers "no branch" at once without starting another thread, and the entry is dropped when the walk returns so a recovered mount is walked again.
+
 The walk is memoized per session by the directory it was taken in — a `(session, cwd)` key, since the [[crates/scribe-server/src/ipc_server.rs#GitBranchCache|cache]] hangs off the live session. A CWD report that survives suppression names a different directory and therefore misses, which makes the report itself the invalidation signal; a 5 s TTL bounds how stale a cached answer can be for a session that never moves, since a `git checkout` from another terminal produces no report at all. "Not in a repository" is cached like any other answer. The metadata pipeline never holds the registry guard across the walk: it looks the entry up, releases the guard, walks, then stores. `ListSessions` shares the same cache, so a client polling the session list costs one walk per TTL window instead of one per read.
 
 Detection is skipped outright when the session's attached-sink set is empty. A detached session has nobody to render a branch, and the `SessionList` reply that precedes the next attach resolves it, so the walk would be pure waste.
 
 #### Branch Resolution in ListSessions
 
-A `SessionList` build splits branch resolution around its guards: the cache probe runs inline, and every miss is [[crates/scribe-server/src/ipc_server.rs#resolve_pending_git_branches|resolved]] once the live-session and workspace-manager read guards are released.
+A `SessionList` build splits branch resolution around its guards: the cache probe runs inline, and every miss is [[crates/scribe-server/src/ipc_server.rs#resolve_pending_git_branches|resolved]] once the live-session and workspace-manager read guards are released. The distinct directories are walked together, so the reply waits at most one walk deadline however many of them have stopped answering.
 
 Probing the memo is a path compare and a clone, so it stays under the guards; a miss is filesystem I/O and would otherwise block every registry and workspace writer for the length of the walk — the reply is built while holding both read guards, and the walk count scales with the number of panes in the window.
 
