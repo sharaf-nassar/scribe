@@ -149,7 +149,6 @@ fn protocol_name(protocol: GraphicsProtocol) -> &'static str {
 
 fn retained_bytes(ownership: ImageStorageOwnership) -> usize {
     ownership.pending_kitty_requested
-        + ownership.completed_kitty_requested
         + ownership.sixel_body_requested
         + ownership.kitty_decoded_requested
         + ownership.sixel_decoded_requested
