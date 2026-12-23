@@ -396,6 +396,9 @@ impl DisplayOnlyTerminal {
         if reshaped {
             self.term.resize(TerminalDimensions { columns, lines });
             self.bump_content_revision();
+            // Unconditional, unlike the repaint below: a live drag's range is
+            // in the old geometry too.
+            self.selection.clear();
         }
         let rebuilt = self.advance_output(bytes).needs_redraw;
         let trimmed = self.trim_history_without_publish(kept_rows) > 0;
@@ -430,9 +433,15 @@ impl DisplayOnlyTerminal {
 
     /// Commits an expired parser-side synchronized update at `now`, refreshing
     /// the content snapshot. Returns `true` when an update was flushed.
+    ///
+    /// The held bytes repaint the grid just as a committed frame does, so this
+    /// drops the selection under the same rule as [`Self::advance_output`].
     pub fn flush_parser_sync_timeout(&mut self, now: Instant) -> bool {
         if self.parser_sync_deadline().is_some_and(|deadline| deadline <= now) {
             self.output_processor.stop_sync(&mut self.term);
+            if !self.selection_dragging {
+                self.selection.clear();
+            }
             self.make_content();
             true
         } else {
@@ -578,12 +587,17 @@ impl DisplayOnlyTerminal {
     /// arrives right after as the `ScreenSnapshot` the caller requests. The
     /// content snapshot is rebuilt immediately so the very next frame paints at
     /// the new geometry instead of a grid the pane can no longer hold.
+    ///
+    /// Unconditionally drops the active selection, live drag included: its
+    /// range is in the old geometry, and a column it ends on may no longer
+    /// exist once the rows are narrower.
     pub fn resize(&mut self, columns: usize, lines: usize) {
         if columns == 0 || lines == 0 {
             return;
         }
         self.term.resize(TerminalDimensions { columns, lines });
         self.bump_content_revision();
+        self.selection.clear();
         self.make_content();
     }
 
@@ -2116,6 +2130,56 @@ mod tests {
         // drops exactly the rows the selection is anchored in.
         let dropped = terminal.trim_history(4);
         assert_eq!(dropped, 5);
+        assert!(!terminal.has_selection());
+        assert_eq!(terminal.selection_text(), None);
+    }
+
+    // @lat: [[test#GPUI Terminal Viewport#A resize drops a selection it can no longer address]]
+    #[gpui::test]
+    fn a_resize_drops_a_selection_it_can_no_longer_address() {
+        let mut terminal = DisplayOnlyTerminal::new(40, 4);
+        terminal.feed_output(b"expanded body text");
+
+        // A triple-click line selection ends on the last column, 39.
+        terminal.begin_selection(ViewportPoint { row: 0, col: 0 }, SelectionMode::Line);
+        terminal.end_selection_drag();
+        assert_eq!(terminal.selection_text().as_deref(), Some("expanded body text"));
+
+        // Half the columns go, so the range ends on a cell no row still has.
+        terminal.resize(20, 4);
+        assert!(!terminal.has_selection());
+        assert_eq!(terminal.selection_text(), None);
+
+        // A live drag is no exception, and neither is the reshape an
+        // authoritative rebuild performs: both ranges are in the old geometry.
+        terminal.begin_selection(ViewportPoint { row: 0, col: 0 }, SelectionMode::Line);
+        assert!(terminal.has_selection());
+        terminal.resize(10, 4);
+        assert!(!terminal.has_selection());
+
+        terminal.begin_selection(ViewportPoint { row: 0, col: 0 }, SelectionMode::Line);
+        assert!(terminal.has_selection());
+        assert!(terminal.rebuild(b"", 8, 4, usize::MAX));
+        assert!(!terminal.has_selection());
+        terminal.end_selection_drag();
+        assert_eq!(terminal.selection_text(), None);
+    }
+
+    // @lat: [[test#GPUI Terminal Viewport#A parser sync timeout clears a selection]]
+    #[gpui::test]
+    fn a_parser_sync_timeout_clears_a_selection() {
+        let mut terminal = DisplayOnlyTerminal::new(40, 3);
+        terminal.feed_output(b"before the update");
+        terminal.feed_output(b"\x1b[?2026h\x1b[H\x1b[2Jheld");
+        let deadline = terminal.parser_sync_deadline().expect("parser sync armed");
+
+        // The update is still held back, so the old row is what gets selected.
+        terminal.begin_selection(ViewportPoint { row: 0, col: 0 }, SelectionMode::Line);
+        terminal.end_selection_drag();
+        assert_eq!(terminal.selection_text().as_deref(), Some("before the update"));
+
+        // The flush repaints that row without a committed frame ever arriving.
+        assert!(terminal.flush_parser_sync_timeout(deadline));
         assert!(!terminal.has_selection());
         assert_eq!(terminal.selection_text(), None);
     }

@@ -4536,6 +4536,10 @@ A selection spanning two rows separated by a hard line break (no `WRAPLINE`) is 
 
  returns the selected text after a cell/word/line gesture and `None` for an empty selection.
 
+### Extraction skips cells the grid no longer holds
+
+A range wider or taller than the grid extracts only the cells that exist, and a range starting past the last column contributes nothing on that row, instead of indexing past the grid.
+
 ### Word drag extends by whole words
 
  in word mode extends the range by whole words from the double-click anchor to the drag point.
@@ -6937,6 +6941,18 @@ A line selection survives output that lands while a drag is still building it, t
 A selection anchored on the oldest surviving scrollback line is dropped outright when a trim actually removes rows, rather than being shifted to track them.
 
 [[crates/scribe-client/src/terminal.rs#DisplayOnlyTerminal#trim_history]] clears it because alacritty's `Line` addressing has no notion of a row that no longer exists — a selection left anchored above the new history floor would index past the ring buffer's surviving length on the next read.
+
+### A resize drops a selection it can no longer address
+
+A line selection ending on the last column is dropped outright when the pane loses columns, and a live drag is dropped with it, both on a local resize and on the reshape an authoritative rebuild performs.
+
+[[crates/scribe-client/src/terminal.rs#DisplayOnlyTerminal#resize]] clears it because the range is in the old geometry: narrower rows no longer have the cell it ends on, and the grid's indexing panics past a row's length.
+
+### A parser sync timeout clears a selection
+
+A selection made over a row while a synchronized update is held back is dropped when the update's timeout flushes the held bytes over it.
+
+[[crates/scribe-client/src/terminal.rs#DisplayOnlyTerminal#flush_parser_sync_timeout]] repaints the grid without a committed frame, so it applies the same rule as a repaint.
 
 ### A parse in flight blocks neither the registry nor a paint
 

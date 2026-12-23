@@ -129,20 +129,29 @@ fn selection_grid_i32(units: usize) -> i32 {
 /// cell characters.  Trailing spaces on each row are trimmed.  Rows that wrap
 /// into the next row (WRAPLINE flag set on the last cell) are joined without
 /// a newline; other row boundaries produce `'\n'`.
+///
+/// Total over any range: rows and columns the grid no longer holds are
+/// skipped rather than indexed, because the grid's `Index` impls panic past
+/// their bounds and a range can outlive the geometry it was made in.
 pub fn extract_text(term: &Term<VoidListener>, range: &SelectionRange) -> String {
     let (lo, hi) = range.normalized();
 
     let cols = term.grid().columns();
-    let last_col = Column(cols.saturating_sub(1));
     let mut out = String::new();
+    if cols == 0 {
+        return out;
+    }
+    let max_col = cols.saturating_sub(1);
+    let last_col = Column(max_col);
+    let last_row = hi.row.min(term.grid().bottommost_line().0);
     let mut prev_row: Option<i32> = None;
 
-    let mut row = lo.row;
-    while row <= hi.row {
+    let mut row = lo.row.max(term.grid().topmost_line().0);
+    while row <= last_row {
         let line_obj = Line(row);
 
         let col_start = if row == lo.row { lo.col } else { 0 };
-        let col_end = if row == hi.row { hi.col } else { cols.saturating_sub(1) };
+        let col_end = if row == hi.row { hi.col.min(max_col) } else { max_col };
 
         let mut line_buf = String::new();
         let mut col_idx = col_start;
@@ -654,6 +663,24 @@ mod tests {
         assert!(range.contains_cell(1, 0));
         assert!(range.contains_cell(2, 4));
         assert!(!range.contains_cell(2, 5));
+    }
+
+    // @lat: [[test#GPUI Terminal Selection#Extraction skips cells the grid no longer holds]]
+    #[gpui::test]
+    fn extraction_skips_cells_the_grid_no_longer_holds() {
+        let term = term_with_output(10, 3, b"first\r\nsecond");
+
+        // A line selection made when the grid was 40 columns wide.
+        let wide = SelectionRange::line(point(0, 0), point(0, 39));
+        assert_eq!(extract_text(&term, &wide), "first");
+
+        // Rows above the scrollback floor and below the screen.
+        let tall = SelectionRange::cell(point(-5, 3), point(10, 2));
+        assert_eq!(extract_text(&term, &tall), "first\nsecond\n");
+
+        // A range that starts past the last column selects nothing on that row.
+        let beyond = SelectionRange::cell(point(0, 20), point(1, 2));
+        assert_eq!(extract_text(&term, &beyond), "\nsec");
     }
 
     // @lat: [[test#GPUI Terminal Selection#Selection state copies on select]]
