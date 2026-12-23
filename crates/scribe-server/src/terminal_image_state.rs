@@ -1876,6 +1876,8 @@ impl SessionTerminal {
                     protocol: GraphicsProtocol::Kitty,
                     category: GraphicsFailureCategory::TruncatedSequence,
                     limit: None,
+                    image_id: pending.controls.image_id,
+                    placement_id: pending.controls.placement_id,
                     // The transfer's first chunk set the quiet level for every
                     // chunk that followed, including the ones that never came.
                     quiet: pending.controls.quiet,
@@ -2488,7 +2490,7 @@ impl SessionTerminal {
     ) -> Result<(), SessionTerminalError> {
         if !self.images_enabled {
             let reason = TerminalImageRejectionReason::PolicyDisabled;
-            let failure = kitty_failure(range, reason, self.transfer_quiet(&command));
+            let failure = kitty_failure(range, reason, self.reply_address(&command));
             return self.stage_policy_disabled(failure, staged);
         }
         match self.prepare_kitty_transfer(range, &command, staged)? {
@@ -2515,12 +2517,12 @@ impl SessionTerminal {
         ));
         let requested_bytes = u64::try_from(command.payload().len()).unwrap_or(u64::MAX);
         let request = self.decode_request(target, requested_bytes);
-        let quiet = self.transfer_quiet(&command);
+        let reply = self.reply_address(&command);
         let permit = match self.admit_decode(&request) {
             Ok(permit) => permit,
             Err(error) => {
                 return self.reject_decode_admission(
-                    FailureSite { protocol: GraphicsProtocol::Kitty, range, quiet },
+                    FailureSite { protocol: GraphicsProtocol::Kitty, range, reply },
                     error,
                     staged,
                 );
@@ -2531,7 +2533,7 @@ impl SessionTerminal {
         }) {
             Ok(budget) => budget,
             Err(error) => {
-                self.reject_kitty_decode(range, error, quiet, staged)?;
+                self.reject_kitty_decode(range, error, reply, staged)?;
                 return Ok(());
             }
         };
@@ -2543,7 +2545,7 @@ impl SessionTerminal {
             .push_chunk(command.payload(), more, &mut budget)
             .map_err(kitty_boundary_error);
         if let Err(error) = push_result {
-            self.reject_kitty_decode(range, error, quiet, staged)?;
+            self.reject_kitty_decode(range, error, reply, staged)?;
             return Ok(());
         }
         if let Some(pending) = self.pending_kitty_decode.as_mut() {
@@ -2608,8 +2610,9 @@ impl SessionTerminal {
             Err(DecodeBoundaryError::Protocol(reason)) => {
                 staged.completed_kitty_transfer = self.pending_kitty_decode.take();
                 // `command` already adopted the transfer's controls above, so
-                // its quiet level is the transfer's own.
-                self.append_decode_failure(kitty_failure(range, reason, command.quiet), staged)?;
+                // its quiet level and identifiers are the transfer's own.
+                let reply = ReplyAddress::of(&command);
+                self.append_decode_failure(kitty_failure(range, reason, reply), staged)?;
                 return Ok(());
             }
         };
@@ -2660,29 +2663,34 @@ impl SessionTerminal {
         &mut self,
         range: RawByteRange,
         error: DecodeBoundaryError,
-        quiet: u8,
+        reply: ReplyAddress,
         staged: &mut StagedRead,
     ) -> Result<(), SessionTerminalError> {
         match error {
             DecodeBoundaryError::Storage(error) => Err(SessionTerminalError::Storage(error)),
             DecodeBoundaryError::Protocol(reason) => {
                 staged.completed_kitty_transfer = self.pending_kitty_decode.take();
-                self.append_decode_failure(kitty_failure(range, reason, quiet), staged)
+                self.append_decode_failure(kitty_failure(range, reason, reply), staged)
             }
         }
     }
 
-    /// The quiet level a failure on `command` must honor.
+    /// How a failure on `command` must be answered.
     ///
     /// A continuation chunk may omit every control, so a chunk that does not
-    /// spell `q=` inherits the level its transfer's first chunk set — the same
-    /// adoption a completed boundary performs through
+    /// spell `q=`, `i=` or `p=` inherits what its transfer's first chunk set —
+    /// the same adoption a completed boundary performs through
     /// [`scribe_pty::graphics_framing::KittyCommand::adopt_transfer_controls`].
-    fn transfer_quiet(&self, command: &KittyCommand) -> u8 {
-        if command.control_present(b'q') {
-            return command.quiet;
+    fn reply_address(&self, command: &KittyCommand) -> ReplyAddress {
+        let own = ReplyAddress::of(command);
+        let Some(first) = self.pending_kitty_decode.as_ref().map(|pending| pending.controls) else {
+            return own;
+        };
+        ReplyAddress {
+            image_id: own.image_id.or(first.image_id),
+            placement_id: own.placement_id.or(first.placement_id),
+            quiet: if command.control_present(b'q') { own.quiet } else { first.quiet },
         }
-        self.pending_kitty_decode.as_ref().map_or(command.quiet, |pending| pending.controls.quiet)
     }
 
     fn prepare_kitty_transfer(
@@ -2695,10 +2703,10 @@ impl SessionTerminal {
             if pending.controls.accepts_continuation(command) {
                 return Ok(KittyTransferPreparation::Ready);
             }
-            let quiet = self.transfer_quiet(command);
+            let reply = self.reply_address(command);
             staged.completed_kitty_transfer = self.pending_kitty_decode.take();
             self.append_decode_failure(
-                kitty_failure(range, TerminalImageRejectionReason::MalformedControl, quiet),
+                kitty_failure(range, TerminalImageRejectionReason::MalformedControl, reply),
                 staged,
             )?;
             return Ok(KittyTransferPreparation::HandledFailure);
@@ -2711,21 +2719,22 @@ impl SessionTerminal {
         }
         let Some(params) = kitty_decode_params(command) else {
             let reason = TerminalImageRejectionReason::MalformedControl;
-            self.append_decode_failure(kitty_failure(range, reason, command.quiet), staged)?;
+            let reply = ReplyAddress::of(command);
+            self.append_decode_failure(kitty_failure(range, reason, reply), staged)?;
             return Ok(KittyTransferPreparation::HandledFailure);
         };
-        let transfer = match KittyTransfer::new(params, self.policy.limits)
-            .map_err(kitty_boundary_error)
-        {
-            Ok(transfer) => transfer,
-            Err(DecodeBoundaryError::Storage(error)) => {
-                return Err(SessionTerminalError::Storage(error));
-            }
-            Err(DecodeBoundaryError::Protocol(reason)) => {
-                self.append_decode_failure(kitty_failure(range, reason, command.quiet), staged)?;
-                return Ok(KittyTransferPreparation::HandledFailure);
-            }
-        };
+        let transfer =
+            match KittyTransfer::new(params, self.policy.limits).map_err(kitty_boundary_error) {
+                Ok(transfer) => transfer,
+                Err(DecodeBoundaryError::Storage(error)) => {
+                    return Err(SessionTerminalError::Storage(error));
+                }
+                Err(DecodeBoundaryError::Protocol(reason)) => {
+                    let reply = ReplyAddress::of(command);
+                    self.append_decode_failure(kitty_failure(range, reason, reply), staged)?;
+                    return Ok(KittyTransferPreparation::HandledFailure);
+                }
+            };
         self.pending_kitty_decode = Some(PendingKittyDecode {
             transfer,
             controls: command.controls(),
@@ -2761,7 +2770,11 @@ impl SessionTerminal {
             Err(error) => {
                 staged.sixel_body = StagedStorage::Clear;
                 return self.reject_decode_admission(
-                    FailureSite { protocol: GraphicsProtocol::Sixel, range, quiet: 0 },
+                    FailureSite {
+                        protocol: GraphicsProtocol::Sixel,
+                        range,
+                        reply: ReplyAddress::NONE,
+                    },
                     error,
                     staged,
                 );
@@ -3255,13 +3268,37 @@ struct SeamFailure {
     reason: TerminalImageRejectionReason,
 }
 
-/// Where a failure happened and the `q=` level its reply must honor, for a
-/// caller that learns the reason only after it knows the site.
+/// How a failed Kitty command is answered: the identifiers its reply echoes
+/// and the `q=` level it honors.
+#[derive(Clone, Copy)]
+struct ReplyAddress {
+    image_id: Option<u32>,
+    placement_id: Option<u32>,
+    quiet: u8,
+}
+
+impl ReplyAddress {
+    /// No identifier and the loud default: what Sixel, which has neither a
+    /// `q=` operand nor a protocol reply, always carries.
+    const NONE: Self = Self { image_id: None, placement_id: None, quiet: 0 };
+
+    /// What `command` itself spelled.
+    const fn of(command: &KittyCommand) -> Self {
+        Self {
+            image_id: command.image_id,
+            placement_id: command.placement_id,
+            quiet: command.quiet,
+        }
+    }
+}
+
+/// Where a failure happened and how its reply is addressed, for a caller that
+/// learns the reason only after it knows the site.
 #[derive(Clone, Copy)]
 struct FailureSite {
     protocol: GraphicsProtocol,
     range: RawByteRange,
-    quiet: u8,
+    reply: ReplyAddress,
 }
 
 impl FailureSite {
@@ -3272,26 +3309,29 @@ impl FailureSite {
                 protocol: self.protocol,
                 category: rejection_category(reason),
                 limit: None,
-                quiet: self.quiet,
+                quiet: self.reply.quiet,
+                image_id: self.reply.image_id,
+                placement_id: self.reply.placement_id,
             },
             reason,
         }
     }
 }
 
-/// One Kitty failure boundary carrying the `q=` level its reply must honor.
+/// One Kitty failure boundary carrying how its reply must be addressed.
 fn kitty_failure(
     range: RawByteRange,
     reason: TerminalImageRejectionReason,
-    quiet: u8,
+    reply: ReplyAddress,
 ) -> SeamFailure {
-    FailureSite { protocol: GraphicsProtocol::Kitty, range, quiet }.failure(reason)
+    FailureSite { protocol: GraphicsProtocol::Kitty, range, reply }.failure(reason)
 }
 
 /// One Sixel failure boundary. Sixel has no `q=` operand and owes no protocol
 /// reply, so it always takes the loud default.
 fn sixel_failure(range: RawByteRange, reason: TerminalImageRejectionReason) -> SeamFailure {
-    FailureSite { protocol: GraphicsProtocol::Sixel, range, quiet: 0 }.failure(reason)
+    FailureSite { protocol: GraphicsProtocol::Sixel, range, reply: ReplyAddress::NONE }
+        .failure(reason)
 }
 
 fn sixel_boundary_error(error: &SixelDecodeError) -> DecodeBoundaryError {
@@ -4740,7 +4780,7 @@ mod failure_reason_tests {
                 GraphicsFailureCategory::QuotaExceeded
             )]
         );
-        assert_eq!(replies(&timed_out), ["\x1b_G;ETIMEDOUT\x1b\\"]);
+        assert_eq!(replies(&timed_out), ["\x1b_Gi=7;ETIMEDOUT\x1b\\"]);
 
         let starved = TerminalImageProcessPolicy::with_work_ceiling_for_validation(1);
         let mut images = PtyTerminalImageState::new(starved);
@@ -4752,7 +4792,7 @@ mod failure_reason_tests {
                 GraphicsFailureCategory::QuotaExceeded
             )]
         );
-        assert_eq!(replies(&over_budget), ["\x1b_G;ENOSPC\x1b\\"]);
+        assert_eq!(replies(&over_budget), ["\x1b_Gi=7;ENOSPC\x1b\\"]);
     }
 
     /// Sixel failures carry the same exact reasons and still owe no reply.
@@ -4774,7 +4814,7 @@ mod failure_reason_tests {
     #[test]
     fn a_framing_failure_keeps_the_reason_its_category_names() {
         let mut images = PtyTerminalImageState::new(TerminalImageProcessPolicy::v1());
-        let commit = images.process_bytes(b"\x1b_Ga=T,t=f;\x1b\\").expect("the read frames");
+        let commit = images.process_bytes(b"\x1b_Ga=T,t=f,i=4;\x1b\\").expect("the read frames");
         assert_eq!(
             failures(&commit),
             [(
@@ -4782,6 +4822,6 @@ mod failure_reason_tests {
                 GraphicsFailureCategory::UnsupportedTransport
             )]
         );
-        assert_eq!(replies(&commit), ["\x1b_G;ENOSYS\x1b\\"]);
+        assert_eq!(replies(&commit), ["\x1b_Gi=4;ENOSYS\x1b\\"]);
     }
 }
