@@ -1027,10 +1027,17 @@ mod tests {
 
     #[test]
     fn a_touched_tracking_ref_identifies_its_remote_but_a_shared_tag_does_not() {
+        // The detector reports the push URL as Git resolves it, which applies
+        // the developer's own `url.<base>.insteadOf` rules. Those commonly
+        // rewrite github.com between SSH and HTTPS, so the URLs asserted on
+        // here live on a reserved host no such rule names.
+        const FETCH_URL: &str = "https://git.scribe-fixture.invalid/fork/example";
+        const PUSH_URL: &str = "git@git.scribe-fixture.invalid:fork/pushed.git";
+        const SECOND_PUSH_URL: &str = "git@git.scribe-fixture.invalid:other/repo";
         let fixture = Fixture::new();
         let work = &fixture.work;
-        run(work, ["remote", "add", "fork", "https://github.com/fork/example"]);
-        run(work, ["remote", "set-url", "--push", "fork", "git@github.com:fork/pushed.git"]);
+        run(work, ["remote", "add", "fork", FETCH_URL]);
+        run(work, ["remote", "set-url", "--push", "fork", PUSH_URL]);
         run(work, ["update-ref", "refs/remotes/fork/main", "HEAD"]);
         run(work, ["tag", "-a", "release", "-m", "release"]);
         let repo = Repository::discover(work).expect("discover").expect("repo");
@@ -1042,10 +1049,10 @@ mod tests {
         let events = detect_pushes(&repo, &snapshot, &snapshot, Some(&paths));
         assert_eq!(events.len(), 1);
         assert_eq!(events[0].remote_repository.remote_name, "fork");
-        assert_eq!(events[0].remote_repository.push_url, "git@github.com:fork/pushed.git");
+        assert_eq!(events[0].remote_repository.push_url, PUSH_URL);
         assert!(events[0].same_oid_generation);
 
-        run(work, ["remote", "set-url", "--add", "--push", "fork", "git@github.com:other/repo"]);
+        run(work, ["remote", "set-url", "--add", "--push", "fork", SECOND_PUSH_URL]);
         let ambiguous = logical_snapshot(&repo).expect("multiple push URLs");
         assert!(detect_pushes(&repo, &snapshot, &ambiguous, Some(&paths)).is_empty());
     }
