@@ -1077,6 +1077,8 @@ The wait for acknowledgements is bounded by [[crates/scribe-server/src/ipc_serve
 
 [[crates/scribe-server/src/session_exit.rs#ReaderPause]] resumes every reader when dropped, which covers each failed attempt (refused version, serialization or transfer error, missing ACK) and a cancelled handoff future. Only the successor's ACK commits it. Committed readers stay parked until the process exits and never enter the exit funnel, so no `SessionExited` is published for a session that moved. Cancellation still wins over a pause, so a close or shutdown during one stops the reader normally.
 
+The child-exit watcher's drain grace does not run while a pause is in force ([[crates/scribe-server/src/ipc_server.rs#wait_for_reader_drain]]). A parked reader drains nothing, so the 2 s grace would otherwise expire against it and a failed handoff would finalize the session with its last output unread. On a committed handoff the pause never lifts and the old server never finalizes the session: the successor reads the tail left in the PTY and reports the exit when its own reader reaches the end of the stream.
+
 The pause covers PTY bytes only. Resizes, hook events, and sessions created by a still-connected client after the snapshot are not held back, and the text parser's partial escape state does not travel (the settle above makes a split sequence at the boundary unlikely, not impossible). The crash-recovery dump shares the collector but never pauses.
 
 ### Defuse Strategy
