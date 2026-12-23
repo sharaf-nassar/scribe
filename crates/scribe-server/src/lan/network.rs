@@ -308,12 +308,21 @@ pub enum TrustedNetworksError {
     NonServerOwnedStore,
     #[error("current network is unidentifiable: {0}")]
     Unidentifiable(#[from] NetworkFingerprintError),
+    #[error(
+        "the trusted-networks store on disk could not be read, so it is left untouched and \
+         nothing is saved until that file is repaired or moved away"
+    )]
+    Unreadable,
 }
 
 /// The trusted-networks activation store. Loaded once; every mutation writes
 /// the whole document back atomically with owner-private permissions.
 pub struct TrustedNetworksStore {
     path: Option<PathBuf>,
+    /// The file at `path` is there but this build could not read it. The store
+    /// then trusts no network and refuses every write: trusting one network
+    /// must not replace a file nobody read with a one-record document.
+    unreadable: bool,
     data: PersistedTrustedNetworks,
 }
 
@@ -324,17 +333,28 @@ pub type SharedTrustedNetworks = Arc<Mutex<TrustedNetworksStore>>;
 impl TrustedNetworksStore {
     /// Load the store from the state directory, falling back to an empty store
     /// (with a warning) on any read/parse error so a corrupt file never wedges
-    /// startup.
+    /// startup. A file that could not be read is left exactly as it is: see
+    /// [`TrustedNetworksError::Unreadable`].
     pub fn load() -> Self {
-        let path = current_state_dir().map(|dir| dir.join(TRUSTED_NETWORKS_FILE));
-        let data = match Self::read(path.as_deref()) {
-            Ok(data) => data,
+        Self::open(current_state_dir().map(|dir| dir.join(TRUSTED_NETWORKS_FILE)))
+    }
+
+    /// The store kept at `path`. With no path it lives in memory and cannot
+    /// persist.
+    fn open(path: Option<PathBuf>) -> Self {
+        let (data, unreadable) = match Self::read(path.as_deref()) {
+            Ok(data) => (data, false),
             Err(error) => {
-                tracing::warn!(%error, "failed to load trusted networks; using empty store");
-                PersistedTrustedNetworks::default()
+                tracing::warn!(
+                    %error,
+                    ?path,
+                    "failed to load trusted networks; using an empty store and leaving the \
+                     file untouched, so nothing is saved until it is repaired or moved away"
+                );
+                (PersistedTrustedNetworks::default(), true)
             }
         };
-        Self { path, data }
+        Self { path, unreadable, data }
     }
 
     fn read(path: Option<&Path>) -> Result<PersistedTrustedNetworks, TrustedNetworksError> {
@@ -427,6 +447,9 @@ impl TrustedNetworksStore {
 
     fn persist(&mut self, next: PersistedTrustedNetworks) -> Result<(), TrustedNetworksError> {
         let path = self.path.as_deref().ok_or(TrustedNetworksError::NoStateDir)?;
+        if self.unreadable {
+            return Err(TrustedNetworksError::Unreadable);
+        }
         write_toml_atomic(path, &next)?;
         self.data = next;
         Ok(())
@@ -549,4 +572,76 @@ fn unix_time_ms() -> u64 {
         .as_millis()
         .try_into()
         .unwrap_or(u64::MAX)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    use super::*;
+
+    fn scratch_file(tag: &str) -> PathBuf {
+        let nanos = SystemTime::now().duration_since(UNIX_EPOCH).expect("clock").as_nanos();
+        let dir = std::env::temp_dir()
+            .join(format!("scribe-trusted-networks-{tag}-{}-{nanos}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("create scratch dir");
+        dir.join(TRUSTED_NETWORKS_FILE)
+    }
+
+    /// The document trusting one more network, as `add_current` builds it once
+    /// it has fingerprinted the network this machine is on.
+    fn trusting(store: &TrustedNetworksStore, id: &str) -> PersistedTrustedNetworks {
+        let mut next = store.data.clone();
+        next.networks.push(TrustedNetwork {
+            id: id.to_owned(),
+            label: "Home".to_owned(),
+            gateway_mac: "aa:bb:cc:dd:ee:ff".to_owned(),
+            subnet_cidr: "192.168.1.0/24".to_owned(),
+            gateway_ip: None,
+            ssid: None,
+            added_at: 7,
+        });
+        next
+    }
+
+    #[test]
+    fn trusted_networks_survive_a_reload() {
+        let path = scratch_file("round-trip");
+        let mut store = TrustedNetworksStore::open(Some(path.clone()));
+        assert!(store.list().is_empty());
+        for id in ["home", "office"] {
+            let next = trusting(&store, id);
+            store.persist(next).expect("persist");
+        }
+
+        let mut reloaded = TrustedNetworksStore::open(Some(path.clone()));
+        let ids: Vec<_> = reloaded.list().into_iter().map(|network| network.id).collect();
+        assert_eq!(ids, ["home", "office"]);
+        assert!(reloaded.remove("home").expect("remove"));
+        assert!(!reloaded.remove("home").expect("remove an unknown network"));
+        let last = TrustedNetworksStore::open(Some(path));
+        assert_eq!(last.list().len(), 1);
+    }
+
+    /// A file this build cannot read still holds the user's trusted networks.
+    /// The store trusts none, and trusting one does not replace that file
+    /// with a document holding one network.
+    #[test]
+    fn a_file_that_could_not_be_read_is_never_overwritten() {
+        let newer = "version = 2\nowner = \"server\"\nupdated_at_ms = 5\n";
+        let foreign = "version = 1\nowner = \"someone\"\nupdated_at_ms = 5\n";
+        for (tag, unread) in [("typo", "version = "), ("newer", newer), ("foreign", foreign)] {
+            let path = scratch_file(tag);
+            std::fs::write(&path, unread).expect("write the unreadable store");
+            let mut store = TrustedNetworksStore::open(Some(path.clone()));
+            assert!(store.list().is_empty());
+            let next = trusting(&store, "home");
+            let refused = store.persist(next);
+            assert!(matches!(refused, Err(TrustedNetworksError::Unreadable)), "{tag}: {refused:?}");
+            assert!(store.list().is_empty(), "{tag}: nothing was saved");
+            assert_eq!(std::fs::read_to_string(&path).expect("read back"), unread, "{tag}");
+            let files = std::fs::read_dir(path.parent().expect("parent")).expect("list").count();
+            assert_eq!(files, 1, "{tag}: no temporary file is left beside the store");
+        }
+    }
 }

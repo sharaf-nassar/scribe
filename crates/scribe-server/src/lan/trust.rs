@@ -156,6 +156,11 @@ pub enum TrustedDevicesError {
     UnsupportedVersion(u32),
     #[error("trusted-devices store owner is not server-owned")]
     NonServerOwnedStore,
+    #[error(
+        "the trusted-devices store on disk could not be read, so it is left untouched and \
+         nothing is saved until that file is repaired or moved away"
+    )]
+    Unreadable,
 }
 
 /// The trusted-devices pin store. Loaded once; every mutation rebuilds the whole
@@ -163,23 +168,38 @@ pub enum TrustedDevicesError {
 /// atomically with owner-private permissions.
 pub struct TrustedDevicesStore {
     path: Option<PathBuf>,
+    /// The file at `path` is there but this build could not read it. The store
+    /// then trusts nobody and refuses every write: an approval must not replace
+    /// a file nobody read with a one-record document.
+    unreadable: bool,
     data: PersistedTrustedDevices,
 }
 
 impl TrustedDevicesStore {
     /// Load the store from the state directory, falling back to an empty store
     /// (with a warning) on any read/parse error so a corrupt file never wedges
-    /// startup or silently trusts a stranger.
+    /// startup or silently trusts a stranger. A file that could not be read is
+    /// left exactly as it is: see [`TrustedDevicesError::Unreadable`].
     pub fn load() -> Self {
-        let path = current_state_dir().map(|dir| dir.join(TRUSTED_DEVICES_FILE));
-        let data = match Self::read(path.as_deref()) {
-            Ok(data) => data,
+        Self::open(current_state_dir().map(|dir| dir.join(TRUSTED_DEVICES_FILE)))
+    }
+
+    /// The store kept at `path`. With no path it lives in memory and cannot
+    /// persist.
+    fn open(path: Option<PathBuf>) -> Self {
+        let (data, unreadable) = match Self::read(path.as_deref()) {
+            Ok(data) => (data, false),
             Err(error) => {
-                tracing::warn!(%error, "failed to load trusted devices; using empty store");
-                PersistedTrustedDevices::default()
+                tracing::warn!(
+                    %error,
+                    ?path,
+                    "failed to load trusted devices; using an empty store and leaving the \
+                     file untouched, so nothing is saved until it is repaired or moved away"
+                );
+                (PersistedTrustedDevices::default(), true)
             }
         };
-        Self { path, data }
+        Self { path, unreadable, data }
     }
 
     fn read(path: Option<&Path>) -> Result<PersistedTrustedDevices, TrustedDevicesError> {
@@ -287,6 +307,9 @@ impl TrustedDevicesStore {
 
     fn persist(&mut self, next: PersistedTrustedDevices) -> Result<(), TrustedDevicesError> {
         let path = self.path.as_deref().ok_or(TrustedDevicesError::NoStateDir)?;
+        if self.unreadable {
+            return Err(TrustedDevicesError::Unreadable);
+        }
         write_toml_atomic(path, &next)?;
         self.data = next;
         Ok(())
@@ -592,4 +615,84 @@ fn private_temp_path(path: &Path) -> PathBuf {
     let file_name =
         path.file_name().and_then(|name| name.to_str()).unwrap_or("lan_trusted_devices");
     path.with_file_name(format!(".{file_name}.{}.{}.tmp", std::process::id(), unix_time_ms()))
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    use super::*;
+
+    fn scratch_file(tag: &str) -> PathBuf {
+        let nanos = SystemTime::now().duration_since(UNIX_EPOCH).expect("clock").as_nanos();
+        let dir = std::env::temp_dir()
+            .join(format!("scribe-trusted-devices-{tag}-{}-{nanos}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("create scratch dir");
+        dir.join(TRUSTED_DEVICES_FILE)
+    }
+
+    fn phone(id: u8, name: &str) -> ApprovalRequest {
+        ApprovalRequest {
+            device_id: [id; DEVICE_ID_LEN],
+            cert_der: vec![id; 4],
+            device_name: name.to_owned(),
+            network_label: "Home".to_owned(),
+            network_id: None,
+            name_collision: false,
+        }
+    }
+
+    #[test]
+    fn approvals_and_revokes_survive_a_reload() {
+        let path = scratch_file("round-trip");
+        let mut store = TrustedDevicesStore::open(Some(path.clone()));
+        assert!(store.list().is_empty());
+        let first = store.approve(&phone(1, "Phone")).expect("approve");
+        store.approve(&phone(2, "Tablet")).expect("approve a second device");
+
+        let mut reloaded = TrustedDevicesStore::open(Some(path.clone()));
+        assert!(
+            reloaded.is_trusted(&[1; DEVICE_ID_LEN]) && reloaded.is_trusted(&[2; DEVICE_ID_LEN])
+        );
+        assert!(reloaded.name_collision("Tablet"));
+        // Approving again renames the device and keeps when it was first seen.
+        let again = reloaded.approve(&phone(1, "Renamed")).expect("approve again");
+        assert_eq!(again.approved_at, first.approved_at);
+        assert_eq!(reloaded.label_for(&[1; DEVICE_ID_LEN]).as_deref(), Some("Renamed"));
+        assert_eq!(reloaded.list().len(), 2);
+
+        assert!(reloaded.revoke(&[1; DEVICE_ID_LEN]).expect("revoke"));
+        assert!(!reloaded.revoke(&[1; DEVICE_ID_LEN]).expect("revoke an unknown device"));
+        let last = TrustedDevicesStore::open(Some(path));
+        assert!(!last.is_trusted(&[1; DEVICE_ID_LEN]) && last.is_trusted(&[2; DEVICE_ID_LEN]));
+    }
+
+    /// A file this build cannot read still holds the user's approved devices.
+    /// The store trusts nobody, and the next approval does not replace that
+    /// file with a document holding one device.
+    #[test]
+    fn a_file_that_could_not_be_read_is_never_overwritten() {
+        let newer = "version = 2\nowner = \"server\"\nupdated_at_ms = 5\n";
+        let foreign = "version = 1\nowner = \"someone\"\nupdated_at_ms = 5\n";
+        for (tag, unread) in [("typo", "version = "), ("newer", newer), ("foreign", foreign)] {
+            let path = scratch_file(tag);
+            std::fs::write(&path, unread).expect("write the unreadable store");
+            let mut store = TrustedDevicesStore::open(Some(path.clone()));
+            assert!(store.list().is_empty());
+            let refused = store.approve(&phone(1, "Phone"));
+            assert!(matches!(refused, Err(TrustedDevicesError::Unreadable)), "{tag}: {refused:?}");
+            assert!(!store.is_trusted(&[1; DEVICE_ID_LEN]), "{tag}: nothing was saved");
+            assert_eq!(std::fs::read_to_string(&path).expect("read back"), unread, "{tag}");
+            let files = std::fs::read_dir(path.parent().expect("parent")).expect("list").count();
+            assert_eq!(files, 1, "{tag}: no temporary file is left beside the store");
+        }
+    }
+
+    #[test]
+    fn a_store_with_no_file_behind_it_cannot_persist() {
+        let mut store = TrustedDevicesStore::open(None);
+        let refused = store.approve(&phone(1, "Phone"));
+        assert!(matches!(refused, Err(TrustedDevicesError::NoStateDir)));
+        assert!(!store.is_trusted(&[1; DEVICE_ID_LEN]));
+    }
 }
