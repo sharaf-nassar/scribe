@@ -1,5 +1,8 @@
 #!/bin/bash
 # e2e-timeout: 420
+# e2e-env: SCRIBE_SHARE_TAP=1
+# e2e-env: SCRIBE_SHARE_TAP_DROP_BEADS_BOARD=1
+# e2e-docker: -v ./.impeccable/mocks/a2a3-contract.json:/contract/a2a3-contract.json:ro
 [ "${SCRIBE_E2E_SANDBOX:-0}" = "1" ] || {
     echo "FATAL: Docker E2E only" >&2
     exit 99

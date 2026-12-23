@@ -1,5 +1,7 @@
 #!/bin/bash
 [ "${SCRIBE_E2E_SANDBOX:-0}" = "1" ] || { echo "FATAL: this script only runs inside the scribe e2e container (use just e2e-func / e2e-visual)." >&2; exit 99; }
+# e2e-timeout: 600
+# e2e-config: terminal-links-config.toml
 # Scripted E2E: Ctrl+clicking a link in the terminal opens it.
 #
 # The whole feature only exists at the app level. Detection is unit-tested

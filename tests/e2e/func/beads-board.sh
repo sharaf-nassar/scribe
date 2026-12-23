@@ -1,5 +1,8 @@
 #!/bin/bash
 [ "${SCRIBE_E2E_SANDBOX:-0}" = "1" ] || { echo "FATAL: this script only runs inside the scribe e2e container (use just e2e-func)." >&2; exit 99; }
+# e2e-timeout: 1500
+# e2e-env: SCRIBE_SHARE_TAP=1
+# e2e-docker: -v ./.impeccable/mocks/a2a3-contract.json:/mocks/a2a3-contract.json:ro
 # @lat: [[test#Test Harness#E2E Functional Tests#Real Beads Board Refresh]]
 set -euo pipefail
 

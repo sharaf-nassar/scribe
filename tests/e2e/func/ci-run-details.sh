@@ -1,5 +1,6 @@
 #!/bin/bash
 # e2e-timeout: 50
+# e2e-env: SCRIBE_GITHUB_API_URL=http://127.0.0.1:8098
 [ "${SCRIBE_E2E_SANDBOX:-0}" = "1" ] || { echo "FATAL: Docker E2E only" >&2; exit 99; }
 set -euo pipefail
 

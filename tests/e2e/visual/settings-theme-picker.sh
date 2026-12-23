@@ -1,5 +1,6 @@
 #!/bin/bash
 [ "${SCRIBE_E2E_SANDBOX:-0}" = "1" ] || { echo "FATAL: this script only runs inside the scribe e2e container (use just e2e-visual-settings-theme-picker)." >&2; exit 99; }
+# e2e-timeout: 240
 # Visual E2E: the Colors theme picker previews, filters, applies, and resets
 # through the running GPUI settings window.
 set -euo pipefail

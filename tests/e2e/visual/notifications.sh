@@ -1,5 +1,8 @@
 #!/bin/bash
 [ "${SCRIBE_E2E_SANDBOX:-0}" = "1" ] || { echo "FATAL: this script only runs inside the scribe e2e container (use just e2e-func / e2e-visual)." >&2; exit 99; }
+# e2e-timeout: 240
+# e2e-env: SCRIBE_NOTIFY=1
+# e2e-env: SCRIBE_SHARED_PANE=1
 # Scripted E2E: the GPUI client's desktop notifications, driven end to end from
 # real AI state changes and answered by a real D-Bus notification service.
 #

@@ -1,6 +1,7 @@
 #!/bin/bash
 [ "${SCRIBE_E2E_SANDBOX:-0}" = "1" ] || { echo "FATAL: this script only runs inside the scribe visual e2e container." >&2; exit 99; }
 # e2e-timeout: 420
+# e2e-env: SCRIBE_SHARE_TAP=1
 set -euo pipefail
 
 # @lat: [[test#Test Harness#Visual E2E Tests#Tab drag between and out of windows]]
