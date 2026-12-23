@@ -1,5 +1,6 @@
 //! Recovery belongs to one remote desktop, never to the local upgrade queue.
 
+use std::convert::Infallible;
 use std::sync::{
     Mutex,
     atomic::{AtomicBool, Ordering},
@@ -24,6 +25,30 @@ const MAX_RETRIES: u32 = 8;
 const PROBE_INTERVAL: Duration = Duration::from_secs(30);
 const REPLY_TIMEOUT: Duration = Duration::from_secs(20);
 
+/// Why a served connection ended on purpose, on either transport.
+///
+/// A stream that merely failed (I/O, a protocol fault, the watchdog, a torn
+/// writer) is the `Err` beside this in the connection's `Result`. These are
+/// the ends a supervisor has to tell apart. They once travelled as `Ok(())`,
+/// as an error string, or as a flag the supervisor read back out of shared
+/// state after the fact.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LinkEnd {
+    /// The server acknowledged this window's own close. Nothing is left to
+    /// redial for, and a redial would claim a window the server destroyed.
+    WindowClosed,
+    /// The host ended the link by policy and said why. Remote only.
+    Severed(LanRefusal),
+    /// Every terminal this window showed exited while its link was down, so
+    /// the window quits as it would after a live last-session exit. Remote only.
+    SessionsGone,
+    /// The host released the window this connection was displaced from, so a
+    /// plain claim can have it back. Remote only.
+    RejoinAvailable,
+}
+
+/// Why an attempt never produced a served connection, or why the one it
+/// produced was lost.
 #[derive(Debug)]
 pub enum Failure {
     Transport(String),
@@ -142,7 +167,7 @@ async fn attempt<S: AsyncRead + AsyncWrite + Unpin>(
     number: u32,
     first: bool,
     dial: &impl AsyncFn(&Shared, &RemoteTarget) -> Result<S, Failure>,
-) -> Result<(), Failure> {
+) -> Result<LinkEnd, Failure> {
     let response = (number > 0).then(|| {
         target
             .recovery
@@ -174,6 +199,49 @@ async fn attempt<S: AsyncRead + AsyncWrite + Unpin>(
     }
 }
 
+/// What the supervisor does with the attempt that just ended.
+enum Step {
+    /// The window is finished; the supervisor returns.
+    Stop,
+    /// The user asked for a displaced window back: dial at once, fresh budget.
+    Reclaim,
+    /// Dial again after the next backoff step, spending one retry.
+    Retry,
+    /// Stop dialling and show this until the user answers it.
+    Settle(ReconnectOverlay),
+}
+
+/// Decide the next step from how the attempt ended.
+///
+/// `reclaim` is consulted only for a window that still exists, so a reclaim
+/// request is never consumed on behalf of a closed one. A released window is
+/// rejoined on the ordinary retry budget and backoff whether or not this
+/// window was usable before: the host has just admitted this device and said
+/// the window is free, so there is nothing for the user to confirm, and the
+/// budget still bounds a host that keeps displacing and releasing.
+fn next_step(
+    target: &RemoteTarget,
+    result: &Result<LinkEnd, Failure>,
+    reclaim: impl FnOnce() -> bool,
+    established: bool,
+    attempt: u32,
+) -> Step {
+    let settle = |failure: &Failure| {
+        settled(target, failure, established, attempt).map_or(Step::Retry, Step::Settle)
+    };
+    match result {
+        Ok(LinkEnd::WindowClosed) => Step::Stop,
+        _ if reclaim() => Step::Reclaim,
+        Ok(LinkEnd::SessionsGone) => Step::Stop,
+        Ok(LinkEnd::Severed(reason)) => settle(&Failure::Refused(*reason)),
+        Ok(LinkEnd::RejoinAvailable) if attempt < MAX_RETRIES => Step::Retry,
+        Ok(LinkEnd::RejoinAvailable) => {
+            Step::Settle(ReconnectOverlay::settled_unreachable(target.label.clone(), target.route))
+        }
+        Err(failure) => settle(failure),
+    }
+}
+
 pub async fn supervise<S: AsyncRead + AsyncWrite + Unpin>(
     ctx: &mut IpcThread,
     target: &RemoteTarget,
@@ -192,26 +260,21 @@ pub async fn supervise<S: AsyncRead + AsyncWrite + Unpin>(
         }
         ctx.sink.reset_remote_outbox();
         target.recovery.retire(&ctx.shared);
-        if ctx.shared.lifecycle.lock().is_ok_and(|state| state.window_closed()) {
-            return;
-        }
-        if redial_for_reclaim(&ctx.shared.reclaim, &mut reclaiming) {
-            number = 0;
-            continue;
-        }
-        let severed = ctx.shared.remote.lock().ok().and_then(|remote| remote.severed());
-        let failure = match (severed, result) {
-            (Some(reason), _) => Failure::Refused(reason),
-            (_, Err(failure)) => failure,
-            (_, Ok(())) => return,
+        let reclaim = || redial_for_reclaim(&ctx.shared.reclaim, &mut reclaiming);
+        let overlay = match next_step(target, &result, reclaim, established, number) {
+            Step::Stop => return,
+            Step::Reclaim => {
+                number = 0;
+                continue;
+            }
+            Step::Retry => {
+                log_attempt_end(&result, number);
+                number += 1;
+                continue;
+            }
+            Step::Settle(overlay) => overlay,
         };
-        if let Failure::Transport(error) = &failure {
-            tracing::warn!(%error, attempt = number, "remote connection failed");
-        }
-        let Some(overlay) = settled(target, &failure, established, number) else {
-            number += 1;
-            continue;
-        };
+        log_attempt_end(&result, number);
         let response = target.recovery.show(overlay, &ctx.shared);
         if !matches!(response.await, Ok(ReconnectAction::Reconnect)) {
             if let Ok(mut lifecycle) = ctx.shared.lifecycle.lock() {
@@ -221,6 +284,18 @@ pub async fn supervise<S: AsyncRead + AsyncWrite + Unpin>(
             return;
         }
         number = 1;
+    }
+}
+
+fn log_attempt_end(result: &Result<LinkEnd, Failure>, attempt: u32) {
+    match result {
+        Err(Failure::Transport(error)) => {
+            tracing::warn!(%error, attempt, "remote connection failed");
+        }
+        Ok(LinkEnd::RejoinAvailable) => {
+            tracing::info!(attempt, "remote window was released; claiming it again");
+        }
+        _ => {}
     }
 }
 
@@ -313,7 +388,11 @@ impl LinkWatch {
         Ok(())
     }
 
-    pub(super) async fn monitor(&self, shared: &Shared, sink: &IpcSink) -> Result<(), String> {
+    pub(super) async fn monitor(
+        &self,
+        shared: &Shared,
+        sink: &IpcSink,
+    ) -> Result<Infallible, String> {
         let Some(target) = &shared.remote_target else { return std::future::pending().await };
         timeout(REPLY_TIMEOUT, self.inventory.notified())
             .await

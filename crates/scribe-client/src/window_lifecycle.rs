@@ -226,9 +226,9 @@ impl WindowLifecycle {
     ///
     /// [`Self::take_exit`] consumes the exit on the GPUI thread, so it cannot
     /// answer this for the IPC thread, which needs a durable answer: the window
-    /// is gone but the server keeps the socket open, so the reader and its
-    /// supervisor stop on this rather than draining and redialling for a window
-    /// that no longer exists.
+    /// is gone but the server keeps the socket open, so the reader stops on
+    /// this and reports it to its supervisor as the end of the window, rather
+    /// than draining and redialling for a window that no longer exists.
     #[must_use]
     pub const fn window_closed(&self) -> bool {
         self.closed

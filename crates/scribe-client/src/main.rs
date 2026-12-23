@@ -226,6 +226,7 @@ use crate::{
         BoardReservation, ClosedPane, PANE_CARD_MARGIN, PanePlacement, PaneShell, RegionGeometry,
         SnapshotSources, WorkspaceInfo, WorkspaceInfoOutcome,
     },
+    remote_connection::LinkEnd,
     session_lifecycle::{JumpDirection, PromptMarks},
     sync_frames::present_next_burst,
     terminal::{
@@ -17961,29 +17962,29 @@ async fn supervise_connection(mut ctx: IpcThread) {
     }
     loop {
         let result = run_local_connection(&mut ctx).await;
+        let reclaim = || redial_for_reclaim(&ctx.shared.reclaim, &mut reclaiming);
+        let step = local_step(&result, reclaim);
         // A killed window's backend is done: its sessions are destroyed and its
         // window is gone from the workspace manager, so a redial would claim
         // (see [`IpcThread::window_claim`]) a window id the server no longer
         // has, resurrecting it as a ghost. The process outlives this thread
         // because it may still be hosting other windows.
-        if ctx.shared.lifecycle.lock().is_ok_and(|lifecycle| lifecycle.window_closed()) {
+        if step == LocalStep::Stop {
             tracing::info!("window closed — its IPC backend is shutting down");
             return;
         }
-        // Reader and writer failures also end connections that were fully live,
-        // so the Result alone cannot distinguish them from failed dial attempts.
-        // Consume the shared connection marker before choosing the next delay:
-        // every new outage starts at the short initial retry interval.
+        // A failed dial and a lost stream are both `Err`. Only a stream that
+        // was up left the connection marker set, so consuming it is what
+        // starts every new outage at the short initial retry interval.
         if connection_ended(&ctx) {
             reconnect_delay = INITIAL_RECONNECT_DELAY;
         }
-
-        if redial_for_reclaim(&ctx.shared.reclaim, &mut reclaiming) {
+        if step == LocalStep::RedialNow {
             continue;
         }
 
-        match result {
-            Ok(()) => tracing::info!("server connection closed"),
+        match &result {
+            Ok(end) => tracing::info!(?end, "server connection closed"),
             Err(error) => {
                 // The reason a connect failed — a stale socket, a refused
                 // autostart, a rejected dial — is the first thing anyone
@@ -18008,6 +18009,32 @@ async fn supervise_connection(mut ctx: IpcThread) {
         log_window_status(&ctx.shared.generation, &reason);
         tokio::time::sleep(reconnect_delay).await;
         reconnect_delay = (reconnect_delay * 2).min(MAX_RECONNECT_DELAY);
+    }
+}
+
+/// What the local supervisor does with the connection that just ended.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum LocalStep {
+    /// The window was closed for good: the supervisor returns.
+    Stop,
+    /// The user asked for a displaced window back: dial at once.
+    RedialNow,
+    /// Dial again after the current backoff delay.
+    Backoff,
+}
+
+/// Decide the local supervisor's next step from how the connection ended.
+///
+/// `reclaim` is consulted only for a window that still exists. The three
+/// remote-only ends cannot come off the local socket; one that did is
+/// treated as any other closed stream and redialled.
+fn local_step(result: &Result<LinkEnd, String>, reclaim: impl FnOnce() -> bool) -> LocalStep {
+    match result {
+        Ok(LinkEnd::WindowClosed) => LocalStep::Stop,
+        _ if reclaim() => LocalStep::RedialNow,
+        Ok(LinkEnd::Severed(_) | LinkEnd::SessionsGone | LinkEnd::RejoinAvailable) | Err(_) => {
+            LocalStep::Backoff
+        }
     }
 }
 
@@ -18048,7 +18075,7 @@ fn connection_ended(ctx: &IpcThread) -> bool {
 /// answers on their own transient sockets, so they have to be separate
 /// connections either way; running them up front means the window has both
 /// summaries before the first frame paints.
-async fn run_local_connection(ctx: &mut IpcThread) -> Result<(), String> {
+async fn run_local_connection(ctx: &mut IpcThread) -> Result<LinkEnd, String> {
     let probes = Box::new(LocalProbes {
         lan_env: probe_lan_env().await,
         remote_env: probe_remote_env().await,
@@ -18206,7 +18233,7 @@ async fn serve_connection<R, W>(
     reader: R,
     mut writer: W,
     transport: Transport,
-) -> Result<(), String>
+) -> Result<LinkEnd, String>
 where
     R: AsyncReadExt + Unpin,
     W: AsyncWriteExt + Unpin,
@@ -18316,8 +18343,10 @@ where
     };
     let result = tokio::select! {
         result = run_reader(reader, reader_ctx, &watch, claim_window) => result,
-        result = run_writer(writer, &mut ctx.out_rx) => result,
-        result = watch.monitor(&ctx.shared, &ctx.sink), if ctx.shared.remote_target.is_some() => result,
+        result = run_writer(writer, &mut ctx.out_rx) => result.map(|never| match never {}),
+        result = watch.monitor(&ctx.shared, &ctx.sink), if ctx.shared.remote_target.is_some() => {
+            result.map(|never| match never {})
+        }
     };
     // A fully written create may never have been acknowledged. Invalidate
     // before any redial can dispatch replies against the surviving FIFO.
@@ -18414,7 +18443,10 @@ fn adopt_remote_surface(ctx: &ReaderCtx, remote_env: Option<ServerMessage>) {
 /// so neither a dead socket nor a deliberate tear costs the user a keystroke;
 /// the queue is never pruned across the redial either, because a `CreateSession`
 /// queued before the stream died is still a session the user asked for.
-async fn run_writer<W>(mut writer: W, out_rx: &mut OutboundReceiver) -> Result<(), String>
+async fn run_writer<W>(
+    mut writer: W,
+    out_rx: &mut OutboundReceiver,
+) -> Result<std::convert::Infallible, String>
 where
     W: AsyncWriteExt + Unpin,
 {
@@ -20140,7 +20172,7 @@ async fn run_reader<R>(
     ctx: ReaderCtx,
     watch: &remote_connection::LinkWatch,
     claim: Option<WindowId>,
-) -> Result<(), String>
+) -> Result<LinkEnd, String>
 where
     R: AsyncReadExt + Unpin,
 {
@@ -20154,9 +20186,10 @@ where
         let message = next_server_message(&mut reader, ctx.is_remote).await?;
         match &message {
             _ if !ctx.is_remote => {}
-            ServerMessage::RemoteDisconnect { .. } => {
+            ServerMessage::RemoteDisconnect { reason } => {
+                let reason = *reason;
                 on_remote_message(&ctx, message);
-                return Ok(());
+                return Ok(LinkEnd::Severed(reason));
             }
             ServerMessage::Welcome { window_id, .. }
                 if registry.adopted_window().is_some()
@@ -20175,7 +20208,7 @@ where
                     && let Some(window) = windows.iter().find(|row| Some(row.window_id) == claim)
                     && occupancy.released(window)
                 {
-                    return Err("remote window is available to rejoin".into());
+                    return Ok(LinkEnd::RejoinAvailable);
                 }
                 if restoring && !displaced {
                     ctx.in_tx.wait_applied().await.map_err(|error| error.to_string())?;
@@ -20199,7 +20232,7 @@ where
                 if ctx.shared.attached.lock().is_ok_and(|ids| !ids.is_empty()) {
                     // The last PTY exited while offline. Match a live last-session exit.
                     update_lifecycle(&ctx, WindowLifecycle::on_quit_requested);
-                    return Ok(());
+                    return Ok(LinkEnd::SessionsGone);
                 }
                 // No shell was ever acknowledged and the host still has none.
                 ctx.shared.initial_session.armed.store(true, Ordering::Release);
@@ -20224,7 +20257,7 @@ where
         // GPUI thread. Stop here rather than draining frames for sessions the
         // server destroyed.
         if ctx.shared.lifecycle.lock().is_ok_and(|lifecycle| lifecycle.window_closed()) {
-            return Ok(());
+            return Ok(LinkEnd::WindowClosed);
         }
     }
 }
@@ -20681,6 +20714,9 @@ fn request_initial_session(
         return Ok(());
     }
     // A manual retry may be the first successful dial of a new remote window.
+    // The watchdog opens the outbox only after its first probe reply, and the
+    // create below is not one of the restore frames, so it would be refused
+    // until then. Nothing was restored here, so opening early reorders nothing.
     if ctx.is_remote {
         ctx.sink.finish_remote_restore();
     }
@@ -23000,6 +23036,26 @@ mod tests {
         bytes
     }
 
+    /// A `Welcome` that assigns `window_id` and negotiates nothing.
+    fn test_welcome(window_id: WindowId) -> ServerMessage {
+        ServerMessage::Welcome {
+            window_id,
+            other_windows: vec![],
+            participant_id: None,
+            clipboard_gating: true,
+            terminal_images: scribe_common::terminal_images::TerminalImageCapabilities::default(),
+            session_controls: false,
+            beads_detail: false,
+            beads_write: false,
+            beads_flow: false,
+            pi_provider: false,
+            agent_api: false,
+            workspace_transfer: false,
+            workspace_move: false,
+            tab_transfer: false,
+        }
+    }
+
     fn from_the_future() -> NewerServer {
         NewerServer::FromTheFuture { detail: "a notice added after this build".into() }
     }
@@ -23338,6 +23394,48 @@ mod tests {
         assert!(redial_for_reclaim(&backend.ipc.shared.reclaim, &mut dialling));
         assert!(!redial_for_reclaim(&backend.ipc.shared.reclaim, &mut dialling));
         assert!(!backend.ipc.shared.reclaim.load(Ordering::Acquire));
+    }
+
+    #[test]
+    fn the_local_supervisor_decides_from_how_the_connection_ended() {
+        let lost = || Err::<LinkEnd, String>("stream lost".into());
+        let disabled = scribe_common::protocol::LanRefusal::Disabled;
+        // `reclaim` is `None` where the request must not even be consulted.
+        let rows = [
+            (Ok(LinkEnd::WindowClosed), None, LocalStep::Stop),
+            (lost(), Some(false), LocalStep::Backoff),
+            (lost(), Some(true), LocalStep::RedialNow),
+            // The remote-only ends cannot come off the local socket. One that
+            // did is redialled like any other closed stream, never obeyed.
+            (Ok(LinkEnd::SessionsGone), Some(false), LocalStep::Backoff),
+            (Ok(LinkEnd::RejoinAvailable), Some(false), LocalStep::Backoff),
+            (Ok(LinkEnd::Severed(disabled)), Some(false), LocalStep::Backoff),
+            (Ok(LinkEnd::SessionsGone), Some(true), LocalStep::RedialNow),
+        ];
+        for (result, reclaim, want) in rows {
+            let asked = || reclaim.expect("a closed window must not consult the reclaim request");
+            assert_eq!(local_step(&result, asked), want, "{result:?}, reclaim {reclaim:?}");
+        }
+    }
+
+    /// The supervisors stop on the reader's typed answer alone, so the reader
+    /// has to give it: an acknowledged close of this window ends the stream as
+    /// `WindowClosed`, and a close that names another window ends nothing.
+    #[tokio::test]
+    async fn the_reader_reports_an_acknowledged_close_as_the_end_of_the_window() {
+        let ended = |closed: fn(WindowId) -> WindowId| async move {
+            let backend = suspend_test_backend();
+            let window = backend.ipc.window_claim().unwrap();
+            let bytes = framed(&[
+                test_welcome(window),
+                ServerMessage::WindowClosed { window_id: closed(window) },
+            ])
+            .await;
+            let watch = remote_connection::LinkWatch::default();
+            run_reader(bytes.as_slice(), reader_ctx(&backend.ipc, false), &watch, None).await
+        };
+        assert_eq!(ended(|window| window).await, Ok(LinkEnd::WindowClosed));
+        assert!(ended(|_| WindowId::new()).await.is_err(), "only the end of the stream ends it");
     }
 
     #[gpui::test]
