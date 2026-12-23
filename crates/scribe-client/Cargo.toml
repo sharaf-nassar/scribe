@@ -38,8 +38,7 @@ scribe-remote-core.workspace = true
 # Feature 014 LAN remote control: the connecting client reuses the server's
 # device identity (keyring-sealed cert) and the SPKI-pinning mutual-TLS dialer
 # (`LanTls::connect`), so the security-critical verifier and its signature
-# delegation live in ONE place instead of being duplicated client-side — the
-# same dependency, for the same reason, that `scribe-client` takes.
+# delegation live in ONE place instead of being duplicated client-side.
 # tokio-rustls names the dialer-side encrypted stream type.
 scribe-server.workspace = true
 serde_json.workspace = true

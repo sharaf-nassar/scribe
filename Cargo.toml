@@ -67,7 +67,6 @@ tracing-subscriber = { version = "0.3", features = [
   "registry",
 ] }
 signal-hook = "0.4"
-bytes = "1"
 
 # OS keystore + crypto (feature 006)
 keyring = { version = "3.6", default-features = false, features = [
@@ -211,13 +210,16 @@ allow_attributes_without_reason = "deny"
 await_holding_lock = "deny"
 
 # Nursery (cherry-picked stable)
-# cognitive_complexity is disabled while the scribe-client rebuild is in
-# flight. Pulling the pinned gpui/alacritty client deps into the workspace
-# changes the unified feature set of shared dependencies (notably the tracing
-# logging macros), which inflates this nursery lint's per-function counts across
-# many otherwise-unchanged server-side functions (up to 80/15) that pass cleanly
-# without the client crate present. Re-evaluate (recalibrated threshold or split
-# functions) during the port phases; tracked with the gpui-client-rebuild epic.
+# cognitive_complexity is off, and nothing tracks turning it back on. It was
+# disabled when the pinned gpui/alacritty client deps joined the workspace: they
+# change the unified feature set of shared dependencies (notably the tracing
+# logging macros), which inflated this nursery lint's per-function counts on
+# server functions that passed without the client crate present. The client
+# rebuild has since shipped and the client crate is a permanent member.
+# Measured 2026-12-23 at warn with clippy.toml's threshold of 15: 268 functions
+# over it (129 scribe-client, 123 scribe-server, 12 scribe-test, 4 elsewhere),
+# worst 86/15. Enabling it means choosing a calibrated threshold or splitting
+# those functions; pedantic too_many_lines (80) bounds function size meanwhile.
 cognitive_complexity = "allow"
 useless_let_if_seq = "deny"
 redundant_pub_crate = "deny"
