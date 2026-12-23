@@ -2286,7 +2286,17 @@ through both adapters with a failing `python3` shim to prove each emits
 `state_cleared` without parsing the payload. A second Claude run passes a
 relative `--hook-source=dist` and requires every registered command and the
 `statusLine` to name the absolute `dist` directory, while a run with neither
-flag nor variable must fall back to a packaged location. Beads diagnostics run with a sanitized PATH,
+flag nor variable must fall back to a packaged location. `tests/install/codex-config-fixtures.py`
+then runs the Codex installer over every directory in
+`tests/install/fixtures/codex/`: a starting `config.toml`/`hooks.json` pair and
+the pair it must leave behind, covering a fresh directory, a trusted third-party
+hook in each config shape, both pre-consolidation layouts, each legal spelling
+of the features table, a commented header after it, the duplicate table older
+installers appended, and two inputs the installer must refuse untouched. Each
+fixture runs twice; the second run must keep both files' inode and mtime, and
+where Python has `tomllib` the result must parse, keep everything outside
+`[features]` and `[hooks]`, and point every trust entry at the hook it names.
+Beads diagnostics run with a sanitized PATH,
 proving lookup finds the target user's executable `~/.local/bin/bd` without
 running it; a forced miss must remain nonfatal and explain that boards stay
 hidden until `bd` is installed.

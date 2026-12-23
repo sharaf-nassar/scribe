@@ -1,0 +1,8 @@
+# A multi-line string holding text that looks like the features table.
+notes = """
+[features]
+copied from the docs
+"""
+
+[tui]
+notifications = true

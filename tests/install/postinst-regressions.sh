@@ -475,6 +475,26 @@ else
     echo "SKIP: agent skill install regressions require python3"
 fi
 
+# ── Codex installer: every config.toml spelling, compared and run twice ──
+# One PASS/FAIL line per directory under tests/install/fixtures/codex; the
+# driver's docstring describes the fixture layout.
+if command -v python3 >/dev/null 2>&1; then
+    codex_fixture_log=$(mktemp)
+    python3 "$repo_root/tests/install/codex-config-fixtures.py" "$repo_root" \
+        >"$codex_fixture_log" 2>&1
+    codex_fixture_status=$?
+    cat "$codex_fixture_log"
+    codex_fixture_failures=$(grep -c '^FAIL:' "$codex_fixture_log")
+    if [ "$codex_fixture_status" -ne 0 ] && [ "$codex_fixture_failures" -eq 0 ]; then
+        echo "FAIL: Codex installer fixture driver exited ${codex_fixture_status}"
+        codex_fixture_failures=1
+    fi
+    failures=$((failures + codex_fixture_failures))
+    rm -f "$codex_fixture_log"
+else
+    echo "SKIP: Codex installer fixtures require python3"
+fi
+
 # ── pi_integration_enabled defaults on and only reads the [terminal] key ─
 pi_fixture=$(mktemp -d)
 pi_config="$pi_fixture/config.toml"
