@@ -320,17 +320,33 @@ mod tests {
             .unwrap_or_else(|e| panic!("payload is not valid JSON ({e}): {:?}", call.stdin))
     }
 
+    /// Whether `shell` runs on this host. The shipped scripts are only
+    /// exercisable where their interpreter exists, so a test for a missing
+    /// shell skips itself — unless `SCRIBE_REQUIRE_SHELLS` names that shell
+    /// (a comma- or space-separated list). CI sets it for the shells it
+    /// installs, which turns a skip that would read as a pass into a failure.
+    fn shell_available(shell: &str) -> bool {
+        let mut probe = Command::new(shell);
+        probe.arg("--version");
+        scrub_desktop_env(&mut probe);
+        let available = probe.output().is_ok_and(|out| out.status.success());
+        let required = std::env::var("SCRIBE_REQUIRE_SHELLS")
+            .is_ok_and(|names| names.split([',', ' ']).any(|name| name == shell));
+        assert!(
+            available || !required,
+            "SCRIBE_REQUIRE_SHELLS names {shell}, but `{shell} --version` did not run"
+        );
+        available
+    }
+
     /// Sources the fish integration under a stub hook helper that records
     /// its argv and stdin, runs `body` afterwards, and returns every
     /// invocation.
     ///
-    /// Returns `None` when fish is not installed; the shell scripts are
-    /// only exercisable where their interpreter exists.
+    /// Returns `None` when fish is not installed and not required; see
+    /// [`shell_available`].
     fn record_fish_emits(body: &str) -> Option<Vec<Invocation>> {
-        let mut probe = Command::new("fish");
-        probe.arg("--version");
-        scrub_desktop_env(&mut probe);
-        if !probe.output().is_ok_and(|out| out.status.success()) {
+        if !shell_available("fish") {
             return None;
         }
 
@@ -586,10 +602,7 @@ mod tests {
     /// would hand the server to persist.
     #[test]
     fn nu_strips_the_injected_xdg_data_dirs_entry() {
-        let mut probe = Command::new("nu");
-        probe.arg("--version");
-        scrub_desktop_env(&mut probe);
-        if !probe.output().is_ok_and(|out| out.status.success()) {
+        if !shell_available("nu") {
             return;
         }
 
