@@ -4,7 +4,7 @@
 //! caller-owned boundaries. Live IPC fanout and PTY reply write-back remain
 //! downstream integration work.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::future::Future;
 use std::sync::Arc;
@@ -18,7 +18,7 @@ use crate::terminal_image_handoff::{
 };
 use crate::terminal_image_mutations::{
     CanonicalImageMutation, CanonicalImageState, CanonicalRestoreCursor, DecodedImageMeta,
-    MutationContext, MutationLog,
+    MutationContext, MutationLog, is_server_assigned,
 };
 use crate::terminal_image_publication::{
     DefinitionPayload, PublicationInputs, publish as publish_burst,
@@ -2206,7 +2206,7 @@ impl SessionTerminal {
         {
             return Err(SessionTerminalError::Storage(GraphicsStorageRejection::InternalInvariant));
         }
-        let restored = stage_handoff_records(state)?;
+        let restored = stage_handoff_records(state)?.without_unreachable_definitions();
         // Charged before anything moves, for the same reason the burst is
         // reassembled before anything moves: a session that cannot pay to
         // retain the scene must stay empty rather than hold a scene it can
@@ -2928,6 +2928,23 @@ struct StagedHandoff {
     definitions: Vec<TerminalImageDefinition>,
     placements: Vec<(TerminalScreenKind, TerminalImagePlacement)>,
     pixels: Vec<(TerminalImageDefinition, Vec<u8>)>,
+}
+
+impl StagedHandoff {
+    /// Drop server-assigned definitions the payload carries without a placement.
+    ///
+    /// A current sender frees such an image when its last placement goes, so
+    /// only a predecessor from before that rule can still send one. No command
+    /// can name it again, so restoring it would carry pixels through this and
+    /// every later upgrade that nothing short of a reset could release.
+    fn without_unreachable_definitions(mut self) -> Self {
+        let placed: BTreeSet<TerminalImageId> =
+            self.placements.iter().map(|(_, placement)| placement.image_id).collect();
+        let reachable = |id: TerminalImageId| !is_server_assigned(id) || placed.contains(&id);
+        self.definitions.retain(|definition| reachable(definition.id));
+        self.pixels.retain(|(definition, _)| reachable(definition.id));
+        self
+    }
 }
 
 /// Validate and reassemble a handoff burst without touching a live session.
@@ -3869,5 +3886,226 @@ mod retained_publication_tests {
             )
         });
         assert!(chunked, "the chunked definition carried no pixels: {messages:?}");
+    }
+}
+
+/// The production seam driven by a real terminal, for tests that need grid
+/// effects — scroll, erase, screen switches — to reach canonical image state.
+#[cfg(test)]
+mod test_pane {
+    use std::sync::Arc;
+
+    use alacritty_terminal::Term;
+    use alacritty_terminal::grid::Dimensions;
+    use scribe_common::ids::SessionId;
+    use scribe_pty::event_listener::{ScribeEventListener, SessionEvent};
+    use tokio::sync::mpsc;
+    use vte::ansi::Processor as AnsiProcessor;
+
+    use super::{
+        PtyTerminalImageState, SessionTerminalCommit, SessionTerminalError,
+        TerminalImageProcessPolicy, feed_terminal_image_result_observed,
+    };
+    use crate::session_manager::build_term_config;
+    use crate::terminal_image_mutations::MutationLog;
+
+    /// Rows of the probe grid, so a test knows how far to scroll.
+    pub(super) const ROWS: usize = 10;
+
+    struct Grid;
+
+    impl Dimensions for Grid {
+        fn total_lines(&self) -> usize {
+            ROWS
+        }
+        fn screen_lines(&self) -> usize {
+            ROWS
+        }
+        fn columns(&self) -> usize {
+            40
+        }
+    }
+
+    pub(super) struct Pane {
+        pub(super) images: PtyTerminalImageState,
+        term: Term<ScribeEventListener>,
+        processor: AnsiProcessor,
+        _events: mpsc::UnboundedReceiver<SessionEvent>,
+    }
+
+    impl Pane {
+        pub(super) fn new(policy: Arc<TerminalImageProcessPolicy>) -> Self {
+            let (tx, events) = mpsc::unbounded_channel();
+            let listener = ScribeEventListener::new(SessionId::new(), tx);
+            let term = Term::new(build_term_config(32), &Grid, listener);
+            let images = PtyTerminalImageState::new(policy);
+            images.grid_observer().set_cell_size(8, 16);
+            Self { images, term, processor: AnsiProcessor::new(), _events: events }
+        }
+
+        /// Frame one PTY read and feed the same bytes to the real terminal.
+        pub(super) fn frame(
+            &mut self,
+            bytes: &[u8],
+        ) -> Result<SessionTerminalCommit, SessionTerminalError> {
+            let mut framed = self.images.process_bytes(bytes);
+            feed_terminal_image_result_observed(
+                &mut self.images,
+                &mut self.term,
+                &mut self.processor,
+                bytes,
+                &mut framed,
+            );
+            framed
+        }
+
+        /// One PTY read in production order: frame, feed the terminal, commit.
+        pub(super) fn read(&mut self, bytes: &[u8]) -> Result<MutationLog, SessionTerminalError> {
+            let commit = self.frame(bytes)?;
+            self.images.commit_mutations(&commit)
+        }
+
+        /// Scroll everything on screen out of the grid.
+        pub(super) fn scroll_away(&mut self) {
+            let _ = self.read("\r\n".repeat(ROWS * 2).as_bytes()).expect("plain text commits");
+        }
+    }
+}
+
+#[cfg(test)]
+mod unreachable_definition_tests {
+    use scribe_common::terminal_images::TerminalImageReplayMessage;
+
+    use super::test_pane::Pane;
+    use super::{PtyTerminalImageState, TerminalImageProcessPolicy};
+    use crate::terminal_image_mutations::{CanonicalImageMutation, MutationLog};
+
+    /// One black RGB pixel, transmitted and displayed without an identifier.
+    const UNNAMED_KITTY: &[u8] = b"\x1b_Ga=T,f=24,s=1,v=1;AQID\x1b\\";
+    /// The same pixel under an identifier the application chose.
+    const NAMED_KITTY: &[u8] = b"\x1b_Ga=T,f=24,s=1,v=1,i=7;AQID\x1b\\";
+
+    /// A 200x60 Sixel: 48,000 bytes of canonical RGBA.
+    fn sixel() -> Vec<u8> {
+        let mut bytes = b"\x1bPq\"1;1;200;60#0;2;100;0;0".to_vec();
+        for _ in 0..10 {
+            bytes.extend_from_slice(b"#0!200~-");
+        }
+        bytes.extend_from_slice(b"\x1b\\");
+        bytes
+    }
+
+    fn freed(log: &MutationLog) -> usize {
+        log.as_slice()
+            .iter()
+            .filter(|mutation| matches!(mutation, CanonicalImageMutation::FreeImage { .. }))
+            .count()
+    }
+
+    fn session_bytes(pane: &Pane) -> u64 {
+        pane.images.storage_counters().expect("ledger is healthy").0.requested_current
+    }
+
+    /// A long-lived pane showing one image after another must stay inside its
+    /// byte ledger: an image nothing can name is released when it scrolls
+    /// away, so the ledger settles instead of filling until decode is refused.
+    #[test]
+    fn sixels_that_scroll_away_leave_the_ledger_where_it_was() {
+        // Room for about twenty of these images; the loop shows sixty-four.
+        let policy =
+            TerminalImageProcessPolicy::with_storage_limits_for_validation(1 << 20, 1 << 20);
+        let mut pane = Pane::new(policy);
+        let image = sixel();
+        let mut settled = None;
+        for shown in 0..64 {
+            let log = pane.read(&image).unwrap_or_else(|error| {
+                panic!("image {shown} was refused after earlier images scrolled away: {error}")
+            });
+            assert_eq!(pane.images.state().definition_count, 1, "image {shown} was not defined");
+            drop(log);
+            pane.scroll_away();
+            let state = pane.images.state();
+            assert_eq!((state.definition_count, state.placement_count), (0, 0));
+            assert!(pane.images.terminal.canonical_rgba.is_empty());
+            let now = session_bytes(&pane);
+            assert_eq!(*settled.get_or_insert(now), now, "the ledger grew at image {shown}");
+        }
+    }
+
+    #[test]
+    fn an_unnamed_kitty_image_is_freed_with_its_last_placement() {
+        let mut pane = Pane::new(TerminalImageProcessPolicy::v1());
+        drop(pane.read(UNNAMED_KITTY).expect("transmit commits"));
+        assert_eq!(pane.images.state().definition_count, 1);
+
+        // A soft delete keeps data an application could place again; nothing
+        // can place an image that was never named.
+        let log = pane.read(b"\x1b_Ga=d\x1b\\").expect("delete commits");
+        assert_eq!(freed(&log), 1);
+        assert_eq!(pane.images.state().definition_count, 0);
+    }
+
+    #[test]
+    fn a_named_kitty_image_outlives_its_placements() {
+        let mut pane = Pane::new(TerminalImageProcessPolicy::v1());
+        drop(pane.read(NAMED_KITTY).expect("transmit commits"));
+        pane.scroll_away();
+        let state = pane.images.state();
+        assert_eq!((state.definition_count, state.placement_count), (1, 0));
+
+        drop(pane.read(NAMED_KITTY).expect("transmit commits"));
+        let log = pane.read(b"\x1b_Ga=d\x1b\\").expect("soft delete commits");
+        assert_eq!(freed(&log), 0);
+        let definitions = pane.images.canonical_definitions();
+        let [definition] = definitions.as_slice() else {
+            panic!("the named definition did not survive: {definitions:?}");
+        };
+        assert!(pane.images.canonical_rgba(definition).is_some(), "its pixels were dropped");
+    }
+
+    /// Transmitting without an identifier and without displaying leaves
+    /// nothing that could ever be shown, so nothing is retained for it.
+    #[test]
+    fn an_unnamed_transmit_only_image_is_never_defined() {
+        let mut pane = Pane::new(TerminalImageProcessPolicy::v1());
+        let log = pane.read(b"\x1b_Ga=t,f=24,s=1,v=1;AQID\x1b\\").expect("transmit commits");
+        assert!(log.as_slice().is_empty(), "unexpected mutations: {:?}", log.as_slice());
+        assert_eq!(pane.images.state().definition_count, 0);
+        assert!(pane.images.terminal.canonical_rgba.is_empty());
+    }
+
+    /// A predecessor from before this rule can hand over an assigned image
+    /// with no placement. Restoring it would keep pixels nothing can release.
+    #[test]
+    fn a_restore_drops_assigned_definitions_that_arrive_unplaced() {
+        let mut sender = Pane::new(TerminalImageProcessPolicy::v1());
+        drop(sender.read(NAMED_KITTY).expect("transmit commits"));
+        drop(sender.read(&sixel()).expect("sixel commits"));
+        let mut payload = sender
+            .images
+            .export_handoff(&mut |definition| sender.images.canonical_rgba(definition))
+            .state;
+        // Rewrite the burst into what the old sender produced once the Sixel
+        // had scrolled away: its definition and pixels, but no placement.
+        payload.records.retain(|record| {
+            !matches!(record, TerminalImageReplayMessage::Placement { placement, .. }
+                if placement.image_id.0 != 7)
+        });
+        for record in &mut payload.records {
+            if let TerminalImageReplayMessage::Begin { placement_count, .. } = record {
+                *placement_count = 1;
+            }
+        }
+
+        let mut successor = PtyTerminalImageState::new(TerminalImageProcessPolicy::v1());
+        let mut installed = Vec::new();
+        successor
+            .restore_handoff(&payload, &mut |definition, _| installed.push(definition.id.0))
+            .expect("the payload still restores");
+
+        assert_eq!(installed, [7]);
+        let state = successor.state();
+        assert_eq!((state.definition_count, state.placement_count), (1, 1));
+        assert_eq!(successor.terminal.canonical_rgba.len(), 1);
     }
 }

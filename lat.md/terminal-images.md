@@ -589,6 +589,27 @@ choice. Reaching a session ceiling evicts the oldest committed entry by a
 monotonic tick, not by identifier value, and publishes that removal before the
 mutation that displaced it.
 
+A server-assigned image lives exactly as long as a placement shows it. Every
+Sixel and every Kitty transmit without `i=` gets such an identifier, and v1
+excludes the `I=` image number, so no command can place or delete that image by
+name again.
+[[crates/scribe-server/src/terminal_image_mutations.rs#CanonicalImageState#remove_placement]]
+is the one funnel every placement removal passes through — scroll-out, erase,
+ED2, alternate-screen creation, resize clipping, delete, reset, and eviction —
+and it frees the definition when the last placement on either screen goes,
+logging one `FreeImage` whose `evicted` flag is set only when a session ceiling
+caused the removal. An unnamed transmit that does not display (`a=t` without
+`i=`) is decoded and validated but never defined. Without this a long-lived
+pane filled its byte ledger with pixels nothing could reach and every later
+image was refused.
+
+This is a reading of the frozen contract, not a change to it. The contract's
+soft-delete and "unplaced definitions survive" rules exist so an application
+can place retained data again by `i=`; an image the application never named
+offers nothing to place, so freeing it is invisible to the application. An
+image the application did name keeps its definition without any placement
+until a data-freeing delete, a reset, or a session ceiling ends it.
+
 Delete operands keep their own presence. An omitted `i=`, `p=`, `x=`, `y=`, or
 `z=` matches everything in scope; an explicit `0` stays a literal value.
 Identity and placement scopes reach both screens, matching Kitty's image-global
@@ -613,8 +634,8 @@ bytes are *shared*, not copied: the decode slot and the retention map hold the
 same `Arc<DecodeBuffer>`, so the bytes keep the one lease the decode already
 paid for and retention costs the session nothing it had not already been
 charged. The lease is released when the last owner drops it, which is what
-makes eviction, delete, erase, reset, and the master switch free the pixels
-without a second accounting path.
+makes eviction, delete, erase, scroll-out, reset, and the master switch free
+the pixels without a second accounting path.
 
 Pairing is per image, not per read. A read can transmit several images in one
 uninterrupted write, so the decode slots — which only ever hold the newest
@@ -1018,6 +1039,14 @@ moves. A burst whose `Begin` counts disagree with its records, whose chunks are
 non-contiguous, or that places an image it never carried is refused outright —
 the successor keeps an empty session rather than a half-restored one, because a
 partial scene is worse than no scene.
+
+A valid burst can still carry a server-assigned definition with no placement,
+because a predecessor from before
+[[terminal-images#Terminal Images#Transactional Image Mutations]] freed such
+images never released them. The restore drops those definitions and their
+pixels instead of installing them: nothing could release them afterwards, and a
+pane whose ledger they had already filled would stay unable to show an image
+across the upgrade.
 
 ### Paused framing
 
