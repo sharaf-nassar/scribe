@@ -2137,9 +2137,12 @@ impl SessionTerminal {
 
     /// Capture this session's committed images and paused framing for upgrade.
     ///
-    /// Reads are already paused when this runs, so nothing is in flight: the
-    /// scene is whatever the last read committed, and the framer holds
-    /// whatever prefix that read ended in the middle of. The scene travels as
+    /// A handoff parks the session's PTY reader before it calls this, so
+    /// nothing is in flight: the scene is whatever the last read committed,
+    /// and the framer holds whatever prefix that read ended in the middle of.
+    /// The crash-recovery dump calls it with the reader live; the seam lock
+    /// its caller holds still makes the export one whole committed state.
+    /// The scene travels as
     /// the same bounded burst a late attacher receives, so the successor has
     /// exactly one way to stage a scene rather than a second handoff-only one.
     // @lat: [[terminal-images#Terminal Images#Image State Across Handoff]]

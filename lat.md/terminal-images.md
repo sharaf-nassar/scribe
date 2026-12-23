@@ -1000,13 +1000,17 @@ of growing without bound or applying part of a stream it can no longer order.
 
 A zero-downtime upgrade pauses PTY reads mid-stream, so the successor inherits three things or the application notices: the committed scene, the prefix of a control string that has not terminated, and any chunked transfer still accumulating.
 
+The pause is the bounded reader park described in [[server#Server#Handoff#Reader Pause]]. The crash-recovery dump reuses the same export with its readers live, serialized against them only by the seam lock.
+
 [[crates/scribe-server/src/terminal_image_state.rs#SessionTerminal#export_handoff]]
 captures all three. The scene travels as the same bounded burst
 [[crates/scribe-server/src/terminal_image_replay.rs#plan_replay|the replay
 planner]] builds for a late attacher, so there is exactly one way to stage a
 scene rather than a second handoff-only format, and the max-scene chunk ceiling
-is inherited for free. Reads are already paused when this runs, so no decode is
-in flight: quiescence is the pause, not a separate barrier.
+is inherited for free. On the handoff path the session's reader is parked
+between chunks before this runs, so no decode is in flight: quiescence is the
+pause, not a separate barrier. A reader that could not park inside the bound is
+exported under the seam lock as whatever its last committed chunk left.
 
 [[crates/scribe-server/src/terminal_image_state.rs#SessionTerminal#restore_handoff]]
 validates and reassembles the whole burst before any field on the session
@@ -1036,16 +1040,16 @@ still follow, and never the base64 text those chunks arrived as.
 
 ### Live upgrade wiring
 
-The canonical scene is mutated only by the PTY reader, but the handoff runs on the shutdown path with every reader parked on a `read()` that will never answer, so the seam hangs off the registry entry instead of the reader task.
+The canonical scene is mutated only by the PTY reader, but the handoff exports it from the main task while the readers are parked, so the seam hangs off the registry entry instead of the reader task.
 
 [[crates/scribe-server/src/ipc_server.rs#SessionImageState]] is that shared
 handle: one tokio-mutexed seam owned by the reader and reachable from
 `LiveSession`. [[crates/scribe-server/src/ipc_server.rs#serialize_live_for_handoff]]
 opens one [[crates/scribe-server/src/terminal_image_handoff.rs#HandoffImageExport]]
 per payload and exports every session through it, so the shared image-byte
-ceiling is charged across the whole payload rather than per session. Reads are
-already paused when this runs, so the lock is uncontended and the scene it
-reads is whatever the last read committed.
+ceiling is charged across the whole payload rather than per session. The
+handoff has parked the readers by then, so the lock is uncontended and the
+scene it reads is whatever the last read committed.
 
 Restore happens before the successor's reader consumes a byte:
 [[crates/scribe-server/src/session_manager.rs#ManagedSession]] carries the

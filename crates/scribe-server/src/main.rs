@@ -590,9 +590,10 @@ async fn run_server_loop(
         // Defuse Pty objects so the old server's exit doesn't send SIGHUP to
         // child processes. alacritty_terminal::Pty::drop() explicitly calls
         // kill(child_pid, SIGHUP) — the new server already has the master fds.
-        // The readers are deliberately left running: the new server owns these
-        // children now, so nothing here may cancel a reader into the exit
-        // funnel and report their sessions dead. No final dump either: the
+        // The readers stay parked where the handoff paused them before its
+        // snapshot: the new server owns these children now, so nothing here
+        // may resume a reader into the shared PTY or cancel one into the exit
+        // funnel and report its session dead. No final dump either: the
         // successor owns these sessions now and writes its own, so a stale
         // dump from this side could only shadow a fresher one.
         ipc_server::defuse_for_handoff(&live_sessions).await;

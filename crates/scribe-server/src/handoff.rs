@@ -316,12 +316,18 @@ struct HandoffPayload {
     fds: Vec<Arc<OwnedFd>>,
 }
 
+/// What the sender snapshots, plus how long it waits for the PTY readers to
+/// park first. `pub(crate)` so the handoff tests can drive
+/// [`hand_off_to_peer`] over a socket pair.
 #[derive(Clone, Copy)]
-struct HandoffSources<'a> {
-    live_sessions: &'a LiveSessionRegistry,
-    workspace_manager: &'a Arc<RwLock<WorkspaceManager>>,
-    github_ci_tracker: &'a crate::github_ci::GithubCiTrackerHandle,
-    workspace_transfers: &'a TransferGate,
+pub(crate) struct HandoffSources<'a> {
+    pub(crate) live_sessions: &'a LiveSessionRegistry,
+    pub(crate) workspace_manager: &'a Arc<RwLock<WorkspaceManager>>,
+    pub(crate) github_ci_tracker: &'a crate::github_ci::GithubCiTrackerHandle,
+    pub(crate) workspace_transfers: &'a TransferGate,
+    /// Bound on the reader park; see
+    /// [`crate::ipc_server::READER_PAUSE_TIMEOUT`].
+    pub(crate) reader_pause_timeout: std::time::Duration,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -352,6 +358,7 @@ pub async fn run_handoff_listener(
             workspace_manager: &workspace_manager,
             github_ci_tracker: &github_ci_tracker,
             workspace_transfers: &workspace_transfers,
+            reader_pause_timeout: crate::ipc_server::READER_PAUSE_TIMEOUT,
         },
     )
     .await
@@ -372,7 +379,9 @@ async fn wait_for_successful_handoff(
             return Ok(());
         }
         // Failed handoff: this server keeps serving, so transfers may run
-        // again — the state snapshotted above is stale and discarded.
+        // again — the state snapshotted above is stale and discarded. The
+        // PTY readers were already resumed when the attempt dropped its
+        // `ReaderPause`.
         sources.workspace_transfers.lock().await.abort_handoff();
     }
 }
@@ -452,11 +461,40 @@ async fn process_handoff_peer(
         return false;
     }
 
+    if !hand_off_to_peer(peer_fd, sources).await {
+        return false;
+    }
+
+    cleanup_handoff_socket(path);
+    true
+}
+
+/// Snapshot this server and hand it to a peer that has already proved itself.
+/// Returns whether the peer acknowledged, which is what commits the handoff.
+///
+/// Order matters. The transfer refusal is latched and the PTY readers are
+/// parked BEFORE the snapshot, so nothing the payload carries can go stale
+/// while it is built and sent: no workspace transaction commits, and no
+/// reader consumes output the successor would then never see. Every `false`
+/// return drops the [`ReaderPause`](crate::session_exit::ReaderPause), which
+/// resumes the readers; only the ACK commits it and leaves them parked until
+/// this process exits. The caller clears the transfer latch on failure.
+pub(crate) async fn hand_off_to_peer(peer_fd: &OwnedFd, sources: HandoffSources<'_>) -> bool {
     // Latch the transfer refusal BEFORE the snapshot: a transfer committed
     // after serialization would mutate state the payload no longer carries,
     // so from here until this handoff succeeds (process exit) or fails (the
     // caller clears the latch) every transfer gets `HandoffInProgress`.
     sources.workspace_transfers.lock().await.begin_handoff();
+
+    // Park the readers next, and only on this path: `serialize_state` is
+    // shared with the crash-recovery dump, whose readers must keep running.
+    // The wait is bounded, so a reader that cannot park costs its own session
+    // some output instead of stalling the upgrade.
+    let readers = crate::ipc_server::pause_pty_readers_for_handoff(
+        sources.live_sessions,
+        sources.reader_pause_timeout,
+    )
+    .await;
 
     let payload = match prepare_handoff_payload(sources).await {
         Ok(payload) => payload,
@@ -476,7 +514,9 @@ async fn process_handoff_peer(
         return false;
     }
 
-    cleanup_handoff_socket(path);
+    // Acknowledged: the successor reads these PTYs from here on, so the
+    // readers stay parked for what is left of this process.
+    readers.commit();
     true
 }
 

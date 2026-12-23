@@ -49,9 +49,21 @@
 //! cancel readers on its way out: cancellation drives the funnel, and the
 //! funnel would publish `SessionExited` for sessions that are being handed to
 //! the incoming server alive.
+//!
+//! # Reader pause for handoff
+//!
+//! A handoff instead *pauses* readers, which is reversible and never touches
+//! the funnel. The master fds it passes share one open file description with
+//! the ones this process keeps, so any byte this process reads after a
+//! session's snapshot is a byte the successor never sees. [`ReaderPause`]
+//! raises a pause on every gate; each reader parks between chunks without
+//! issuing another `read()`, acknowledges, and stays parked until it is
+//! resumed (the handoff failed and this server keeps serving) or the process
+//! exits (the handoff succeeded). Unread output waits in the kernel's PTY
+//! buffer for whichever server reads next.
 
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
 use tokio::sync::watch;
@@ -110,6 +122,13 @@ pub struct SessionExitGate {
     /// The reader task's handle, retained so teardown can join it instead of
     /// detaching an unbounded task.
     reader: Mutex<Option<JoinHandle<()>>>,
+    /// Reversible pause request for the reader task, raised by a handoff and
+    /// lowered if that handoff fails. Independent of `cancel_tx`: a paused
+    /// reader is not ending and must never reach the exit funnel.
+    pause_tx: watch::Sender<bool>,
+    /// The reader's acknowledgement that it is parked and issuing no reads.
+    /// Only the reader task writes it.
+    parked: watch::Sender<bool>,
 }
 
 impl Default for SessionExitGate {
@@ -122,12 +141,16 @@ impl SessionExitGate {
     pub fn new() -> Self {
         let (cancel_tx, _cancel_rx) = watch::channel(false);
         let (reader_done, _reader_done_rx) = watch::channel(false);
+        let (pause_tx, _pause_rx) = watch::channel(false);
+        let (parked, _parked_rx) = watch::channel(false);
         Self {
             cancel_tx,
             finalized: AtomicBool::new(false),
             watcher_armed: AtomicBool::new(false),
             reader_done,
             reader: Mutex::new(None),
+            pause_tx,
+            parked,
         }
     }
 
@@ -145,6 +168,57 @@ impl SessionExitGate {
     /// Whether cancellation has been raised on this session.
     pub fn is_cancelled(&self) -> bool {
         *self.cancel_tx.borrow()
+    }
+
+    /// Subscribe a reader task to this gate's pause signal.
+    pub fn subscribe_pause(&self) -> PauseWaiter {
+        PauseWaiter { rx: self.pause_tx.subscribe() }
+    }
+
+    /// Ask the reader task to stop reading until [`Self::resume`]. Idempotent,
+    /// never blocks, and harmless once the reader has exited. Callers go
+    /// through [`ReaderPause`], which guarantees the matching resume.
+    fn request_pause(&self) {
+        self.pause_tx.send_replace(true);
+    }
+
+    /// Let a paused reader read again. Idempotent and never blocks.
+    fn resume(&self) {
+        self.pause_tx.send_replace(false);
+    }
+
+    /// Whether a pause is currently requested on this session.
+    pub fn is_pause_requested(&self) -> bool {
+        *self.pause_tx.borrow()
+    }
+
+    /// Record whether the reader task is parked. Called only by the reader:
+    /// `true` once it has stopped issuing reads for a requested pause, `false`
+    /// as it leaves the park.
+    pub fn set_reader_parked(&self, parked: bool) {
+        self.parked.send_replace(parked);
+    }
+
+    /// Whether the reader has acknowledged a pause and is parked.
+    pub fn is_reader_parked(&self) -> bool {
+        *self.parked.borrow()
+    }
+
+    /// Resolve once this session's reader can issue no further read: it has
+    /// acknowledged a pause, or its loop has ended.
+    ///
+    /// An acknowledgement left over from an earlier pause is still sound. A
+    /// reader leaving the park re-checks the request before its next read, so
+    /// with the request raised it parks again without having read anything.
+    async fn reader_quiesced(&self) {
+        let mut parked = self.parked.subscribe();
+        let mut done = self.reader_done.subscribe();
+        // `Err` needs every sender gone, which cannot happen while the caller
+        // holds the gate; resolve either way rather than waiting on nothing.
+        tokio::select! {
+            _ = parked.wait_for(|flag| *flag) => {}
+            _ = done.wait_for(|flag| *flag) => {}
+        }
     }
 
     /// Retain the reader task's handle so teardown can join it.
@@ -265,5 +339,159 @@ impl CancelWaiter {
         // while the reader holds its own gate; resolve either way rather than
         // parking a doomed reader forever.
         let _cancelled = self.rx.wait_for(|flag| *flag).await.is_ok();
+    }
+}
+
+/// A reader task's view of its gate's pause signal. Both waits are cancel-safe,
+/// so they can sit in the reader's `select!` beside the PTY read.
+#[derive(Debug)]
+pub struct PauseWaiter {
+    rx: watch::Receiver<bool>,
+}
+
+impl PauseWaiter {
+    /// Whether a pause is requested right now.
+    pub fn is_requested(&self) -> bool {
+        *self.rx.borrow()
+    }
+
+    /// Resolve once a pause is requested, immediately if one already is.
+    pub async fn requested(&mut self) {
+        // `Err` needs every sender gone, which cannot happen while the reader
+        // holds its own gate. Pend rather than resolve if it somehow does: a
+        // resolved arm with no request raised would spin the read loop.
+        if self.rx.wait_for(|flag| *flag).await.is_err() {
+            std::future::pending::<()>().await;
+        }
+    }
+
+    /// Resolve once no pause is requested, immediately if none is.
+    pub async fn resumed(&mut self) {
+        // The same impossible `Err` resolves here instead, so a reader is
+        // never left parked on a gate nobody can lower.
+        let _resumed = self.rx.wait_for(|flag| !*flag).await.is_ok();
+    }
+}
+
+/// A handoff's hold on every PTY reader it asked to park.
+///
+/// Dropping it resumes them, so every failure exit of the handoff — an early
+/// return, a refused or unacknowledged transfer, a cancelled future — leaves
+/// this server reading again without a call the path could forget. A missed
+/// resume would freeze every pane on a server that keeps serving. Only
+/// [`ReaderPause::commit`] keeps the readers parked, and only a handoff the
+/// successor acknowledged may call it.
+#[derive(Debug)]
+pub struct ReaderPause {
+    gates: Vec<Arc<SessionExitGate>>,
+    resume_on_drop: bool,
+}
+
+impl ReaderPause {
+    /// Raise the pause on every gate. Returns at once; use
+    /// [`Self::wait_parked`] to wait for the acknowledgements.
+    pub fn request(gates: Vec<Arc<SessionExitGate>>) -> Self {
+        for gate in &gates {
+            gate.request_pause();
+        }
+        Self { gates, resume_on_drop: true }
+    }
+
+    /// Wait until every reader is parked or ended, giving up at `timeout`.
+    /// Returns how many had not acknowledged by then.
+    ///
+    /// A reader inside a chunk finishes it first, and one wedged in an inline
+    /// await (a PTY reply write to a child that stopped reading) cannot
+    /// acknowledge at all, so the wait is bounded: the caller proceeds with
+    /// whatever parked rather than stalling the upgrade. A straggler's pause
+    /// stays requested, so it still parks the moment it gets back to its loop.
+    pub async fn wait_parked(&self, timeout: Duration) -> usize {
+        let deadline = Instant::now() + timeout;
+        let mut unparked = 0usize;
+        for gate in &self.gates {
+            // One deadline for the whole set: the readers park in parallel, so
+            // the bound is paid once rather than once per session. Past it,
+            // each remaining gate is still polled once, so a reader that did
+            // park is never miscounted.
+            if tokio::time::timeout_at(deadline, gate.reader_quiesced()).await.is_err() {
+                unparked = unparked.saturating_add(1);
+            }
+        }
+        unparked
+    }
+
+    /// How many readers this pause covers.
+    pub fn len(&self) -> usize {
+        self.gates.len()
+    }
+
+    /// Whether this pause covers no reader at all.
+    pub fn is_empty(&self) -> bool {
+        self.gates.is_empty()
+    }
+
+    /// Keep the readers parked for good: the successor acknowledged the
+    /// handoff and reads these PTYs from now on.
+    pub fn commit(mut self) {
+        self.resume_on_drop = false;
+    }
+}
+
+impl Drop for ReaderPause {
+    fn drop(&mut self) {
+        if !self.resume_on_drop {
+            return;
+        }
+        for gate in &self.gates {
+            gate.resume();
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Arc, Duration, ReaderPause, SessionExitGate};
+
+    #[tokio::test]
+    async fn dropping_a_reader_pause_resumes_and_committing_it_does_not() {
+        let gate = Arc::new(SessionExitGate::new());
+
+        let pause = ReaderPause::request(vec![Arc::clone(&gate)]);
+        assert!(gate.is_pause_requested());
+        drop(pause);
+        assert!(!gate.is_pause_requested(), "every failure exit resumes by dropping");
+
+        ReaderPause::request(vec![Arc::clone(&gate)]).commit();
+        assert!(gate.is_pause_requested(), "an acknowledged handoff keeps its readers parked");
+    }
+
+    #[tokio::test]
+    async fn the_park_wait_is_bounded_and_counts_only_readers_that_can_still_read() {
+        let silent = Arc::new(SessionExitGate::new());
+        let parked = Arc::new(SessionExitGate::new());
+        parked.set_reader_parked(true);
+        let ended = Arc::new(SessionExitGate::new());
+        ended.mark_reader_done();
+
+        let pause = ReaderPause::request(vec![silent, parked, ended]);
+        let unparked = pause.wait_parked(Duration::from_millis(20)).await;
+
+        assert_eq!(unparked, 1, "only the reader that never acknowledged is a straggler");
+    }
+
+    #[tokio::test]
+    async fn a_pause_waiter_sees_the_request_and_the_resume() {
+        let gate = Arc::new(SessionExitGate::new());
+        let mut waiter = gate.subscribe_pause();
+        assert!(!waiter.is_requested());
+        waiter.resumed().await;
+
+        let pause = ReaderPause::request(vec![Arc::clone(&gate)]);
+        waiter.requested().await;
+        assert!(waiter.is_requested());
+
+        drop(pause);
+        waiter.resumed().await;
+        assert!(!waiter.is_requested());
     }
 }

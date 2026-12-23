@@ -934,3 +934,260 @@ async fn undecodable_recovered_replay_leaves_the_session_blank() {
     let rows = visible_rows(&term);
     assert!(rows.iter().all(String::is_empty), "the fresh Term must stay blank: {rows:?}");
 }
+
+// ── Reader pause across the handoff snapshot ────────────────────
+
+/// One activated session with a live PTY reader, plus the slave end a child
+/// would write its output to.
+struct LiveReaderFixture {
+    registry: LiveSessionRegistry,
+    workspaces: Arc<RwLock<WorkspaceManager>>,
+    attach: ipc_server::AttachSessionData,
+    slave: OwnedFd,
+    _session_manager: Arc<SessionManager>,
+}
+
+impl LiveReaderFixture {
+    async fn start() -> Self {
+        let (state, masters, mut slaves) = make_handoff_state(1);
+        let session_id = state.sessions[0].session_id;
+        let session_manager = Arc::new(SessionManager::restore_from_handoff(&state, masters, 100));
+        let workspaces = Arc::new(RwLock::new(WorkspaceManager::new(vec![])));
+        let registry = ipc_server::new_live_session_registry();
+        let shares = ipc_server::new_window_shares();
+        let git_ref_watcher = Arc::new(GitRefWatcherControl::new(false));
+        ipc_server::activate_pending_sessions(
+            &session_manager,
+            &workspaces,
+            &registry,
+            &shares,
+            &git_ref_watcher,
+        )
+        .await;
+        wait_registry_count(&registry, 1).await;
+        let attach = registry
+            .write()
+            .await
+            .get_mut(&session_id)
+            .unwrap()
+            .prepare_attach_data(session_id, None);
+        Self {
+            registry,
+            workspaces,
+            attach,
+            slave: slaves.remove(0),
+            _session_manager: session_manager,
+        }
+    }
+
+    /// Write `bytes` as the child would. No newlines, so the line discipline
+    /// passes them through byte for byte.
+    fn child_writes(&self, bytes: &[u8]) {
+        assert_eq!(nix::unistd::write(&self.slave, bytes).unwrap(), bytes.len());
+    }
+
+    /// Bytes the Term has consumed so far.
+    async fn commit(&self) -> u64 {
+        let _term = self.attach.term.lock().await;
+        self.attach.term_commit.get()
+    }
+
+    /// Bytes written by the child that no reader has taken off the master.
+    fn unread_pty_bytes(&self) -> u64 {
+        rustix::io::ioctl_fionread(&*self.attach.resize_fd).unwrap()
+    }
+
+    async fn wait_for_commit(&self, expected: u64) {
+        for _ in 0..200 {
+            if self.commit().await == expected {
+                return;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        panic!("Term commit is {}, expected {expected}", self.commit().await);
+    }
+
+    async fn wait_until(&self, what: &str, condition: impl Fn(&Self) -> bool) {
+        for _ in 0..200 {
+            if condition(self) {
+                return;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        panic!("timed out waiting until {what}");
+    }
+
+    /// Long enough for a reader that is NOT parked to have consumed anything
+    /// the child wrote.
+    async fn let_a_live_reader_run() {
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    }
+
+    fn sources<'a>(
+        &'a self,
+        ci: &'a crate::github_ci::GithubCiTrackerHandle,
+        transfers: &'a crate::workspace_transfer::TransferGate,
+    ) -> crate::handoff::HandoffSources<'a> {
+        crate::handoff::HandoffSources {
+            live_sessions: &self.registry,
+            workspace_manager: &self.workspaces,
+            github_ci_tracker: ci,
+            workspace_transfers: transfers,
+            reader_pause_timeout: std::time::Duration::from_secs(5),
+        }
+    }
+}
+
+/// Stand in for an upgrade receiver on the far end of a socket pair: read the
+/// whole payload, then acknowledge it or hang up without a word.
+fn spawn_handoff_peer(
+    mut peer: std::os::unix::net::UnixStream,
+    acknowledge: bool,
+) -> std::thread::JoinHandle<usize> {
+    use std::io::{Read as _, Write as _};
+
+    std::thread::spawn(move || {
+        let mut len = [0u8; 4];
+        peer.read_exact(&mut len).unwrap();
+        let mut state = vec![0u8; usize::try_from(u32::from_be_bytes(len)).unwrap()];
+        peer.read_exact(&mut state).unwrap();
+        let decoded: HandoffState = rmp_serde::from_slice(&state).unwrap();
+        let mut marker = [0u8; 3];
+        peer.read_exact(&mut marker).unwrap();
+        assert_eq!(&marker, b"fds");
+        if acknowledge {
+            peer.write_all(b"ACK").unwrap();
+        }
+        decoded.sessions.len()
+    })
+}
+
+// @lat: [[server#Server#Handoff#Reader Pause]]
+#[tokio::test]
+async fn paused_reader_acknowledges_and_leaves_pty_output_unread_until_resumed() {
+    let fx = LiveReaderFixture::start().await;
+    let base = fx.commit().await;
+    fx.child_writes(b"before");
+    fx.wait_for_commit(base + 6).await;
+
+    let pause =
+        ipc_server::pause_pty_readers_for_handoff(&fx.registry, std::time::Duration::from_secs(5))
+            .await;
+    assert_eq!(pause.len(), 1);
+    assert!(fx.attach.exit_gate.is_reader_parked(), "the reader must acknowledge the pause");
+
+    // The snapshot the handoff takes here is the last thing this server may
+    // know about the session: output written afterwards belongs to whoever
+    // reads next.
+    let (sessions, _fds) = ipc_server::serialize_live_for_handoff(&fx.registry).await;
+    assert_eq!(sessions.len(), 1);
+    fx.child_writes(b"during-pause");
+    LiveReaderFixture::let_a_live_reader_run().await;
+    assert_eq!(fx.commit().await, base + 6, "a parked reader must not feed the Term");
+    assert_eq!(fx.unread_pty_bytes(), 12, "the bytes must still be in the PTY for the successor");
+
+    drop(pause);
+    fx.wait_for_commit(base + 18).await;
+    assert!(!fx.attach.exit_gate.is_reader_parked());
+    let term = fx.attach.term.lock().await;
+    let rows = visible_rows(&term);
+    assert_eq!(rows[0], "beforeduring-pause", "resumed output must follow in order: {rows:?}");
+}
+
+// @lat: [[server#Server#Handoff#Reader Pause]]
+#[tokio::test]
+async fn a_reader_that_cannot_park_in_time_does_not_stall_the_pause() {
+    let fx = LiveReaderFixture::start().await;
+    let base = fx.commit().await;
+
+    // Wedge the reader mid-chunk: it has taken the bytes off the PTY and is
+    // waiting on a Term lock this test holds, so it cannot acknowledge. It
+    // takes the image seam before the Term, so a held seam marks the spot.
+    let term_guard = fx.attach.term.lock().await;
+    fx.child_writes(b"wedged");
+    fx.wait_until("the reader is mid-chunk", |fx| fx.attach.terminal_images.try_lock().is_err())
+        .await;
+
+    let started = std::time::Instant::now();
+    let pause = ipc_server::pause_pty_readers_for_handoff(
+        &fx.registry,
+        std::time::Duration::from_millis(50),
+    )
+    .await;
+    assert!(started.elapsed() < std::time::Duration::from_secs(2), "the wait must be bounded");
+    assert!(!fx.attach.exit_gate.is_reader_parked(), "a wedged reader cannot have parked");
+    assert!(fx.attach.exit_gate.is_pause_requested(), "the request must stay raised");
+
+    // Once it gets back to its loop the straggler finishes that one chunk and
+    // parks without reading again.
+    drop(term_guard);
+    fx.wait_until("the straggler parked", |fx| fx.attach.exit_gate.is_reader_parked()).await;
+    assert_eq!(fx.commit().await, base + 6);
+    fx.child_writes(b"later");
+    LiveReaderFixture::let_a_live_reader_run().await;
+    assert_eq!(fx.commit().await, base + 6);
+
+    drop(pause);
+    fx.wait_for_commit(base + 11).await;
+}
+
+// @lat: [[server#Server#Handoff#Reader Pause]]
+#[tokio::test]
+async fn an_unacknowledged_handoff_resumes_the_readers() {
+    let fx = LiveReaderFixture::start().await;
+    let base = fx.commit().await;
+    let ci = crate::github_ci::GithubCiTrackerHandle::default();
+    let transfers = new_transfer_gate();
+    let (ours, theirs) = std::os::unix::net::UnixStream::pair().unwrap();
+    let peer = spawn_handoff_peer(theirs, false);
+
+    let done =
+        crate::handoff::hand_off_to_peer(&OwnedFd::from(ours), fx.sources(&ci, &transfers)).await;
+
+    assert!(!done, "a peer that hangs up without an ACK did not take over");
+    assert_eq!(peer.join().unwrap(), 1, "the peer was sent the session before it hung up");
+    assert!(!fx.attach.exit_gate.is_pause_requested(), "a failed handoff must lift the pause");
+    // This server keeps serving, so its panes must keep moving.
+    fx.child_writes(b"still-here");
+    fx.wait_for_commit(base + 10).await;
+}
+
+// @lat: [[server#Server#Handoff#Reader Pause]]
+#[tokio::test]
+async fn an_acknowledged_handoff_leaves_the_readers_parked_for_the_successor() {
+    let fx = LiveReaderFixture::start().await;
+    let base = fx.commit().await;
+    let ci = crate::github_ci::GithubCiTrackerHandle::default();
+    let transfers = new_transfer_gate();
+    let (ours, theirs) = std::os::unix::net::UnixStream::pair().unwrap();
+    let peer = spawn_handoff_peer(theirs, true);
+
+    let done =
+        crate::handoff::hand_off_to_peer(&OwnedFd::from(ours), fx.sources(&ci, &transfers)).await;
+
+    assert!(done, "an acknowledged handoff is complete");
+    assert_eq!(peer.join().unwrap(), 1);
+    assert!(fx.attach.exit_gate.is_reader_parked(), "the readers must stay parked after the ACK");
+    // Output from here on is the successor's to read; this process must not
+    // take it off the shared PTY on its way out.
+    fx.child_writes(b"for-successor");
+    LiveReaderFixture::let_a_live_reader_run().await;
+    assert_eq!(fx.commit().await, base);
+    assert_eq!(fx.unread_pty_bytes(), 13);
+}
+
+#[tokio::test]
+async fn the_shared_collector_does_not_pause_readers_for_the_crash_dump() {
+    let fx = LiveReaderFixture::start().await;
+    let base = fx.commit().await;
+    let ci = crate::github_ci::GithubCiTrackerHandle::default();
+    let transfers = new_transfer_gate();
+
+    let (state, _fds) =
+        crate::handoff::serialize_state(&fx.registry, &fx.workspaces, &ci, &transfers).await;
+
+    assert_eq!(state.sessions.len(), 1);
+    assert!(!fx.attach.exit_gate.is_pause_requested(), "the dump path must leave readers live");
+    fx.child_writes(b"live");
+    fx.wait_for_commit(base + 4).await;
+}
