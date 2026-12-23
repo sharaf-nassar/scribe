@@ -1,4 +1,5 @@
 mod beads_lane;
+mod capabilities;
 mod ci_replay;
 mod message_policy;
 mod mobile_control;
@@ -98,6 +99,7 @@ use crate::workspace_manager::{
     TabTransferRequest, WorkspaceManager, WorkspaceMoveCandidates, WorkspaceMoveRequest,
 };
 use crate::workspace_transfer::RecordedWorkspaceMove;
+use capabilities::{Cap, ConnectionCaps, SharedCaps};
 use message_policy::{FirstFrame, Guard, Route, first_frame, guard, route};
 use remote_policy::{RemoteAccess, remote_access};
 use session_handles::SessionHandles;
@@ -205,6 +207,11 @@ impl ClientSink {
     /// itself rather than this connection's identity.
     pub(crate) fn queue(&self) -> OutputSink {
         self.0.clone()
+    }
+
+    /// What this connection advertised in its `Hello`.
+    fn caps(&self) -> ConnectionCaps {
+        self.0.caps()
     }
 
     /// Hand one `ServerMessage` to this connection's bounded output queue.
@@ -816,54 +823,6 @@ pub enum ParticipantTransport {
     Remote,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum AgentApiCapability {
-    Unsupported,
-    Supported,
-}
-
-impl From<bool> for AgentApiCapability {
-    fn from(supported: bool) -> Self {
-        if supported { Self::Supported } else { Self::Unsupported }
-    }
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum WorkspaceTransferCapability {
-    Unsupported,
-    Supported,
-}
-
-impl From<bool> for WorkspaceTransferCapability {
-    fn from(supported: bool) -> Self {
-        if supported { Self::Supported } else { Self::Unsupported }
-    }
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum WorkspaceMoveCapability {
-    Unsupported,
-    Supported,
-}
-
-impl From<bool> for WorkspaceMoveCapability {
-    fn from(supported: bool) -> Self {
-        if supported { Self::Supported } else { Self::Unsupported }
-    }
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum TabTransferCapability {
-    Unsupported,
-    Supported,
-}
-
-impl From<bool> for TabTransferCapability {
-    fn from(supported: bool) -> Self {
-        if supported { Self::Supported } else { Self::Unsupported }
-    }
-}
-
 /// Whether a desktop participant can explain and reclaim per-session control.
 #[derive(Clone, Copy, Default, PartialEq, Eq)]
 enum SessionControlSupport {
@@ -872,8 +831,8 @@ enum SessionControlSupport {
     Supported,
 }
 
-/// One machine's membership in a window share, including its output queue and
-/// negotiated capabilities.
+/// One machine's membership in a window share, including its output queue.
+/// What it advertised in `Hello` is read from its writer ([`Participant::caps`]).
 pub struct Participant {
     session_controls: SessionControlSupport,
     /// Stable id for this connection's lifetime; roster + control-grant target.
@@ -890,25 +849,10 @@ pub struct Participant {
     pub transport: ParticipantTransport,
     /// A participant can display several differently sized panes in one window.
     viewports: HashMap<SessionId, TerminalSize>,
-    /// Per-participant OSC 52 clipboard-gating capability (spec 010 C7), moved off
-    /// the retired per-window `window_clipboard_gating` map (D7).
-    pub clipboard_gating: bool,
     /// Dormant tabs can publish directory metadata once Welcome has been queued.
     cwd_queue: Option<OutputSink>,
     /// Installed after Welcome only for a client advertising `ci_run_bar`.
     ci: Option<ci_replay::CiSubscription>,
-    /// Whether this participant can decode agent activity and prompt frames.
-    agent_api: AgentApiCapability,
-    /// Whether this connection advertised the spec-029 workspace-transfer
-    /// capability in its `Hello`; absent it, `TransferWorkspace` gets the
-    /// typed `CapabilityAbsent` refusal.
-    workspace_transfer: WorkspaceTransferCapability,
-    /// Whether this connection advertised the existing-window move capability.
-    workspace_move: WorkspaceMoveCapability,
-    /// Whether this connection advertised the cross-window tab-transfer
-    /// capability; absent it, cross-window `MoveTab` and `TransferTab` get the
-    /// typed `CapabilityAbsent` refusal.
-    tab_transfer: TabTransferCapability,
     /// This connection's attached-session set. Kept on the participant so a
     /// workspace transfer can revoke the moved sessions from every remaining
     /// source viewer, not only from the requester.
@@ -921,8 +865,6 @@ impl Participant {
         writer: &SharedWriter,
         identity: ControllerIdentity,
         transport: ParticipantTransport,
-        clipboard_gating: bool,
-        agent_api: AgentApiCapability,
     ) -> Self {
         Self {
             id: allocate_participant_id(),
@@ -930,48 +872,35 @@ impl Participant {
             identity,
             transport,
             viewports: HashMap::new(),
-            clipboard_gating,
             cwd_queue: None,
             ci: None,
             session_controls: SessionControlSupport::Unsupported,
-            agent_api,
-            workspace_transfer: WorkspaceTransferCapability::Unsupported,
-            workspace_move: WorkspaceMoveCapability::Unsupported,
-            tab_transfer: TabTransferCapability::Unsupported,
             attached_ids: Arc::new(Mutex::new(HashSet::new())),
         }
     }
 
     /// The local owning-machine participant (Unix-socket client).
-    fn local(writer: &SharedWriter, clipboard_gating: bool) -> Self {
-        Self::new(
-            writer,
-            ControllerIdentity::Local,
-            ParticipantTransport::Local,
-            clipboard_gating,
-            AgentApiCapability::Unsupported,
-        )
+    fn local(writer: &SharedWriter) -> Self {
+        Self::new(writer, ControllerIdentity::Local, ParticipantTransport::Local)
     }
 
-    /// Build the participant a `Hello` claim registers: its controller identity,
-    /// transport, and advertised clipboard-gating bit.
+    /// Build the participant a `Hello` claim registers: its controller identity
+    /// and transport.
     fn from_claim(claim: &HelloClaim<'_>, writer: &SharedWriter) -> Self {
         let transport = match claim.controller {
             ControllerIdentity::Local => ParticipantTransport::Local,
             ControllerIdentity::Remote { .. } => ParticipantTransport::Remote,
         };
-        let mut participant = Self::new(
-            writer,
-            claim.controller.clone(),
-            transport,
-            claim.clipboard_gating,
-            claim.agent_api,
-        );
-        participant.workspace_transfer = claim.workspace_transfer;
-        participant.workspace_move = claim.workspace_move;
-        participant.tab_transfer = claim.tab_transfer;
+        let mut participant = Self::new(writer, claim.controller.clone(), transport);
         participant.attached_ids = Arc::clone(claim.attached_ids);
         participant
+    }
+
+    /// What this participant's connection advertised in its `Hello`. The bits
+    /// belong to the connection, so a takeover's new participant brings its
+    /// own and none of the displaced one's survive.
+    fn caps(&self) -> ConnectionCaps {
+        self.writer.caps()
     }
 }
 
@@ -1115,7 +1044,7 @@ impl WindowShare {
     fn agent_api_writers(&self) -> Vec<SharedWriter> {
         self.participants
             .values()
-            .filter(|participant| participant.agent_api == AgentApiCapability::Supported)
+            .filter(|participant| participant.caps().has(Cap::AgentApi))
             .map(|participant| Arc::clone(&participant.writer))
             .collect()
     }
@@ -1126,7 +1055,7 @@ impl WindowShare {
             .values()
             .find(|participant| {
                 participant.transport == ParticipantTransport::Local
-                    && participant.agent_api == AgentApiCapability::Supported
+                    && participant.caps().has(Cap::AgentApi)
             })
             .map(|participant| Arc::clone(&participant.writer))
     }
@@ -1172,7 +1101,7 @@ impl WindowShare {
     /// per-participant capability (byte-identical to the retired per-window map in
     /// `SingleController` mode).
     fn clipboard_gating(&self) -> bool {
-        self.controller_participant().is_some_and(|p| p.clipboard_gating)
+        self.controller_participant().is_some_and(|p| p.caps().has(Cap::ClipboardGating))
     }
 
     /// Whether `writer` is still the window's registered controller — the feature
@@ -2220,18 +2149,13 @@ struct OutputQueueShared {
     notify: tokio::sync::Notify,
     /// A failed writer must also wake the reader to release its participant.
     failed: tokio::sync::Notify,
-    binary_output: AtomicBool,
+    /// What this connection advertised in its `Hello`, apart from images.
+    caps: SharedCaps,
     /// This connection's `Hello` image-renderer capability, packed by
     /// [`pack_image_capabilities`]. It lives here rather than behind the
     /// connection's async mutex because the image fan-out runs inside the
     /// per-session sink lock, where nothing may await.
     image_capabilities: std::sync::atomic::AtomicU32,
-    /// Whether this connection can deserialize structured Pi provider metadata.
-    pi_provider: AtomicBool,
-    /// Whether this connection can deserialize `AiState::WaitingForBackground`.
-    ai_background_wait: AtomicBool,
-    /// Whether this connection can deserialize `ServerMessage::LanApprovalDismiss`.
-    lan_approval_dismiss: AtomicBool,
 }
 
 /// Pack a capability set into one atomic word: the low bits are feature bits,
@@ -2363,29 +2287,34 @@ impl OutputSink {
         unpack_image_capabilities(self.0.image_capabilities.load(Ordering::Relaxed))
     }
 
-    /// Record whether this connection can decode structured Pi provider state.
-    pub(crate) fn set_pi_provider_capability(&self, supported: bool) {
-        self.0.pi_provider.store(supported, Ordering::Relaxed);
+    /// What this connection advertised in its `Hello`.
+    fn caps(&self) -> ConnectionCaps {
+        self.0.caps.load()
     }
 
-    /// Record whether this connection can decode `AiState::WaitingForBackground`.
-    pub(crate) fn set_ai_background_wait_capability(&self, supported: bool) {
-        self.0.ai_background_wait.store(supported, Ordering::Relaxed);
+    /// Record what this connection's `Hello` advertised.
+    fn set_caps(&self, caps: ConnectionCaps) {
+        self.0.caps.store(caps);
     }
 
-    /// Record whether this connection can decode `ServerMessage::LanApprovalDismiss`.
-    pub(crate) fn set_lan_approval_dismiss_capability(&self, supported: bool) {
-        self.0.lan_approval_dismiss.store(supported, Ordering::Relaxed);
+    /// Turn one capability on or off, for a test that negotiates no `Hello`.
+    #[cfg(test)]
+    fn set_capability(&self, cap: Cap, on: bool) {
+        self.set_caps(self.caps().with(cap, on));
     }
 
-    fn supports_lan_approval_dismiss(&self) -> bool {
-        self.0.lan_approval_dismiss.load(Ordering::Relaxed)
-    }
-
-    /// Downgrade `msg` to what this connection can decode, or `None` to withhold it.
+    /// Downgrade `msg` to what this connection can decode, or `None` to
+    /// withhold it. Every rule that depends on a `Hello` capability is here, so
+    /// no sender has to check one before it enqueues.
     fn compatible_message<'a>(&self, msg: &'a ServerMessage) -> Option<Cow<'a, ServerMessage>> {
-        let mut msg = self.pi_compatible_message(msg)?;
-        if !self.0.ai_background_wait.load(Ordering::Relaxed)
+        let caps = self.caps();
+        if matches!(msg, ServerMessage::LanApprovalDismiss { .. })
+            && !caps.has(Cap::LanApprovalDismiss)
+        {
+            return None;
+        }
+        let mut msg = Self::pi_compatible_message(caps, msg)?;
+        if !caps.has(Cap::AiBackgroundWait)
             && matches!(
                 *msg,
                 ServerMessage::AiStateChanged { .. } | ServerMessage::SessionList { .. }
@@ -2396,8 +2325,11 @@ impl OutputSink {
         Some(msg)
     }
 
-    fn pi_compatible_message<'a>(&self, msg: &'a ServerMessage) -> Option<Cow<'a, ServerMessage>> {
-        if self.0.pi_provider.load(Ordering::Relaxed) {
+    fn pi_compatible_message(
+        caps: ConnectionCaps,
+        msg: &ServerMessage,
+    ) -> Option<Cow<'_, ServerMessage>> {
+        if caps.has(Cap::PiProvider) {
             return Some(Cow::Borrowed(msg));
         }
         match msg {
@@ -2703,12 +2635,9 @@ where
         }),
         notify: tokio::sync::Notify::new(),
         failed: tokio::sync::Notify::new(),
-        binary_output: AtomicBool::new(false),
         // Incapable until this connection's `Hello` says otherwise.
+        caps: SharedCaps::default(),
         image_capabilities: std::sync::atomic::AtomicU32::new(0),
-        pi_provider: AtomicBool::new(false),
-        ai_background_wait: AtomicBool::new(false),
-        lan_approval_dismiss: AtomicBool::new(false),
     });
     let drain = tokio::spawn(output_queue_drain(Arc::clone(&shared), write_half, live_sessions));
     (OutputSink(shared), drain)
@@ -2764,7 +2693,7 @@ async fn output_queue_drain<W>(
         };
         for _ in 0..pending {
             let Some(msg) = shared.lock().pop_message() else { break };
-            let binary = shared.binary_output.load(Ordering::Relaxed);
+            let binary = shared.caps.load().has(Cap::BinaryOutput);
             if !write_queued_frame(&mut write_half, &msg, binary).await {
                 shared.lock().closed = true;
                 shared.failed.notify_one();
@@ -4489,13 +4418,12 @@ async fn push_lan_approval_request(
 
 /// Withdraw a LAN approval prompt from every local window that can decode the
 /// withdrawal, once its request was answered or timed out. A window from an
-/// older build is skipped rather than sent a frame it cannot read.
+/// older build is skipped rather than sent a frame it cannot read: its queue
+/// withholds the frame ([`OutputSink::compatible_message`]).
 async fn push_lan_approval_dismiss(server: &IpcServerState, request_id: u64) {
     let msg = ServerMessage::LanApprovalDismiss { request_id };
     for writer in &local_window_writers(server).await {
-        if writer.queue().supports_lan_approval_dismiss() {
-            send_message(writer, &msg).await;
-        }
+        send_message(writer, &msg).await;
     }
 }
 
@@ -4849,10 +4777,6 @@ fn record_image_capabilities(
     images
 }
 
-fn record_pi_provider_capability(writer: &SharedWriter, supported: bool) {
-    writer.queue().set_pi_provider_capability(supported);
-}
-
 /// Tear a served connection down after its message loop returns: on a sever, send
 /// the best-effort final `RemoteDisconnect` (T023); always run the detach cleanup
 /// (window ownership released, owning sessions untouched); then, for a remote
@@ -4893,23 +4817,8 @@ async fn claim_hello_window(
     controller: &ControllerIdentity,
     local: Option<&mut LocalSlot>,
 ) -> Option<WindowId> {
-    let ClientMessage::Hello {
-        window_id,
-        clipboard_gating,
-        takeover,
-        join_window,
-        terminal_images,
-        ci_run_bar,
-        pi_provider,
-        agent_api,
-        workspace_transfer,
-        workspace_move,
-        tab_transfer,
-        ai_background_wait,
-        lan_approval_dismiss,
-        binary_output,
-        ..
-    } = hello
+    let caps = ConnectionCaps::from_hello(&hello);
+    let ClientMessage::Hello { window_id, takeover, join_window, terminal_images, .. } = hello
     else {
         return None;
     };
@@ -4919,14 +4828,9 @@ async fn claim_hello_window(
     if !claim_local_slot(local, LocalSlotKind::Client) {
         return None;
     }
-    record_pi_provider_capability(conn.writer, pi_provider);
-    let queue = conn.writer.queue();
-    queue.0.binary_output.store(binary_output, Ordering::Relaxed);
-    queue.set_ai_background_wait_capability(ai_background_wait);
-    queue.set_lan_approval_dismiss_capability(lan_approval_dismiss);
+    conn.writer.queue().set_caps(caps);
     let claim = HelloClaim {
         requested_window_id: window_id,
-        clipboard_gating,
         intent: if takeover {
             ClaimIntent::Takeover
         } else if join_window {
@@ -4936,16 +4840,15 @@ async fn claim_hello_window(
         },
         controller,
         terminal_images: record_image_capabilities(conn.writer, terminal_images),
-        ci_run_bar,
-        agent_api: agent_api.into(),
-        workspace_transfer: workspace_transfer.into(),
-        workspace_move: workspace_move.into(),
-        tab_transfer: tab_transfer.into(),
         attached_ids: conn.attached_ids,
     };
     // A concurrent workspace move also emits SessionList. Keep it behind
     // the initial CI replay, the same as this connection's own ListSessions.
-    let gate = if ci_run_bar { Some(conn.server.workspace_transfers.lock().await) } else { None };
+    let gate = if caps.has(Cap::CiRunBar) {
+        Some(conn.server.workspace_transfers.lock().await)
+    } else {
+        None
+    };
     let assigned = handle_client_hello(claim, conn.server, conn.writer).await;
     drop(gate);
     // A shared join must not invalidate the other desktops' input epochs.
@@ -5591,28 +5494,16 @@ fn lan_network_addable_reason(error: network::NetworkFingerprintError) -> String
 }
 
 /// The connection-level inputs a `Hello` carries into the feature-013 claim
-/// path. Bundled into one value so the handler stays under Clippy's argument /
-/// boolean-parameter thresholds and the claim intent travels as a unit.
+/// path. Bundled into one value so the handler stays under Clippy's argument
+/// threshold and the claim intent travels as a unit. The capability bits of the
+/// same `Hello` are already on the connection's writer ([`ClientSink::caps`]).
 struct HelloClaim<'a> {
     requested_window_id: Option<WindowId>,
-    /// Spec 010 C7 clipboard-gating capability advertised by this client.
-    clipboard_gating: bool,
     /// Explicit claim action, if any.
     intent: ClaimIntent,
     /// Spec 020: the image subset this connection may actually render, already
     /// intersected with Scribe's v1 support and the master switch.
     terminal_images: TerminalImageCapabilities,
-    /// CI run-bar protocol support advertised by this connection.
-    ci_run_bar: bool,
-    /// Agent control-surface protocol support advertised by this connection.
-    agent_api: AgentApiCapability,
-    /// Spec-029 workspace-transfer protocol support advertised by this
-    /// connection.
-    workspace_transfer: WorkspaceTransferCapability,
-    /// Existing-window workspace-move protocol support.
-    workspace_move: WorkspaceMoveCapability,
-    /// Cross-window tab-transfer protocol support advertised by this connection.
-    tab_transfer: TabTransferCapability,
     /// This connection's attached-session set, retained on the registered
     /// participant for transfer-time viewer revocation.
     attached_ids: &'a AttachedSessionIds,
@@ -5704,9 +5595,9 @@ async fn handle_client_hello(
                         writer,
                         matches!(claim.controller, ControllerIdentity::Remote { .. }),
                     ),
-                    share.and_then(|share| share.participant_for_writer(writer)).is_some_and(
-                        |participant| participant.agent_api == AgentApiCapability::Supported,
-                    ),
+                    share
+                        .and_then(|share| share.participant_for_writer(writer))
+                        .is_some_and(|participant| participant.caps().has(Cap::AgentApi)),
                 )
             };
             let beads_write = beads_detail && BeadsBoardCache::write_available();
@@ -5714,7 +5605,7 @@ async fn handle_client_hello(
                 (window_id, other_windows, participant_id),
                 claim.terminal_images,
                 (beads_detail, beads_write, beads_detail),
-                claim.agent_api == AgentApiCapability::Supported,
+                writer.caps().has(Cap::AgentApi),
             );
             let queue = writer.queue();
             queue.enqueue(&welcome);
@@ -5727,12 +5618,12 @@ async fn handle_client_hello(
             {
                 participant.cwd_queue = Some(queue);
             }
-            if claim.ci_run_bar {
+            if writer.caps().has(Cap::CiRunBar) {
                 ci_replay::attach(server, window_id, writer).await;
             }
             info!(
                 %window_id,
-                client_clipboard_gating = claim.clipboard_gating,
+                client_clipboard_gating = writer.caps().has(Cap::ClipboardGating),
                 client_agent_api = registered_agent_api,
                 "client identified via Hello"
             );
@@ -5754,7 +5645,7 @@ async fn handle_client_hello(
                 (window_id, Vec::new(), None),
                 claim.terminal_images,
                 (false, false, false),
-                claim.agent_api == AgentApiCapability::Supported,
+                writer.caps().has(Cap::AgentApi),
             );
             send_message(writer, &welcome).await;
             send_message(writer, &current.window_taken_over()).await;
@@ -5794,7 +5685,7 @@ async fn handle_legacy_client(
     // clients are always local and advertise no clipboard gating, so the share
     // holds a single local participant with gating off — byte-identical to the
     // pre-015 `connected_clients` + `window_controllers` inserts.
-    let mut participant = Participant::local(writer, false);
+    let mut participant = Participant::local(writer);
     participant.cwd_queue = Some(writer.queue());
     participant.attached_ids = Arc::clone(attached_ids);
     server
@@ -6140,15 +6031,9 @@ async fn claim_window(
     let attached_ids: AttachedSessionIds = Arc::new(Mutex::new(HashSet::new()));
     let claim = HelloClaim {
         requested_window_id,
-        clipboard_gating: false,
         intent: ClaimIntent::Plain,
         controller: &local,
         terminal_images: TerminalImageCapabilities::default(),
-        ci_run_bar: false,
-        agent_api: AgentApiCapability::Unsupported,
-        workspace_transfer: WorkspaceTransferCapability::Unsupported,
-        workspace_move: WorkspaceMoveCapability::Unsupported,
-        tab_transfer: TabTransferCapability::Unsupported,
         attached_ids: &attached_ids,
     };
     match resolve_and_register_claim(
@@ -7927,9 +7812,9 @@ async fn validate_workspace_transfer_request(
         let Some(share) = shares.get(&source_window) else {
             return Err(WorkspaceTransferRefusal::NoWindowControl);
         };
-        let capable = share.participant_for_writer(context.writer).is_some_and(|participant| {
-            participant.workspace_transfer == WorkspaceTransferCapability::Supported
-        });
+        let capable = share
+            .participant_for_writer(context.writer)
+            .is_some_and(|participant| participant.caps().has(Cap::WorkspaceTransfer));
         if !capable {
             return Err(WorkspaceTransferRefusal::CapabilityAbsent);
         }
@@ -7999,9 +7884,9 @@ async fn commit_workspace_transfer(
     let Some(share) = shares.get(&source_window) else {
         return Err(WorkspaceTransferRefusal::NoWindowControl);
     };
-    let capable = share.participant_for_writer(context.writer).is_some_and(|participant| {
-        participant.workspace_transfer == WorkspaceTransferCapability::Supported
-    });
+    let capable = share
+        .participant_for_writer(context.writer)
+        .is_some_and(|participant| participant.caps().has(Cap::WorkspaceTransfer));
     if !capable {
         return Err(WorkspaceTransferRefusal::CapabilityAbsent);
     }
@@ -8249,9 +8134,9 @@ async fn validate_tab_transfer_request(
         let Some(share) = shares.get(&source_window) else {
             return Err(WorkspaceTransferRefusal::NoWindowControl);
         };
-        let capable = share.participant_for_writer(context.writer).is_some_and(|participant| {
-            participant.tab_transfer == TabTransferCapability::Supported
-        });
+        let capable = share
+            .participant_for_writer(context.writer)
+            .is_some_and(|participant| participant.caps().has(Cap::TabTransfer));
         if !capable {
             return Err(WorkspaceTransferRefusal::CapabilityAbsent);
         }
@@ -8288,7 +8173,7 @@ async fn commit_tab_transfer(
     };
     let capable = share
         .participant_for_writer(context.writer)
-        .is_some_and(|participant| participant.tab_transfer == TabTransferCapability::Supported);
+        .is_some_and(|participant| participant.caps().has(Cap::TabTransfer));
     if !capable {
         return Err(WorkspaceTransferRefusal::CapabilityAbsent);
     }
@@ -8535,12 +8420,12 @@ fn validate_workspace_move_control(
     {
         return Err(WorkspaceMoveRefusal::NoSourceWindowControl);
     }
-    if participant.workspace_move != WorkspaceMoveCapability::Supported {
+    if !participant.caps().has(Cap::WorkspaceMove) {
         return Err(WorkspaceMoveRefusal::CapabilityAbsent);
     }
     // A cross-window tab move is additionally gated by the tab-transfer
     // capability, independent of the same-window move bit.
-    if requires_tab_transfer && participant.tab_transfer != TabTransferCapability::Supported {
+    if requires_tab_transfer && !participant.caps().has(Cap::TabTransfer) {
         return Err(WorkspaceMoveRefusal::CapabilityAbsent);
     }
     let Some(target) = shares.get(&target_window) else {
@@ -12419,7 +12304,7 @@ async fn connection_supports_agent_api(
         .await
         .get(&window_id)
         .and_then(|share| share.participant_for_writer(writer))
-        .is_some_and(|participant| participant.agent_api == AgentApiCapability::Supported)
+        .is_some_and(|participant| participant.caps().has(Cap::AgentApi))
 }
 
 async fn handle_agent_prompt_response(
@@ -15816,11 +15701,8 @@ mod tests {
             inner: std::sync::Mutex::new(empty_output_queue()),
             notify: tokio::sync::Notify::new(),
             failed: tokio::sync::Notify::new(),
-            binary_output: AtomicBool::new(false),
+            caps: SharedCaps::default(),
             image_capabilities: std::sync::atomic::AtomicU32::new(0),
-            pi_provider: AtomicBool::new(false),
-            ai_background_wait: AtomicBool::new(false),
-            lan_approval_dismiss: AtomicBool::new(false),
         }))
     }
 
@@ -16402,7 +16284,7 @@ mod tests {
         assert!(session.task_label.is_none());
         assert!(session.prompt_state.is_none());
 
-        writer.queue().set_pi_provider_capability(true);
+        writer.queue().set_capability(Cap::PiProvider, true);
         send_message(
             &writer,
             &ServerMessage::AiStateChanged {
@@ -16427,7 +16309,7 @@ mod tests {
         let (_server_read, server_write) = tokio::io::split(server);
         let (mut client_read, _client_write) = tokio::io::split(client);
         let writer = test_shared_writer(server_write);
-        writer.queue().set_pi_provider_capability(true);
+        writer.queue().set_capability(Cap::PiProvider, true);
         let session_id = SessionId::new();
         let waiting =
             AiProcessState::new_with_provider(AiProvider::Pi, AiState::WaitingForBackground);
@@ -16473,7 +16355,7 @@ mod tests {
         let list_frame = read_message(&mut client_read).await.expect("list frame");
         assert_eq!(received_state(list_frame), AiState::Processing);
 
-        writer.queue().set_ai_background_wait_capability(true);
+        writer.queue().set_capability(Cap::AiBackgroundWait, true);
         send_message(&writer, &live).await;
         let capable_frame = read_message(&mut client_read).await.expect("capable frame");
         assert_eq!(received_state(capable_frame), AiState::WaitingForBackground);
@@ -16512,7 +16394,7 @@ mod tests {
             "an old client must not receive Pi task-label or prompt events"
         );
 
-        writer.queue().set_pi_provider_capability(true);
+        writer.queue().set_capability(Cap::PiProvider, true);
         send_message(
             &writer,
             &ServerMessage::TaskLabelChanged {
@@ -16538,7 +16420,7 @@ mod tests {
         let lost_control = test_writer();
         let window_id = WindowId::new();
         let mut share = WindowShare::new(
-            Participant::local(&local, false),
+            Participant::local(&local),
             scribe_config::SharingMode::FreeForAll,
             scribe_config::ControlAcquisition::FreeClaim,
             None,
@@ -16547,8 +16429,6 @@ mod tests {
             &remote,
             ControllerIdentity::Remote { device_name: "peer".to_owned() },
             ParticipantTransport::Remote,
-            false,
-            AgentApiCapability::Unsupported,
         ));
         let shares = new_window_shares();
         shares.write().await.insert(window_id, share);
@@ -16621,26 +16501,24 @@ mod tests {
                 writer,
                 ControllerIdentity::Remote { device_name: "peer".to_owned() },
                 ParticipantTransport::Remote,
-                false,
-                AgentApiCapability::Unsupported,
             )
         };
         let mut shared = WindowShare::new(
-            Participant::local(&local, false),
+            Participant::local(&local),
             scribe_config::SharingMode::FreeForAll,
             scribe_config::ControlAcquisition::FreeClaim,
             None,
         );
         shared.add_participant(peer(&remote));
         let mut shared_without_host = WindowShare::new(
-            Participant::local(&local, false),
+            Participant::local(&local),
             scribe_config::SharingMode::FreeForAll,
             scribe_config::ControlAcquisition::FreeClaim,
             None,
         );
         shared_without_host.add_participant(peer(&remote));
         shared_without_host.remove_participant_by_writer(&local);
-        let local_window = WindowShare::new_single_controller(Participant::local(&local, false));
+        let local_window = WindowShare::new_single_controller(Participant::local(&local));
         let remote_window = WindowShare::new_single_controller(peer(&remote));
 
         // A shared window is managed from the host only; a sole controller
@@ -16676,8 +16554,6 @@ mod tests {
             &writer,
             ControllerIdentity::Remote { device_name: "laptop".into() },
             ParticipantTransport::Remote,
-            false,
-            AgentApiCapability::Unsupported,
         );
         let attached_ids = Arc::clone(&participant.attached_ids);
         let shares = new_window_shares();
@@ -16862,7 +16738,7 @@ mod tests {
         let (socket, _reader) = unix_stream_pair();
         let writer = test_shared_writer(socket);
         let window_id = WindowId::new();
-        let participant = Participant::local(&writer, false);
+        let participant = Participant::local(&writer);
         let attached_ids = Arc::clone(&participant.attached_ids);
         let shares = new_window_shares();
         shares.write().await.insert(
@@ -16937,7 +16813,7 @@ mod tests {
         let shared_owner = test_writer();
         let remote = test_writer();
         let mut share = WindowShare::new(
-            Participant::local(&shared_owner, false),
+            Participant::local(&shared_owner),
             scribe_config::SharingMode::FreeForAll,
             scribe_config::ControlAcquisition::FreeClaim,
             None,
@@ -16946,16 +16822,12 @@ mod tests {
             &remote,
             ControllerIdentity::Remote { device_name: "peer".to_owned() },
             ParticipantTransport::Remote,
-            false,
-            AgentApiCapability::Unsupported,
         ));
         let shares = new_window_shares();
         {
             let mut shares = shares.write().await;
-            shares.insert(
-                window_id,
-                WindowShare::new_single_controller(Participant::local(&local, false)),
-            );
+            shares
+                .insert(window_id, WindowShare::new_single_controller(Participant::local(&local)));
             shares.insert(shared_window, share);
         }
 
@@ -17280,7 +17152,7 @@ mod tests {
     }
 
     fn ci_share(writer: &SharedWriter, capable: bool) -> WindowShare {
-        let mut participant = Participant::local(writer, false);
+        let mut participant = Participant::local(writer);
         if capable {
             participant.ci =
                 Some(ci_replay::CiSubscription::new(SharedCiViews::default(), writer.queue()));
@@ -17293,17 +17165,12 @@ mod tests {
         let attached_ids: AttachedSessionIds = Arc::new(Mutex::new(HashSet::new()));
         let claim = HelloClaim {
             requested_window_id: None,
-            clipboard_gating: false,
             intent: ClaimIntent::Plain,
             terminal_images: TerminalImageCapabilities::default(),
-            ci_run_bar: false,
-            agent_api: capable.into(),
-            workspace_transfer: WorkspaceTransferCapability::Unsupported,
-            workspace_move: WorkspaceMoveCapability::Unsupported,
-            tab_transfer: TabTransferCapability::Unsupported,
             attached_ids: &attached_ids,
             controller: &controller,
         };
+        writer.queue().set_capability(Cap::AgentApi, capable);
         WindowShare::new_single_controller(Participant::from_claim(&claim, writer))
     }
 
@@ -18579,10 +18446,10 @@ mod tests {
         live_sessions.write().await.get_mut(&session_id).expect("live session").env_window_id =
             window_id;
         let shares = new_window_shares();
-        shares.write().await.insert(
-            window_id,
-            WindowShare::new_single_controller(Participant::local(writer, false)),
-        );
+        shares
+            .write()
+            .await
+            .insert(window_id, WindowShare::new_single_controller(Participant::local(writer)));
         shares
     }
 
@@ -18643,7 +18510,7 @@ mod tests {
         shares.write().await.insert(
             window_id,
             WindowShare::new(
-                Participant::local(&writer, false),
+                Participant::local(&writer),
                 scribe_config::SharingMode::FreeForAll,
                 scribe_config::ControlAcquisition::FreeClaim,
                 None,
@@ -18665,8 +18532,6 @@ mod tests {
             &writer,
             ControllerIdentity::Remote { device_name: String::from("remote-device") },
             ParticipantTransport::Remote,
-            false,
-            AgentApiCapability::Unsupported,
         );
         shares.write().await.insert(window_id, WindowShare::new_single_controller(remote));
         set_focused_issue(session_id, None, &live_sessions, &shares).await;
@@ -18967,7 +18832,7 @@ mod tests {
         let (socket, mut viewer_read) = unix_stream_pair();
         let viewer = test_shared_writer(socket);
         let mut share = WindowShare::new(
-            Participant::local(&fixture.writer, false),
+            Participant::local(&fixture.writer),
             scribe_config::SharingMode::FreeForAll,
             scribe_config::ControlAcquisition::FreeClaim,
             None,
@@ -18976,8 +18841,6 @@ mod tests {
             &viewer,
             ControllerIdentity::Remote { device_name: "peer".to_owned() },
             ParticipantTransport::Remote,
-            false,
-            AgentApiCapability::Unsupported,
         ));
         server.window_shares.write().await.insert(window_id, share);
         let authority = Arc::clone(&server.live_sessions.read().await[&id].handles.input_authority);
@@ -19484,7 +19347,7 @@ mod tests {
         // The requester is a guest in the target's shared window, which is how
         // a client offers a window-arranging action to the window's owner.
         let mut share = WindowShare::new(
-            Participant::local(&target_writer, false),
+            Participant::local(&target_writer),
             scribe_config::SharingMode::FreeForAll,
             scribe_config::ControlAcquisition::FreeClaim,
             None,
@@ -19493,8 +19356,6 @@ mod tests {
             &request_writer,
             ControllerIdentity::Remote { device_name: "guest".to_owned() },
             ParticipantTransport::Remote,
-            false,
-            AgentApiCapability::Unsupported,
         ));
         window_shares.write().await.insert(window_id, share);
 
@@ -19528,7 +19389,7 @@ mod tests {
         // The takeover left the window with its new controller only.
         window_shares.write().await.insert(
             window_id,
-            WindowShare::new_single_controller(Participant::local(&controller_writer, false)),
+            WindowShare::new_single_controller(Participant::local(&controller_writer)),
         );
 
         handle_dispatch_action(
@@ -19588,10 +19449,10 @@ mod tests {
         let (target_server, client) = unix_stream_pair();
         let (_target_read, target_write) = tokio::io::split(target_server);
         let writer: SharedWriter = test_shared_writer(target_write);
-        window_shares.write().await.insert(
-            window_id,
-            WindowShare::new_single_controller(Participant::local(&writer, false)),
-        );
+        window_shares
+            .write()
+            .await
+            .insert(window_id, WindowShare::new_single_controller(Participant::local(&writer)));
         TargetWindow { window_shares, window_id, writer, client }
     }
 
@@ -19770,10 +19631,10 @@ mod tests {
             let (_read, write) = tokio::io::split(server);
             let writer = test_shared_writer(write);
             let window_id = WindowId::new();
-            window_shares.write().await.insert(
-                window_id,
-                WindowShare::new_single_controller(Participant::local(&writer, false)),
-            );
+            window_shares
+                .write()
+                .await
+                .insert(window_id, WindowShare::new_single_controller(Participant::local(&writer)));
             assignments.push((window_id, origin));
         }
         let mapped_workspaces = action_workspaces(&assignments[..1]);
@@ -19810,7 +19671,7 @@ mod tests {
         let bystander = WindowId::new();
         window_shares.write().await.insert(
             bystander,
-            WindowShare::new_single_controller(Participant::local(&bystander_writer, false)),
+            WindowShare::new_single_controller(Participant::local(&bystander_writer)),
         );
         let tab = SessionId::new();
         let workspaces = action_workspaces(&[(owner, tab), (bystander, SessionId::new())]);
@@ -20221,7 +20082,7 @@ mod tests {
         window_shares.write().await.insert(
             window_id,
             WindowShare::new(
-                Participant::local(writer, false),
+                Participant::local(writer),
                 scribe_config::SharingMode::FreeForAll,
                 scribe_config::ControlAcquisition::FreeClaim,
                 None,
@@ -20240,12 +20101,7 @@ mod tests {
         let viewer = test_writer();
         let (shares, window) = shared_window_with_participant(&owner).await;
         let (a, b) = (SessionId::new(), SessionId::new());
-        shares
-            .write()
-            .await
-            .get_mut(&window)
-            .unwrap()
-            .add_participant(Participant::local(&viewer, false));
+        shares.write().await.get_mut(&window).unwrap().add_participant(Participant::local(&viewer));
         record_viewport_report(&shares, window, &owner, a, viewport(80, 47)).await;
         record_viewport_report(&shares, window, &viewer, a, viewport(90, 37)).await;
         record_viewport_report(&shares, window, &owner, b, viewport(71, 42)).await;
@@ -20631,9 +20487,9 @@ mod tests {
         wait_for_live_sessions(&live_sessions, 2).await;
         let attached_ids =
             attach_transfer_controller(&live_sessions, &writer, &[left.1, right.1]).await;
-        let mut participant = Participant::local(&writer, false);
-        participant.workspace_transfer = WorkspaceTransferCapability::Supported;
-        participant.tab_transfer = TabTransferCapability::Supported;
+        let mut participant = Participant::local(&writer);
+        writer.queue().set_capability(Cap::WorkspaceTransfer, true);
+        writer.queue().set_capability(Cap::TabTransfer, true);
         participant.attached_ids = Arc::clone(&attached_ids);
         shares.write().await.insert(source_window, WindowShare::new_single_controller(participant));
         TransferFixture {
@@ -20711,9 +20567,9 @@ mod tests {
         let (viewer, mut dormant) = ci_test_writer();
         let (other, mut bystander) = ci_test_writer();
         let (joining, mut before_welcome) = ci_test_writer();
-        let mut viewer_participant = Participant::local(&viewer, false);
+        let mut viewer_participant = Participant::local(&viewer);
         viewer_participant.cwd_queue = Some(viewer.queue());
-        let mut other_participant = Participant::local(&other, false);
+        let mut other_participant = Participant::local(&other);
         other_participant.cwd_queue = Some(other.queue());
         let owner_queue = fixture.writer.queue();
         {
@@ -20722,7 +20578,7 @@ mod tests {
             share.participant_for_writer_mut(&fixture.writer).unwrap().cwd_queue =
                 Some(owner_queue);
             share.add_participant(viewer_participant);
-            share.add_participant(Participant::local(&joining, false));
+            share.add_participant(Participant::local(&joining));
             shares.insert(WindowId::new(), WindowShare::new_single_controller(other_participant));
         }
         server.workspace_manager.write().await.set_roots(vec![PathBuf::from("/work")]);
@@ -20936,9 +20792,9 @@ mod tests {
         let (client_read, _client_write) = tokio::io::split(client_stream);
         let writer = test_shared_writer(server_write);
         let attached = attach_transfer_controller(live_sessions, &writer, session_ids).await;
-        let mut participant = Participant::local(&writer, false);
-        participant.workspace_move = WorkspaceMoveCapability::Supported;
-        participant.tab_transfer = TabTransferCapability::Supported;
+        let mut participant = Participant::local(&writer);
+        writer.queue().set_capability(Cap::WorkspaceMove, true);
+        writer.queue().set_capability(Cap::TabTransfer, true);
         participant.attached_ids = Arc::clone(&attached);
         (writer, client_read, attached, participant)
     }
@@ -21113,8 +20969,6 @@ mod tests {
             &writer,
             ControllerIdentity::Remote { device_name: String::from("viewer") },
             ParticipantTransport::Remote,
-            false,
-            AgentApiCapability::Unsupported,
         );
         viewer.attached_ids = Arc::clone(&attached_ids);
         let mut shares = fixture.server.window_shares.write().await;
@@ -21173,14 +21027,11 @@ mod tests {
         ));
     }
 
-    async fn set_fixture_transfer_capability(
-        fixture: &TransferFixture,
-        capability: WorkspaceTransferCapability,
-    ) {
-        let mut shares = fixture.server.window_shares.write().await;
-        if let Some(share) = shares.get_mut(&fixture.source_window) {
-            for participant in share.participants.values_mut() {
-                participant.workspace_transfer = capability;
+    async fn set_fixture_transfer_capability(fixture: &TransferFixture, supported: bool) {
+        let shares = fixture.server.window_shares.read().await;
+        if let Some(share) = shares.get(&fixture.source_window) {
+            for participant in share.participants.values() {
+                participant.writer.queue().set_capability(Cap::WorkspaceTransfer, supported);
             }
         }
     }
@@ -21280,12 +21131,12 @@ mod tests {
         let before = fixture.state_snapshot().await;
 
         // Capability, control, handoff, and validation refusals in turn.
-        set_fixture_transfer_capability(&fixture, WorkspaceTransferCapability::Unsupported).await;
+        set_fixture_transfer_capability(&fixture, false).await;
         assert_eq!(
             fixture.run(1, fixture.left_workspace, WindowId::new()).await,
             WorkspaceTransferResult::Refused { reason: WorkspaceTransferRefusal::CapabilityAbsent }
         );
-        set_fixture_transfer_capability(&fixture, WorkspaceTransferCapability::Supported).await;
+        set_fixture_transfer_capability(&fixture, true).await;
 
         fixture.server.workspace_transfers.lock().await.begin_handoff();
         assert_eq!(
@@ -21323,9 +21174,8 @@ mod tests {
         {
             let mut shares = fixture.server.window_shares.write().await;
             let share = shares.get_mut(&fixture.source_window).expect("share");
-            let mut viewer = Participant::local(&viewer_writer, false);
-            viewer.workspace_transfer = WorkspaceTransferCapability::Supported;
-            share.add_participant(viewer);
+            viewer_writer.queue().set_capability(Cap::WorkspaceTransfer, true);
+            share.add_participant(Participant::local(&viewer_writer));
         }
 
         let viewer_attached: AttachedSessionIds = Arc::new(Mutex::new(HashSet::new()));
@@ -21520,14 +21370,7 @@ mod tests {
     #[tokio::test]
     async fn cross_window_tab_move_without_tab_transfer_capability_refuses() {
         let mut fixture = move_fixture(2, [None; 4]).await;
-        {
-            let mut shares = fixture.server.window_shares.write().await;
-            shares
-                .get_mut(&fixture.source_window)
-                .and_then(|share| share.participant_for_writer_mut(&fixture.source_writer))
-                .expect("source participant")
-                .tab_transfer = TabTransferCapability::Unsupported;
-        }
+        fixture.source_writer.queue().set_capability(Cap::TabTransfer, false);
         let before = fixture.state_snapshot().await;
         assert_eq!(
             fixture
@@ -21680,8 +21523,8 @@ mod tests {
         .await;
         wait_for_live_sessions(&live_sessions, 2).await;
         let attached_ids = attach_transfer_controller(&live_sessions, &writer, &tabs).await;
-        let mut participant = Participant::local(&writer, false);
-        participant.tab_transfer = TabTransferCapability::Supported;
+        let mut participant = Participant::local(&writer);
+        writer.queue().set_capability(Cap::TabTransfer, true);
         participant.attached_ids = Arc::clone(&attached_ids);
         shares.write().await.insert(source_window, WindowShare::new_single_controller(participant));
         let server = transfer_server_state(workspace_manager, live_sessions, shares);
@@ -21913,14 +21756,7 @@ mod tests {
     #[tokio::test]
     async fn workspace_move_rechecks_capability_control_and_handoff_without_mutation() {
         let mut fixture = move_fixture(2, [None; 4]).await;
-        {
-            let mut shares = fixture.server.window_shares.write().await;
-            shares
-                .get_mut(&fixture.source_window)
-                .and_then(|share| share.participant_for_writer_mut(&fixture.source_writer))
-                .expect("source participant")
-                .workspace_move = WorkspaceMoveCapability::Unsupported;
-        }
+        fixture.source_writer.queue().set_capability(Cap::WorkspaceMove, false);
         let capability_snapshot = fixture.state_snapshot().await;
         assert_eq!(
             fixture.run(104, 2, WorkspaceMoveOperation::Swap).await,
@@ -21929,12 +21765,8 @@ mod tests {
         assert_eq!(fixture.state_snapshot().await, capability_snapshot);
 
         {
+            fixture.source_writer.queue().set_capability(Cap::WorkspaceMove, true);
             let mut shares = fixture.server.window_shares.write().await;
-            shares
-                .get_mut(&fixture.source_window)
-                .and_then(|share| share.participant_for_writer_mut(&fixture.source_writer))
-                .expect("source participant")
-                .workspace_move = WorkspaceMoveCapability::Supported;
             shares
                 .get_mut(&fixture.target_window)
                 .and_then(|share| share.participant_for_writer_mut(&fixture.target_writer))
@@ -22003,8 +21835,6 @@ mod tests {
             &writer,
             ControllerIdentity::Remote { device_name: String::from("viewer") },
             ParticipantTransport::Remote,
-            false,
-            AgentApiCapability::Unsupported,
         );
         viewer.attached_ids = Arc::clone(&attached_ids);
         {
@@ -22262,10 +22092,8 @@ mod tests {
                 &remote_writer,
                 ControllerIdentity::Remote { device_name: String::from("peer") },
                 ParticipantTransport::Remote,
-                false,
-                AgentApiCapability::Unsupported,
             );
-            remote.workspace_move = WorkspaceMoveCapability::Supported;
+            remote_writer.queue().set_capability(Cap::WorkspaceMove, true);
             remote.attached_ids = Arc::clone(&remote_attached);
             share.add_participant(remote);
             // The remote peer took the source window over and controls it.

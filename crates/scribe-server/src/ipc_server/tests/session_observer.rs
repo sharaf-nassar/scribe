@@ -976,7 +976,7 @@ async fn an_ended_lan_approval_is_withdrawn_only_from_windows_that_can_decode_it
     // A window from an older build never advertised the capability: nothing is
     // sent, so the first frame it reads is the later withdrawal.
     push_lan_approval_dismiss(&fixture.server, 7).await;
-    fixture.writer.queue().set_lan_approval_dismiss_capability(true);
+    fixture.writer.queue().set_capability(Cap::LanApprovalDismiss, true);
     push_lan_approval_dismiss(&fixture.server, 8).await;
     let notice: ServerMessage = tokio::time::timeout(
         std::time::Duration::from_secs(5),
