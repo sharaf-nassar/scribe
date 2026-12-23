@@ -1504,6 +1504,16 @@ impl PaneGrid {
         }
     }
 
+    /// Whether a panic while this pane was being edited left it unusable.
+    ///
+    /// Every edit degrades a poisoned pane to a no-op, so such a pane stays
+    /// frozen on its last published frame until it is replaced; see
+    /// [`PaneGrids::forget_poisoned`].
+    #[must_use]
+    pub fn is_poisoned(&self) -> bool {
+        self.stream.is_poisoned() || self.published.is_poisoned()
+    }
+
     /// Runs `edit` against the pane's parse pipeline and republishes the
     /// projection the paint pass reads.
     ///
@@ -1780,6 +1790,20 @@ impl PaneGrids {
     /// Drop an exited session's grid.
     pub fn forget(&mut self, session_id: SessionId) {
         self.grids.remove(&session_id);
+    }
+
+    /// Drop every grid a panic left poisoned and name the sessions, so the
+    /// next lookup mints a fresh grid the server's repaint can fill.
+    pub fn forget_poisoned(&mut self) -> Vec<SessionId> {
+        let poisoned: Vec<SessionId> = self
+            .grids
+            .iter()
+            .filter_map(|(session_id, pane)| pane.is_poisoned().then_some(*session_id))
+            .collect();
+        for session_id in &poisoned {
+            self.grids.remove(session_id);
+        }
+        poisoned
     }
 }
 

@@ -702,6 +702,66 @@ impl PendingResync {
     }
 }
 
+/// How many batches in a row may panic on one pane before the drain stops
+/// asking the server to repaint it.
+///
+/// A repaint is itself a batch, so a pane whose server-side state is what
+/// panics the parser would otherwise answer every repair with another panic
+/// and another request, at the speed of the round trip.
+const MAX_PANE_REPAIRS: u32 = 3;
+
+/// Panes whose batch panicked, and how many times in a row.
+#[derive(Debug, Default)]
+struct PanicRepairs {
+    strikes: HashMap<SessionId, u32>,
+}
+
+impl PanicRepairs {
+    /// A batch for these panes went through: whatever they hit before is over.
+    fn applied(&mut self, sessions: &[SessionId]) {
+        if !self.strikes.is_empty() {
+            self.strikes.retain(|session_id, _| !sessions.contains(session_id));
+        }
+    }
+
+    /// A batch for these panes panicked. Ask the server to repaint each one,
+    /// unless it has now panicked [`MAX_PANE_REPAIRS`] times running.
+    fn repair(&mut self, sessions: &[SessionId], sink: &IpcSink) {
+        for session_id in sessions {
+            let strikes = self.strikes.entry(*session_id).or_default();
+            *strikes += 1;
+            if *strikes > MAX_PANE_REPAIRS {
+                tracing::error!(
+                    %session_id,
+                    strikes = *strikes,
+                    "pane keeps panicking the batch worker; no further repaint requested"
+                );
+                continue;
+            }
+            match sink.request_snapshot(*session_id) {
+                Ok(()) => tracing::warn!(
+                    %session_id,
+                    "requested a screen snapshot after a batch worker panic"
+                ),
+                Err(error) => {
+                    tracing::warn!(%session_id, %error, "panic repair request dropped");
+                }
+            }
+        }
+    }
+}
+
+/// Every pane a batch touches, once each.
+fn batch_sessions(batch: &[InboundEvent]) -> Vec<SessionId> {
+    let mut sessions = Vec::new();
+    for session_id in batch.iter().map(event_session) {
+        if !sessions.contains(&session_id) {
+            sessions.push(session_id);
+        }
+    }
+    sessions
+}
+
 /// Drains `rx` with 4 ms / 100-event / [`MAX_BATCH_BYTES`] coalescing, invoking
 /// `apply` once per batch with the per-pane-collapsed output. Returns when the
 /// queue closes, flushing any final partial batch first.
@@ -713,28 +773,53 @@ impl PendingResync {
 /// `RequestSnapshot` per affected pane through `sink`; because the request only
 /// goes out once the queue is empty, the repaint it triggers lands on a calm
 /// queue instead of being dropped in turn.
-pub async fn run_drain<F>(mut rx: InboundReceiver, sink: IpcSink, mut apply: F)
+///
+/// A batch that panics costs that batch, not the drain. The drain is spawned
+/// once per window and outlives every reconnect, so returning here used to
+/// freeze every pane for the life of the process while the connection stayed
+/// up. Instead `recover` is told which panes the batch touched, so the caller
+/// can replace what the panic left unusable, and each of those panes is
+/// repainted from the server, the way a replay that fails to decode is.
+/// [`MAX_PANE_REPAIRS`] bounds that for a pane that panics on every repaint.
+pub async fn run_drain<F, R>(mut rx: InboundReceiver, sink: IpcSink, apply: F, mut recover: R)
 where
     F: FnMut(CoalescedBatch) + Send + 'static,
+    R: FnMut(&[SessionId]),
 {
+    // Shared with the blocking pool rather than moved through it, so a batch
+    // that panics does not take the closure down with it.
+    let shared_apply = Arc::new(Mutex::new(apply));
     let mut resync = PendingResync::default();
+    let mut repairs = PanicRepairs::default();
     loop {
         let Some(first) = rx.recv().await else {
             return;
         };
         let BatchWindow { batch, channel_closed } = collect_batch(first, &mut rx).await;
-        apply = match tokio::task::spawn_blocking(move || {
-            apply(coalesce(batch));
-            apply
+        let sessions = batch_sessions(&batch);
+        let worker = Arc::clone(&shared_apply);
+        let applied = tokio::task::spawn_blocking(move || {
+            let mut apply_batch = worker.lock().unwrap_or_else(PoisonError::into_inner);
+            apply_batch(coalesce(batch));
         })
-        .await
-        {
-            Ok(next) => next,
+        .await;
+        match applied {
+            Ok(()) => repairs.applied(&sessions),
+            Err(error) if error.is_panic() => {
+                tracing::error!(
+                    %error,
+                    panes = sessions.len(),
+                    "terminal batch worker panicked; dropping the batch and repainting its panes"
+                );
+                recover(&sessions);
+                repairs.repair(&sessions, &sink);
+            }
             Err(error) => {
+                // Cancelled: the runtime is going away, and the drain with it.
                 tracing::error!(%error, "terminal batch worker stopped; closing the inbound drain");
                 return;
             }
-        };
+        }
         resync.settle(&mut rx, &sink);
         lock_inbound(&rx.shared).drain = DrainState::Idle;
         rx.shared.applied.notify_one();
@@ -2468,7 +2553,7 @@ mod tests {
         let recorded: RecordedBatches = Arc::new(Mutex::new(Vec::new()));
         let collector = Arc::clone(&recorded);
         let (sink, _out_rx) = idle_sink();
-        run_drain(rx, sink, move |batch| push_batch(&collector, batch)).await;
+        run_drain(rx, sink, move |batch| push_batch(&collector, batch), |_| {}).await;
 
         let batches = recorded.lock().unwrap();
         // 300 events / 100-event cap = 3 batches; two panes each = at most 6 writes.
@@ -2506,7 +2591,7 @@ mod tests {
         let recorded: RecordedBatches = Arc::new(Mutex::new(Vec::new()));
         let collector = Arc::clone(&recorded);
         let (sink, _out_rx) = idle_sink();
-        run_drain(in_rx, sink, move |batch| push_batch(&collector, batch)).await;
+        run_drain(in_rx, sink, move |batch| push_batch(&collector, batch), |_| {}).await;
 
         let sizes = batch_bytes(&recorded.lock().unwrap());
         assert_eq!(sizes.iter().sum::<usize>(), frames * frame().len(), "the cap must not drop");
@@ -2535,7 +2620,7 @@ mod tests {
         let recorded: RecordedBatches = Arc::new(Mutex::new(Vec::new()));
         let collector = Arc::clone(&recorded);
         let (sink, _out_rx) = idle_sink();
-        run_drain(in_rx, sink, move |batch| push_batch(&collector, batch)).await;
+        run_drain(in_rx, sink, move |batch| push_batch(&collector, batch), |_| {}).await;
 
         let batches = recorded.lock().unwrap();
         assert_eq!(
@@ -2567,7 +2652,7 @@ mod tests {
             assert!(out.try_recv().is_none());
             drop(tx);
         };
-        tokio::join!(biased; producer, run_drain(rx, sink, move |batch| push_batch(&collector, batch)));
+        tokio::join!(biased; producer, run_drain(rx, sink, move |batch| push_batch(&collector, batch), |_| {}));
     }
 
     // @lat: [[test#GPUI IPC Bridge#Inbound queue bounds a firehose]]
@@ -2609,7 +2694,7 @@ mod tests {
         }
         drop(in_tx);
 
-        run_drain(in_rx, sink, |_| {}).await;
+        run_drain(in_rx, sink, |_| {}, |_| {}).await;
 
         match out_rx.recv().await.unwrap() {
             ClientMessage::RequestSnapshot { session_id } => assert_eq!(session_id, pane),
@@ -2628,7 +2713,7 @@ mod tests {
             in_tx.send(output(pane, b"A")).unwrap();
         }
         let sink = IpcSink::new(out_tx);
-        let drain = tokio::spawn(run_drain(in_rx, sink.clone(), |_| {}));
+        let drain = tokio::spawn(run_drain(in_rx, sink.clone(), |_| {}, |_| {}));
         sink.key_input(pane, b"x".to_vec(), true).unwrap();
 
         let message =
@@ -2646,7 +2731,7 @@ mod tests {
         let (in_tx, in_rx) = inbound_channel();
         let (out_tx, mut out_rx) = outbound_channel();
         let sink = IpcSink::new(out_tx);
-        let drain = tokio::spawn(run_drain(in_rx, sink.clone(), |_| {}));
+        let drain = tokio::spawn(run_drain(in_rx, sink.clone(), |_| {}, |_| {}));
 
         for &key in b"echo hello\r" {
             flood(&in_tx, pane, 500);
@@ -2662,6 +2747,92 @@ mod tests {
 
         drop(in_tx);
         drain.await.unwrap();
+    }
+
+    /// Every `RequestSnapshot` queued so far, by pane.
+    fn drain_snapshot_requests(out_rx: &mut OutboundReceiver) -> Vec<SessionId> {
+        std::iter::from_fn(|| out_rx.try_recv())
+            .filter_map(|message| match message {
+                ClientMessage::RequestSnapshot { session_id } => Some(session_id),
+                _ => None,
+            })
+            .collect()
+    }
+
+    // @lat: [[test#GPUI IPC Bridge#A batch that panics does not close the drain]]
+    #[tokio::test]
+    async fn a_batch_that_panics_costs_that_batch_not_the_drain() {
+        let pane = SessionId::new();
+        let (in_tx, in_rx) = inbound_channel();
+        let (out_tx, mut out_rx) = outbound_channel();
+        let applied: RecordedBatches = Arc::default();
+        let recovered: Arc<Mutex<Vec<SessionId>>> = Arc::default();
+        let (collector, told) = (Arc::clone(&applied), Arc::clone(&recovered));
+        let mut first = true;
+        let apply = move |batch: CoalescedBatch| {
+            assert!(!std::mem::take(&mut first), "a parser bug in the first batch");
+            push_batch(&collector, batch);
+        };
+        let recover = move |sessions: &[SessionId]| {
+            told.lock().unwrap().extend_from_slice(sessions);
+        };
+        let drain = tokio::spawn(run_drain(in_rx, IpcSink::new(out_tx), apply, recover));
+
+        in_tx.send(output(pane, b"lost")).unwrap();
+        in_tx.wait_applied().await.expect("the drain closed after one panic");
+        assert_eq!(*recovered.lock().unwrap(), vec![pane], "the caller repairs the batch's panes");
+        assert_eq!(drain_snapshot_requests(&mut out_rx), vec![pane], "and the server repaints");
+
+        // The queue is still open, and the closure is still there to apply to.
+        in_tx.send(output(pane, b"kept")).unwrap();
+        drop(in_tx);
+        drain.await.unwrap();
+        assert_eq!(*applied.lock().unwrap(), vec![vec![(pane, b"kept".to_vec())]]);
+        assert!(drain_snapshot_requests(&mut out_rx).is_empty());
+    }
+
+    // @lat: [[test#GPUI IPC Bridge#A batch that panics does not close the drain]]
+    #[tokio::test]
+    async fn a_pane_that_panics_every_batch_stops_being_repainted() {
+        let (bad, good) = (SessionId::new(), SessionId::new());
+        let (in_tx, in_rx) = inbound_channel();
+        let (out_tx, mut out_rx) = outbound_channel();
+        let applied: RecordedBatches = Arc::default();
+        let collector = Arc::clone(&applied);
+        let healthy = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let cured = Arc::clone(&healthy);
+        let apply = move |batch: CoalescedBatch| {
+            let poisonous = batch.iter().any(|(session_id, _)| session_id == bad);
+            assert!(!poisonous || cured.load(std::sync::atomic::Ordering::Relaxed), "bad pane");
+            push_batch(&collector, batch);
+        };
+        let drain = tokio::spawn(run_drain(in_rx, IpcSink::new(out_tx), apply, |_| {}));
+        let panic_once = async |queue: &InboundSender| {
+            queue.send(output(bad, b"x")).unwrap();
+            queue.wait_applied().await.unwrap();
+        };
+
+        // Each repaint would be answered by another panic: the requests stop.
+        for _ in 0..MAX_PANE_REPAIRS + 2 {
+            panic_once(&in_tx).await;
+        }
+        assert_eq!(drain_snapshot_requests(&mut out_rx).len(), MAX_PANE_REPAIRS as usize);
+
+        // Other panes were never affected, and one good batch clears the count.
+        healthy.store(true, std::sync::atomic::Ordering::Relaxed);
+        in_tx.send(output(good, b"g")).unwrap();
+        in_tx.send(output(bad, b"b")).unwrap();
+        in_tx.wait_applied().await.unwrap();
+        healthy.store(false, std::sync::atomic::Ordering::Relaxed);
+        panic_once(&in_tx).await;
+        assert_eq!(drain_snapshot_requests(&mut out_rx), vec![bad]);
+
+        drop(in_tx);
+        drain.await.unwrap();
+        assert_eq!(
+            *applied.lock().unwrap(),
+            vec![vec![(good, b"g".to_vec()), (bad, b"b".to_vec())]]
+        );
     }
 
     // @lat: [[test#GPUI IPC Bridge#Create answers are claimed once each]]

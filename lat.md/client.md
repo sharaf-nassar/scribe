@@ -122,6 +122,22 @@ The count and time bounds do not bound the work a batch costs. A batch is parsed
 
 The cap never rejects anything. An event whose own payload exceeds it is handed to the drain alone: splitting a pane's bytes would tear its VTE stream, and dropping them would lose output the queue already accepted. [[crates/scribe-client/src/ipc_bridge.rs#InboundReceiver#recv_within]] decides the fit under the same lock that pops, so an oversize event that raced in behind a momentarily empty queue is deferred to a batch of its own rather than absorbed into one that is already near the cap.
 
+#### A panicking batch does not close the drain
+
+A panic while a batch is parsed costs that batch and the pane it was in. The drain, the pacer and the expiry task keep running, and the affected panes are repainted from the server.
+
+The three tasks [[crates/scribe-client/src/main.rs#spawn_drain]] starts are spawned once per window and outlive every reconnect, and what they parse is whatever a program wrote to its PTY. A panic in a pass used to end the task for good: the inbound queue closed, every pane of the window froze on its last frame while the connection stayed up and keystrokes still reached the PTYs, and only restarting the client recovered. A reconnect could not help, because the drain is not part of the connection.
+
+[[crates/scribe-client/src/ipc_bridge.rs#run_drain]] now shares the apply closure with the blocking pool instead of moving it through, so a batch that panics does not take the closure with it. On a panic it drops the batch, calls the caller's `recover` hook, asks the server for a `RequestSnapshot` repaint of every pane the batch touched (the same repair a replay that fails to decode gets), returns the queue to idle and reads on. A cancelled worker, which means the runtime is going away, still ends the drain.
+
+The hook is [[crates/scribe-client/src/main.rs#recover_from_batch_panic]]. A panic while a lock is held poisons it, and this client degrades a poisoned lock to a no-op everywhere, so three things would otherwise stay broken: the pane's own stream (frozen on its last frame), the `attached` set that a prompt-mark op holds while it parses (every later batch would resolve to no panes, and the reader thread's bookkeeping would silently stop), and the prompt-mark store. The hook clears the poison on the shared locks and drops each poisoned grid through [[crates/scribe-client/src/terminal.rs#PaneGrids#forget_poisoned]], so the next lookup mints a fresh one for the repaint to fill.
+
+The pacer and the expiry task go through [[crates/scribe-client/src/main.rs#PaneWorker#run_pass]]. A pass that panics has its poisoned panes replaced and repainted and the task carries on; a poisoned pane must not be left in the registry, because its last publication keeps reporting the deadline or queued frames that woke the task.
+
+Both repairs are bounded, since a repaint is itself parsed: a pane whose server-side state is what panics the parser would otherwise loop at the speed of the round trip. The drain stops requesting repaints for a pane after `MAX_PANE_REPAIRS` (3) panics in a row and resumes once a batch for it applies; a presenting task stops after more than `MAX_WORKER_PANICS` (3) panicking passes in a row, as it used to after the first.
+
+The IPC thread itself is not joined by anything. [[crates/scribe-client/src/main.rs#IpcThreadGuard]] clears `connected` and logs if that thread unwinds, so the connection dot no longer stays lit over a window that nothing will redial. See [[test#GPUI IPC Bridge#A batch that panics does not close the drain]].
+
 #### Bounded outbound queue
 
 The writer channel is [[crates/scribe-client/src/ipc_bridge.rs#outbound_channel]], bounded at [[crates/scribe-client/src/ipc_bridge.rs#OUTBOUND_QUEUE_FRAMES]] frames. Admission refuses overflow; a connection change discards user input instead of replaying it.
