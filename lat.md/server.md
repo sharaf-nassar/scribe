@@ -937,6 +937,18 @@ Handoff appends optional `ai_launch_origin` after existing fields. Production se
 
 [[crates/scribe-server/src/ipc_server.rs#serialize_live_for_handoff]] exports the live value and [[crates/scribe-server/src/session_manager.rs#restored_managed_session]] restores it unchanged. Image-state omission and existing image/Pi version gates are unchanged. Lower-level legacy positional decoding remains best-effort, including an omitted trailing image slot; pre-v6 transport is still rejected. Direct positional serialization of the current struct is not a supported writer: optional image omission can shift later fields. Named maps are the operational compatibility guarantee.
 
+### Sender Bounds
+
+The sender's listener and exchange run inline on the server's main task, so each step is bounded and only an acknowledged handoff ends the server loop. A refused attempt or a broken listener leaves the server serving.
+
+The listen socket is non-blocking, so [[crates/scribe-server/src/handoff.rs#accept_handoff_peer]] yields between peers. A blocking listener never reports `WouldBlock`, which left the reactor's cached readiness set and parked the main thread in `accept(2)` after any failed attempt, starving the IPC accept loop and both shutdown signals until the next peer connected. An accept error that may clear (`EMFILE`, an aborted connection) is retried after a pause.
+
+[[crates/scribe-server/src/handoff.rs#run_handoff_listener]] resolves only for an acknowledged handoff. A listener that cannot be set up or fails for good is logged and parked by [[crates/scribe-server/src/handoff.rs#until_handoff_completes]]: the server keeps its sessions and serves without hot upgrade until it restarts. Treating that error as completion made the server defuse every PTY and exit 0 with no successor.
+
+The accepted peer is forced into blocking mode with socket timeouts, and [[crates/scribe-server/src/handoff.rs#bounded_io]] retries `EINTR` and timeout wake-ups up to a per-step deadline: 5 s for the upgrade request, 30 s for the whole state-and-fds send, 30 s for the ACK. The ACK bound matches the Debian watchdog on purpose. The receiver renames its listener over the IPC socket path just before it ACKs, so a sender that gave up earlier than the watchdog could strand that path under a slow but successful receiver. [[crates/scribe-server/src/handoff.rs#send_all]] loops over short writes, which a signal or a send timeout can produce; an unchecked short write left both ends waiting forever.
+
+A shutdown signal cannot win the server loop's select once the payload is on the wire. [[crates/scribe-server/src/handoff.rs#exchange_with_peer]] is synchronous, so from the first payload byte to the outcome there is no suspension point, and a signal that interrupts a blocked call is retried instead of abandoning a receiver that is about to take over. Otherwise the old server could hang up children the successor already owns.
+
 ### Socket Takeover
 
 The receiver claims the IPC socket path before it sends the ACK, because the ACK is what tells the old server to exit.

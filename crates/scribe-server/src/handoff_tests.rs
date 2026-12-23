@@ -937,6 +937,14 @@ async fn undecodable_recovered_replay_leaves_the_session_blank() {
 
 // ── Reader pause across the handoff snapshot ────────────────────
 
+/// Sender bounds generous enough that only a real hang reaches them.
+const TEST_TIMEOUTS: crate::handoff::HandoffTimeouts = crate::handoff::HandoffTimeouts {
+    reader_pause: std::time::Duration::from_secs(5),
+    request: std::time::Duration::from_secs(5),
+    send: std::time::Duration::from_secs(5),
+    ack: std::time::Duration::from_secs(5),
+};
+
 /// One activated session with a live PTY reader, plus the slave end a child
 /// would write its output to.
 struct LiveReaderFixture {
@@ -1046,21 +1054,38 @@ impl LiveReaderFixture {
         ci: &'a crate::github_ci::GithubCiTrackerHandle,
         transfers: &'a crate::workspace_transfer::TransferGate,
     ) -> crate::handoff::HandoffSources<'a> {
+        self.sources_with(ci, transfers, TEST_TIMEOUTS)
+    }
+
+    fn sources_with<'a>(
+        &'a self,
+        ci: &'a crate::github_ci::GithubCiTrackerHandle,
+        transfers: &'a crate::workspace_transfer::TransferGate,
+        timeouts: crate::handoff::HandoffTimeouts,
+    ) -> crate::handoff::HandoffSources<'a> {
         crate::handoff::HandoffSources {
             live_sessions: &self.registry,
             workspace_manager: &self.workspaces,
             github_ci_tracker: ci,
             workspace_transfers: transfers,
-            reader_pause_timeout: std::time::Duration::from_secs(5),
+            timeouts,
         }
     }
 }
 
+/// What a stand-in receiver does once it holds the whole payload.
+enum PeerReply {
+    Ack,
+    HangUp,
+    /// Say nothing and keep the socket open until the test lets go.
+    Silent(std::sync::mpsc::Receiver<()>),
+}
+
 /// Stand in for an upgrade receiver on the far end of a socket pair: read the
-/// whole payload, then acknowledge it or hang up without a word.
+/// whole payload, then reply as told.
 fn spawn_handoff_peer(
     mut peer: std::os::unix::net::UnixStream,
-    acknowledge: bool,
+    reply: PeerReply,
 ) -> std::thread::JoinHandle<usize> {
     use std::io::{Read as _, Write as _};
 
@@ -1073,8 +1098,12 @@ fn spawn_handoff_peer(
         let mut marker = [0u8; 3];
         peer.read_exact(&mut marker).unwrap();
         assert_eq!(&marker, b"fds");
-        if acknowledge {
-            peer.write_all(b"ACK").unwrap();
+        match reply {
+            PeerReply::Ack => peer.write_all(b"ACK").unwrap(),
+            PeerReply::HangUp => {}
+            PeerReply::Silent(release) => {
+                let _released = release.recv();
+            }
         }
         decoded.sessions.len()
     })
@@ -1156,7 +1185,7 @@ async fn an_unacknowledged_handoff_resumes_the_readers() {
     let ci = crate::github_ci::GithubCiTrackerHandle::default();
     let transfers = new_transfer_gate();
     let (ours, theirs) = std::os::unix::net::UnixStream::pair().unwrap();
-    let peer = spawn_handoff_peer(theirs, false);
+    let peer = spawn_handoff_peer(theirs, PeerReply::HangUp);
 
     let done =
         crate::handoff::hand_off_to_peer(&OwnedFd::from(ours), fx.sources(&ci, &transfers)).await;
@@ -1177,7 +1206,7 @@ async fn an_acknowledged_handoff_leaves_the_readers_parked_for_the_successor() {
     let ci = crate::github_ci::GithubCiTrackerHandle::default();
     let transfers = new_transfer_gate();
     let (ours, theirs) = std::os::unix::net::UnixStream::pair().unwrap();
-    let peer = spawn_handoff_peer(theirs, true);
+    let peer = spawn_handoff_peer(theirs, PeerReply::Ack);
 
     let done =
         crate::handoff::hand_off_to_peer(&OwnedFd::from(ours), fx.sources(&ci, &transfers)).await;
@@ -1211,4 +1240,206 @@ async fn the_shared_collector_does_not_pause_readers_for_the_crash_dump() {
     assert!(!fx.attach.exit_gate.is_pause_requested(), "the dump path must leave readers live");
     fx.child_writes(b"live");
     fx.wait_for_commit(base + 4).await;
+}
+
+// ── Sender listener and bounded socket I/O ──────────────────────
+
+/// A fresh private directory for one test's handoff socket.
+fn handoff_test_dir(tag: &str) -> std::path::PathBuf {
+    let dir = std::env::temp_dir().join(format!("scribe-handoff-{tag}-{}", std::process::id()));
+    drop(std::fs::remove_dir_all(&dir));
+    std::fs::create_dir_all(&dir).unwrap();
+    dir
+}
+
+/// The sender's sources over a server with no sessions.
+struct EmptyServer {
+    registry: LiveSessionRegistry,
+    workspaces: Arc<RwLock<WorkspaceManager>>,
+    ci: crate::github_ci::GithubCiTrackerHandle,
+    transfers: crate::workspace_transfer::TransferGate,
+}
+
+impl EmptyServer {
+    fn new() -> Self {
+        Self {
+            registry: ipc_server::new_live_session_registry(),
+            workspaces: Arc::new(RwLock::new(WorkspaceManager::new(vec![]))),
+            ci: crate::github_ci::GithubCiTrackerHandle::default(),
+            transfers: new_transfer_gate(),
+        }
+    }
+
+    fn sources(&self) -> crate::handoff::HandoffSources<'_> {
+        crate::handoff::HandoffSources {
+            live_sessions: &self.registry,
+            workspace_manager: &self.workspaces,
+            github_ci_tracker: &self.ci,
+            workspace_transfers: &self.transfers,
+            timeouts: TEST_TIMEOUTS,
+        }
+    }
+}
+
+/// Two refused peers in a row, on a single-threaded runtime: the listener
+/// must hang up on each and yield in between.
+async fn refuse_two_peers(path: std::path::PathBuf) {
+    use std::io::Read as _;
+
+    let server = EmptyServer::new();
+    let listener = crate::handoff::prepare_handoff_listener(&path).unwrap();
+    let serve = crate::handoff::wait_for_successful_handoff(&listener, &path, server.sources());
+    tokio::pin!(serve);
+    for attempt in 0..2 {
+        // This test binary is not a server running `--upgrade`, so peer
+        // verification refuses it: exactly the failed-attempt path.
+        let mut client = std::os::unix::net::UnixStream::connect(&path).unwrap();
+        tokio::select! {
+            result = &mut serve => panic!("a refused peer must not end the listener: {result:?}"),
+            () = tokio::time::sleep(std::time::Duration::from_millis(200)) => {}
+        }
+        client.set_nonblocking(true).unwrap();
+        let mut byte = [0u8; 1];
+        assert_eq!(
+            client.read(&mut byte).unwrap(),
+            0,
+            "attempt {attempt}: a refused peer must be hung up on"
+        );
+    }
+}
+
+// @lat: [[server#Server#Handoff#Sender Bounds]]
+#[test]
+fn a_refused_peer_returns_the_handoff_listener_to_service_without_blocking() {
+    let dir = handoff_test_dir("refused");
+    let path = dir.join("handoff.sock");
+    let (finished_tx, finished_rx) = std::sync::mpsc::channel();
+    // Own thread and runtime, so that a listener which parks its thread in
+    // accept(2) between peers fails this test instead of hanging the suite:
+    // the timer that would end the wait runs on the thread it blocks.
+    let worker = std::thread::spawn(move || {
+        let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        runtime.block_on(refuse_two_peers(path));
+        let _sent = finished_tx.send(());
+    });
+
+    match finished_rx.recv_timeout(std::time::Duration::from_secs(20)) {
+        Ok(()) | Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => worker.join().unwrap(),
+        Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+            panic!("the handoff listener blocked its runtime thread between peers")
+        }
+    }
+    drop(std::fs::remove_dir_all(&dir));
+}
+
+// @lat: [[server#Server#Handoff#Sender Bounds]]
+#[tokio::test]
+async fn a_handoff_listener_that_cannot_start_is_not_a_completed_handoff() {
+    // The socket's parent is a regular file, so the listener cannot be set up.
+    let dir = handoff_test_dir("unbindable");
+    let not_a_dir = dir.join("not-a-dir");
+    std::fs::write(&not_a_dir, b"").unwrap();
+    let path = not_a_dir.join("handoff.sock");
+    let server = EmptyServer::new();
+
+    let outcome = tokio::time::timeout(
+        std::time::Duration::from_millis(200),
+        crate::handoff::until_handoff_completes(&path, server.sources()),
+    )
+    .await;
+
+    assert!(
+        outcome.is_err(),
+        "a listener failure must park, not report a handoff: the caller would defuse every PTY"
+    );
+    drop(std::fs::remove_dir_all(&dir));
+}
+
+/// A state payload several times larger than a Unix socket buffer.
+fn oversized_state() -> Vec<u8> {
+    (0..4 * 1024 * 1024u32).map(|i| u8::try_from(i % 251).unwrap()).collect()
+}
+
+// @lat: [[server#Server#Handoff#Sender Bounds]]
+#[test]
+fn the_state_send_survives_short_writes_to_a_slow_receiver() {
+    use std::io::Read as _;
+    use std::os::fd::AsRawFd as _;
+
+    let (ours, mut theirs) = std::os::unix::net::UnixStream::pair().unwrap();
+    // A send timeout far shorter than the receiver's stall makes the kernel
+    // return a partial count, then EAGAIN, before the rest goes through.
+    ours.set_write_timeout(Some(std::time::Duration::from_millis(10))).unwrap();
+    let state = oversized_state();
+    let receiver = std::thread::spawn(move || {
+        std::thread::sleep(std::time::Duration::from_millis(150));
+        let mut len = [0u8; 4];
+        theirs.read_exact(&mut len).unwrap();
+        let mut body = vec![0u8; usize::try_from(u32::from_be_bytes(len)).unwrap()];
+        theirs.read_exact(&mut body).unwrap();
+        body
+    });
+
+    crate::handoff::send_state_bytes(
+        ours.as_raw_fd(),
+        &state,
+        std::time::Instant::now() + std::time::Duration::from_secs(20),
+    )
+    .unwrap();
+
+    assert!(receiver.join().unwrap() == state, "every byte must arrive, in order");
+}
+
+// @lat: [[server#Server#Handoff#Sender Bounds]]
+#[test]
+fn a_state_send_to_a_receiver_that_stopped_reading_times_out() {
+    use std::os::fd::AsRawFd as _;
+
+    let (ours, _theirs) = std::os::unix::net::UnixStream::pair().unwrap();
+    ours.set_write_timeout(Some(std::time::Duration::from_millis(10))).unwrap();
+    let started = std::time::Instant::now();
+
+    let error = crate::handoff::send_state_bytes(
+        ours.as_raw_fd(),
+        &oversized_state(),
+        started + std::time::Duration::from_millis(200),
+    )
+    .unwrap_err();
+
+    assert!(error.to_string().contains("timed out"), "unexpected error: {error}");
+    assert!(started.elapsed() < std::time::Duration::from_secs(10), "the send must be bounded");
+}
+
+// @lat: [[server#Server#Handoff#Sender Bounds]]
+#[tokio::test]
+async fn a_receiver_that_never_acknowledges_times_out_and_resumes_the_readers() {
+    let fx = LiveReaderFixture::start().await;
+    let base = fx.commit().await;
+    let ci = crate::github_ci::GithubCiTrackerHandle::default();
+    let transfers = new_transfer_gate();
+    let (ours, theirs) = std::os::unix::net::UnixStream::pair().unwrap();
+    let (release, released) = std::sync::mpsc::channel();
+    let peer = spawn_handoff_peer(theirs, PeerReply::Silent(released));
+    let timeouts = crate::handoff::HandoffTimeouts {
+        ack: std::time::Duration::from_millis(200),
+        ..TEST_TIMEOUTS
+    };
+
+    let started = std::time::Instant::now();
+    let done = crate::handoff::hand_off_to_peer(
+        &OwnedFd::from(ours),
+        fx.sources_with(&ci, &transfers, timeouts),
+    )
+    .await;
+
+    assert!(!done, "a receiver that stays silent has not taken over");
+    assert!(
+        started.elapsed() < std::time::Duration::from_secs(4),
+        "the ACK wait must end at its own bound, not hold the main task"
+    );
+    assert!(!fx.attach.exit_gate.is_pause_requested(), "a timed-out handoff must lift the pause");
+    release.send(()).unwrap();
+    assert_eq!(peer.join().unwrap(), 1);
+    fx.child_writes(b"still-here");
+    fx.wait_for_commit(base + 10).await;
 }
