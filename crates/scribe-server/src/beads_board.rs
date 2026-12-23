@@ -228,6 +228,7 @@ impl BeadsBoardCache {
                 return BeadsIssueWriteOutcome {
                     result: BeadsIssueWriteResult::Failed {
                         reason: format!("could not resolve Beads project root: {error}"),
+                        timed_out: false,
                     },
                     lock: None,
                 };
@@ -247,7 +248,7 @@ impl BeadsBoardCache {
                 .await
             }
             Err(reason) => BeadsIssueWriteOutcome {
-                result: BeadsIssueWriteResult::Failed { reason },
+                result: BeadsIssueWriteResult::Failed { reason, timed_out: false },
                 lock: None,
             },
         };
@@ -277,7 +278,7 @@ impl BeadsBoardCache {
             Ok(argv) => argv,
             Err(reason) => {
                 return BeadsIssueWriteOutcome {
-                    result: BeadsIssueWriteResult::Failed { reason },
+                    result: BeadsIssueWriteResult::Failed { reason, timed_out: false },
                     lock: None,
                 };
             }
@@ -292,7 +293,7 @@ impl BeadsBoardCache {
             Ok(lock) => lock,
             Err(reason) => {
                 return BeadsIssueWriteOutcome {
-                    result: BeadsIssueWriteResult::Failed { reason },
+                    result: BeadsIssueWriteResult::Failed { reason, timed_out: false },
                     lock: None,
                 };
             }
@@ -325,8 +326,12 @@ impl BeadsBoardCache {
                 result: BeadsIssueWriteResult::PreconditionFailed,
                 lock: None,
             },
+            Err(WriteError::TimedOut(reason)) => BeadsIssueWriteOutcome {
+                result: BeadsIssueWriteResult::Failed { reason, timed_out: true },
+                lock: None,
+            },
             Err(WriteError::Failed(reason)) => BeadsIssueWriteOutcome {
-                result: BeadsIssueWriteResult::Failed { reason },
+                result: BeadsIssueWriteResult::Failed { reason, timed_out: false },
                 lock: None,
             },
         }
@@ -745,7 +750,18 @@ struct Bd {
 #[derive(Debug)]
 enum WriteError {
     PreconditionFailed,
+    /// `bd` was killed at the write deadline. The change may have landed
+    /// before the kill, so this is reported as an unknown outcome rather than
+    /// as "nothing was saved". Kept apart from [`Self::Failed`] so that the
+    /// distinction reaches the client as a field, not as wording.
+    TimedOut(String),
     Failed(String),
+}
+
+impl From<String> for WriteError {
+    fn from(reason: String) -> Self {
+        Self::Failed(reason)
+    }
 }
 
 #[derive(Debug)]
@@ -913,9 +929,7 @@ async fn run_bd_write(
     argv: &[OsString],
     timeout: Duration,
 ) -> Result<(), WriteError> {
-    let output = invoke_bd(bd, project_root, argv, timeout, "issue write")
-        .await
-        .map_err(WriteError::Failed)?;
+    let output = invoke_bd(bd, project_root, argv, timeout, "issue write").await?;
     if !output.status.success() {
         return Err(WriteError::Failed(format!("bd failed: {}", failure_detail(&output))));
     }
@@ -982,7 +996,7 @@ async fn invoke_bd(
     argv: &[OsString],
     timeout: Duration,
     operation: &str,
-) -> Result<BdOutput, String> {
+) -> Result<BdOutput, WriteError> {
     let mut command = Command::new(&bd.exe);
     command
         .args(["--json", "-C"])
@@ -1002,7 +1016,7 @@ async fn invoke_bd(
 
     let mut child = command.spawn().map_err(|error| {
         if error.kind() == std::io::ErrorKind::NotFound {
-            "bd disappeared after it was discovered".into()
+            "bd disappeared after it was discovered".to_owned()
         } else {
             format!("could not start bd: {error}")
         }
@@ -1022,7 +1036,7 @@ async fn invoke_bd(
         kill_process_group(pid);
         drop(child.kill().await);
         drop(child.wait().await);
-        return Err(format!("bd {operation} timed out"));
+        return Err(WriteError::TimedOut(format!("bd {operation} timed out")));
     };
     Ok(BdOutput {
         status: status.map_err(|error| format!("could not wait for bd: {error}"))?,
@@ -2513,7 +2527,8 @@ mod tests {
 
         assert!(matches!(
             outcome.result,
-            BeadsIssueWriteResult::Failed { ref reason } if reason == "bd issue write timed out"
+            BeadsIssueWriteResult::Failed { ref reason, timed_out: true }
+                if reason == "bd issue write timed out"
         ));
         assert!(outcome.lock.is_none());
         tokio::time::timeout(
@@ -2573,7 +2588,10 @@ mod tests {
                 .await
                 .expect_err("fake bd must time out");
 
-        assert_eq!(error, "bd issue write timed out");
+        assert!(
+            matches!(&error, WriteError::TimedOut(reason) if reason == "bd issue write timed out"),
+            "a killed write must be typed as a timeout, got {error:?}"
+        );
         let pid_text = fs::read_to_string(&child_pid).expect("read child pid");
         let pid = pid_text.trim().parse::<i32>().expect("parse child pid");
         let deadline = Instant::now() + Duration::from_secs(2);

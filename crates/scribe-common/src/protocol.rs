@@ -567,9 +567,20 @@ pub struct BeadsIssueWriteGuards {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum BeadsIssueWriteResult {
-    Applied { generation: u64 },
+    Applied {
+        generation: u64,
+    },
     PreconditionFailed,
-    Failed { reason: String },
+    Failed {
+        reason: String,
+        /// The server stopped waiting for `bd` and killed it, so the change
+        /// may still have landed: the outcome is unknown, not "nothing was
+        /// saved". Typed so a client need not read `reason` to tell the two
+        /// apart. Additive: left off the wire unless true, and a missing
+        /// field means false, so either side may predate it.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        timed_out: bool,
+    },
 }
 
 /// One issue in an epic's dependency graph.
@@ -4333,7 +4344,11 @@ mod tests {
         let results = [
             BeadsIssueWriteResult::Applied { generation: 42 },
             BeadsIssueWriteResult::PreconditionFailed,
-            BeadsIssueWriteResult::Failed { reason: "bd exited 1".into() },
+            BeadsIssueWriteResult::Failed { reason: "bd exited 1".into(), timed_out: false },
+            BeadsIssueWriteResult::Failed {
+                reason: "bd issue write timed out".into(),
+                timed_out: true,
+            },
         ];
         for expected in results {
             let root = Some(PathBuf::from("/work/scribe"));
@@ -4365,6 +4380,59 @@ mod tests {
                 ServerMessage::BeadsIssueWriteResult { project_root: None, result, .. }
                     if result == expected
             ));
+        }
+    }
+
+    // @lat: [[protocol#Client Messages#Beads issue writes#Typed write timeout]]
+    #[test]
+    fn beads_write_timeout_flag_is_additive_in_both_directions() {
+        /// The result as a peer built before `timed_out` existed defines it.
+        #[derive(Debug, PartialEq, Eq, Serialize, Deserialize)]
+        #[serde(rename_all = "snake_case")]
+        enum LegacyResult {
+            Applied { generation: u64 },
+            PreconditionFailed,
+            Failed { reason: String },
+        }
+        let reason = "bd issue write timed out";
+
+        // Older server to current client: no field means not typed as a timeout.
+        let legacy_bytes = rmp_serde::to_vec_named(&LegacyResult::Failed { reason: reason.into() })
+            .expect("serialize legacy failure");
+        assert_eq!(
+            rmp_serde::from_slice::<BeadsIssueWriteResult>(&legacy_bytes).expect("legacy failure"),
+            BeadsIssueWriteResult::Failed { reason: reason.into(), timed_out: false }
+        );
+
+        // Current server to older client: the flag is an extra map key the
+        // older decoder skips, and the reason it matches on is untouched.
+        let timed_out = BeadsIssueWriteResult::Failed { reason: reason.into(), timed_out: true };
+        let typed_bytes = rmp_serde::to_vec_named(&timed_out).expect("serialize typed timeout");
+        assert_eq!(
+            rmp_serde::from_slice::<LegacyResult>(&typed_bytes).expect("older decoder"),
+            LegacyResult::Failed { reason: reason.into() }
+        );
+        assert_eq!(
+            rmp_serde::from_slice::<BeadsIssueWriteResult>(&typed_bytes).expect("typed timeout"),
+            timed_out
+        );
+
+        // Every other result is byte-for-byte what an older server sends.
+        for (current, legacy) in [
+            (
+                BeadsIssueWriteResult::Failed { reason: "bd exited 1".into(), timed_out: false },
+                LegacyResult::Failed { reason: "bd exited 1".into() },
+            ),
+            (BeadsIssueWriteResult::PreconditionFailed, LegacyResult::PreconditionFailed),
+            (
+                BeadsIssueWriteResult::Applied { generation: 7 },
+                LegacyResult::Applied { generation: 7 },
+            ),
+        ] {
+            assert_eq!(
+                rmp_serde::to_vec_named(&current).expect("serialize current result"),
+                rmp_serde::to_vec_named(&legacy).expect("serialize legacy result")
+            );
         }
     }
 

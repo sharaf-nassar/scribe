@@ -448,6 +448,18 @@ fn failure_title(verb: &BeadsIssueWrite) -> &'static str {
     }
 }
 
+/// Whether a failure reason reads as a timeout, for a reply that did not say
+/// so in its `timed_out` field.
+///
+/// A fallback, not the contract. A server older than that field reports its
+/// write deadline in words alone, and bd's own stderr can name a timeout of
+/// its own (a lock wait) that the server forwards as text. In both cases the
+/// change may have landed, so the cautious reading is kept. A current
+/// server's write deadline arrives typed and no longer depends on wording.
+fn reason_names_a_timeout(reason: &str) -> bool {
+    reason.contains("timed out")
+}
+
 /// The longest reason a toast will lay out; three clamped lines show less.
 const REASON_MAX_CHARS: usize = 240;
 
@@ -1559,7 +1571,9 @@ impl BeadsPanels {
                 );
                 self.refresh_open_issue(workspace_id, issue_id);
             }
-            BeadsIssueWriteResult::Failed { reason } if reason.contains("timed out") => {
+            BeadsIssueWriteResult::Failed { reason, timed_out }
+                if timed_out || reason_names_a_timeout(&reason) =>
+            {
                 self.notices.insert(
                     workspace_id,
                     PanelNotice::at(NoticeTone::Warning, TIMEOUT_TITLE, now)
@@ -1568,7 +1582,7 @@ impl BeadsPanels {
                 );
                 self.force_convergence(workspace_id, issue_id);
             }
-            BeadsIssueWriteResult::Failed { reason } => {
+            BeadsIssueWriteResult::Failed { reason, .. } => {
                 // The toast shows bd's reason cleaned into a sentence; the
                 // log keeps it verbatim for whoever has to chase it.
                 tracing::warn!(%workspace_id, issue_id, reason, "Beads issue write failed");
@@ -4457,7 +4471,7 @@ mod tests {
         panels.finish_write_at(
             workspace,
             "scribe-5wh1.4",
-            BeadsIssueWriteResult::Failed { reason: "bd rejected edit".into() },
+            BeadsIssueWriteResult::Failed { reason: "bd rejected edit".into(), timed_out: false },
             now,
         );
 
@@ -4674,7 +4688,7 @@ mod tests {
         panels.finish_write_at(
             workspace,
             "scribe-5wh1.4",
-            BeadsIssueWriteResult::Failed { reason: "permission denied".into() },
+            BeadsIssueWriteResult::Failed { reason: "permission denied".into(), timed_out: false },
             now,
         );
         assert_eq!(
@@ -4741,7 +4755,10 @@ mod tests {
         server_panels.finish_write_at(
             server_workspace,
             "scribe-5wh1.4",
-            BeadsIssueWriteResult::Failed { reason: "bd issue write timed out".into() },
+            BeadsIssueWriteResult::Failed {
+                reason: "bd issue write timed out".into(),
+                timed_out: false,
+            },
             now + WRITE_DEADLINE,
         );
         assert_eq!(server_panels.take_board_refresh(), Some(server_workspace));
@@ -4749,6 +4766,46 @@ mod tests {
         assert!(!server_panels.claim(server_workspace));
         server_panels.sync_board(server_workspace, &board_with(item(), 1));
         assert!(server_panels.claim(server_workspace));
+    }
+
+    // @lat: [[test#Test Harness#Visual E2E Tests#Beads card-detail fixtures#Write timeout convergence]]
+    #[test]
+    fn typed_write_timeout_converges_whatever_the_reason_says() {
+        let now = Instant::now();
+        // The flag alone decides: the reason deliberately avoids the words the
+        // fallback looks for.
+        let (workspace, mut panels) = loaded_writable_panels(detail());
+        assert!(panels.claim(workspace));
+        assert!(panels.take_write_at(now).is_some());
+        panels.finish_write_at(
+            workspace,
+            "scribe-5wh1.4",
+            BeadsIssueWriteResult::Failed { reason: "bd gave no answer".into(), timed_out: true },
+            now,
+        );
+        assert_eq!(
+            copy(panels.notice_at(workspace, now)),
+            Some((TIMEOUT_TITLE, Some(TIMEOUT_MESSAGE)))
+        );
+        assert_eq!(panels.take_board_refresh(), Some(workspace));
+        assert_eq!(panels.take_request(), Some((workspace, "scribe-5wh1.4".into())));
+
+        // The same reason without the flag is an ordinary failure: nothing
+        // was saved, and nothing is re-read.
+        let (plain_workspace, mut plain) = loaded_writable_panels(detail());
+        assert!(plain.claim(plain_workspace));
+        assert!(plain.take_write_at(now).is_some());
+        plain.finish_write_at(
+            plain_workspace,
+            "scribe-5wh1.4",
+            BeadsIssueWriteResult::Failed { reason: "bd gave no answer".into(), timed_out: false },
+            now,
+        );
+        assert_eq!(
+            plain.notice_at(plain_workspace, now).map(|notice| notice.tone),
+            Some(NoticeTone::Error)
+        );
+        assert_eq!(plain.take_board_refresh(), None);
     }
 
     // @lat: [[test#Test Harness#Visual E2E Tests#Beads card-detail fixtures#Reconnect write reconciliation]]
@@ -4907,6 +4964,7 @@ mod tests {
             "scribe-5wh1.4",
             BeadsIssueWriteResult::Failed {
                 reason: r#"bd failed: {"data":{"error":"boom"},"schema_version":1}"#.into(),
+                timed_out: false,
             },
             now,
         );
