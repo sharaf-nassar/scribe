@@ -2209,7 +2209,7 @@ Dropping an old endpoint does not unlink a replacement socket that now occupies 
 
 A rollback-style client still acquires `client.sock` when strict-prefix focus endpoint debris exists beside it.
 
-## Server Lifecycle
+## Server Process Control
 
 Start, stop, and hot-reload the scribe-server process from tests using PID-file tracking and socket polling.
 

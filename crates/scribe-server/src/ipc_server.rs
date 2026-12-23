@@ -16073,7 +16073,7 @@ mod tests {
         )));
     }
 
-    // @lat: [[test#Test Harness#Server lifecycle-1#The settings keystore probe registers no window]]
+    // @lat: [[test#Test Harness#Server lifecycle#The settings keystore probe registers no window]]
     #[tokio::test]
     async fn settings_env_preflight_is_answered_without_registering_a_window() {
         assert!(is_transient_first_frame(&ClientMessage::EnvPreflight));
