@@ -87,14 +87,16 @@ use crate::session_manager::{
 use crate::session_meta::{CwdSource, HandoffIdentity, SessionListing, SessionMeta};
 use crate::terminal_image_replay;
 use crate::terminal_image_sharing::{
-    PtyImageReply, SessionImageSharing, augment_device_attributes, effective_connection_subset,
-    images_master_enabled, plan_pty_replies, set_images_master_enabled,
+    ImageCommitVerdict, PtyImageReply, SessionImageSharing, augment_device_attributes,
+    effective_connection_subset, images_master_enabled, plan_pty_replies,
+    set_images_master_enabled,
 };
 use crate::terminal_image_state::{
-    ObservedTerminalGridSpan, ProductionTerminalFeed, PtyReaderIngress, PtyTerminalImageState,
-    SessionTerminalCommit, SessionTerminalError, SessionTerminalOutput, TerminalGridObserverHandle,
-    TerminalImageBoundary, TerminalImageProcessPolicy, feed_terminal_image_result_production,
-    flush_terminal_observed_production, observe_terminal_resize, process_pty_reader_ingress,
+    CommittedImageRead, ObservedTerminalGridSpan, ProductionTerminalFeed, PtyReaderIngress,
+    PtyTerminalImageState, SessionTerminalCommit, SessionTerminalError, SessionTerminalOutput,
+    TerminalGridObserverHandle, TerminalImageBoundary, TerminalImageProcessPolicy,
+    feed_terminal_image_result_production, flush_terminal_observed_production,
+    observe_terminal_resize, process_pty_reader_ingress,
 };
 use crate::updater::UpdaterHandle;
 use crate::workspace_manager::{
@@ -11793,26 +11795,31 @@ fn publish_image_commit(
     capability: SessionImageSharing,
 ) -> Vec<PtyImageReply> {
     let (enabled, required) = (capability.images_enabled(), capability.effective());
-    let replies = plan_pty_replies(commit, enabled);
     if !enabled {
-        return replies;
+        return Vec::new();
     }
     // The seam backs each definition with the canonical RGBA it retained while
     // committing this read, so the provider adds nothing here. A definition the
     // session could not pay to retain is withdrawn together with every
     // placement naming it, and the viewer converges on a scene holding exactly
     // what the server can prove.
-    let messages = match images.commit_and_publish(commit, &mut |_| None) {
-        Ok(messages) => messages,
+    let CommittedImageRead { messages, rejected } = match images.commit_read(commit, &mut |_| None)
+    {
+        Ok(read) => read,
         Err(error) => {
             warn!(
                 session_id = %state.session_id,
                 error = %error,
                 "terminal image publication rejected a committed read"
             );
-            return replies;
+            // Nothing in this read took effect, so nothing in it may be told
+            // it succeeded.
+            return plan_pty_replies(commit, enabled, ImageCommitVerdict::Failed);
         }
     };
+    // Planned only now: whether a command succeeded is what the commit above
+    // just decided.
+    let replies = plan_pty_replies(commit, enabled, ImageCommitVerdict::Committed(&rejected));
     record_image_application_evidence(
         state,
         images,
@@ -11967,13 +11974,14 @@ fn record_image_application_evidence(
                 evidence.kitty_transfers += u64::from(decoded.is_some());
             }
             TerminalImageBoundary::Sixel { .. } => evidence.sixel_images += 1,
-            TerminalImageBoundary::Failure(failure) => {
+            TerminalImageBoundary::Failure { framing, reason } => {
                 evidence.failures += 1;
                 debug!(
                     session_id = %state.session_id,
-                    protocol = ?failure.protocol,
-                    category = ?failure.category,
-                    limit = ?failure.limit,
+                    protocol = ?framing.protocol,
+                    category = ?framing.category,
+                    reason = ?reason,
+                    limit = ?framing.limit,
                     "terminal image application output failed"
                 );
             }

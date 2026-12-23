@@ -22,7 +22,7 @@ use scribe_common::terminal_images::{
     TerminalOutputSequence,
 };
 use scribe_server::terminal_image_sharing::{
-    KillSwitchTransition, SessionImageSharing, augment_device_attributes,
+    ImageCommitVerdict, KillSwitchTransition, SessionImageSharing, augment_device_attributes,
     effective_connection_subset, plan_pty_replies,
 };
 use serde::Serialize;
@@ -392,8 +392,10 @@ fn describe_transition(transition: KillSwitchTransition) -> &'static str {
 fn verify_advertising(fixtures: &Path) -> Result<AdvertisingEvidence, String> {
     let mut probe = Probe::new();
     let commit = probe.feed(&read_hex(&fixtures.join("kitty-query-order.hex"))?)?;
-    let enabled_kitty_replies = plan_pty_replies(&commit, true).len();
-    let disabled_kitty_replies = plan_pty_replies(&commit, false).len();
+    let enabled_kitty_replies =
+        plan_pty_replies(&commit, true, ImageCommitVerdict::Committed(&[])).len();
+    let disabled_kitty_replies =
+        plan_pty_replies(&commit, false, ImageCommitVerdict::Committed(&[])).len();
     if enabled_kitty_replies == 0 {
         return Err(String::from("the query fixture owed no reply while enabled"));
     }

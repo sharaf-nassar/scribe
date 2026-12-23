@@ -353,7 +353,7 @@ fn verify_multiple_boundaries(multiple: &SessionTerminalCommit) -> Result<(), St
         .collect::<Vec<_>>();
     let ordered = match image_boundaries.as_slice() {
         [
-            (1, TerminalImageBoundary::Failure(failure)),
+            (1, TerminalImageBoundary::Failure { framing: failure, .. }),
             (2, TerminalImageBoundary::SixelMode { mode: SixelMode::Display, enabled: true }),
             (3, TerminalImageBoundary::SixelMode { mode: SixelMode::CursorRight, enabled: false }),
         ] => failure.category == GraphicsFailureCategory::UnsupportedAction,

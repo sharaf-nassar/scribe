@@ -3006,7 +3006,7 @@ fn verify_work_admission() -> Result<WorkAdmissionEvidence, String> {
         matches!(
             output,
             SessionTerminalOutput::Image {
-                boundary: TerminalImageBoundary::Failure(failure),
+                boundary: TerminalImageBoundary::Failure { framing: failure, .. },
                 ..
             } if failure.category == GraphicsFailureCategory::QuotaExceeded
         )
@@ -3236,7 +3236,7 @@ fn verify_oversized_kitty_chunk() -> Result<(), String> {
     let individual_chunk_rejected = matches!(
         oversized_commit.outputs.as_slice(),
         [SessionTerminalOutput::Image {
-            boundary: TerminalImageBoundary::Failure(failure),
+            boundary: TerminalImageBoundary::Failure { framing: failure, .. },
             ..
         }] if failure.category == scribe_pty::graphics_framing::GraphicsFailureCategory::QuotaExceeded
     );
@@ -3262,7 +3262,7 @@ fn verify_kitty_chunk_count() -> Result<u64, String> {
         count_rejection.outputs.as_slice(),
         [SessionTerminalOutput::Image {
             sequence,
-            boundary: TerminalImageBoundary::Failure(failure),
+            boundary: TerminalImageBoundary::Failure { framing: failure, .. },
             ..
         }] if sequence.0 == 32_769
             && failure.category
@@ -3435,7 +3435,7 @@ fn verify_kitty_control_repeats() -> Result<(bool, bool), String> {
     let conflicting_controls_rejected = matches!(
         conflict_final.outputs.as_slice(),
         [SessionTerminalOutput::Image {
-            boundary: TerminalImageBoundary::Failure(failure),
+            boundary: TerminalImageBoundary::Failure { framing: failure, .. },
             ..
         }] if failure.category
             == scribe_pty::graphics_framing::GraphicsFailureCategory::MalformedControl

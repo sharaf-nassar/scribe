@@ -773,6 +773,30 @@ session whose capability is not live owes nothing at all. The planner is pure,
 so replanning the same commit — what a reattach or a replay would do — cannot
 add a second reply.
 
+Whether a command succeeded is decided once, by the mutation phase, and the
+planner is told the result as an
+[[crates/scribe-server/src/terminal_image_sharing.rs#ImageCommitVerdict]]
+instead of answering `OK` to anything that framed. Framing and decode cannot
+see canonical state, so a put naming an image that was never defined, was
+freed, or was evicted, and a display whose source rectangle falls outside its
+image, only fail when
+[[crates/scribe-server/src/terminal_image_state.rs#apply_image_boundary]]
+replays them. That function records each `Reject` it appended against the
+boundary's output sequence, and
+[[crates/scribe-server/src/terminal_image_state.rs#SessionTerminal#commit_read]]
+returns those rejections next to the client records. A rejected command is
+answered with its status, echoing `i` and `p` as a success would —
+`ESC _ G i=404 ; ENOENT ESC \` for a put on an unknown image — so an
+application that transmits once and places by identifier learns that it has to
+transmit again.
+
+A commit that fails as a whole — a storage rejection or an exhausted counter —
+changed nothing, so no command in that read is told it took effect. Failure
+replies still go out, because those commands were never going to succeed, and
+so does a query result, because a query is validated at decode and touches no
+canonical state. Storage failures themselves stay outside the protocol
+taxonomy and are not turned into a status.
+
 Both reply kinds honor the command's own quiet level. `q=1` suppresses success
 only, so an error is still answered; `q=2` suppresses the failure reply as
 well. Every failure therefore carries the level it must honor:
@@ -787,8 +811,9 @@ and still replies. Silence has to be requested in a sequence we could actually
 read, otherwise a hostile stream could mute its own diagnostics by malforming
 them.
 
-[[crates/scribe-server/src/ipc_server.rs#publish_image_commit]] plans replies and
-commits canonical image mutations while ingress still holds the image lock.
+[[crates/scribe-server/src/ipc_server.rs#publish_image_commit]] commits canonical
+image mutations and then plans replies from the result, both while ingress
+still holds the image lock.
 [[crates/scribe-server/src/ipc_server.rs#process_pty_chunk]] releases the lock,
 then writes those replies before draining the terminal metadata queue. A Kitty
 result still precedes a following DA1 reply, while a blocked PTY writer cannot
@@ -1169,6 +1194,32 @@ Kitty maps unsupported/malformed to `ENOSYS`/`EINVAL`, bounds to
 `EIO`, and missing image to `ENOENT`, subject to quiet mode. Diagnostics carry
 only protocol/action, safe dimensions/counts, and limit name; applications own
 text fallback.
+
+[[crates/scribe-server/src/terminal_image_sharing.rs#kitty_status]] is that
+table as one exhaustive match over the nineteen categories, so a new category
+does not compile until its status is chosen. Where the contract offers two
+codes for a row, each category takes the one that names it:
+
+| Category | Kitty status |
+| --- | --- |
+| `unsupported_protocol`, `unsupported_action`, `unsupported_transport` | `ENOSYS` |
+| `malformed_framing`, `malformed_control`, `malformed_payload`, `truncated_sequence`, `chunk_mismatch` | `EINVAL` |
+| `invalid_dimensions` | `E2BIG` |
+| `quota_exceeded`, `work_budget_exceeded` | `ENOSPC` |
+| `decode_deadline_exceeded` | `ETIMEDOUT` |
+| `decode_cancelled` | `ECANCELED` |
+| `decode_failed` | `EIO` |
+| `image_not_found` | `ENOENT` |
+| `policy_disabled`, `capability_mismatch`, `renderer_unavailable`, `evicted` | no reply |
+
+The status is chosen from the category itself, never from the framer's coarser
+vocabulary. A failure boundary carries both: the
+[[crates/scribe-pty/src/graphics_framing.rs#GraphicsFailure]] record with one
+of the framer's eight categories, which logs and probe evidence keep using, and
+the exact category the seam knew when it raised the failure. Several categories
+share one framing category — a deadline, a cancellation and a full queue are
+all `QuotaExceeded` there — so answering from the framing category told an
+application `ENOSPC` for a timeout and `EINVAL` for a decode error.
 
 ## Compatibility Corpus
 

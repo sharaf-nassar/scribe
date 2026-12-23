@@ -882,13 +882,16 @@ enum StagedDecodeStorage {
 /// sequence of the image boundary whose decode backs it.
 type DefinedPixels = (TerminalImageId, u64, TerminalOutputSequence);
 
-/// Where the boundaries of one read record the definitions they committed.
-struct DefinitionPixels {
+/// Where the boundaries of one read record what the mutation phase made of
+/// them: the definitions they committed and the commands it rejected.
+struct BoundaryOutcomes {
     /// Output sequence of the boundary being applied, which is the key its
     /// decoded pixels were staged under.
     sequence: TerminalOutputSequence,
     /// Pairings collected so far across the whole read.
     defined: Vec<DefinedPixels>,
+    /// Boundaries canonical validation rejected, in the order applied.
+    rejected: Vec<ImageBoundaryRejection>,
 }
 
 struct StagedRead {
@@ -1318,7 +1321,40 @@ pub enum TerminalImageBoundary {
         mode: SixelMode,
         enabled: bool,
     },
-    Failure(GraphicsFailure),
+    /// An image string that produced nothing.
+    ///
+    /// `framing` is the payload-free record the framer and its probes speak:
+    /// source range, protocol, coarse category, and the `q=` level to honor.
+    /// `reason` is the exact frozen rejection, which the coarse category
+    /// cannot carry — a deadline and a full queue share one category but owe
+    /// the application different statuses.
+    // @lat: [[terminal-images#Terminal Images#Typed Failures]]
+    Failure {
+        framing: GraphicsFailure,
+        reason: TerminalImageRejectionReason,
+    },
+}
+
+/// One image boundary canonical validation refused during the mutation phase.
+///
+/// Framing and decode accepted the command, so its boundary still reads as a
+/// Kitty command; only replaying it against canonical state showed that the
+/// image it names does not exist or that its source rectangle is invalid.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ImageBoundaryRejection {
+    /// Output sequence of the rejected boundary.
+    pub sequence: TerminalOutputSequence,
+    pub reason: TerminalImageRejectionReason,
+}
+
+/// Everything one committed read produced beyond canonical state itself.
+#[derive(Debug)]
+pub struct CommittedImageRead {
+    /// Ordered live records for capable viewers.
+    pub messages: Vec<TerminalImageLiveMessage>,
+    /// Boundaries the mutation phase rejected, in output-sequence order, so
+    /// the PTY reply planner answers them with their status instead of `OK`.
+    pub rejected: Vec<ImageBoundaryRejection>,
 }
 
 /// One output from production framing, in original PTY byte order.
@@ -1990,7 +2026,16 @@ impl SessionTerminal {
         &mut self,
         commit: &SessionTerminalCommit,
     ) -> Result<MutationLog, SessionTerminalError> {
-        self.in_storage_transaction(|terminal, log| {
+        self.commit_read_mutations(commit).map(|(log, _)| log)
+    }
+
+    /// [`Self::commit_mutations`], plus the boundaries the phase rejected.
+    fn commit_read_mutations(
+        &mut self,
+        commit: &SessionTerminalCommit,
+    ) -> Result<(MutationLog, Vec<ImageBoundaryRejection>), SessionTerminalError> {
+        let mut rejected = Vec::new();
+        let log = self.in_storage_transaction(|terminal, log| {
             let mut next = terminal.canonical.clone();
             next.set_generation(terminal.generation);
             let mut observation = terminal.grid_observer.observation();
@@ -2004,21 +2049,26 @@ impl SessionTerminal {
                     SessionTerminalOutput::Raw(_) => None,
                 })
                 .peekable();
-            let mut pixels =
-                DefinitionPixels { sequence: TerminalOutputSequence(0), defined: Vec::new() };
+            let mut outcomes = BoundaryOutcomes {
+                sequence: TerminalOutputSequence(0),
+                defined: Vec::new(),
+                rejected: Vec::new(),
+            };
             for span in commit.grid_observations() {
                 observation = span.observation;
-                replay_observed_span(&mut next, span, &mut images, log, &mut pixels)?;
+                replay_observed_span(&mut next, span, &mut images, log, &mut outcomes)?;
             }
             for (sequence, _, boundary) in images {
-                pixels.sequence = sequence;
-                apply_image_boundary(&mut next, boundary, observation, log, &mut pixels)?;
+                outcomes.sequence = sequence;
+                apply_image_boundary(&mut next, boundary, observation, log, &mut outcomes)?;
             }
             terminal.generation = next.generation();
             terminal.canonical = next;
-            terminal.retain_committed_rgba(&pixels.defined);
+            terminal.retain_committed_rgba(&outcomes.defined);
+            rejected = outcomes.rejected;
             Ok(())
-        })
+        })?;
+        Ok((log, rejected))
     }
 
     /// Commit the canonical mutations implied by one out-of-band grid span.
@@ -2056,13 +2106,39 @@ impl SessionTerminal {
         commit: &SessionTerminalCommit,
         payload: DefinitionPayload<'_>,
     ) -> Result<Vec<TerminalImageLiveMessage>, SessionTerminalError> {
+        self.commit_read(commit, payload).map(|read| read.messages)
+    }
+
+    /// Commit one observed read, publish its client records, and report the
+    /// commands canonical validation rejected.
+    ///
+    /// This is [`Self::commit_and_publish`] for a caller that also answers the
+    /// PTY: whether a command succeeded is only known once the mutation phase
+    /// has run, so its reply has to be planned from this result rather than
+    /// from the framing-level commit alone.
+    // @lat: [[terminal-images#Terminal Images#Exactly-Once PTY Replies]]
+    pub fn commit_read(
+        &mut self,
+        commit: &SessionTerminalCommit,
+        payload: DefinitionPayload<'_>,
+    ) -> Result<CommittedImageRead, SessionTerminalError> {
         let resets = commit
             .grid_observations()
             .iter()
             .flat_map(TerminalGridSpanObservation::effects)
             .filter(|effect| matches!(effect, ObservedTerminalGridEffect::HardReset))
             .count();
-        self.publish_committed(resets, |terminal| terminal.commit_mutations(commit), payload)
+        let mut rejected = Vec::new();
+        let messages = self.publish_committed(
+            resets,
+            |terminal| {
+                let (log, refused) = terminal.commit_read_mutations(commit)?;
+                rejected = refused;
+                Ok(log)
+            },
+            payload,
+        )?;
+        Ok(CommittedImageRead { messages, rejected })
     }
 
     /// Commit one out-of-band grid span and publish its client records.
@@ -2376,14 +2452,9 @@ impl SessionTerminal {
                     &mut staged.outputs,
                 )?;
             }
-            GraphicsEvent::Failure(failure) => {
-                let range = failure.range;
-                self.append_image(
-                    range,
-                    TerminalImageBoundary::Failure(failure),
-                    &mut staged.sequence,
-                    &mut staged.outputs,
-                )?;
+            GraphicsEvent::Failure(framing) => {
+                let reason = framing_reason(framing.category);
+                self.append_decode_failure(SeamFailure { framing, reason }, staged)?;
             }
         }
         Ok(())
@@ -2398,10 +2469,10 @@ impl SessionTerminal {
     // @lat: [[terminal-images#Terminal Images#Image Master Switch]]
     fn stage_policy_disabled(
         &mut self,
-        failure: GraphicsFailure,
+        failure: SeamFailure,
         staged: &mut StagedRead,
     ) -> Result<(), SessionTerminalError> {
-        if failure.protocol == GraphicsProtocol::Kitty
+        if failure.framing.protocol == GraphicsProtocol::Kitty
             && let Some(pending) = self.pending_kitty_decode.take()
         {
             staged.completed_kitty_transfer = Some(pending);
@@ -2416,8 +2487,8 @@ impl SessionTerminal {
         staged: &mut StagedRead,
     ) -> Result<(), SessionTerminalError> {
         if !self.images_enabled {
-            let category = rejection_category(TerminalImageRejectionReason::PolicyDisabled);
-            let failure = kitty_failure(range, category, self.transfer_quiet(&command));
+            let reason = TerminalImageRejectionReason::PolicyDisabled;
+            let failure = kitty_failure(range, reason, self.transfer_quiet(&command));
             return self.stage_policy_disabled(failure, staged);
         }
         match self.prepare_kitty_transfer(range, &command, staged)? {
@@ -2449,7 +2520,7 @@ impl SessionTerminal {
             Ok(permit) => permit,
             Err(error) => {
                 return self.reject_decode_admission(
-                    kitty_failure(range, GraphicsFailureCategory::QuotaExceeded, quiet),
+                    FailureSite { protocol: GraphicsProtocol::Kitty, range, quiet },
                     error,
                     staged,
                 );
@@ -2534,11 +2605,11 @@ impl SessionTerminal {
             Err(DecodeBoundaryError::Storage(error)) => {
                 return Err(SessionTerminalError::Storage(error));
             }
-            Err(DecodeBoundaryError::Protocol(category)) => {
+            Err(DecodeBoundaryError::Protocol(reason)) => {
                 staged.completed_kitty_transfer = self.pending_kitty_decode.take();
                 // `command` already adopted the transfer's controls above, so
                 // its quiet level is the transfer's own.
-                self.append_decode_failure(kitty_failure(range, category, command.quiet), staged)?;
+                self.append_decode_failure(kitty_failure(range, reason, command.quiet), staged)?;
                 return Ok(());
             }
         };
@@ -2558,29 +2629,31 @@ impl SessionTerminal {
     /// Turn a refused admission into a typed boundary. A foreign capability or
     /// poisoned queue is an internal invariant — the seam issued the ticket it
     /// is presenting — while quota, cancellation, and deadline refusals are
-    /// ordinary hostile-stream outcomes.
+    /// ordinary hostile-stream outcomes, each with its own frozen reason.
     fn reject_decode_admission(
         &mut self,
-        failure: GraphicsFailure,
+        site: FailureSite,
         error: DecodeAdmissionError,
         staged: &mut StagedRead,
     ) -> Result<(), SessionTerminalError> {
-        match error {
+        let reason = match error {
             DecodeAdmissionError::ForeignIssuer
             | DecodeAdmissionError::ForeignSession
             | DecodeAdmissionError::ForeignGeneration
             | DecodeAdmissionError::ForeignTarget
             | DecodeAdmissionError::ForeignBudget
-            | DecodeAdmissionError::Poisoned => {
-                Err(SessionTerminalError::Storage(GraphicsStorageRejection::InternalInvariant))
+            | DecodeAdmissionError::Poisoned => return Err(internal_storage_error()),
+            DecodeAdmissionError::RequestExceedsCeiling { .. }
+            | DecodeAdmissionError::QueueFull { .. } => TerminalImageRejectionReason::QuotaExceeded,
+            DecodeAdmissionError::Cancelled => TerminalImageRejectionReason::DecodeCancelled,
+            DecodeAdmissionError::DeadlineExpired => {
+                TerminalImageRejectionReason::DecodeDeadlineExceeded
             }
-            _ => {
-                if failure.protocol == GraphicsProtocol::Kitty {
-                    staged.completed_kitty_transfer = self.pending_kitty_decode.take();
-                }
-                self.append_decode_failure(failure, staged)
-            }
+        };
+        if site.protocol == GraphicsProtocol::Kitty {
+            staged.completed_kitty_transfer = self.pending_kitty_decode.take();
         }
+        self.append_decode_failure(site.failure(reason), staged)
     }
 
     fn reject_kitty_decode(
@@ -2592,9 +2665,9 @@ impl SessionTerminal {
     ) -> Result<(), SessionTerminalError> {
         match error {
             DecodeBoundaryError::Storage(error) => Err(SessionTerminalError::Storage(error)),
-            DecodeBoundaryError::Protocol(category) => {
+            DecodeBoundaryError::Protocol(reason) => {
                 staged.completed_kitty_transfer = self.pending_kitty_decode.take();
-                self.append_decode_failure(kitty_failure(range, category, quiet), staged)
+                self.append_decode_failure(kitty_failure(range, reason, quiet), staged)
             }
         }
     }
@@ -2625,7 +2698,7 @@ impl SessionTerminal {
             let quiet = self.transfer_quiet(command);
             staged.completed_kitty_transfer = self.pending_kitty_decode.take();
             self.append_decode_failure(
-                kitty_failure(range, GraphicsFailureCategory::MalformedControl, quiet),
+                kitty_failure(range, TerminalImageRejectionReason::MalformedControl, quiet),
                 staged,
             )?;
             return Ok(KittyTransferPreparation::HandledFailure);
@@ -2637,10 +2710,8 @@ impl SessionTerminal {
             return Ok(KittyTransferPreparation::Passthrough);
         }
         let Some(params) = kitty_decode_params(command) else {
-            self.append_decode_failure(
-                kitty_failure(range, GraphicsFailureCategory::MalformedControl, command.quiet),
-                staged,
-            )?;
+            let reason = TerminalImageRejectionReason::MalformedControl;
+            self.append_decode_failure(kitty_failure(range, reason, command.quiet), staged)?;
             return Ok(KittyTransferPreparation::HandledFailure);
         };
         let transfer = match KittyTransfer::new(params, self.policy.limits)
@@ -2650,8 +2721,8 @@ impl SessionTerminal {
             Err(DecodeBoundaryError::Storage(error)) => {
                 return Err(SessionTerminalError::Storage(error));
             }
-            Err(DecodeBoundaryError::Protocol(category)) => {
-                self.append_decode_failure(kitty_failure(range, category, command.quiet), staged)?;
+            Err(DecodeBoundaryError::Protocol(reason)) => {
+                self.append_decode_failure(kitty_failure(range, reason, command.quiet), staged)?;
                 return Ok(KittyTransferPreparation::HandledFailure);
             }
         };
@@ -2671,8 +2742,8 @@ impl SessionTerminal {
         staged: &mut StagedRead,
     ) -> Result<(), SessionTerminalError> {
         if !self.images_enabled {
-            let category = rejection_category(TerminalImageRejectionReason::PolicyDisabled);
-            return self.stage_policy_disabled(sixel_failure(range, category), staged);
+            let reason = TerminalImageRejectionReason::PolicyDisabled;
+            return self.stage_policy_disabled(sixel_failure(range, reason), staged);
         }
         let body = OwnedImageStorage::from_slices(
             &self.storage_budget,
@@ -2690,7 +2761,7 @@ impl SessionTerminal {
             Err(error) => {
                 staged.sixel_body = StagedStorage::Clear;
                 return self.reject_decode_admission(
-                    sixel_failure(range, GraphicsFailureCategory::QuotaExceeded),
+                    FailureSite { protocol: GraphicsProtocol::Sixel, range, quiet: 0 },
                     error,
                     staged,
                 );
@@ -2710,9 +2781,9 @@ impl SessionTerminal {
             Err(DecodeBoundaryError::Storage(error)) => {
                 return Err(SessionTerminalError::Storage(error));
             }
-            Err(DecodeBoundaryError::Protocol(category)) => {
+            Err(DecodeBoundaryError::Protocol(reason)) => {
                 staged.sixel_body = StagedStorage::Clear;
-                self.append_decode_failure(sixel_failure(range, category), staged)?;
+                self.append_decode_failure(sixel_failure(range, reason), staged)?;
                 return Ok(());
             }
         };
@@ -2807,13 +2878,13 @@ impl SessionTerminal {
 
     fn append_decode_failure(
         &self,
-        failure: GraphicsFailure,
+        failure: SeamFailure,
         staged: &mut StagedRead,
     ) -> Result<(), SessionTerminalError> {
-        let range = failure.range;
+        let SeamFailure { framing, reason } = failure;
         self.append_image(
-            range,
-            TerminalImageBoundary::Failure(failure),
+            framing.range,
+            TerminalImageBoundary::Failure { framing, reason },
             &mut staged.sequence,
             &mut staged.outputs,
         )
@@ -2847,7 +2918,7 @@ fn replay_observed_span<'a, Images>(
     span: &TerminalGridSpanObservation,
     images: &mut std::iter::Peekable<Images>,
     log: &mut MutationLog,
-    pixels: &mut DefinitionPixels,
+    outcomes: &mut BoundaryOutcomes,
 ) -> Result<(), SessionTerminalError>
 where
     Images: Iterator<Item = (TerminalOutputSequence, RawByteRange, &'a TerminalImageBoundary)>,
@@ -2857,8 +2928,8 @@ where
     }
     while images.peek().is_some_and(|(_, range, _)| range.end <= span.range.end) {
         let Some((sequence, _, boundary)) = images.next() else { break };
-        pixels.sequence = sequence;
-        apply_image_boundary(next, boundary, span.observation, log, pixels)?;
+        outcomes.sequence = sequence;
+        apply_image_boundary(next, boundary, span.observation, log, outcomes)?;
     }
     Ok(())
 }
@@ -2933,13 +3004,19 @@ fn apply_observed_effect(
 /// appended, so the pairing is read off the log rather than guessed from
 /// ordering. A boundary that defines nothing — a query, a placement-only
 /// command, a rejected image — claims none of the read's decodes.
+///
+/// A `Reject` the boundary appended is recorded against its output sequence
+/// the same way, which is what lets the reply planner answer the command with
+/// its status: the log itself is ordered but does not say which command each
+/// entry belongs to.
 // @lat: [[terminal-images#Terminal Images#Retained Canonical Pixels]]
+// @lat: [[terminal-images#Terminal Images#Exactly-Once PTY Replies]]
 fn apply_image_boundary(
     next: &mut CanonicalImageState,
     boundary: &TerminalImageBoundary,
     observation: TerminalGridObservation,
     log: &mut MutationLog,
-    pixels: &mut DefinitionPixels,
+    outcomes: &mut BoundaryOutcomes,
 ) -> Result<(), SessionTerminalError> {
     let before = log.as_slice().len();
     let screen = observation.active_screen;
@@ -2960,23 +3037,28 @@ fn apply_image_boundary(
             next.apply_kitty(command, *decoded, context, log)
         }
         TerminalImageBoundary::Sixel { decoded, .. } => next.apply_sixel(*decoded, context, log),
-        TerminalImageBoundary::SixelMode { .. } | TerminalImageBoundary::Failure(_) => Ok(()),
+        TerminalImageBoundary::SixelMode { .. } | TerminalImageBoundary::Failure { .. } => Ok(()),
     };
     result.map_err(SessionTerminalError::Storage)?;
-    let appended = log.as_slice().get(before..).unwrap_or_default();
-    pixels.defined.extend(appended.iter().filter_map(|mutation| match mutation {
-        CanonicalImageMutation::Define { definition } => {
-            Some((definition.id, definition.rgba_bytes, pixels.sequence))
+    let sequence = outcomes.sequence;
+    for mutation in log.as_slice().get(before..).unwrap_or_default() {
+        match mutation {
+            CanonicalImageMutation::Define { definition } => {
+                outcomes.defined.push((definition.id, definition.rgba_bytes, sequence));
+            }
+            CanonicalImageMutation::Reject { reason } => {
+                outcomes.rejected.push(ImageBoundaryRejection { sequence, reason: *reason });
+            }
+            _ => {}
         }
-        _ => None,
-    }));
+    }
     Ok(())
 }
 
 #[derive(Clone, Copy)]
 enum DecodeBoundaryError {
     Storage(GraphicsStorageRejection),
-    Protocol(GraphicsFailureCategory),
+    Protocol(TerminalImageRejectionReason),
 }
 
 /// A handoff burst reassembled off to the side of any live session state.
@@ -3155,47 +3237,117 @@ fn kitty_boundary_error(
     if let Some(storage) = error.storage {
         return DecodeBoundaryError::Storage(storage);
     }
-    DecodeBoundaryError::Protocol(rejection_category(error.reason))
+    DecodeBoundaryError::Protocol(error.reason)
 }
 
 fn internal_storage_error() -> SessionTerminalError {
     SessionTerminalError::Storage(GraphicsStorageRejection::InternalInvariant)
 }
 
-/// One Kitty failure boundary carrying the `q=` level its reply must honor.
-const fn kitty_failure(
+/// A failure boundary in the making: the framing record and its exact reason.
+///
+/// The seam's own failures are built from a reason through [`FailureSite`],
+/// which derives the coarse category from it, and a failure the framer raised
+/// gets the one reason its category names through [`framing_reason`]. Either
+/// way the two halves are produced together and cannot disagree.
+struct SeamFailure {
+    framing: GraphicsFailure,
+    reason: TerminalImageRejectionReason,
+}
+
+/// Where a failure happened and the `q=` level its reply must honor, for a
+/// caller that learns the reason only after it knows the site.
+#[derive(Clone, Copy)]
+struct FailureSite {
+    protocol: GraphicsProtocol,
     range: RawByteRange,
-    category: GraphicsFailureCategory,
     quiet: u8,
-) -> GraphicsFailure {
-    GraphicsFailure { range, protocol: GraphicsProtocol::Kitty, category, limit: None, quiet }
+}
+
+impl FailureSite {
+    fn failure(self, reason: TerminalImageRejectionReason) -> SeamFailure {
+        SeamFailure {
+            framing: GraphicsFailure {
+                range: self.range,
+                protocol: self.protocol,
+                category: rejection_category(reason),
+                limit: None,
+                quiet: self.quiet,
+            },
+            reason,
+        }
+    }
+}
+
+/// One Kitty failure boundary carrying the `q=` level its reply must honor.
+fn kitty_failure(
+    range: RawByteRange,
+    reason: TerminalImageRejectionReason,
+    quiet: u8,
+) -> SeamFailure {
+    FailureSite { protocol: GraphicsProtocol::Kitty, range, quiet }.failure(reason)
 }
 
 /// One Sixel failure boundary. Sixel has no `q=` operand and owes no protocol
 /// reply, so it always takes the loud default.
-const fn sixel_failure(range: RawByteRange, category: GraphicsFailureCategory) -> GraphicsFailure {
-    GraphicsFailure { range, protocol: GraphicsProtocol::Sixel, category, limit: None, quiet: 0 }
+fn sixel_failure(range: RawByteRange, reason: TerminalImageRejectionReason) -> SeamFailure {
+    FailureSite { protocol: GraphicsProtocol::Sixel, range, quiet: 0 }.failure(reason)
 }
 
 fn sixel_boundary_error(error: &SixelDecodeError) -> DecodeBoundaryError {
-    let category = match error {
+    let reason = match error {
         SixelDecodeError::InvalidLimit { .. } | SixelDecodeError::InvalidDimensions { .. } => {
-            GraphicsFailureCategory::MalformedControl
+            TerminalImageRejectionReason::InvalidDimensions
         }
         SixelDecodeError::QuotaExceeded { .. } | SixelDecodeError::AllocationFailed { .. } => {
-            GraphicsFailureCategory::QuotaExceeded
+            TerminalImageRejectionReason::QuotaExceeded
         }
-        SixelDecodeError::Malformed { .. } => GraphicsFailureCategory::MalformedPayload,
-        SixelDecodeError::WorkBudgetExceeded { .. }
-        | SixelDecodeError::DecodeDeadlineExceeded { .. }
-        | SixelDecodeError::DecodeCancelled { .. } => GraphicsFailureCategory::QuotaExceeded,
+        SixelDecodeError::Malformed { .. } => TerminalImageRejectionReason::MalformedPayload,
+        SixelDecodeError::WorkBudgetExceeded { .. } => {
+            TerminalImageRejectionReason::WorkBudgetExceeded
+        }
+        SixelDecodeError::DecodeDeadlineExceeded { .. } => {
+            TerminalImageRejectionReason::DecodeDeadlineExceeded
+        }
+        SixelDecodeError::DecodeCancelled { .. } => TerminalImageRejectionReason::DecodeCancelled,
         SixelDecodeError::Storage(storage) => {
             return DecodeBoundaryError::Storage(*storage);
         }
     };
-    DecodeBoundaryError::Protocol(category)
+    DecodeBoundaryError::Protocol(reason)
 }
 
+/// The frozen reason a framer-level failure stands for.
+///
+/// The framer speaks only its own eight categories. Each one names exactly one
+/// rejection, so nothing is lost going this way; it is the reverse direction,
+/// [`rejection_category`], that merges several reasons into one category.
+const fn framing_reason(category: GraphicsFailureCategory) -> TerminalImageRejectionReason {
+    match category {
+        GraphicsFailureCategory::UnsupportedProtocol => {
+            TerminalImageRejectionReason::UnsupportedProtocol
+        }
+        GraphicsFailureCategory::UnsupportedAction => {
+            TerminalImageRejectionReason::UnsupportedAction
+        }
+        GraphicsFailureCategory::UnsupportedTransport => {
+            TerminalImageRejectionReason::UnsupportedTransport
+        }
+        GraphicsFailureCategory::MalformedFraming => TerminalImageRejectionReason::MalformedFraming,
+        GraphicsFailureCategory::MalformedControl => TerminalImageRejectionReason::MalformedControl,
+        GraphicsFailureCategory::MalformedPayload => TerminalImageRejectionReason::MalformedPayload,
+        GraphicsFailureCategory::TruncatedSequence => {
+            TerminalImageRejectionReason::TruncatedSequence
+        }
+        GraphicsFailureCategory::QuotaExceeded => TerminalImageRejectionReason::QuotaExceeded,
+    }
+}
+
+/// The coarse framing category a rejection is reported under in logs, probe
+/// evidence, and the framer's own vocabulary.
+///
+/// Several reasons share a category, so this is never the way to choose a
+/// reply: [`crate::terminal_image_sharing::kitty_status`] reads the reason.
 fn rejection_category(reason: TerminalImageRejectionReason) -> GraphicsFailureCategory {
     match reason {
         TerminalImageRejectionReason::PolicyDisabled
@@ -3363,6 +3515,16 @@ impl PtyTerminalImageState {
         payload: DefinitionPayload<'_>,
     ) -> Result<Vec<TerminalImageLiveMessage>, SessionTerminalError> {
         self.terminal.commit_and_publish(commit, payload)
+    }
+
+    /// Commit one observed read, publish its client records, and report the
+    /// commands canonical validation rejected, for the PTY reply planner.
+    pub fn commit_read(
+        &mut self,
+        commit: &SessionTerminalCommit,
+        payload: DefinitionPayload<'_>,
+    ) -> Result<CommittedImageRead, SessionTerminalError> {
+        self.terminal.commit_read(commit, payload)
     }
 
     /// Commit one out-of-band grid span and publish its client records.
@@ -4392,9 +4554,9 @@ mod policy_gate_tests {
             .iter()
             .filter_map(|output| match output {
                 SessionTerminalOutput::Image {
-                    boundary: TerminalImageBoundary::Failure(failure),
+                    boundary: TerminalImageBoundary::Failure { framing, .. },
                     ..
-                } => Some((failure.protocol, failure.category)),
+                } => Some((framing.protocol, framing.category)),
                 _ => None,
             })
             .collect()
@@ -4510,5 +4672,116 @@ mod policy_gate_tests {
             [(GraphicsProtocol::Kitty, GraphicsFailureCategory::UnsupportedProtocol)]
         );
         assert_eq!(policy.decode_scheduler().metrics().expect("healthy").issued, 0);
+    }
+}
+
+/// A failure boundary keeps the exact reason the seam knew when it raised it,
+/// next to the coarse category the framer and its probes speak.
+#[cfg(test)]
+mod failure_reason_tests {
+    use std::sync::Arc;
+
+    use scribe_common::terminal_images::TerminalImageRejectionReason;
+    use scribe_pty::graphics_framing::GraphicsFailureCategory;
+
+    use super::{
+        ImageLimits, PtyTerminalImageState, SessionTerminalCommit, SessionTerminalOutput,
+        TerminalImageBoundary, TerminalImageProcessPolicy,
+    };
+    use crate::terminal_image_sharing::{ImageCommitVerdict, plan_pty_replies};
+
+    const KITTY: &[u8] = b"\x1b_Ga=T,f=24,s=1,v=1,i=7;AQID\x1b\\";
+    const SIXEL: &[u8] = b"\x1bPq~\x1b\\";
+
+    fn failures(
+        commit: &SessionTerminalCommit,
+    ) -> Vec<(TerminalImageRejectionReason, GraphicsFailureCategory)> {
+        commit
+            .outputs
+            .as_slice()
+            .iter()
+            .filter_map(|output| match output {
+                SessionTerminalOutput::Image {
+                    boundary: TerminalImageBoundary::Failure { framing, reason },
+                    ..
+                } => Some((*reason, framing.category)),
+                _ => None,
+            })
+            .collect()
+    }
+
+    fn replies(commit: &SessionTerminalCommit) -> Vec<String> {
+        plan_pty_replies(commit, true, ImageCommitVerdict::Committed(&[]))
+            .into_iter()
+            .map(|reply| String::from_utf8(reply.bytes).expect("replies are ASCII"))
+            .collect()
+    }
+
+    /// A policy whose decode deadline has already passed when a decode starts.
+    fn expired_deadline_policy() -> Arc<TerminalImageProcessPolicy> {
+        let fresh = TerminalImageProcessPolicy::with_work_ceiling_for_validation(
+            ImageLimits::V1.max_work_units_per_command,
+        );
+        let mut policy = Arc::into_inner(fresh).expect("a fresh policy has one owner");
+        policy.limits.max_decode_ms = 0;
+        Arc::new(policy)
+    }
+
+    /// A deadline and a spent work budget share one framing category but are
+    /// different rejections, and the application is told which one it hit.
+    #[test]
+    fn a_deadline_and_a_work_budget_are_told_apart() {
+        let mut late = PtyTerminalImageState::new(expired_deadline_policy());
+        let timed_out = late.process_bytes(KITTY).expect("the read frames");
+        assert_eq!(
+            failures(&timed_out),
+            [(
+                TerminalImageRejectionReason::DecodeDeadlineExceeded,
+                GraphicsFailureCategory::QuotaExceeded
+            )]
+        );
+        assert_eq!(replies(&timed_out), ["\x1b_G;ETIMEDOUT\x1b\\"]);
+
+        let starved = TerminalImageProcessPolicy::with_work_ceiling_for_validation(1);
+        let mut images = PtyTerminalImageState::new(starved);
+        let over_budget = images.process_bytes(KITTY).expect("the read frames");
+        assert_eq!(
+            failures(&over_budget),
+            [(
+                TerminalImageRejectionReason::WorkBudgetExceeded,
+                GraphicsFailureCategory::QuotaExceeded
+            )]
+        );
+        assert_eq!(replies(&over_budget), ["\x1b_G;ENOSPC\x1b\\"]);
+    }
+
+    /// Sixel failures carry the same exact reasons and still owe no reply.
+    #[test]
+    fn a_sixel_failure_keeps_its_reason_and_stays_silent() {
+        let mut late = PtyTerminalImageState::new(expired_deadline_policy());
+        let commit = late.process_bytes(SIXEL).expect("the read frames");
+        assert_eq!(
+            failures(&commit),
+            [(
+                TerminalImageRejectionReason::DecodeDeadlineExceeded,
+                GraphicsFailureCategory::QuotaExceeded
+            )]
+        );
+        assert!(replies(&commit).is_empty());
+    }
+
+    /// A failure the framer raised keeps the one reason its category names.
+    #[test]
+    fn a_framing_failure_keeps_the_reason_its_category_names() {
+        let mut images = PtyTerminalImageState::new(TerminalImageProcessPolicy::v1());
+        let commit = images.process_bytes(b"\x1b_Ga=T,t=f;\x1b\\").expect("the read frames");
+        assert_eq!(
+            failures(&commit),
+            [(
+                TerminalImageRejectionReason::UnsupportedTransport,
+                GraphicsFailureCategory::UnsupportedTransport
+            )]
+        );
+        assert_eq!(replies(&commit), ["\x1b_G;ENOSYS\x1b\\"]);
     }
 }
