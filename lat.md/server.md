@@ -26,6 +26,8 @@ The server skips an undecodable MessagePack payload only after the framing layer
 
 Both [[crates/scribe-server/src/ipc_server.rs#establish_client_window]] and [[crates/scribe-server/src/ipc_server.rs#run_client_message_loop]] then read the next frame, so one incompatible or corrupt message does not discard an otherwise usable connection. Framing I/O failures, oversized lengths, and timeouts still close because the stream may be incomplete or its next boundary unknown. Remote transport preambles are a deliberate fail-closed exception before authorization. See [[protocol#Protocol#Transport#Frame Format]].
 
+The split between the two cases is not restated at each site: all three long-lived readers, including [[crates/scribe-server/src/mirror_stream.rs#serve]], take it from [[crates/scribe-common/src/framing.rs#read_frame]], whose `Frame::Undecodable` is the skippable case and whose `Err` is the closing one ([[protocol#Transport#Frame Format#Undecodable frames keep the stream aligned]]). `the_message_loop_reads_past_frames_it_cannot_decode` in [[crates/scribe-server/src/ipc_server.rs]] sends an unknown message type and a known one with an unreadable body, and requires the request behind them to be answered.
+
 ### Upgrade Path
 
 When launched with `--upgrade`, the server restores handoff state and received file descriptors from the old instance instead of starting fresh.

@@ -192,7 +192,7 @@ use scribe_common::{
         SmartSelectionConfig, StatusBarStatsConfig, TerminalPromptBarConfig, load_config,
         save_config,
     },
-    framing::{read_message, write_message},
+    framing::{Frame, Undecodable, read_frame, read_message, write_message},
     ids::{SessionId, WindowId, WorkspaceId, new_launch_id},
     protocol::{
         AutomationAction, CiRunDetails, CiRunState, ClientMessage, ClipboardDecision,
@@ -19947,6 +19947,74 @@ async fn forward_replay(ctx: &ReaderCtx, session_id: SessionId, replay: SessionR
     }
 }
 
+/// Running total of frames the reader skipped because this build has no name
+/// for their message type.
+///
+/// Incremented by [`next_server_message`]. Like [`UNHANDLED_SERVER_MESSAGES`],
+/// a non-zero value means the server is sending something this window does not
+/// act on; here it is a newer server talking to an older window.
+static UNDECODABLE_SERVER_FRAMES: AtomicU64 = AtomicU64::new(0);
+
+/// How many frames in a row the reader skips before it gives the connection
+/// up. A newer server's extra notices arrive between messages this build can
+/// read; a peer that sends nothing else is not speaking this protocol.
+const MAX_CONSECUTIVE_SKIPPED_FRAMES: u32 = 64;
+
+/// How much of a skipped frame's message type is logged.
+const LOGGED_MESSAGE_TYPE_CHARS: usize = 64;
+
+/// Read the next server message, skipping only frames that are safe to skip.
+///
+/// One frame this build could not decode used to end the connection; the
+/// supervisor redialled, the server replayed the same state, and a window that
+/// outlived a server upgrade reconnected without end. The server has always
+/// skipped such frames. The reader cannot simply do the same, because it pairs
+/// some replies with requests by arrival order and waits on others: dropping a
+/// `SessionCreated` or `SessionList` whose body failed to decode would leave
+/// the window connected but silently out of step, which is worse than a
+/// visible reconnect. So only one kind of frame is skipped:
+///
+/// - a complete frame ([`read_frame`] already separates those from a broken
+///   stream),
+/// - on the local socket (a remote link is exact-version, so an undecodable
+///   frame there is a protocol fault),
+/// - whose `type` names no message this build knows. Such a message cannot be
+///   an answer this build is waiting for, since this build has no request that
+///   it answers.
+///
+/// A known type with an undecodable body, a frame with no type at all, and
+/// more than [`MAX_CONSECUTIVE_SKIPPED_FRAMES`] skipped in a row still end the
+/// connection, as every undecodable frame did before.
+async fn next_server_message<R>(reader: &mut R, is_remote: bool) -> Result<ServerMessage, String>
+where
+    R: AsyncReadExt + Unpin,
+{
+    let mut skipped = 0_u32;
+    loop {
+        let Undecodable { source, unknown_type } =
+            match read_frame(reader).await.map_err(|error| error.to_string())? {
+                Frame::Message(message) => return Ok(message),
+                Frame::Undecodable(frame) => frame,
+            };
+        let Some(message_type) = unknown_type.filter(|_| !is_remote) else {
+            return Err(scribe_common::error::ScribeError::from(source).to_string());
+        };
+        skipped += 1;
+        if skipped > MAX_CONSECUTIVE_SKIPPED_FRAMES {
+            return Err(format!(
+                "server sent {skipped} messages in a row that this build cannot read"
+            ));
+        }
+        let dropped = UNDECODABLE_SERVER_FRAMES.fetch_add(1, Ordering::Relaxed) + 1;
+        let message_type: String = message_type.chars().take(LOGGED_MESSAGE_TYPE_CHARS).collect();
+        tracing::warn!(
+            message_type,
+            dropped,
+            "server sent a message this build cannot read; restart this window to update it"
+        );
+    }
+}
+
 async fn run_reader<R>(
     mut reader: R,
     ctx: ReaderCtx,
@@ -19963,8 +20031,7 @@ where
     let mut restoring = ctx.is_remote;
     let mut displaced = false;
     loop {
-        let message: ServerMessage =
-            read_message(&mut reader).await.map_err(|error| error.to_string())?;
+        let message = next_server_message(&mut reader, ctx.is_remote).await?;
         match &message {
             _ if !ctx.is_remote => {}
             ServerMessage::RemoteDisconnect { .. } => {
@@ -22794,6 +22861,109 @@ mod tests {
             ]
         );
         assert!(sink.claim_pending_create().is_none());
+    }
+
+    /// Frames a newer server could send: a type this build has no name for,
+    /// and a type it knows whose body it cannot read.
+    #[derive(serde::Serialize)]
+    #[serde(tag = "type")]
+    enum NewerServer {
+        FromTheFuture { detail: String },
+        SessionCreated { session_id: u8 },
+    }
+
+    async fn framed<T: serde::Serialize>(messages: &[T]) -> Vec<u8> {
+        let mut bytes = Vec::new();
+        for message in messages {
+            write_message(&mut bytes, message).await.unwrap();
+        }
+        bytes
+    }
+
+    fn from_the_future() -> NewerServer {
+        NewerServer::FromTheFuture { detail: "a notice added after this build".into() }
+    }
+
+    // @lat: [[client#GPUI Client Spike#Session Lifecycle#Frames from a newer server]]
+    #[tokio::test]
+    async fn the_reader_skips_a_message_type_it_has_no_name_for() {
+        let skipped_before = UNDECODABLE_SERVER_FRAMES.load(Ordering::Relaxed);
+        let mut bytes = framed(&[from_the_future(), from_the_future()]).await;
+        bytes.extend(framed(&[ServerMessage::QuitRequested]).await);
+        let mut stream = bytes.as_slice();
+
+        assert!(matches!(
+            next_server_message(&mut stream, false).await,
+            Ok(ServerMessage::QuitRequested)
+        ));
+        assert!(stream.is_empty(), "the skipped frames were consumed whole");
+        assert!(UNDECODABLE_SERVER_FRAMES.load(Ordering::Relaxed) >= skipped_before + 2);
+    }
+
+    // @lat: [[client#GPUI Client Spike#Session Lifecycle#Frames from a newer server]]
+    #[tokio::test]
+    async fn the_reader_still_ends_the_connection_on_a_frame_it_must_not_skip() {
+        // A known type with a body this build cannot read could be the answer
+        // to a pending request, so it is never dropped.
+        let bad_body = framed(&[NewerServer::SessionCreated { session_id: 7 }]).await;
+        let known = next_server_message(&mut bad_body.as_slice(), false).await.unwrap_err();
+        assert!(known.starts_with("deserialization error"), "{known}");
+
+        // Neither is a frame that carries no type at all.
+        let untagged = framed(&[7_u8]).await;
+        assert!(next_server_message(&mut untagged.as_slice(), false).await.is_err());
+
+        // A remote link is exact-version: nothing there is skipped.
+        let remote = framed(&[from_the_future()]).await;
+        let on_remote = next_server_message(&mut remote.as_slice(), true).await.unwrap_err();
+        assert!(on_remote.starts_with("deserialization error"), "{on_remote}");
+
+        // A cut frame is a broken stream, not an undecodable message.
+        let cut = framed(&[from_the_future()]).await;
+        assert!(next_server_message(&mut &cut[..cut.len() - 1], false).await.is_err());
+    }
+
+    // @lat: [[client#GPUI Client Spike#Session Lifecycle#Frames from a newer server]]
+    #[tokio::test]
+    async fn the_reader_gives_up_on_a_stream_of_nothing_but_unknown_messages() {
+        let run = |count: u32| async move {
+            let unknown: Vec<NewerServer> = (0..count).map(|_| from_the_future()).collect();
+            let mut bytes = framed(&unknown).await;
+            bytes.extend(framed(&[ServerMessage::QuitRequested]).await);
+            next_server_message(&mut bytes.as_slice(), false).await
+        };
+        assert!(matches!(
+            run(MAX_CONSECUTIVE_SKIPPED_FRAMES).await,
+            Ok(ServerMessage::QuitRequested)
+        ));
+        let error = run(MAX_CONSECUTIVE_SKIPPED_FRAMES + 1).await.unwrap_err();
+        assert!(error.contains("in a row"), "{error}");
+    }
+
+    // @lat: [[client#GPUI Client Spike#Session Lifecycle#Frames from a newer server]]
+    #[tokio::test]
+    async fn a_connection_outlives_a_message_from_a_newer_server() {
+        let exchange = CreateExchange::new();
+        let session_id = SessionId::new();
+        let mut bytes = framed(&[from_the_future()]).await;
+        bytes.extend(
+            framed(&[ServerMessage::SessionCreated {
+                session_id,
+                workspace_id: exchange.workspace,
+                shell_name: "bash".into(),
+                ai_launch_origin: None,
+                create_launch_id: None,
+            }])
+            .await,
+        );
+        let watch = remote_connection::LinkWatch::default();
+        let ctx = reader_ctx(&exchange.backend.ipc, false);
+
+        // The stream ends after the second frame; what matters is that the
+        // reader got that far instead of stopping at the first.
+        let ended = run_reader(bytes.as_slice(), ctx, &watch, None).await;
+        assert!(ended.is_err(), "the end of the stream still ends the reader");
+        assert!(exchange.is_strip_tab(session_id), "the frame after the unknown one was dropped");
     }
 
     /// The launch ids of the `CreateSession` frames queued so far, in order.

@@ -35,7 +35,7 @@ use scribe_common::ai_state::AiProcessState;
 use scribe_common::ai_state::{AiProvider, AiState};
 use scribe_common::config as scribe_config;
 use scribe_common::error::ScribeError;
-use scribe_common::framing::{read_message, write_message, write_server_message};
+use scribe_common::framing::{Frame, read_frame, write_message, write_server_message};
 use scribe_common::ids::{SessionId, WindowId, WorkspaceId};
 use scribe_common::protocol::{
     AiLaunchSpec, AutomationAction, BEADS_BOARD_PROTOCOL_VERSION, BeadsBoardState,
@@ -4983,13 +4983,13 @@ where
             return None;
         };
         match first {
-            Ok(hello @ ClientMessage::Hello { .. }) => {
+            Ok(Frame::Message(hello @ ClientMessage::Hello { .. })) => {
                 return claim_hello_window(hello, conn, controller, local.as_deref_mut()).await;
             }
             // A Pi session's mirror stream: long-lived like a client, so it is
             // charged to the client pool, but it registers no window. Local
             // only, like every other non-`Hello` first frame.
-            Ok(ClientMessage::MirrorStreamAttach { session_id }) if !is_remote => {
+            Ok(Frame::Message(ClientMessage::MirrorStreamAttach { session_id })) if !is_remote => {
                 if !claim_local_slot(local.as_deref_mut(), LocalSlotKind::Client) {
                     return None;
                 }
@@ -5003,7 +5003,7 @@ where
             // then closes, or — tolerated — a `Hello` follows on the same link). No
             // window is registered by a bare `ListWindows`. Every OTHER non-Hello
             // first frame still closes (transient no-Hello actions stay local-only).
-            Ok(ClientMessage::ListWindows) if is_remote => {
+            Ok(Frame::Message(ClientMessage::ListWindows)) if is_remote => {
                 handle_list_windows(
                     &conn.server.window_shares,
                     &conn.server.workspace_manager,
@@ -5017,18 +5017,18 @@ where
             // hook events, `ListRemotePeers`) and legacy no-Hello claims are
             // local-socket only per contracts/remote-protocol.md, so refuse by
             // closing.
-            Ok(other) if is_remote => {
+            Ok(Frame::Message(other)) if is_remote => {
                 debug!(
                     ?other,
                     "remote connection sent an unexpected non-Hello first frame; closing"
                 );
                 return None;
             }
-            Ok(msg) if needs_established_window(&msg) => {
+            Ok(Frame::Message(msg)) if needs_established_window(&msg) => {
                 debug!("session control requires an established window connection");
                 return None;
             }
-            Ok(msg) => {
+            Ok(Frame::Message(msg)) => {
                 // Charge the connection to the pool its first frame classifies it
                 // into BEFORE any work is dispatched, so a hook burst is bounded
                 // by its own semaphore instead of the client slots (US5-5).
@@ -5052,11 +5052,11 @@ where
                 debug!("client disconnected before Hello");
                 return None;
             }
-            Err(ScribeError::Deserialization { source }) => {
-                // `read_message` consumed the complete length-prefixed payload
-                // before decoding it, so only this error preserves alignment.
-                // Keep waiting for a valid first message on the next frame.
-                warn!("skipping undecodable client frame before Hello: {source}");
+            Ok(Frame::Undecodable(frame)) => {
+                // `read_frame` consumed the complete length-prefixed payload
+                // before decoding it, so the stream is still aligned. Keep
+                // waiting for a valid first message on the next frame.
+                warn!("skipping undecodable client frame before Hello: {}", frame.source);
             }
             Err(e) => {
                 // A framing/size failure can leave bytes from the declared frame
@@ -5142,11 +5142,11 @@ fn is_transient_first_frame(msg: &ClientMessage) -> bool {
 async fn read_client_frame<R>(
     reader: &mut R,
     idle_timeout: Option<std::time::Duration>,
-) -> Option<Result<ClientMessage, ScribeError>>
+) -> Option<Result<Frame<ClientMessage>, ScribeError>>
 where
     R: tokio::io::AsyncRead + Unpin,
 {
-    let read = read_message::<ClientMessage, _>(reader);
+    let read = read_frame::<ClientMessage, _>(reader);
     let Some(limit) = idle_timeout else {
         return Some(read.await);
     };
@@ -6347,7 +6347,7 @@ where
             () = inputs.drive(), if is_remote => return LoopExit::Disconnected,
         };
         let msg: ClientMessage = match read {
-            Some(Ok(msg)) => msg,
+            Some(Ok(Frame::Message(msg))) => msg,
             None => {
                 debug!(%window_id, "remote connection idle past timeout; disconnecting");
                 return LoopExit::Disconnected;
@@ -6356,10 +6356,10 @@ where
                 debug!(%window_id, "client disconnected");
                 return LoopExit::Disconnected;
             }
-            Some(Err(ScribeError::Deserialization { source })) => {
+            Some(Ok(Frame::Undecodable(frame))) => {
                 // The frame body is already consumed, leaving the next length
                 // prefix aligned. Discard only this malformed message.
-                warn!(%window_id, "skipping undecodable client frame: {source}");
+                warn!(%window_id, "skipping undecodable client frame: {}", frame.source);
                 continue;
             }
             Some(Err(e)) => {
@@ -16858,6 +16858,48 @@ mod tests {
         drop(workspaces);
         assert!(futures_util::poll!(write.as_mut()).is_pending());
         shares.await
+    }
+
+    /// A frame the server cannot decode costs only that frame, whether its
+    /// type is one this build has no name for or one it knows with a body it
+    /// cannot read: the payload was consumed whole, so the loop reads on and
+    /// still answers the request behind it.
+    // @lat: [[server#Server#Startup#Frame Error Policy]]
+    #[tokio::test]
+    async fn the_message_loop_reads_past_frames_it_cannot_decode() {
+        #[derive(serde::Serialize)]
+        #[serde(tag = "type")]
+        enum NewerClient {
+            FromTheFuture { detail: String },
+            CloseSession { session_id: u8 },
+        }
+        let window_id = WindowId::new();
+        let (writer, mut client) = ci_test_writer();
+        let shares = new_window_shares();
+        shares.write().await.insert(window_id, ci_share(&writer, false));
+        let server = transfer_server_state(
+            Arc::new(RwLock::new(WorkspaceManager::new(Vec::new()))),
+            new_live_session_registry(),
+            shares,
+        );
+        let attached_ids = AttachedSessionIds::default();
+        let conn = ConnState { server: &server, writer: &writer, attached_ids: &attached_ids };
+        let (mut frames, mut reader) = tokio::io::duplex(4096);
+        let serving = Box::pin(run_client_message_loop(&mut reader, window_id, conn, None));
+
+        write_message(&mut frames, &NewerClient::FromTheFuture { detail: "x".into() })
+            .await
+            .unwrap();
+        write_message(&mut frames, &NewerClient::CloseSession { session_id: 7 }).await.unwrap();
+        write_message(&mut frames, &ClientMessage::ListWindows).await.unwrap();
+        drop(frames);
+
+        let exit = tokio::time::timeout(std::time::Duration::from_secs(3), serving).await;
+        assert!(matches!(exit, Ok(LoopExit::Disconnected)), "the loop stopped early");
+        assert!(matches!(
+            next_frame(&mut client, "window list").await,
+            ServerMessage::WindowList { .. }
+        ));
     }
 
     /// A Beads request that waits on `bd` must not hold the frames behind it:

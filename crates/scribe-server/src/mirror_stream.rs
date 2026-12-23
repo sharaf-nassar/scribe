@@ -13,8 +13,7 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 
-use scribe_common::error::ScribeError;
-use scribe_common::framing::read_message;
+use scribe_common::framing::{Frame, read_frame};
 use scribe_common::ids::SessionId;
 use scribe_common::protocol::{ClientMessage, ServerMessage, TerminalSize};
 use tokio::sync::Mutex;
@@ -112,10 +111,12 @@ pub async fn serve<R>(
     tracing::info!(%session_id, "mirror stream attached");
 
     loop {
-        match read_message::<ClientMessage, _>(reader).await {
-            Ok(ClientMessage::MirrorFrame { session_id: frame_session, size, data })
-                if frame_session == session_id =>
-            {
+        match read_frame::<ClientMessage, _>(reader).await {
+            Ok(Frame::Message(ClientMessage::MirrorFrame {
+                session_id: frame_session,
+                size,
+                data,
+            })) if frame_session == session_id => {
                 let streams = server.mirror_streams.lock().await;
                 let viewer = streams.get(&session_id).and_then(|entry| entry.relay_target(writer));
                 drop(streams);
@@ -124,9 +125,11 @@ pub async fn serve<R>(
                         .await;
                 }
             }
-            Ok(other) => tracing::debug!(?other, "ignored message on a mirror stream"),
+            Ok(Frame::Message(other)) => {
+                tracing::debug!(?other, "ignored message on a mirror stream");
+            }
             // The payload was consumed whole, so the next frame still aligns.
-            Err(ScribeError::Deserialization { .. }) => {}
+            Ok(Frame::Undecodable(_)) => {}
             Err(_) => break,
         }
     }

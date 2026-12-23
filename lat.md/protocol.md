@@ -16,6 +16,16 @@ The maximum payload size is 64 MiB; reattach payloads ride on the far denser zst
 
 Once the declared payload has been read in full, a MessagePack decode failure affects only that frame: the server discards it and reads the next prefix. Header/body I/O failures and oversized lengths close the connection because framing synchronization is not guaranteed. Mandatory remote preambles remain fail-closed before authorization. See [[server#Server#Startup#Frame Error Policy]].
 
+#### Undecodable frames keep the stream aligned
+
+[[crates/scribe-common/src/framing.rs#read_frame]] is the one place that says which read failures a long-lived reader may survive.
+
+A payload that was consumed whole and did not decode comes back as `Ok(Frame::Undecodable)`, because the next read starts at the next frame. Everything returned as `Err` (a header or body I/O failure, an oversized length) is unrecoverable, because the declared frame may be only partly consumed. [[crates/scribe-common/src/framing.rs#read_message]] wraps it for one-shot callers and still reports the undecodable case as `ScribeError::Deserialization`.
+
+[[crates/scribe-common/src/framing.rs#Undecodable]] also says whether the payload's `type` tag names a message the reader's enum has no variant for (`unknown_type`). The tag is offered to the enum's own derived decoder with nothing else in the message, and serde's typed unknown-variant hook answers, so there is no variant table to drift and no error text to match. A reader that pairs replies with requests needs the distinction: a message it has no name for cannot be an answer it is waiting on, while a known message with an unreadable body could be.
+
+What to do with the frame is the reader's policy. The server skips every undecodable frame ([[server#Server#Startup#Frame Error Policy]]); the client skips only a message type it has no name for, on the local socket, within a bound ([[client#GPUI Client Spike#Session Lifecycle#Frames from a newer server]]). The four `read_frame` tests in [[crates/scribe-common/src/framing.rs]] pin the alignment, the classification, the unchanged `read_message` contract, and that a cut or oversized frame is an error rather than an undecodable frame.
+
 ### Socket Path
 
 The server socket lives at a platform-specific runtime directory selected by the active install flavor.
@@ -782,7 +792,7 @@ It is the same frame on both transports. The owner answers `ServerMessage::LanAp
 
 Tailscale had a preamble of its own until protocol 14: `RemoteHandshake` over plain TCP, answered by `RemoteHandshakeReply` with a `RemoteRefusal` that included `Unauthorized` (not this machine's Tailscale account) and `IdentityUnavailable` (WhoIs down). All three are gone with the account rule ([[server#Remote Control]]), and `RemoteDisconnect` now carries a `LanRefusal`. A device is named by what it advertises, so `WindowTakenOver`, `ControllerInfo` and `ParticipantInfo` no longer carry a login name beside the device name.
 
-They still write one, empty ([[crates/scribe-common/src/protocol.rs#LegacyLogin]]). A window is a process that outlives a server upgrade, the local socket has no version check, and a client's reader ends the connection on a frame it cannot decode. A window built before the name went therefore could not read a roster without it: it reconnected, was sent the same roster, and reconnected again, which is what the dev install showed for the second and a half before its windows were replaced. Nothing reads the field, and it can go once no client older than protocol 14 can be running against a newer server.
+They still write one, empty ([[crates/scribe-common/src/protocol.rs#LegacyLogin]]). A window is a process that outlives a server upgrade, the local socket has no version check, and a client's reader ends the connection on a message it knows whose body it cannot decode ([[client#GPUI Client Spike#Session Lifecycle#Frames from a newer server]]). A window built before the name went therefore could not read a roster without it: it reconnected, was sent the same roster, and reconnected again, which is what the dev install showed for the second and a half before its windows were replaced. Nothing reads the field, and it can go once no client older than protocol 14 can be running against a newer server.
 
 ### Takeover
 
