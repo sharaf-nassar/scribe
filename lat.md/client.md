@@ -1977,7 +1977,8 @@ terminal press, motion, and release routing.
 [[crates/scribe-client/src/main.rs#TerminalView#release_board]] then clears the
 gesture even when the pointer leaves the board.
 
-Release passes the completed state to
+Release passes the completed state through
+[[crates/scribe-client/src/beads_board.rs#commit_card_drop]] to
 [[crates/scribe-client/src/beads_panel.rs#BeadsPanels#queue_card_drop]]. Backlog,
 Blocked, the source lane, and no target reject without entering the write
 queue. Ready queues guarded `SetStatus { status: "open", clear_defer: true }`,
@@ -2039,7 +2040,10 @@ lowers the armed move to the exact `CardDragState` shape a pointer drop
 produces -- its `pointer` field is dead weight neither
 [[crates/scribe-client/src/beads_panel.rs#BeadsPanels#queue_card_drop]] nor
 [[crates/scribe-client/src/beads_board.rs#BeadsBoards#apply_card_drop]] ever
-reads -- so `apply_drop` beside it calls those same two functions verbatim:
+reads -- and hands it to
+[[crates/scribe-client/src/beads_board.rs#commit_card_drop]], the one function
+a pointer release in
+[[crates/scribe-client/src/main.rs#TerminalView#release_board]] also ends in:
 the A2-BD6 write matrix, the optimistic overlay, rollback, and five-second
 Undo all behave exactly as they do for a pointer drop, because they are the
 same call. Escape calls
