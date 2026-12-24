@@ -10944,9 +10944,9 @@ async fn handle_config_reloaded(server: &IpcServerState) {
     // so returning here leaves every setting, and what a new session starts
     // from, exactly as the previous reload left it.
     match server.config.reload() {
-        Ok(crate::config::Reload::Applied(cfg)) => {
+        Ok(crate::config::Reload::Applied(_)) => {
             info!("config reloaded successfully via client request");
-            apply_reloaded_config(server, &cfg).await;
+            apply_current_config(server).await;
         }
         Ok(crate::config::Reload::NoFile) => {
             debug!("config reload requested, but this server has no config file to re-read");
@@ -10981,9 +10981,9 @@ fn settle_config_reload_later(server: IpcServerState, attempt: crate::config::Re
         tokio::time::sleep(EMPTY_CONFIG_SETTLE).await;
         scribe_config::invalidate_config_snapshot();
         match server.config.settle(attempt) {
-            Ok(Some(cfg)) => {
+            Ok(Some(_)) => {
                 info!("config.toml settled; applying what it holds now");
-                Box::pin(apply_reloaded_config(&server, &cfg)).await;
+                Box::pin(apply_current_config(&server)).await;
             }
             Ok(None) => {}
             Err(e) => warn!("config reload failed: {e}"),
@@ -10991,25 +10991,42 @@ fn settle_config_reload_later(server: IpcServerState, attempt: crate::config::Re
     });
 }
 
-/// Apply a config that [`crate::config::CurrentConfig`] has just made the
-/// applied one to everything running: the remote listener, the agent policy,
-/// the updater, workspace roots, the image switch, CI tracking and every live
-/// session.
-async fn apply_reloaded_config(server: &IpcServerState, cfg: &crate::config::ScribeConfig) {
-    let workspace_manager = &server.workspace_manager;
-    let live_sessions = &server.live_sessions;
-    let env_store = &server.env_store;
-
+/// Tell everything running about the config that
+/// [`crate::config::CurrentConfig`] has just made the applied one, one such
+/// pass at a time.
+///
+/// Every reload ends here, whichever connection asked for it and whether it
+/// is a reload or the second look at an empty file. The passes are serialized
+/// ([`crate::config::CurrentConfig::applying`]) and each applies the config
+/// that is current when its turn comes, not the one its own read produced,
+/// so the last pass to run always leaves the last applied config in force.
+/// Two passes used to run interleaved, and the older one's later steps (a
+/// clipboard policy pushed to every session, say) could land after the
+/// newer one's.
+async fn apply_current_config(server: &IpcServerState) {
     // Feature 013 (T007): poke the remote-control supervisor so it picks up the
     // reloaded `[remote]` config and starts, stops, or rebinds the listener live.
     // Synchronous notify — the actual apply runs on the supervisor task, never on
     // this dispatch loop, and the server is never restarted.
     //
-    // First, before anything below: the supervisor reads the config that was
-    // just applied, and the rest of a reload waits on the live registry, the
-    // Git watcher's worker and the keystore. Switching remote access OFF must
-    // not wait behind any of them with its listener still accepting.
+    // First, before the wait for an earlier pass and anything it does: the
+    // supervisor reads the applied config itself, and the rest of a reload
+    // waits on the live registry, the Git watcher's worker and the
+    // keystore. Switching remote access OFF must not wait behind any of
+    // them with its listener still accepting.
     server.remote_control.request_reload();
+
+    let _applying = server.config.applying().await;
+    let cfg = server.config.get();
+    apply_reloaded_config(server, &cfg).await;
+}
+
+/// One pass of [`apply_current_config`]: the agent policy, the updater,
+/// workspace roots, the image switch, CI tracking and every live session.
+async fn apply_reloaded_config(server: &IpcServerState, cfg: &crate::config::ScribeConfig) {
+    let workspace_manager = &server.workspace_manager;
+    let live_sessions = &server.live_sessions;
+    let env_store = &server.env_store;
 
     server.agent_api.refresh_policy(cfg.agent_api.clone());
     server.updater_handle.reconfigure(&cfg.update);

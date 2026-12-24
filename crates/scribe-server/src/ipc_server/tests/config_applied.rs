@@ -601,3 +601,56 @@ async fn a_config_file_left_empty_is_applied_as_the_defaults_after_a_moment() {
     assert_eq!(server.config.get().scrollback_lines, default_depth);
     assert!(server.config.fallback_error().is_none());
 }
+
+/// The second look at an empty file and the reload that brings the repaired
+/// file meet at the boundary: the look has applied the defaults and is part
+/// way through telling the sessions when the reload arrives. The reload's
+/// config is the applied one at once, but its pass over the server waits for
+/// the look's to finish, so the two cannot interleave and the last file
+/// content is what every part of the server ends on. The passes used to run
+/// at the same time, each from the config its own read had produced.
+// @lat: [[server#Configuration#Current config]]
+#[tokio::test(start_paused = true)]
+async fn a_reload_that_meets_the_second_look_is_applied_after_it_and_wins() {
+    let _switch = crate::github_ci::SWITCH_TEST_LOCK.lock().await;
+    let file = ConfigFile::new(REPAIRED);
+    let fixture = transfer_fixture([None, None]).await;
+    let server = IpcServerState { config: Arc::new(file.loaded()), ..fixture.server.clone() };
+    let default_depth = crate::config::ScribeConfig::default().scrollback_lines;
+    // What the next session would start with, which a pass sets first.
+    let next_session_depth =
+        || u32::try_from(server.session_manager.session_defaults().scrollback_lines).unwrap();
+    let terms: Vec<_> = {
+        let sessions = server.live_sessions.read().await;
+        sessions.values().map(|session| Arc::clone(&session.handles.term)).collect()
+    };
+
+    file.write("");
+    handle_config_reloaded(&server).await;
+    // The look's pass stops at the first session, whose Term is busy.
+    let mut busy = Vec::new();
+    for term in &terms {
+        busy.push(term.lock().await);
+    }
+    tokio::time::sleep(EMPTY_CONFIG_SETTLE + PAST_SETTLE).await;
+    assert_eq!(server.config.get().scrollback_lines, default_depth);
+    assert_eq!(next_session_depth(), default_depth, "the look's pass did not start");
+
+    file.write("[terminal]\nscrollback_lines = 77\n");
+    let reload = {
+        let server = server.clone();
+        tokio::spawn(async move { handle_config_reloaded(&server).await })
+    };
+    tokio::time::sleep(PAST_SETTLE).await;
+    assert_eq!(server.config.get().scrollback_lines, 77, "the reload waited to be applied");
+    assert_eq!(next_session_depth(), default_depth, "two passes ran at once");
+
+    drop(busy);
+    reload.await.expect("the reload ran");
+    assert_eq!(next_session_depth(), 77);
+    let sessions = server.live_sessions.read().await;
+    for session in sessions.values() {
+        assert_eq!(session.handles.scrollback_lines.load(Ordering::Relaxed), 77);
+        assert_eq!(server.config.get().scrollback_lines, 77);
+    }
+}
