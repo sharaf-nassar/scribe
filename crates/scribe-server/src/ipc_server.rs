@@ -547,8 +547,8 @@ pub struct WindowShare {
     /// machine's client leaves it. True for one a remote desktop started: the
     /// owning machine only opened a view of a window that was in use without
     /// it, so its leaving puts the window back as it was. False for one the
-    /// owning machine started, and once it quits Scribe, which ends every
-    /// share. See [`WindowShare::outlives_owner`].
+    /// owning machine started or was left alone in, and once it quits Scribe,
+    /// which ends every share. A takeover never makes it true. See [`WindowShare::outlives_owner`].
     started_by_remote: bool,
 }
 
@@ -613,7 +613,17 @@ impl WindowShare {
             .map(|(id, _)| *id)?;
         let departed = self.participants.remove(&id)?;
         self.grid.pending.extend(departed.viewports.into_keys());
+        self.settle_starter();
         Some(id)
+    }
+
+    /// Make the share the owning machine's once it is alone in it: whoever
+    /// joins next joins its window, and the remote desktop that started the
+    /// share has no more claim to it.
+    fn settle_starter(&mut self) {
+        if self.remote_participant_count() == 0 && self.local_participant().is_some() {
+            self.started_by_remote = false;
+        }
     }
 
     /// Count of currently-attached REMOTE participants — the quantity
@@ -3442,8 +3452,10 @@ async fn resolve_and_register_claim(
                 // notified `WindowTakenOver` — and the claimer becomes the sole
                 // `SingleController` owner.
                 let participant = Participant::from_claim(claim, writer);
-                let previous =
-                    shares.insert(window_id, WindowShare::new_single_controller(participant));
+                let mut share = WindowShare::new_single_controller(participant);
+                share.started_by_remote &=
+                    shares.get(&window_id).is_some_and(|previous| previous.started_by_remote);
+                let previous = shares.insert(window_id, share);
                 let displaced = previous.as_ref().map(WindowShare::all_writers).unwrap_or_default();
                 let displaced_controller = previous.and_then(|s| s.controller_identity().cloned());
                 (ClaimOutcome::Owned { window_id, other_windows, displaced }, displaced_controller)
@@ -7596,13 +7608,15 @@ async fn put_remotes_out(server: &IpcServerState, window_id: WindowId, closer: &
     let out: Vec<_> = {
         let mut shares = server.window_shares.write().await;
         let Some(share) = shares.get_mut(&window_id) else { return };
-        share
+        let out = share
             .participants
             .extract_if(|_, p| {
                 p.transport == ParticipantTransport::Remote && !Arc::ptr_eq(&p.writer, closer)
             })
             .map(|(_, participant)| participant.writer)
-            .collect()
+            .collect();
+        share.settle_starter();
+        out
     };
     let reason = scribe_common::protocol::ShareEndReason::WindowClosed;
     end_share_for(server, &out, (window_id, reason), &ControllerIdentity::Local).await;
