@@ -340,7 +340,17 @@ A sink takes output from the moment it is installed, and its connection is attac
 
 Removing a sink ends the attachment in the same step: another controller's exclusive attach, a disconnect, a mode change that detaches a remote, and a workspace move need no second write, and a displaced connection fails the attach check itself. A session's exit and a re-home revoke every attachment and leave the sinks, since a sink may still be owed `SessionExited` ([[crates/scribe-server/src/ipc_server/output.rs#AttachedSinks#revoke_all]]); `CloseWindow` revokes the closing connection the same way before it cancels any reader. A disconnect and a clipboard answer find the connection's sessions by asking every live session.
 
-The window-control and session-ownership checks behind the attach check stay. A takeover re-binds the window but replaces a session's sink only when the new controller attaches it, so a displaced connection is still attached to whatever was not attached over.
+The window-control and session-ownership checks behind the attach check stay, and neither is redundant with it. A takeover re-binds the window, and the attachment is a record each path that moves a session has to keep in step, while [[crates/scribe-server/src/ipc_server.rs#session_owned_by_window]] asks the workspace manager every time.
+
+#### An attach is authorized again when its sink goes in
+
+An attach waits before it installs its sink, and its connection can lose the session meanwhile. [[crates/scribe-server/src/ipc_server.rs#AttachAuthority#begin_sink_attach]] asks again and installs nothing for a connection that may no longer attach.
+
+`AttachSessions` is authorized when it arrives, and each session's task then waits for that session's replay order, for one of eight replay build slots, and for the build. A guest could keep attaches queued, be removed from its share by a switch back to single control or by the owner leaving, and have a queued task put its sink straight back and admit it; after a workspace or tab move the same task attached it to a session in a window it has no part in. The gate holds the share registry and then the workspace manager read-locked across the check and the install, and asks what was asked at the start: the connection still belongs to its window's share, and no other window owns the session.
+
+Everything that ends that right changes it under the write side of one of those two locks, and what takes the connection's sinks out does so afterwards. A mode change removes the remotes from the share and then detaches them; the owner leaving, and any disconnect, releases the share before [[crates/scribe-server/src/ipc_server.rs#detach_sessions]] runs; a re-home changes ownership and severs the session's sinks under the workspace manager's write guard. So an install either comes first and is removed with the rest, or sees the change and does not happen. A takeover re-binds the share the same way, so a displaced connection's queued attach installs nothing. The removal asks every live session rather than the window's, since a session can leave the window between the two steps.
+
+[[crates/scribe-server/src/ipc_server.rs#admit_attached_sessions]] asks once more as the batch is admitted, holding live sessions, window shares and workspace manager read-locked in that order, the order [[crates/scribe-server/src/ipc_server.rs#commit_workspace_move]] takes their write sides. A sink that went in while the connection still had the session is removed there instead of admitted. A create is an attach too and is admitted through the same check, because starting a PTY gives the creator time to lose its window.
 
 #### Lossless Attach
 
