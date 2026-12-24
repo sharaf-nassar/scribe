@@ -231,7 +231,8 @@ fn from_lower_hex(hex: &str) -> Vec<u8> {
         .collect()
 }
 
-/// Every field set to a non-default value, so no key is skipped.
+/// Every field that predates `protocol_generation` set to a non-default
+/// value, so none of those keys is skipped.
 fn fully_populated_hello() -> ClientMessage {
     ClientMessage::Hello {
         window_id: Some(golden_window(GOLDEN_WINDOW_ID)),
@@ -248,10 +249,12 @@ fn fully_populated_hello() -> ClientMessage {
         ai_background_wait: true,
         lan_approval_dismiss: true,
         binary_output: true,
+        protocol_generation: None,
     }
 }
 
-/// Every field set to a non-default value, so no key is skipped.
+/// Every field that predates `protocol_generation` set to a non-default
+/// value, so none of those keys is skipped.
 fn fully_populated_welcome() -> ServerMessage {
     ServerMessage::Welcome {
         window_id: golden_window(GOLDEN_WINDOW_ID),
@@ -269,7 +272,26 @@ fn fully_populated_welcome() -> ServerMessage {
         workspace_move: true,
         tab_transfer: true,
         config_fallback: Some("config.toml: bad value".to_owned()),
+        protocol_generation: None,
     }
+}
+
+/// [`fully_populated_hello`] from a build that announces generation 1.
+fn hello_announcing_a_generation() -> ClientMessage {
+    let mut hello = fully_populated_hello();
+    if let ClientMessage::Hello { protocol_generation, .. } = &mut hello {
+        *protocol_generation = Some(1);
+    }
+    hello
+}
+
+/// [`fully_populated_welcome`] from a build that announces generation 1.
+fn welcome_announcing_a_generation() -> ServerMessage {
+    let mut welcome = fully_populated_welcome();
+    if let ServerMessage::Welcome { protocol_generation, .. } = &mut welcome {
+        *protocol_generation = Some(1);
+    }
+    welcome
 }
 
 // Captured from the encoder before `bare_hello` and `bare_welcome` existed:
@@ -312,6 +334,9 @@ const GOLDEN_BARE_WELCOME: &str = concat!(
     "69646572c2a96167656e745f617069c2b2776f726b73706163655f7472616e73666572c2ae776f72",
     "6b73706163655f6d6f7665c2ac7461625f7472616e73666572c2",
 );
+
+/// The key `protocol_generation` (a 19-byte fixstr) followed by the value 1.
+const GENERATION_KEY_AND_VALUE: &str = "b370726f746f636f6c5f67656e65726174696f6e01";
 
 /// A handshake frame holding only the keys with no `#[serde(default)]`.
 #[derive(Serialize)]
@@ -369,6 +394,50 @@ fn a_bare_handshake_frame_encodes_as_every_field_at_its_missing_key_value() {
     let decoded_welcome: ServerMessage =
         rmp_serde::from_slice(&welcome).expect("decode minimal Welcome");
     assert_eq!(named_hex(&decoded_welcome), GOLDEN_BARE_WELCOME);
+}
+
+// @lat: [[protocol#Protocol#Local Compatibility Shims#Build identity]]
+#[test]
+fn protocol_generation_is_additive_in_both_directions() {
+    // A build that announces none writes the bytes pinned before the field
+    // existed (`hello_and_welcome_keep_their_pinned_named_map_bytes`), and
+    // those bytes read back as "none announced".
+    let old_hello: ClientMessage =
+        rmp_serde::from_slice(&from_lower_hex(GOLDEN_FULL_HELLO)).expect("decode old Hello");
+    assert!(matches!(old_hello, ClientMessage::Hello { protocol_generation: None, .. }));
+    let old_welcome: ServerMessage =
+        rmp_serde::from_slice(&from_lower_hex(GOLDEN_FULL_WELCOME)).expect("decode old Welcome");
+    assert!(matches!(old_welcome, ServerMessage::Welcome { protocol_generation: None, .. }));
+
+    // A build that announces one writes the same frame with one more key at
+    // the end: the map header counts one more entry, and nothing else moves.
+    let hello = named_hex(&hello_announcing_a_generation());
+    let fifteen_keys = GOLDEN_FULL_HELLO.strip_prefix("8f").expect("a 15-key Hello map");
+    assert_eq!(hello, format!("de0010{fifteen_keys}{GENERATION_KEY_AND_VALUE}"));
+    let welcome = named_hex(&welcome_announcing_a_generation());
+    let sixteen_keys = GOLDEN_FULL_WELCOME.strip_prefix("de0010").expect("a 16-key Welcome map");
+    assert_eq!(welcome, format!("de0011{sixteen_keys}{GENERATION_KEY_AND_VALUE}"));
+
+    // It reads back, and a schema without the field ignores it.
+    let (hello_bytes, welcome_bytes) = (from_lower_hex(&hello), from_lower_hex(&welcome));
+    let new_hello: ClientMessage = rmp_serde::from_slice(&hello_bytes).expect("decode Hello");
+    assert!(matches!(new_hello, ClientMessage::Hello { protocol_generation: Some(1), .. }));
+    let new_welcome: ServerMessage = rmp_serde::from_slice(&welcome_bytes).expect("decode Welcome");
+    assert!(matches!(new_welcome, ServerMessage::Welcome { protocol_generation: Some(1), .. }));
+    let _: HelloWithoutTabTransfer =
+        rmp_serde::from_slice(&hello_bytes).expect("old client schema decodes new Hello");
+    let _: WelcomeWithoutConfigFallback =
+        rmp_serde::from_slice(&welcome_bytes).expect("old server schema decodes new Welcome");
+
+    // The constructors stand in for a peer that announces none.
+    assert!(matches!(
+        ClientMessage::bare_hello(None),
+        ClientMessage::Hello { protocol_generation: None, .. }
+    ));
+    assert!(matches!(
+        ServerMessage::bare_welcome(golden_window(GOLDEN_WINDOW_ID)),
+        ServerMessage::Welcome { protocol_generation: None, .. }
+    ));
 }
 
 // @lat: [[test#Test Harness#Pi Provider Compatibility#Local capability negotiation]]
@@ -651,6 +720,7 @@ fn welcome_config_fallback_is_additive_in_both_directions() {
         workspace_move: true,
         tab_transfer: true,
         config_fallback,
+        protocol_generation: None,
     };
     let quiet_bytes = rmp_serde::to_vec_named(&current(None)).expect("serialize Welcome");
     assert_eq!(quiet_bytes, old_bytes, "an absent notice leaves the old encoding untouched");

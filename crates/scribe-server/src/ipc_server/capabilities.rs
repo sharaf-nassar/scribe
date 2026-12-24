@@ -88,6 +88,7 @@ impl ConnectionCaps {
             ai_background_wait,
             lan_approval_dismiss,
             binary_output,
+            protocol_generation: _,
         } = hello
         else {
             return Self::default();
@@ -156,6 +157,7 @@ mod tests {
             ai_background_wait: on(Cap::AiBackgroundWait),
             lan_approval_dismiss: on(Cap::LanApprovalDismiss),
             binary_output: on(Cap::BinaryOutput),
+            protocol_generation: None,
         }
     }
 

@@ -240,6 +240,7 @@ fn insert_local_fixtures(
             ai_background_wait: false,
             lan_approval_dismiss: false,
             binary_output: false,
+            protocol_generation: None,
         },
     )?;
     insert_named(
@@ -279,8 +280,31 @@ fn insert_local_fixtures(
             workspace_move: false,
             tab_transfer: false,
             config_fallback: None,
+            protocol_generation: None,
         },
-    )
+    )?;
+    insert_generation_fixtures(values, model)
+}
+
+/// The handshake of a build that announces its local protocol generation.
+/// The number is a literal so these records do not move when the constant
+/// does.
+fn insert_generation_fixtures(
+    values: &mut BTreeMap<String, Vec<u8>>,
+    model: &FixtureModel,
+) -> Result<(), String> {
+    let mut hello = ClientMessage::bare_hello(None);
+    if let ClientMessage::Hello { clipboard_gating, protocol_generation, .. } = &mut hello {
+        *clipboard_gating = true;
+        *protocol_generation = Some(1);
+    }
+    insert_named(values, "local_hello_generation", &hello)?;
+    let mut welcome = ServerMessage::bare_welcome(model.window_id);
+    if let ServerMessage::Welcome { clipboard_gating, protocol_generation, .. } = &mut welcome {
+        *clipboard_gating = true;
+        *protocol_generation = Some(1);
+    }
+    insert_named(values, "local_welcome_generation", &welcome)
 }
 
 fn insert_workspace_move_fixtures(
@@ -476,6 +500,9 @@ fn decode_fixtures(
         let bytes = unhex(encoded)?;
         match name.as_str() {
             "local_hello_old" | "local_hello_new" => decode_client_fixture(name, &bytes)?,
+            "local_hello_generation" | "local_welcome_generation" => {
+                decode_generation_fixture(name, &bytes)?;
+            }
             "workspace_move_edge_insert_request"
             | "workspace_move_swap_request"
             | "workspace_move_tab_subtree_request" => {
@@ -525,6 +552,31 @@ fn decode_client_fixture(name: &str, bytes: &[u8]) -> Result<(), String> {
     let _: LegacyClientMessage =
         rmp_serde::from_slice(bytes).map_err(|error| format!("legacy decode {name}: {error}"))?;
     Ok(())
+}
+
+/// A generation record reads back with its number, and a peer built before
+/// the field still reads the frame.
+fn decode_generation_fixture(name: &str, bytes: &[u8]) -> Result<(), String> {
+    let announced = if name == "local_hello_generation" {
+        let _: LegacyClientMessage = rmp_serde::from_slice(bytes)
+            .map_err(|error| format!("legacy decode {name}: {error}"))?;
+        match rmp_serde::from_slice(bytes).map_err(|error| format!("decode {name}: {error}"))? {
+            ClientMessage::Hello { protocol_generation, .. } => protocol_generation,
+            _ => return Err(format!("{name} decoded as wrong client message")),
+        }
+    } else {
+        let _: LegacyServerMessage = rmp_serde::from_slice(bytes)
+            .map_err(|error| format!("legacy decode {name}: {error}"))?;
+        match rmp_serde::from_slice(bytes).map_err(|error| format!("decode {name}: {error}"))? {
+            ServerMessage::Welcome { protocol_generation, .. } => protocol_generation,
+            _ => return Err(format!("{name} decoded as wrong server message")),
+        }
+    };
+    if announced == Some(1) {
+        Ok(())
+    } else {
+        Err(format!("{name} lost its protocol generation: {announced:?}"))
+    }
 }
 
 fn decode_server_fixture(name: &str, bytes: &[u8]) -> Result<(), String> {

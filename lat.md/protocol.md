@@ -216,6 +216,8 @@ Both sides default missing capability fields to `false`. When `lan_approval_dism
 
 `ClientMessage::bare_hello` and `ServerMessage::bare_welcome` build the frame with every such field at its missing-key value. Harnesses and tests start from one and set only the fields they exercise, so a new capability does not touch them. The desktop client's `Hello`, the server's `Welcome`, the server's capability reader and the golden wire fixture name every field instead, so a new field stops the build there until it is decided. Unit tests pin the named-map bytes of a fully populated and a bare frame of each kind.
 
+`Hello.protocol_generation` and `Welcome.protocol_generation` announce the sender's build; see [[protocol#Protocol#Local Compatibility Shims#Build identity]].
+
 If the requested window ID is already connected, the server assigns another unconnected window or a fresh ID instead of replacing the existing owner. The check and the registration are performed atomically inside [[crates/scribe-server/src/ipc_server.rs#claim_window]] while holding a single `connected_clients` write lock. A previous read-then-write split was a TOCTOU race: the concurrent-reconnect burst that a server upgrade or client relaunch triggers let two `Hello`s for the same window both observe it unconnected and both register, leaving two live clients bound to one window ID (which then fought, respawned, and churned the session).
 
 Feature 013 adds a `takeover: bool` to `Hello` (serde-default `false`): a remote client can explicitly claim a connected window and displace its controller, and the same flag reclaims a displaced window from the other side. Local clients never set it, so this paragraph's assign-different-window behavior is exactly the `takeover = false` case — see [[protocol#Remote Protocol#Takeover]].
@@ -771,9 +773,23 @@ Whether a change needs a shim follows from what the older reader does with a fra
 
 A shim is deleted when the oldest build still supported as a local peer no longer needs it. That floor is a decision recorded here and raised by hand; today none is set, so nothing below is deleted.
 
+The floor is named by generation ([[protocol#Protocol#Local Compatibility Shims#Build identity]]). Every shim in the inventory is for a peer that announces none, so a floor of generation 1 ends all six.
+
 Nothing enforces the floor at run time. A peer below it is not refused or disconnected; it stops being shimmed and degrades as the previous section describes. A shim that also crosses a remote link is deleted together with a [[crates/scribe-common/src/protocol.rs#REMOTE_PROTOCOL_VERSION]] bump, because that link is exact-match.
 
-A new shim gets a row in the inventory in the commit that adds it.
+A new shim gets a row in the inventory in the commit that adds it, and that commit raises the generation: the row names the new number as the generation that no longer needs the shim.
+
+### Build identity
+
+Each side announces [[crates/scribe-common/src/protocol.rs#LOCAL_PROTOCOL_GENERATION]] as `protocol_generation`: the desktop client in `Hello`, the server in `Welcome`. It is how a local build is named to its peer.
+
+The field is `Option<u32>`, serde-default and left off the wire when `None`, so a frame from a build that announces none is byte-identical to one written before the field existed, and an older reader ignores it. A missing value means the peer predates the field, or is a harness standing in for such a peer: [[crates/scribe-common/src/protocol.rs#ClientMessage#bare_hello]] and [[crates/scribe-common/src/protocol.rs#ServerMessage#bare_welcome]] announce none.
+
+Nothing is refused, withheld or downgraded on the number. Each side logs the other's once per connection: the server on `Hello` in [[crates/scribe-server/src/ipc_server.rs#claim_hello_window]], the client on `Welcome` in [[crates/scribe-client/src/main.rs#on_welcome]]. The frame also crosses remote links, where it is equally inert; the exact-match remote version still governs there.
+
+Generation 1 is the first build to announce one. Such a build needs none of the shims below: it reads provider-tagged task labels, does not require `login_name`, decodes `AiProvider::Pi` and `AiState::WaitingForBackground`, never sends `ScrollBottom`, and skips a server message type it has no name for.
+
+`protocol_generation_is_additive_in_both_directions` in `protocol/tests/capabilities.rs` pins that announcing a generation adds exactly one trailing key to the handshake bytes pinned before the field existed. The golden fixture's `local_hello_generation` and `local_welcome_generation` records pin the same on the fixture side, beside the unchanged `local_hello_new` and `local_welcome_new`.
 
 ### Inventory
 
