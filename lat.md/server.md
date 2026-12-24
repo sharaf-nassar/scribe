@@ -2265,7 +2265,7 @@ The same poke runs [[crates/scribe-server/src/ipc_server.rs#RemoteControl#apply_
 
 #### Retry and network follow-up
 
-Between reloads the supervisor is level-triggered. Each pass reports a `Reconcile` per transport and [[crates/scribe-server/src/ipc_server/remote_reconcile.rs#Schedule]] decides when that transport is looked at again without a reload.
+Between reloads the supervisor is level-triggered. Each pass ([[crates/scribe-server/src/ipc_server.rs#RemoteSupervision#pass]]) reports a `Reconcile` per transport and [[crates/scribe-server/src/ipc_server/remote_reconcile.rs#Schedule]] decides when that transport is looked at again without a reload.
 
 A transport that is wanted and has no listener (tailscaled unreachable or without an address yet, no LAN address, every bind refused because the server being replaced still holds the port) is retried alone after 1 s, doubling to one look a minute, until it binds. Before this the single warning was the end of it: remote access switched on before Tailscale was up stayed unreachable until someone edited the config on the machine itself. The reason is logged as a warning once per cause and at debug level while it repeats.
 

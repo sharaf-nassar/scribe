@@ -251,7 +251,9 @@ The tests in `crates/scribe-server/src/ipc_server/remote_reconcile.rs` pin the s
 
 `crates/scribe-server/src/ipc_server/tests/remote_reconcile.rs` pins what a pass reports, given what tailscaled or the network read found and a runtime whose identity is already decided, so nothing asks the daemon, the interfaces or the keyring. A port still held by another listener fails every bind and the pass after it is released binds; later passes keep the same accept task; a listener short of one address is rebound only after a reload; and a LAN pass whose binds all fail leaves nothing advertised.
 
-The supervisor loop itself and a LAN listener coming up (which starts real mDNS) are not covered here.
+`a_timed_pass_neither_asks_the_keyring_again_nor_forgets_a_failed_bind` runs the supervisor's own pass ([[crates/scribe-server/src/ipc_server.rs#RemoteSupervision#pass]]), the whole body of its loop, three times on a timer and once as a reload: a refused identity stays refused and a short listener keeps its failed address until the reload. The schedule tests above drive a copy of the loop, so this is the one that fails if the reload-only step moves.
+
+A LAN listener coming up (which starts real mDNS) is not covered here.
 
 ## Env Store Session Lifecycle
 
