@@ -217,10 +217,10 @@ use tokio::{
 
 use crate::{
     ipc_bridge::{
-        ActionCompletion, CoalescedBatch, InboundEvent, InboundReceiver, InboundSender, IpcSink,
-        OUTBOUND_QUEUE_FRAMES, OutboundReceiver, OutboundSender, PaneOp, PendingCreate,
-        SessionLaunch, SinkError, WriteOutcome, inbound_channel, outbound_channel, run_drain,
-        write_or_tear,
+        ActionCompletion, BatchReport, CoalescedBatch, InboundEvent, InboundReceiver,
+        InboundSender, IpcSink, OUTBOUND_QUEUE_FRAMES, OutboundReceiver, OutboundSender, PaneOp,
+        PendingCreate, SessionLaunch, SinkError, WriteOutcome, inbound_channel, outbound_channel,
+        run_drain, write_or_tear,
     },
     pane_shell::{
         BoardReservation, ClosedPane, PANE_CARD_MARGIN, PanePlacement, PaneShell, RegionGeometry,
@@ -18681,6 +18681,7 @@ where
 }
 
 /// What applying one batch left behind on the panes it touched.
+#[derive(Default)]
 struct BatchOutcome {
     /// Repaints the batch owes the redraw generation.
     changed_sessions: HashSet<SessionId>,
@@ -18688,6 +18689,9 @@ struct BatchOutcome {
     sync_armed: bool,
     /// A pane still has committed bursts queued, so the pacer has work.
     frames_queued: bool,
+    /// Which panes panicked and which had a rebuild applied, for the drain's
+    /// repair bookkeeping.
+    report: BatchReport,
 }
 
 /// Spawns the coalescing drain with synchronized-frame queueing in front of
@@ -18744,6 +18748,12 @@ fn spawn_drain(in_rx: InboundReceiver, sink: IpcSink, shared: &Shared) {
         if outcome.frames_queued {
             pacer_task.notify_one();
         }
+        // A pane whose work panicked is replaced here, where its locks are
+        // known; the drain asks the server to repaint it.
+        if !outcome.report.panicked.is_empty() {
+            recover_from_batch_panic(&panes_task, &attached_task, &marks_task, &generation_task);
+        }
+        outcome.report
     };
     let panes = Arc::clone(&worker.panes);
     let generation = Arc::clone(&worker.generation);
@@ -18787,10 +18797,29 @@ fn forget_poisoned_panes(panes: &Mutex<PaneGrids>) -> Vec<SessionId> {
     panes.lock().map(|mut grids| grids.forget_poisoned()).unwrap_or_default()
 }
 
-/// How many passes in a row a pacing or expiry task may lose to a panic before
-/// it stops. Each repair asks the server for a repaint, so a pane whose repaint
-/// is what panics the pass would otherwise loop at the speed of the round trip.
+/// How many passes a pacing or expiry task may lose whole to a panic before it
+/// stops. A panic inside one pane's work is contained to that pane and does not
+/// count; this is for one that escapes, which nothing here knows how to repair.
+/// The count is for the task's life: resetting it on a clean pass let a pass
+/// that panics every other time run for ever.
 const MAX_WORKER_PANICS: u32 = 3;
+
+/// Run one pane's share of a pass, containing a panic in it to that pane.
+///
+/// `None` when the work panicked. Asserting unwind safety is sound because of
+/// what the callers do with that answer, not because the work leaves nothing
+/// behind: the pane's own stream is poisoned by the unwind and the pane is
+/// dropped from the registry for it, and the shared locks the work may have
+/// held (the attached set, which it only reads, and the prompt marks) have
+/// their poison cleared by [`recover_from_batch_panic`]. Nothing else the
+/// closure can reach is left half-written.
+fn contain_pane_panic<T>(session_id: SessionId, work: impl FnOnce() -> T) -> Option<T> {
+    let contained = std::panic::catch_unwind(std::panic::AssertUnwindSafe(work));
+    if contained.is_err() {
+        tracing::error!(%session_id, "a pane's work panicked; replacing the pane");
+    }
+    contained.ok()
+}
 
 /// What the pacing and expiry tasks need to present panes and to repair them.
 #[derive(Clone)]
@@ -18803,12 +18832,14 @@ struct PaneWorker {
 impl PaneWorker {
     /// Run one presenting pass over every pane on the blocking pool.
     ///
-    /// Returns whether the task should keep going. A pass that panics has
-    /// poisoned the pane it was in, and a poisoned pane keeps reporting the
-    /// deadline or queued frames that woke the task, so it is always replaced
-    /// rather than left to spin a loop. While the task keeps going the pane is
-    /// also repainted from the server. The task stops only when the runtime is
-    /// going away or after more than [`MAX_WORKER_PANICS`] panics running.
+    /// Returns whether the task should keep going. A pane whose work panics
+    /// is poisoned, and a poisoned pane keeps reporting the deadline or queued
+    /// frames that woke the task, so it is always replaced rather than left to
+    /// spin a loop, and its repaint goes through the same per-pane bounds the
+    /// drain's does ([`IpcSink::settle_pane_repairs`]): what clears a pane's
+    /// strikes is a rebuild applying to it, never this task's next clean pass.
+    /// The task itself stops only when the runtime is going away or after more
+    /// than [`MAX_WORKER_PANICS`] panics that escaped a pane's own containment.
     async fn run_pass(
         &self,
         panics: &mut u32,
@@ -18819,15 +18850,17 @@ impl PaneWorker {
         let pass =
             tokio::task::spawn_blocking(move || present_pane_frames(&grids, &signal, present));
         match pass.await {
-            Ok(()) => {
-                *panics = 0;
+            Ok(panicked) => {
+                if !panicked.is_empty() {
+                    self.replace_poisoned_panes();
+                }
                 true
             }
             Err(error) if error.is_panic() => {
                 *panics += 1;
                 let keep_going = *panics <= MAX_WORKER_PANICS;
                 tracing::error!(%error, keep_going, "pane presenting pass panicked");
-                self.replace_poisoned_panes(keep_going);
+                self.replace_poisoned_panes();
                 keep_going
             }
             Err(error) => {
@@ -18838,20 +18871,16 @@ impl PaneWorker {
         }
     }
 
-    /// Replace the panes a panicking pass left poisoned and, with `repaint`,
-    /// ask the server to repaint each, the way a replay that fails to decode is
+    /// Replace the panes a panic left poisoned and put each one's repaint to
+    /// the shared repair bounds, the way a replay that fails to decode is
     /// repaired.
-    fn replace_poisoned_panes(&self, repaint: bool) {
-        for session_id in forget_poisoned_panes(&self.panes) {
-            self.generation.grid_changed(session_id);
-            if !repaint {
-                continue;
-            }
-            match self.sink.request_snapshot(session_id) {
-                Ok(()) => tracing::warn!(%session_id, "requested a screen snapshot after a panic"),
-                Err(error) => tracing::warn!(%session_id, %error, "panic repair request dropped"),
-            }
+    fn replace_poisoned_panes(&self) {
+        let panicked = forget_poisoned_panes(&self.panes);
+        for session_id in &panicked {
+            self.generation.grid_changed(*session_id);
         }
+        let report = BatchReport { panicked, rebuilt: Vec::new() };
+        self.sink.settle_pane_repairs(&report.panicked, &report);
     }
 }
 
@@ -18863,8 +18892,44 @@ fn apply_batch(
     attached: &Mutex<HashSet<SessionId>>,
     prompt_marks: &Arc<Mutex<PromptMarks>>,
 ) -> BatchOutcome {
-    let mut outcome =
-        BatchOutcome { changed_sessions: HashSet::new(), sync_armed: false, frames_queued: false };
+    apply_batch_with(batch, panes, attached, |op, session, stream| {
+        apply_pane_op(op, session, stream, prompt_marks)
+    })
+}
+
+/// Apply one operation to its pane, unless it is a prompt mark for a session
+/// that has since been retired.
+///
+/// Marks outlive individual grid handles. An exit during an earlier parse must
+/// not recreate a retired session's mark store.
+fn apply_live_op(
+    (op, session): (&PaneOp, SessionId),
+    attached: &Mutex<HashSet<SessionId>>,
+    stream: &mut PaneStream,
+    apply_op: &impl Fn(&PaneOp, SessionId, &mut PaneStream) -> usize,
+) -> usize {
+    let live = matches!(op, PaneOp::PromptMark { .. })
+        .then(|| attached.lock().unwrap_or_else(std::sync::PoisonError::into_inner));
+    if live.as_ref().is_some_and(|ids| !ids.contains(&session)) {
+        return 0;
+    }
+    apply_op(op, session, stream)
+}
+
+/// [`apply_batch`] with the per-operation step handed in.
+///
+/// A panic in one pane's operation is contained to that pane: the rest of its
+/// operations in the batch are dropped and it is named in the outcome's
+/// report, while every other pane's operations, before and after, are applied.
+/// One panic used to cost the whole batch, so a busy healthy pane coalesced
+/// with a bad one lost output it never had a part in losing.
+fn apply_batch_with(
+    batch: &CoalescedBatch,
+    panes: &Arc<Mutex<PaneGrids>>,
+    attached: &Mutex<HashSet<SessionId>>,
+    apply_op: impl Fn(&PaneOp, SessionId, &mut PaneStream) -> usize,
+) -> BatchOutcome {
+    let mut outcome = BatchOutcome::default();
     if batch.is_empty() {
         return outcome;
     }
@@ -18873,17 +18938,20 @@ fn apply_batch(
         // Each pane advances its own grid, so a background pane's burst can
         // never land in the focused pane's scrollback.
         let Some(pane) = batch_panes.get(&session) else { continue };
-        let applied = pane.with_stream(|stream| {
-            // Marks outlive individual grid handles. An exit during an earlier
-            // parse must not recreate a retired session's mark store.
-            let live = matches!(op, PaneOp::PromptMark { .. })
-                .then(|| attached.lock().unwrap_or_else(std::sync::PoisonError::into_inner));
-            if live.as_ref().is_some_and(|ids| !ids.contains(&session)) {
-                return 0;
-            }
-            apply_pane_op(op, session, stream, prompt_marks)
+        if outcome.report.panicked.contains(&session) {
+            continue;
+        }
+        let contained = contain_pane_panic(session, || {
+            pane.with_stream(|stream| apply_live_op((op, session), attached, stream, &apply_op))
         });
+        let Some(applied) = contained else {
+            outcome.report.panicked.push(session);
+            continue;
+        };
         let Some((redraws, edited)) = applied else { continue };
+        if matches!(op, PaneOp::Rebuild { .. }) {
+            outcome.report.rebuilt.push(session);
+        }
         if redraws > 0 || edited {
             outcome.changed_sessions.insert(session);
         }
@@ -19149,17 +19217,24 @@ async fn run_sync_expiry(worker: PaneWorker, wake: Arc<Notify>) {
 }
 
 /// Run a paced or expired update on the blocking pool, outside the registry.
+///
+/// Returns the panes whose presenting panicked. Each panic is contained to its
+/// pane, so the rest of the pass still reaches every other one.
 fn present_pane_frames(
     panes: &Mutex<PaneGrids>,
     generation: &RedrawSignal,
     present: impl Fn(&PaneGrid) -> usize,
-) {
+) -> Vec<SessionId> {
     let entries = panes.lock().map(|panes| panes.entries()).unwrap_or_default();
+    let mut panicked = Vec::new();
     for (session, pane) in entries {
-        if present(&pane) > 0 {
-            generation.grid_changed(session);
+        match contain_pane_panic(session, || present(&pane)) {
+            Some(0) => {}
+            Some(_) => generation.grid_changed(session),
+            None => panicked.push(session),
         }
     }
+    panicked
 }
 
 /// Nearest synchronized-update deadline across every pane's raw-frame queue and
@@ -27130,42 +27205,82 @@ mod tests {
     }
 
     // @lat: [[test#GPUI IPC Bridge#A batch that panics does not close the drain]]
+    #[test]
+    fn a_panic_in_one_pane_does_not_cost_the_others_their_batch() {
+        let (bad, good) = (SessionId::new(), SessionId::new());
+        let panes = Arc::new(Mutex::new(PaneGrids::new(20, 3)));
+        let marks = Arc::new(Mutex::new(PromptMarks::new()));
+        let attached = Arc::new(Mutex::new(HashSet::from([bad, good])));
+        let healthy_grid = panes.lock().unwrap().pane(good);
+        // The healthy pane has work on both sides of the bad pane's.
+        let batch = ipc_bridge::coalesce([
+            InboundEvent::PaneOutput { session_id: good, bytes: b"before".to_vec() },
+            InboundEvent::PaneOutput { session_id: bad, bytes: b"boom".to_vec() },
+            InboundEvent::PromptMark {
+                session_id: good,
+                kind: PromptMarkKind::PromptStart,
+                exit_code: None,
+            },
+            InboundEvent::PaneOutput { session_id: bad, bytes: b"never applied".to_vec() },
+        ]);
+
+        let outcome = apply_batch_with(&batch, &panes, &attached, |op, session, stream| {
+            assert!(session != bad, "a parser bug in one pane");
+            apply_pane_op(op, session, stream, &marks)
+        });
+        assert_eq!(outcome.report.panicked, vec![bad]);
+        assert!(outcome.changed_sessions.contains(&good));
+        assert_eq!(marks.lock().unwrap().marks(good).len(), 1, "work after the panic was lost");
+
+        recover_from_batch_panic(&panes, &attached, &marks, &RedrawSignal::default());
+        let registry = panes.lock().unwrap();
+        assert!(registry.existing(bad).is_none(), "the pane that panicked is replaced");
+        assert!(
+            registry.existing(good).is_some_and(|grid| Arc::ptr_eq(&grid, &healthy_grid)),
+            "the healthy pane kept its grid"
+        );
+    }
+
+    // @lat: [[test#GPUI IPC Bridge#A batch that panics does not close the drain]]
     #[tokio::test]
     async fn a_presenting_pass_that_panics_replaces_the_pane_and_keeps_running() {
-        let session_id = SessionId::new();
+        let (bad, good) = (SessionId::new(), SessionId::new());
         let (out_tx, mut out_rx) = outbound_channel();
         let worker = PaneWorker {
             panes: Arc::new(Mutex::new(PaneGrids::new(20, 3))),
             generation: Arc::new(RedrawSignal::default()),
             sink: IpcSink::new(out_tx),
         };
-        let burst_the_parser_cannot_take = |pane: &PaneGrid| {
-            pane.with_stream(|_| panic!("a paced burst the parser cannot take"));
-            0
+        let healthy_grid = worker.panes.lock().unwrap().pane(good);
+        let bad_grid = Arc::new(Mutex::new(worker.panes.lock().unwrap().pane(bad)));
+        let target = Arc::clone(&bad_grid);
+        let burst_the_parser_cannot_take = move |pane: &PaneGrid| {
+            let doomed = std::ptr::eq(pane, Arc::as_ptr(&target.lock().unwrap()));
+            pane.with_stream(|_| assert!(!doomed, "a paced burst the parser cannot take"));
+            1
         };
-        let mut panics = 0;
-        for strike in 1..=MAX_WORKER_PANICS {
-            drop(worker.panes.lock().unwrap().pane(session_id));
-            assert!(worker.run_pass(&mut panics, burst_the_parser_cannot_take).await);
-            assert_eq!(panics, strike);
+        let is_repaint = |message: &ClientMessage| matches!(message, ClientMessage::RequestSnapshot { session_id } if *session_id == bad);
+        let mut escaped = 0;
+        let mut repaints = 0;
+        for _ in 0..ipc_bridge::MAX_PANE_REPAIRS + 3 {
+            *bad_grid.lock().unwrap() = worker.panes.lock().unwrap().pane(bad);
+            // The task keeps going however often one pane panics, and the
+            // healthy pane's clean pass each time buys the bad one nothing.
+            assert!(worker.run_pass(&mut escaped, burst_the_parser_cannot_take.clone()).await);
             // A poisoned pane would keep reporting the work that woke the task.
-            assert!(worker.panes.lock().unwrap().existing(session_id).is_none());
-            assert!(matches!(
-                out_rx.try_recv(),
-                Some(ClientMessage::RequestSnapshot { session_id: repainted })
-                    if repainted == session_id
-            ));
+            assert!(worker.panes.lock().unwrap().existing(bad).is_none());
+            repaints += std::iter::from_fn(|| out_rx.try_recv()).filter(is_repaint).count();
         }
-
-        // One more in a row and the task gives up, as it used to on the first.
-        // The pane is still replaced, but no further repaint is requested.
-        drop(worker.panes.lock().unwrap().pane(session_id));
-        assert!(!worker.run_pass(&mut panics, burst_the_parser_cannot_take).await);
-        assert!(worker.panes.lock().unwrap().existing(session_id).is_none());
-        assert!(out_rx.try_recv().is_none());
-        // A pass that goes through clears the count.
-        assert!(worker.run_pass(&mut panics, |_| 0).await);
-        assert_eq!(panics, 0);
+        assert_eq!(repaints, ipc_bridge::MAX_PANE_REPAIRS as usize, "bounded per pane");
+        assert_eq!(escaped, 0, "a contained panic is not the task's");
+        assert!(
+            worker
+                .panes
+                .lock()
+                .unwrap()
+                .existing(good)
+                .is_some_and(|grid| Arc::ptr_eq(&grid, &healthy_grid))
+        );
     }
 
     // @lat: [[test#GPUI IPC Bridge#A batch that panics does not close the drain]]
