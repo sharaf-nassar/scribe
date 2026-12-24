@@ -31,11 +31,11 @@ set -euo pipefail
 . /tests/visual/remote-desktop-common.bash
 
 HERE="$DISPLAY"
-WINDOW=22222222-3333-4444-8555-666666666666
+WINDOW_ID=22222222-3333-4444-8555-666666666666
 
 sleep 1.0
 FIRST=$(scribe_windows | head -1)
-adopt_window_created_remotely "$WINDOW"
+adopt_window_created_remotely "$WINDOW_ID"
 ADOPTED=$(scribe_windows | grep -vx "$FIRST" | head -1)
 [ -n "$ADOPTED" ] || fail "setup: the adopted window is not mapped"
 shot /output/clip-01-owner.png

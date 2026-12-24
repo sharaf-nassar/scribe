@@ -20,6 +20,17 @@ LAN_PORT=46062
 
 on_remote() { DISPLAY="$REMOTE_DISPLAY" "$@"; }
 
+# The owning machine's own clients. Both desktops run the same program under the
+# same name; the dial variable is what makes one of them the other machine's.
+local_client_pids() {
+    local pid environment
+    for pid in $(pgrep -x scribe-client); do
+        # One that exits in between is nobody's any more.
+        environment=$({ tr '\0' '\n' <"/proc/$pid/environ"; } 2>/dev/null) || continue
+        grep -q '^SCRIBE_LAN_DIAL=' <<<"$environment" || echo "$pid"
+    done
+}
+
 remote_windows() { on_remote scribe_windows; }
 remote_window_count_is() { [ "$(remote_windows | wc -l)" -eq "$1" ]; }
 remote_shot() { on_remote shot "$1"; }
