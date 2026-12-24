@@ -6849,6 +6849,9 @@ Both Docker images deliberately omit host JetBrains Mono.
 `tests/e2e/visual/config-reload.sh` rejects contaminated fontconfig state, paints
 regular/bold/italic fixture rows, requires visible text, then live-reloads an
 unavailable family and requires identical grid pixels with the same client PID.
+The first picture is taken once the fixture's third row has ink and the rows
+have stopped changing, not after a fixed delay: taken early it showed the
+prompt with the command half typed and failed the comparison.
 The native workstation A/B run is recorded in
 [the fresh-install report](../docs/solutions/runtime-errors/fresh-install-missing-font-and-wayland-controls.md).
 
