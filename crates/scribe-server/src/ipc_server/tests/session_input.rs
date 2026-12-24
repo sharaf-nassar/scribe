@@ -1052,8 +1052,9 @@ async fn a_phone_an_attach_displaced_cannot_restore_the_size_from_before_it() {
     assert_eq!(phone.winsize(), (140, 50));
 
     assert!(!control(phone.release(epoch).await).yours());
-    // The release restores on a task of its own.
-    tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+    // The release restores on a task of its own. This does what that task
+    // does, and waits for it if it has begun.
+    mobile_control::after_control_change(&phone.fixture.server, session).await;
     assert_eq!(phone.winsize(), (140, 50), "the phone's release resized the desktop");
     assert_eq!(grid(phone.read().await), (140, 50));
     finish(phone).await;

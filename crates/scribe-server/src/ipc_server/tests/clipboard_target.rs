@@ -567,3 +567,29 @@ async fn a_read_waits_for_the_prompt_already_on_the_same_screen() {
     expect_empty_clipboard_replies(&mut program, 2).await;
     assert!(program_hears_nothing(&mut program).await, "a request got more than one reply");
 }
+
+/// Attaching again, as showing the tab does, replaces the sink of a remote
+/// desktop and leaves it attached throughout. An answer it gave before is
+/// still its own, even while the new sink waits for its replay.
+// @lat: [[server#Sessions#Clipboard Gating#Who a request goes to]]
+#[tokio::test]
+async fn a_remotes_parked_answer_survives_its_own_reattach() {
+    let Adopted { fixture, mut program, mut laptop, owner: _owner } = adopted(allowing()).await;
+    let (pty, sinks) = {
+        let sessions = fixture.server.live_sessions.read().await;
+        let handles = &sessions[&fixture.left_session].handles;
+        (Arc::clone(&handles.pty_write), Arc::clone(&handles.client_writer))
+    };
+    program.write_all(READ).await.unwrap();
+    let request_id = read_with_consent(&mut laptop).await;
+    let busy = pty.lock().await;
+    let payload = Ok("mine".to_owned());
+    laptop.sends(ClientMessage::ClipboardBridgeReadReply { request_id, payload }).await;
+    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+
+    lock_sinks(&sinks).begin_attach(&laptop.writer, true);
+    drop(busy);
+
+    // "mine", as OSC 52 carries it.
+    program_reads(&mut program, b"\x1b]52;c;bWluZQ==").await;
+}
