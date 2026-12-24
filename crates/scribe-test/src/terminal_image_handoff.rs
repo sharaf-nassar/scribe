@@ -728,5 +728,6 @@ fn session_stub(image_state: Option<SessionImageHandoff>) -> HandoffSession {
         env_window_id: None,
         env_envelope_id: None,
         image_state,
+        program_resume: scribe_server::program_resume::ProgramResumeState::default(),
     }
 }

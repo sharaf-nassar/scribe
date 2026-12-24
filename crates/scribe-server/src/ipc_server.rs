@@ -882,6 +882,54 @@ struct CreateSessionRequest {
     ai_launch: Option<AiLaunchSpec>,
     shell_tool: Option<ShellTool>,
     env_envelope_id: Option<String>,
+    resume_program: Option<Box<scribe_common::protocol::ResumeProgram>>,
+}
+
+impl CreateSessionRequest {
+    /// Refuse a resume command that came from another machine.
+    ///
+    /// A resume command never leaves this machine ([`handle_list_sessions`],
+    /// [`Cap::ProgramResume`]), so a remote peer has none to replay, and one
+    /// it sends anyway is not a record this machine kept. It is refused the
+    /// way an untrusted one is: the pane starts a plain shell, never the
+    /// command and never another launch intent beside it.
+    fn without_remote_resume(mut self, is_remote: bool) -> Self {
+        if is_remote && self.resume_program.take().is_some() {
+            self.ai_launch = None;
+            self.shell_tool = None;
+            self.command = None;
+        }
+        self
+    }
+
+    /// The request a `CreateSession` frame carries; `None` for any other frame.
+    fn from_message(message: ClientMessage) -> Option<Self> {
+        let ClientMessage::CreateSession {
+            workspace_id,
+            split_direction,
+            cwd,
+            size,
+            command,
+            ai_launch,
+            shell_tool,
+            env_envelope_id,
+            resume_program,
+        } = message
+        else {
+            return None;
+        };
+        Some(Self {
+            workspace_id,
+            split_direction,
+            cwd,
+            size,
+            command,
+            ai_launch,
+            shell_tool,
+            env_envelope_id,
+            resume_program,
+        })
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -1208,6 +1256,8 @@ pub struct LiveSession {
     /// they reach `handle_clipboard_prompt_response` /
     /// `handle_clipboard_bridge_read_reply` on the owning reader task.
     pub(crate) clipboard_command_tx: tokio::sync::mpsc::UnboundedSender<ClipboardCommand>,
+    /// The pane's Program Resume token and the commands reported with it.
+    program_resume: crate::program_resume::ProgramResumeState,
     /// This session's reservation against the global session cap (spec 017
     /// US7-1), carried over from its [`ManagedSession`]. Never read — the
     /// registry entry owning it *is* the accounting, and its `Drop` returns
@@ -2210,6 +2260,7 @@ async fn claim_hello_window(
     // describe the config this connection will actually be served under.
     let is_remote = matches!(controller, ControllerIdentity::Remote { .. });
     retry_config_on_fallback(conn.server, is_remote).await;
+    let caps = caps.served_to(is_remote);
     conn.writer.queue().set_caps(caps);
     let claim = HelloClaim {
         requested_window_id: window_id,
@@ -4443,30 +4494,9 @@ async fn dispatch_session_message(msg: ClientMessage, context: &mut ClientDispat
         return;
     }
     match msg {
-        ClientMessage::CreateSession {
-            workspace_id,
-            split_direction,
-            cwd,
-            size,
-            command,
-            ai_launch,
-            shell_tool,
-            env_envelope_id,
-        } => {
-            handle_create_session(
-                CreateSessionRequest {
-                    workspace_id,
-                    split_direction,
-                    cwd,
-                    size,
-                    command,
-                    ai_launch,
-                    shell_tool,
-                    env_envelope_id,
-                },
-                context,
-            )
-            .await;
+        create @ ClientMessage::CreateSession { .. } => {
+            let Some(request) = CreateSessionRequest::from_message(create) else { return };
+            handle_create_session(request, context).await;
             session_access::notify_desktop_window(context.server, context.window_id).await;
             ci_replay::refresh_window(context.server, context.window_id).await;
         }
@@ -6380,11 +6410,30 @@ async fn announce_created_session(
     }
 }
 
+/// Tell the creator when the resume command it replayed (`requested`) was
+/// not run.
+///
+/// The pane is then a plain shell. Without this the client would keep the
+/// record and ask again on every restart.
+fn report_resume_not_run(
+    writer: &SharedWriter,
+    requested: bool,
+    session_id: SessionId,
+    session: &ManagedSession,
+) {
+    if requested && session.program_resume.current().is_none() {
+        let refused = ServerMessage::ResumeProgramChanged { session_id, program: None };
+        try_send_message(writer, &refused);
+    }
+}
+
 /// Create a new PTY session, register it, start the reader task.
 async fn handle_create_session(
     request: CreateSessionRequest,
     context: &mut ClientDispatchContext<'_>,
 ) {
+    let resume_requested = request.resume_program.is_some();
+    let request = request.without_remote_resume(context.is_remote);
     let valid_target = |wm: &WorkspaceManager| {
         !context.is_remote || wm.accepts_remote_session(context.window_id, request.workspace_id)
     };
@@ -6408,6 +6457,7 @@ async fn handle_create_session(
             ai_launch: request.ai_launch,
             shell_tool: request.shell_tool,
             env_envelope_id: request.env_envelope_id,
+            resume_program: request.resume_program,
         })
         .await
     {
@@ -6444,6 +6494,7 @@ async fn handle_create_session(
     let seeded_notice = seed_config_fallback_notice(&mut session, &context.server.config).await;
 
     announce_created_session(context, session_id, request.workspace_id, &session).await;
+    report_resume_not_run(context.writer, resume_requested, session_id, &session);
 
     // Heap-allocated rather than inlined: `start_session` assembles the whole
     // `LiveSession` on its frame, and this call sits inside the long
@@ -6689,7 +6740,7 @@ async fn start_session(
     let ManagedSession {
         slot, pty_fd, resize_fd, child_pid, child_pidfd, child_identity, term, ansi_processor,
         osc_parser, event_rx, workspace_id: _, pty, meta, env_window_id, env_envelope_id,
-        image_state, defaults, defaults_epoch,
+        image_state, defaults, defaults_epoch, program_resume,
     } = session;
     let (pty_read, pty_write) = tokio::io::split(pty_fd);
     let image_seam = new_session_image_seam(
@@ -6715,6 +6766,7 @@ async fn start_session(
         env_window_id: env_window_id.unwrap_or(window_id),
         env_envelope_id,
         clipboard_command_tx,
+        program_resume,
         _slot: slot,
     };
     let ai_provider = register_session(&runtime, session_id, child_pidfd, child_pid, live).await;
@@ -8387,6 +8439,9 @@ async fn handle_list_sessions(
                 BranchLookup::Hit(branch) => branch,
                 BranchLookup::Miss => None,
             }),
+            // Local-only, like the launch id: a resume command is this
+            // machine's to keep, and its arguments were never put on screen.
+            resume_program: s.program_resume.current().filter(|_| !is_remote).cloned(),
         })
     };
 
@@ -8516,6 +8571,87 @@ pub(crate) async fn retire_ci_heads(
         let delta = CiRunDelta::Cleared { head_sha };
         ci_replay::publish(workspace_manager, window_shares, &views, &repo_root, delta).await;
     }
+}
+
+/// What the operating system says about a process a Program Resume report
+/// names as its owner, or `None` for one that is gone or belongs to another
+/// user.
+fn resume_owner(pid: u32) -> Option<crate::program_resume::Owner> {
+    // Signal 0 only succeeds for a live process this user may signal.
+    let target = nix::unistd::Pid::from_raw(i32::try_from(pid).ok()?);
+    nix::sys::signal::kill(target, None).ok()?;
+    Some(crate::program_resume::Owner {
+        identity: crate::child_identity::read_child_identity(pid)?,
+        cwd: process_cwd(pid),
+    })
+}
+
+/// Check one Program Resume report against its session's token and tell the
+/// session's clients when the command that brings it back changed.
+// @lat: [[server#Server#Program Resume]]
+async fn handle_program_resume_report(
+    session_id: SessionId,
+    body: &str,
+    live_sessions: &LiveSessionRegistry,
+) {
+    let now = epoch_secs();
+    let changed = live_sessions.write().await.get_mut(&session_id).and_then(|session| {
+        session.program_resume.report(body, now, resume_owner).then(|| {
+            (session.program_resume.current().cloned(), Arc::clone(&session.handles.client_writer))
+        })
+    });
+    if let Some((program, client_writer)) = changed {
+        let message = ServerMessage::ResumeProgramChanged { session_id, program };
+        send_to_client(&client_writer, None, &message);
+    }
+}
+
+/// Drop Program Resume records whose owner exited without sending `clear`,
+/// and tell each affected session's clients.
+///
+/// The owners are looked up with no lock held; the registry is then written
+/// only when some session has a record at all.
+async fn sweep_program_resume(live_sessions: &LiveSessionRegistry) {
+    let owners: Vec<_> = live_sessions
+        .read()
+        .await
+        .values()
+        .flat_map(|session| session.program_resume.owners())
+        .collect();
+    if owners.is_empty() {
+        return;
+    }
+    let alive: HashSet<_> = owners
+        .into_iter()
+        .filter(|(pid, identity)| {
+            crate::child_identity::check_child_identity(*pid, Some(*identity)).may_signal()
+        })
+        .collect();
+    let now = std::time::Instant::now();
+    let mut changed = Vec::new();
+    for (session_id, session) in live_sessions.write().await.iter_mut() {
+        let resume = &mut session.program_resume;
+        if !resume.sweep(now, |pid, identity| alive.contains(&(pid, identity))) {
+            continue;
+        }
+        let program = resume.current().cloned();
+        let message = ServerMessage::ResumeProgramChanged { session_id: *session_id, program };
+        changed.push((Arc::clone(&session.handles.client_writer), message));
+    }
+    for (client_writer, message) in changed {
+        send_to_client(&client_writer, None, &message);
+    }
+}
+
+/// Run [`sweep_program_resume`] every two seconds.
+pub fn spawn_program_resume_sweeper(live_sessions: LiveSessionRegistry) {
+    tokio::spawn(async move {
+        let mut tick = tokio::time::interval(std::time::Duration::from_secs(2));
+        loop {
+            tick.tick().await;
+            sweep_program_resume(&live_sessions).await;
+        }
+    });
 }
 
 /// Look every half minute for finished heads to retire.
@@ -9249,6 +9385,7 @@ async fn apply_reload_to_sessions(
     let term_config = build_term_config(new_scrollback);
     session_manager.set_session_defaults(defaults);
     session_manager.set_shell_integration_enabled(cfg.shell_integration_enabled);
+    session_manager.set_program_resume_policy(cfg.program_resume.clone());
     let staged: Vec<ReloadTarget> = {
         let sessions = live_sessions.read().await;
         sessions.iter().map(|(&id, session)| session.stage_for_reload(id)).collect()
@@ -11748,6 +11885,9 @@ async fn handle_session_event(
     saw_cwd_change: &mut bool,
 ) {
     match event {
+        SessionEvent::Metadata(MetadataEvent::ProgramResumeReport(body)) => {
+            handle_program_resume_report(state.session_id, &body, &state.live_sessions).await;
+        }
         SessionEvent::Metadata(event) => {
             update_ai_provider_state(state, &event);
             // AiProviderArmed is a server-internal pre-arm signal —
@@ -13537,7 +13677,11 @@ fn convert_metadata_event(
         // before reaching here, so this arm is purely defensive.
         // `AiContextChanged` is patched onto the live `AiProcessState` and
         // re-broadcast as `AiStateChanged` directly from `send_metadata_event`.
-        MetadataEvent::AiProviderArmed { .. } | MetadataEvent::AiContextChanged { .. } => None,
+        // `ProgramResumeReport` is verified against the session's token by
+        // `handle_program_resume_report` and never reaches a client as is.
+        MetadataEvent::AiProviderArmed { .. }
+        | MetadataEvent::AiContextChanged { .. }
+        | MetadataEvent::ProgramResumeReport(_) => None,
         MetadataEvent::Bell => Some((ServerMessage::Bell { session_id }, None)),
         MetadataEvent::PromptMark { kind, click_events, exit_code } => {
             Some((ServerMessage::PromptMark { session_id, kind, click_events, exit_code }, None))
@@ -13595,6 +13739,7 @@ impl LiveSession {
         let applied = self.handles.grid_observer.observation();
         handoff.cell_width = applied.cell_width_pixels;
         handoff.cell_height = applied.cell_height_pixels;
+        handoff.program_resume = self.program_resume.clone();
         (
             handoff,
             Arc::clone(&self.handles.term),
@@ -14155,6 +14300,7 @@ mod tests {
     mod clipboard_target;
     mod config_applied;
     mod local_input;
+    mod program_resume;
     mod reader_panic;
     mod reader_replies;
     mod remote_pty;
@@ -14307,7 +14453,8 @@ mod tests {
         let (writer, mut client) = ci_test_writer();
 
         let window =
-            establish_local_first_frame(ClientMessage::EnvPreflight, &server, &writer).await;
+            Box::pin(establish_local_first_frame(ClientMessage::EnvPreflight, &server, &writer))
+                .await;
         ENV_PREFLIGHT_PROBE_STUBBED.with(|stubbed| stubbed.set(false));
 
         assert_eq!(window, None, "the probe is a one-shot action, not a window claim");
@@ -14740,7 +14887,38 @@ mod tests {
             ai_launch: None,
             shell_tool: None,
             env_envelope_id: Some("launch-42".to_owned()),
+            resume_program: None,
         }));
+    }
+
+    // @lat: [[test#Test Harness#Program Resume#Only capable clients are told]]
+    #[tokio::test]
+    async fn resume_program_changes_reach_only_clients_that_can_decode_them() {
+        let (server, client) = unix_stream_pair();
+        let (_server_read, server_write) = tokio::io::split(server);
+        let (mut client_read, _client_write) = tokio::io::split(client);
+        let writer = test_shared_writer(server_write);
+        let session_id = SessionId::new();
+        let changed = ServerMessage::ResumeProgramChanged { session_id, program: None };
+
+        send_message(&writer, &changed).await;
+        assert!(
+            tokio::time::timeout(
+                std::time::Duration::from_millis(20),
+                read_message::<ServerMessage, _>(&mut client_read),
+            )
+            .await
+            .is_err(),
+            "a client that never advertised program_resume cannot decode the variant"
+        );
+
+        writer.queue().set_capability(Cap::ProgramResume, true);
+        send_message(&writer, &changed).await;
+        let received = read_message::<ServerMessage, _>(&mut client_read).await.expect("frame");
+        assert!(matches!(
+            received,
+            ServerMessage::ResumeProgramChanged { session_id: id, program: None } if id == session_id
+        ));
     }
 
     // @lat: [[test#Test Harness#Pi Provider Compatibility#Local capability negotiation]]
@@ -14792,6 +14970,7 @@ mod tests {
                     ai_launch_origin: None,
                     shell_tool: None,
                     prompt_state: Some(scribe_common::protocol::SessionPromptState::default()),
+                    resume_program: None,
                 }],
                 workspace_tree: None,
                 workspaces: Vec::new(),
@@ -14871,6 +15050,7 @@ mod tests {
                     ai_launch_origin: None,
                     shell_tool: None,
                     prompt_state: None,
+                    resume_program: None,
                 }],
                 workspace_tree: None,
                 workspaces: Vec::new(),
@@ -14966,6 +15146,7 @@ mod tests {
             ai_launch: None,
             shell_tool: None,
             env_envelope_id: Some("launch-42".to_owned()),
+            resume_program: None,
         };
 
         assert!(connection_may_type(&shares, window_id, &local, &create).await);
@@ -15109,6 +15290,7 @@ mod tests {
                     ai_launch: None,
                     shell_tool: None,
                     env_envelope_id: Some(format!("client-launch-{index}")),
+                    resume_program: None,
                 },
                 &mut ctx,
             )
@@ -15157,6 +15339,7 @@ mod tests {
             ai_launch: None,
             shell_tool: None,
             env_envelope_id: launch_id.map(str::to_owned),
+            resume_program: None,
         }
     }
 
@@ -15309,6 +15492,7 @@ mod tests {
                 ai_launch: None,
                 shell_tool: None,
                 env_envelope_id: None,
+                resume_program: None,
             };
             dispatch_message(create, &mut ctx).await;
         }

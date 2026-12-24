@@ -1,6 +1,7 @@
 #!/bin/bash
 [ "${SCRIBE_E2E_SANDBOX:-0}" = "1" ] || { echo "FATAL: this script only runs inside the scribe e2e container (use just e2e-func / e2e-visual)." >&2; exit 99; }
 # e2e-timeout: 300
+# e2e-config: multi-window-restore-config.toml
 # Scripted E2E: quitting Scribe with several windows open and relaunching brings
 # every one of them back, and a new window opened afterwards is empty.
 #
@@ -197,13 +198,19 @@ done
 shot /output/04-new-window.png
 echo "PHASE 4 PASS: the new window started empty with a PTY of its own"
 
-# ── Phase 5: a cold restore relaunches Pi fresh, never resumed ────────────
-# Pi is the one AI provider with no resume: `new_pi_tab` is its only launch
-# action, and a cold restart has to bring the tab back as a brand new tracked
-# Pi session rather than reaching for a conversation id. The `pi` stub records
-# every invocation's argv, so "fresh" is asserted as an empty argv block on a
-# record written after the restart — a resume would have to put something in it.
+# ── Phases 5 and 6: a cold restore reopens the Pi session the tab was running ──
+# `new_pi_tab` launches Pi fresh. Scribe then learns how to bring the session
+# back in two ways, and a cold restart is asserted for each on the argv the
+# `pi` stub records:
+#   5. the Pi extension names the session file on its state edges, which is
+#      all an older Pi offers: the restore is `pi --session <file>`;
+#   6. Pi itself reports its resume command over the Program Resume Protocol
+#      (OSC 7577), which wins: the restore is exactly the command Pi asked for.
 PI_RECORD=/tmp/pi-invocation.txt
+PI_SESSION_FILE=/tmp/pi-sessions/restored.jsonl
+PI_RESUME_ID=0199-stub-session
+# The stub reports over OSC 7577 only once this file names a session id.
+PI_RESUME_ID_FILE=/tmp/pi-stub-resume-id
 
 wait_for_pi_record() {
     local timeout_secs="$1" started
@@ -225,44 +232,77 @@ assert_fresh_pi_launch() {
         || fail "$1: the Pi tab is not a tracked Scribe session"
 }
 
-rm -f "$PI_RECORD"
+# SIGKILL, not the close dialog: an orderly quit clears the snapshots, and a
+# cold restore is exactly the case where nothing got to run. The server is then
+# genuinely restarted, so every PTY dies with it and the empty `SessionList` is
+# what admits the replay.
+cold_restart() {
+    local phase="$1" replays_before started
+    replays_before=$(count_log "replaying a cold-restart snapshot")
+    pkill -KILL -f 'scribe-client' || true
+    wait_for_client_exit 20 || fail "$phase: the client survived SIGKILL"
+    rm -f "$PI_RECORD"
+    scribe-test server stop
+    started=$(date +%s)
+    while pgrep -x scribe-server >/dev/null 2>&1; do
+        if [ $(( "$(date +%s)" - started )) -ge 20 ]; then
+            fail "$phase: the server process outlived the stop"
+        fi
+        sleep 0.25
+    done
+    scribe-test server start
+    pgrep -x scribe-server >/dev/null 2>&1 || fail "$phase: no replacement server came up"
+    launch_client
+    wait_for_log_growth "replaying a cold-restart snapshot" "$replays_before" 30 \
+        || fail "$phase: the relaunch never replayed a cold-restart snapshot"
+    wait_for_pi_record 30 || fail "$phase: the cold restore never relaunched pi"
+}
+
+assert_pi_restored_with() {
+    local phase="$1" expected="$2"
+    [ "$(sed -n '1,3p' "$PI_RECORD" | tr '\n' ' ')" = "--session $expected --ENV-- " ] \
+        || fail "$phase: the cold restore launched pi with: $(head -3 "$PI_RECORD" | tr '\n' ' ')"
+}
+
+# The container runs the server as root, where the protocol is off unless the
+# user opts in: the seeded config declared above does, from before the server
+# started.
+rm -f "$PI_RECORD" "$PI_RESUME_ID_FILE"
 focus
 send_keys ctrl+alt+z
 wait_for_pi_record 20 || fail "PHASE 5: ctrl+alt+z never launched the pi stub"
 assert_fresh_pi_launch "PHASE 5"
 PI_SESSION_BEFORE=$(sed -n 's/^SCRIBE_SESSION_ID=//p' "$PI_RECORD" | head -1)
-# The snapshot debounce has to flush the Pi launch before the client dies.
+# The edge the packaged extension sends at `session_start`, on the hook socket
+# the tab itself was given.
+printf '{"state":"idle_prompt","conversation_id":"%s"}' "$PI_SESSION_FILE" \
+    | SCRIBE_HOOK_SOCK="$(sed -n 's/^SCRIBE_HOOK_SOCK=//p' "$PI_RECORD" | head -1)" \
+        SCRIBE_SESSION_ID="$PI_SESSION_BEFORE" \
+        scribe-hook-helper --provider=pi --event=state_changed --payload-stdin
+# The snapshot debounce has to flush the session file before the client dies.
 sleep 3.0
 shot /output/05-pi-tab.png
 
-# SIGKILL, not the close dialog: an orderly quit clears the snapshots, and a
-# cold restore is exactly the case where nothing got to run. The server is then
-# genuinely restarted, so every PTY dies with it and the empty `SessionList` is
-# what admits the replay.
-REPLAYS_BEFORE=$(count_log "replaying a cold-restart snapshot")
-pkill -KILL -f 'scribe-client' || true
-wait_for_client_exit 20 || fail "PHASE 5: the client survived SIGKILL"
-rm -f "$PI_RECORD"
-scribe-test server stop
-started=$(date +%s)
-while pgrep -x scribe-server >/dev/null 2>&1; do
-    if [ $(( "$(date +%s)" - started )) -ge 20 ]; then
-        fail "PHASE 5: the server process outlived the stop"
-    fi
-    sleep 0.25
-done
-scribe-test server start
-pgrep -x scribe-server >/dev/null 2>&1 || fail "PHASE 5: no replacement server came up"
-launch_client
-wait_for_log_growth "replaying a cold-restart snapshot" "$REPLAYS_BEFORE" 30 \
-    || fail "PHASE 5: the relaunch never replayed a cold-restart snapshot"
-wait_for_pi_record 30 || fail "PHASE 5: the cold restore never relaunched pi"
-assert_fresh_pi_launch "PHASE 5"
+# From here on a started stub reports its own resume command, as a current Pi
+# does. The tab above started before this and reported nothing.
+printf '%s' "$PI_RESUME_ID" > "$PI_RESUME_ID_FILE"
+cold_restart "PHASE 5"
+assert_pi_restored_with "PHASE 5" "$PI_SESSION_FILE"
 PI_SESSION_AFTER=$(sed -n 's/^SCRIBE_SESSION_ID=//p' "$PI_RECORD" | head -1)
 [ -n "$PI_SESSION_AFTER" ] && [ "$PI_SESSION_AFTER" != "$PI_SESSION_BEFORE" ] \
-    || fail "PHASE 5: the restored Pi tab reused the pre-restart session instead of starting fresh"
+    || fail "PHASE 5: the restored Pi tab is not a new tracked Scribe session"
 shot /output/05-pi-restored.png
-echo "PHASE 5 PASS: the cold restore relaunched Pi as a fresh tracked session with no resume argv"
+echo "PHASE 5 PASS: the cold restore relaunched Pi inside the session file the tab had reported"
+
+# The restored stub has now reported `pi --session <id>` with the token of its
+# new pane. Once that record reaches the snapshot it replaces the session file.
+sleep 3.0
+cold_restart "PHASE 6"
+assert_pi_restored_with "PHASE 6" "$PI_RESUME_ID"
+grep -q '^OSC7577_TOKEN=.' "$PI_RECORD" \
+    || fail "PHASE 6: the resumed Pi was handed no token to report again with"
+shot /output/06-pi-resumed.png
+echo "PHASE 6 PASS: the cold restore ran the resume command Pi itself reported"
 
 echo ""
 echo "PASS: visual multi-window-restore test"
@@ -274,3 +314,4 @@ echo "    03-restored.png      — both windows back after the relaunch"
 echo "    04-new-window.png    — a third, empty window"
 echo "    05-pi-tab.png        — the Pi tab opened by ctrl+alt+z"
 echo "    05-pi-restored.png   — the same tab after a cold restore"
+echo "    06-pi-resumed.png    — and after one driven by Pi's own resume command"

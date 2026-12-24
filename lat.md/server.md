@@ -48,6 +48,8 @@ What a connection advertised in `Hello` is one bit set in one place: [[crates/sc
 
 [[crates/scribe-server/src/ipc_server/capabilities.rs#ConnectionCaps#from_hello]] names every `Hello` field, so a new one does not compile until it is mapped to a [[crates/scribe-server/src/ipc_server/capabilities.rs#Cap]] or ignored. The word is atomic because output fan-out reads it inside a std lock; a window share reads the same word through its participant's writer ([[crates/scribe-server/src/ipc_server.rs#Participant#caps]]), so the bits follow the connection across a takeover and no copy can go stale. A connection that never sends `Hello` has none.
 
+One bit is not taken at the peer's word. [[crates/scribe-server/src/ipc_server/capabilities.rs#ConnectionCaps#served_to]] clears `ProgramResume` for a remote connection before the word is stored, because a resume command stays on this machine ([[server#Program Resume#Records and their owners]]).
+
 Frames an older client cannot decode are downgraded or withheld in [[crates/scribe-server/src/ipc_server/output.rs#OutputSink#compatible_message]] as they are queued, so a sender does not check a capability first. The image-renderer capability is a feature set narrowed by the master switch, and keeps its own word on the queue.
 
 ### Upgrade Path
@@ -180,11 +182,11 @@ The optional named fields require no protocol version or capability change. Miss
 
 A launch-only [[protocol#Protocol#Client Messages#Session Lifecycle#Launch-only tool intent|ShellTool]] tab reuses that same path rather than adding a third session class.
 
-[[crates/scribe-server/src/session_manager.rs#launch_exec_command]] is the only fork: structured AI intent yields the provider command with its resume arguments, while `ShellTool::Pi` yields the same shell-specific `pi; exit <status>` form as structured Pi. Neither yields `None` for the untouched plain-tab argv. Whatever it returns is a string, so [[crates/scribe-server/src/session_manager.rs#build_launch_shell]] and [[crates/scribe-server/src/session_manager.rs#tool_exec_args]] cannot tell a structured Pi tab from a legacy tool tab: both preserve the integration attachment, zsh/fish restore-delta consumption, Nushell `-i -c` form, and PowerShell `-NoLogo -Command` fallback.
+[[crates/scribe-server/src/session_manager.rs#launch_exec_command]] is the only fork: structured AI intent yields the provider command with its resume arguments, while `ShellTool::Pi` yields the same shell-specific `pi; exit <status>` form as a fresh structured Pi. A Pi resume becomes `pi --session '<file>'`; one that names no file is a fresh `pi`, because `--session` cannot stand without its value. Neither yields `None` for the untouched plain-tab argv. Whatever it returns is a string, so [[crates/scribe-server/src/session_manager.rs#build_launch_shell]] and [[crates/scribe-server/src/session_manager.rs#tool_exec_args]] cannot tell a fresh structured Pi tab from a legacy tool tab: both preserve the integration attachment, zsh/fish restore-delta consumption, Nushell `-i -c` form, and PowerShell `-NoLogo -Command` fallback.
 
-[[crates/scribe-server/src/session_manager.rs#SessionLaunchRequest#normalize]] makes structured intent authoritative before shell detection: AI clears both `shell_tool` and legacy `command`, while `shell_tool` clears `command`. The resulting precedence is `ai_launch > shell_tool > command`, so an arbitrary simultaneous command cannot replace the host shell executable or receive structured provider arguments. The binary name comes from the [[crates/scribe-common/src/protocol.rs#ShellTool]] variant rather than the wire, so no client-supplied text reaches the shell command string.
+[[crates/scribe-server/src/session_manager.rs#SessionLaunchRequest#normalize]] makes structured intent authoritative before shell detection: AI clears both `shell_tool` and legacy `command`, while `shell_tool` clears `command`. The resulting precedence is `ai_launch > shell_tool > command`, so an arbitrary simultaneous command cannot replace the host shell executable or receive structured provider arguments. A [[server#Server#Program Resume#Running a resume command|resume command]] outranks all three. The binary name comes from the [[crates/scribe-common/src/protocol.rs#ShellTool]] variant rather than the wire, so no client-supplied text reaches the shell command string.
 
-The legacy shell-tool request itself still carries no conversation or resume mode, but Pi is now a user-visible [[crates/scribe-common/src/ai_state.rs#AiProvider]]. Ambient command detection recognizes the `pi` binary, structured Pi hook events can promote the live session into the shared AI-state pipeline, and Pi uses the same preserved-scrollback gate as the other visible providers. Its resume capability is explicitly false and its resume argument list empty, so server argv construction never adds a Pi resume command.
+The legacy shell-tool request itself still carries no conversation or resume mode, but Pi is now a user-visible [[crates/scribe-common/src/ai_state.rs#AiProvider]]. Ambient command detection recognizes the `pi` binary, structured Pi hook events can promote the live session into the shared AI-state pipeline, and Pi uses the same preserved-scrollback gate as the other visible providers. A structured Pi launch resumes by session file; the legacy shell-tool request never does.
 
 After normalization, [[crates/scribe-server/src/session_manager.rs#ResolvedShell#for_request]] preserves legacy explicit commands and otherwise uses the host's env-first [[crates/scribe-common/src/shell.rs#default_shell_program|default shell resolver]], while [[crates/scribe-server/src/session_manager.rs#build_shell]] keeps bash `--rcfile`, zsh `ZDOTDIR`, fish/nushell vendor autoload, and PowerShell `-File` integration. Feature 018 briefly made AI tabs a second session class with their own login-shell resolution and script gates; unifying them back onto this one path deleted that resolver, the `SCRIBE_AI_TAB` mode in all three integration scripts, and the per-shell pre-exec preambles. Resident shells keep the prompt and env-capture hooks a provider tab never reaches, so nothing was lost by sharing the path — the AI or tool tab exits before running them.
 
@@ -609,6 +611,53 @@ When the owning machine's user answers "always", the session's `policy.{read,wri
 It lasts as long as the owner's "always" does: until a config reload pushes `RefreshPolicy`, which clears every device's record, or the session ends; it is not carried across a handoff. Revoking a device's trust forgets its records in every session (`ClipboardCommand::DeviceRevoked`), so a device approved again later is asked again.
 
 This replaces an earlier rule that took a remote controller's "always" as "once", which left someone controlling their own machine from another device prompted at every request.
+## Program Resume
+
+The server implements the terminal side of the Program Resume Protocol (OSC 7577): a program in a pane says which command brings it back after a restart, and a cold-restart replay may run it.
+
+The specification is <https://www.superlogical.com/rex/docs/build/program-resume>. Pi reports through it, and any program may. A record is a command run later without the user typing it, which is a host action taken on a PTY program's word, so every step is gated: a token to be believed at all, and a trust rule to be run.
+
+### Per-pane token
+
+Each new pane gets a fresh `OSC7577_TOKEN` in its environment, and only a report whose `mac` proves knowledge of that token is believed.
+
+[[crates/scribe-server/src/program_resume.rs#new_token]] mints 244 random bits per pane, so two panes never share one and text that merely passes through a terminal (`cat`, a log, `ssh`) cannot register a command. [[crates/scribe-server/src/session_manager.rs#build_pty_options]] always sets the variable, empty when the pane gets no token, so a pane can never inherit the token of a terminal the server itself was started in. The token is excluded from environment persistence and blanked from the crash dump; it crosses a handoff only because the successor serves the same live shell.
+
+A pane gets no token when `terminal.program_resume.enabled` is off, when the user's shell is not one proven to take a command as data (anything but bash, zsh, and fish), or when the server runs as root without `allow_root`: a program that kept the token but has fewer rights would otherwise have its command run with root's.
+
+The policy a spawn is held to is the applied config's, not the file's. [[crates/scribe-server/src/session_manager.rs#SessionManager#set_program_resume_policy]] is written at startup and by every applied reload, beside the shell-integration switch ([[server#Configuration#Current config]]), and [[crates/scribe-server/src/session_manager.rs#SessionManager#program_resume_policy]] applies the root rule to it for each spawn. A `config.toml` that could not be applied at startup leaves the protocol off with no trusted command ([[server#Configuration#Startup fallback]]), and a reload that fails keeps the policy last applied.
+
+### Verifying a report
+
+A report is ignored unless its `mac` and `time` check out, and rejected, which drops its owner's records, when it is verified but malformed.
+
+[[crates/scribe-pty/src/metadata.rs#MetadataParser#parse_program_resume]] hands the body on untouched and only when it arrived whole: a body holds no `;`, so it is exactly one OSC parameter, and one past 16 KiB cannot be verified. [[crates/scribe-server/src/program_resume.rs#verify]] then checks the SHA-256 over the bytes before `:mac=` plus the token, and that `time` is within 60 seconds of this clock, before reading anything else. Until both hold nobody is known to have sent the report, so it changes nothing.
+
+A verified report is parsed strictly: a malformed or repeated pair, both or neither of `argv` and `clear`, a `need` naming a key this server does not implement, bad base64 or padding, a control character, a relative program or `cwd`, or more than 256 arguments rejects it. Rejecting removes the owner's records because the program's command has still changed, and an older one must not be resumed in its place.
+
+### Records and their owners
+
+A session keeps at most one record per reporting process, the newest of which is the command that would bring the session back.
+
+[[crates/scribe-server/src/program_resume.rs#ProgramResumeState]] lives on the session. A report naming a process that is gone or belongs to another user is not kept ([[crates/scribe-server/src/ipc_server.rs#resume_owner]] sends signal 0 and records the start-time identity). A report older than the last one accepted for the same process is ignored, so a replayed capture cannot undo a newer command inside the window. A report without a `cwd` key takes the reporting process's own directory.
+
+A program that exits should send `clear`, but one that is killed cannot. [[crates/scribe-server/src/ipc_server.rs#sweep_program_resume]] looks each owner up every two seconds with no lock held and drops the record of one that has been gone for two more. The grace matters at logout: a program can exit a moment before the server does, and that record is exactly the one the next start needs.
+
+Whenever the session's command changes, local clients that advertised `Hello.program_resume` are sent [[protocol#Protocol#Server Messages#Metadata|ResumeProgramChanged]]; `SessionInfo.resume_program` carries the same value on a list reply. Neither reaches a remote connection: like the launch id, a resume command is this machine's to keep, and its arguments were never put on screen. The capability bit is cleared for a remote connection when its `Hello` is read ([[crates/scribe-server/src/ipc_server/capabilities.rs#ConnectionCaps#served_to]]), so [[crates/scribe-server/src/ipc_server/output.rs#OutputSink#compatible_message]] withholds the frame from it like from any peer that never advertised it. The client, not the server, persists it: see [[client#Client#GPUI Client Spike#Cold Restart Restore#A program's own resume command replays alone]].
+
+### Running a resume command
+
+A replayed command runs only when `terminal.program_resume.trust` names it, reaches the shell as data, and replaces every other launch intent whether or not it runs.
+
+`CreateSession.resume_program` is the replay. [[crates/scribe-server/src/session_manager.rs#SessionLaunchRequest#normalize]] clears `ai_launch`, `shell_tool`, and `command` beside it: the program said how it comes back, and starting it any other way could bring it back without the restrictions it was run with (a read-only tool list, another profile). So a command that is not trusted, whose reported `cwd` no longer exists, or that arrives while the protocol is off starts a plain shell, and the creator is told with `ResumeProgramChanged { program: None }` so it drops the record.
+
+A trusted command runs through the user's own shell after its startup files, where `PATH` is set. [[crates/scribe-server/src/session_manager.rs#resume_exec]] supplies a fixed command text per shell and the arguments ride behind it as positional parameters, so no shell source is ever built from an argument: `$(reboot)` stays text. Each form runs the program found on `PATH` rather than a function, alias, or builtin of the same name (`\exec "$@"` for bash, `\command "$@"` for zsh whose `exec` would run a function, `command $argv` for fish), and ends the tab with the program, as an AI tab does.
+
+The session keeps the command it was launched with as its record until any program in the pane reports for itself, so a second restart before that report still resumes it.
+
+A replay is taken from this machine's own clients only. A remote peer is never told a resume command, so one in its `CreateSession` is not a record this machine kept: [[crates/scribe-server/src/ipc_server.rs#CreateSessionRequest#without_remote_resume]] drops it together with the launch intents beside it, and the pane starts a plain shell exactly as for an untrusted command.
+
+The state rides a handoff as one more named key of the session record, `program_resume`, defaulted when absent: a predecessor that predates it hands over panes with no token, and an older successor ignores the key and stops believing reports.
 
 ## Workspaces
 
@@ -1284,6 +1333,8 @@ Bump  when  changes incompatibly. Additive per-session fields that use `#[serde(
 
 Feature 013 (remote window control) added no handoff fields — the remote listener is re-derived from config by the receiver rather than carried on the wire — so it stayed at v6; see .
 
+A session's [[server#Server#Program Resume|Program Resume]] token and records are additive in the same way: an older receiver ignores them and simply stops believing that pane's reports.
+
 The child-identity token added for the PID check is exactly such an additive field and also stays at v6: a receiver that has never heard of it decodes the payload and ignores the key, and a receiver that expects it fills the missing value with `None`.
 
 Per-session terminal-image state is the one additive field that could not stay on the current version, because "the receiver ignores the key" is the failure: a pre-image server would restore every session's text with its images silently gone. An image-bearing pre-Pi payload declares v7; an image-free one still declares v6. See [[terminal-images#Terminal Images#Image State Across Handoff]].
@@ -1583,6 +1634,9 @@ The fallback is not `Default`, which is permissive in places. Each setting throu
 | `remote.participant_limit` | `0` | unlimited |
 | `agent_api.{read_metadata, read_content, dispatch_action, dispatch_destructive_action, write_input}` | `deny` | `deny` |
 | `terminal.env_persistence.enabled` | `false` | `false` |
+| `terminal.program_resume.enabled` | `false` | `true` |
+| `terminal.program_resume.trust` | none | `pi --session *` |
+| `terminal.program_resume.allow_root` | `false` | `false` |
 | `github_ci.enabled` | `false` | `false` |
 | `update.enabled` (background checks) | `false` | `true` |
 | `terminal.preserve_ai_scrollback` | `true` | `true` |
@@ -1767,6 +1821,26 @@ generation counter and discards every queued event from the previous
 generation, awaits only the in-flight child, then sends `state_cleared`. A
 reload therefore clears the pane in roughly one helper timeout instead of
 replaying a backlog Pi is no longer running.
+
+#### Session file for cold restart
+
+Every `state_changed` and `session_stopped` the adapter emits carries the
+session file as `conversation_id`, which is what lets a cold restart reopen the
+session a Pi pane was running instead of starting a new one.
+
+`session_start` reads `ctx.sessionManager.getSessionFile()`, so `/new`,
+`/resume`, and `/fork` each rebind it. The server relaunches the pane as
+`pi --session <file>`. The path is reported, not the session id: Pi opens a
+path directly, but stops at a fork prompt for an id whose session belongs to
+another directory, and a restored pane has nobody to answer it. A file Pi has
+not written yet (no message so far) is still reported, because `--session` on a
+missing path starts an empty session there.
+
+A path longer than the 256-character conversation-id cap, or one holding a
+control character, is withheld: ingress would truncate or strip it into the
+name of a different file. So is an ephemeral `--no-session` run, which has no
+file. Those panes restart fresh. Flags typed after `pi` are not replayed. See
+[[test#Test Harness#Pi Extension Harness#Session file for cold restart]].
 
 #### Background task wait
 

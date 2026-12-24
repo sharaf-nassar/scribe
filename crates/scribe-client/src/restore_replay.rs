@@ -18,8 +18,8 @@ use std::path::PathBuf;
 use scribe_common::ai_state::AiProvider;
 use scribe_common::ids::{SessionId, WindowId, WorkspaceId, new_launch_id};
 use scribe_common::protocol::{
-    AiLaunchSpec, AiResumeMode, LayoutDirection, PaneTreeNode, ShellTool, TerminalSize,
-    WorkspaceTreeNode,
+    AiLaunchSpec, AiResumeMode, LayoutDirection, PaneTreeNode, ResumeProgram, ShellTool,
+    TerminalSize, WorkspaceTreeNode,
 };
 
 use crate::layout::{LayoutNode, LayoutTree, PaneId, Rect, SplitDirection};
@@ -45,22 +45,32 @@ pub struct GridSize {
 pub enum ReplayCommand {
     Shell,
     Custom(Vec<String>),
-    AiTargeted { provider: AiProvider, conversation_id: String },
-    AiGeneric { provider: AiProvider },
-    AiFresh { provider: AiProvider },
+    AiTargeted {
+        provider: AiProvider,
+        conversation_id: String,
+    },
+    AiGeneric {
+        provider: AiProvider,
+    },
+    AiFresh {
+        provider: AiProvider,
+    },
     Tool(ShellTool),
+    /// The program's own resume command (OSC 7577), in place of any other.
+    Program(ResumeProgram),
 }
 
 /// Immutable launch intent sent for one session.
 ///
 /// Exactly one field is ever set: AI launches use `ai_launch`, launch-only
-/// tools use `shell_tool`, custom commands use `command`, and a plain shell
-/// leaves all three empty.
+/// tools use `shell_tool`, custom commands use `command`, a program's own
+/// resume command uses `resume_program`, and a plain shell leaves all empty.
 #[derive(Debug, Clone, Default)]
 pub struct SessionLaunchValues {
     pub command: Option<Vec<String>>,
     pub ai_launch: Option<AiLaunchSpec>,
     pub shell_tool: Option<ShellTool>,
+    pub resume_program: Option<ResumeProgram>,
 }
 
 /// One session to re-create during cold-restart replay.
@@ -203,7 +213,12 @@ struct ReplayRebuildContext<'a> {
 /// Build a fresh shell launch binding with a new launch id.
 #[must_use]
 pub fn new_shell_binding(cwd: Option<PathBuf>) -> LaunchBinding {
-    LaunchBinding { launch_id: new_launch_id(), kind: LaunchKind::Shell, fallback_cwd: cwd }
+    LaunchBinding {
+        launch_id: new_launch_id(),
+        kind: LaunchKind::Shell,
+        fallback_cwd: cwd,
+        resume: None,
+    }
 }
 
 /// Build a fresh custom-command launch binding with a new launch id.
@@ -213,6 +228,7 @@ pub fn new_custom_binding(argv: Vec<String>, cwd: Option<PathBuf>) -> LaunchBind
         launch_id: new_launch_id(),
         kind: LaunchKind::CustomCommand { argv },
         fallback_cwd: cwd,
+        resume: None,
     }
 }
 
@@ -223,6 +239,7 @@ pub fn new_shell_tool_binding(tool: ShellTool, cwd: Option<PathBuf>) -> LaunchBi
         launch_id: new_launch_id(),
         kind: LaunchKind::ShellTool { tool },
         fallback_cwd: cwd,
+        resume: None,
     }
 }
 
@@ -238,6 +255,7 @@ pub fn new_ai_binding(
         launch_id: new_launch_id(),
         kind: LaunchKind::Ai { provider, resume_mode, conversation_id },
         fallback_cwd: cwd,
+        resume: None,
     }
 }
 
@@ -270,11 +288,10 @@ pub fn prepare_replay(snapshot: &WindowRestoreState) -> RebuiltWindow {
 /// [`AiProvider::Pi`] launch when the connected server has negotiated
 /// structured Pi support, so a cold replay relaunches Pi through the same
 /// server-owned AI path a live `new_pi_tab` chord uses instead of the legacy
-/// tool exec. There is no conversation to target either way — a legacy Pi
-/// record never carries one — so a promoted launch always requests
-/// [`AiResumeMode::New`] with no conversation id, never a resume. Without
-/// negotiated support (or for every other launch kind) the window is returned
-/// unchanged.
+/// tool exec. A legacy record never carries a session file, so a promoted
+/// launch always requests [`AiResumeMode::New`]; a record written as
+/// [`LaunchKind::Ai`] is what resumes one. Without negotiated support (or for
+/// every other launch kind) the window is returned unchanged.
 #[must_use]
 pub fn promote_pi_replay_launches(mut rebuilt: RebuiltWindow, pi_provider: bool) -> RebuiltWindow {
     if !pi_provider {
@@ -337,12 +354,23 @@ pub fn replay_launch_values(command: &ReplayCommand) -> SessionLaunchValues {
         }
         ReplayCommand::AiFresh { provider } => ai_launch_values(*provider, AiResumeMode::New, None),
         ReplayCommand::Tool(tool) => shell_tool_launch_values(*tool),
+        ReplayCommand::Program(program) => SessionLaunchValues {
+            resume_program: Some(program.clone()),
+            ..SessionLaunchValues::default()
+        },
     }
 }
 
 /// Derive a [`ReplayCommand`] from a persisted launch record.
+///
+/// A program that said how it comes back is brought back that way and no
+/// other: its own command carries the flags it was started with, which a
+/// launch rebuilt from `kind` would drop.
 #[must_use]
 pub fn replay_command_from_record(record: &LaunchRecord) -> ReplayCommand {
+    if let Some(program) = &record.resume {
+        return ReplayCommand::Program(program.clone());
+    }
     match &record.kind {
         LaunchKind::Shell => ReplayCommand::Shell,
         LaunchKind::CustomCommand { argv } => ReplayCommand::Custom(argv.clone()),
@@ -645,8 +673,13 @@ fn queue_from_launch_record(
     let ReplaySlot { workspace_id, placeholder_session_id, pane_id, is_tab } = slot;
     let binding = LaunchBinding {
         launch_id: record.launch_id.clone(),
-        kind: record.kind.clone(),
+        // A pane brought back by its program's own command is a plain shell
+        // until that program announces itself again. Keeping the old kind
+        // would relaunch it without its flags if the server refuses the
+        // command now and the record is dropped.
+        kind: if record.resume.is_some() { LaunchKind::Shell } else { record.kind.clone() },
         fallback_cwd: record.cwd.clone(),
+        resume: record.resume.clone(),
     };
     let last_conversation_id = match &record.kind {
         LaunchKind::Ai { conversation_id: Some(conv_id), .. } => Some(conv_id.clone()),
@@ -785,28 +818,14 @@ fn snapshot_launches<S: BuildHasher>(
                 Some(LaunchRecord {
                     launch_id: pane.launch_binding.launch_id.clone(),
                     cwd: pane.cwd.clone().or_else(|| pane.launch_binding.fallback_cwd.clone()),
-                    kind: legacy_persisted_kind(pane.launch_binding.kind.clone()),
+                    kind: pane.launch_binding.kind.clone(),
                     prompts: pane.prompts.prompts.clone(),
+                    resume: pane.launch_binding.resume.clone(),
                 })
             }));
         }
     }
     launches
-}
-
-/// Downgrade a live Pi AI binding to the legacy [`ShellTool::Pi`] shape before
-/// it is written to disk, so an older client (or an older build of this one)
-/// can still read the snapshot back. [`promote_pi_replay_launches`] is the
-/// other half: it upgrades the legacy shape back to a tracked AI launch when
-/// the snapshot is replayed with negotiated Pi support. Every other kind
-/// passes through unchanged.
-fn legacy_persisted_kind(kind: LaunchKind) -> LaunchKind {
-    match kind {
-        LaunchKind::Ai { provider: AiProvider::Pi, .. } => {
-            LaunchKind::ShellTool { tool: ShellTool::Pi }
-        }
-        other => other,
-    }
 }
 
 fn snapshot_direction(direction: SplitDirection) -> LayoutDirection {
@@ -829,6 +848,7 @@ mod tests {
             cwd: Some(PathBuf::from(cwd)),
             kind: LaunchKind::Shell,
             prompts: SessionPromptState::default(),
+            resume: None,
         }
     }
 
@@ -1105,6 +1125,7 @@ mod tests {
             cwd: Some(PathBuf::from("/tmp/proj")),
             kind: LaunchKind::ShellTool { tool: ShellTool::Pi },
             prompts: SessionPromptState::default(),
+            resume: None,
         };
         let command = replay_command_from_record(&record);
         assert!(matches!(command, ReplayCommand::Tool(ShellTool::Pi)));
@@ -1130,6 +1151,7 @@ mod tests {
                 conversation_id: Some("conv-42".to_owned()),
             },
             prompts: SessionPromptState { prompt_count: 3, ..SessionPromptState::default() },
+            resume: None,
         };
         let command = replay_command_from_record(&record);
         let launch = replay_launch_values(&command);
@@ -1178,8 +1200,8 @@ mod tests {
                 conversation_id: None,
             }
         ));
-        // Promoted metadata never becomes a resume: there is no conversation
-        // to target, so the replay is a fresh launch either way.
+        // A legacy record names no session file, so the promoted replay is a
+        // fresh launch.
         let launch = &rebuilt.launches[0];
         assert_eq!(launch.launch_id, "launch-a");
         assert!(matches!(launch.command, ReplayCommand::AiFresh { provider: AiProvider::Pi }));
@@ -1205,30 +1227,71 @@ mod tests {
         assert!(matches!(rebuilt.launches[0].command, ReplayCommand::Shell));
     }
 
+    // @lat: [[client#GPUI Client Spike#Cold Restart Restore#A program's own resume command replays alone]]
+    #[test]
+    fn a_reported_resume_command_replays_in_place_of_the_launch_kind() {
+        let window_id = WindowId::new();
+        let mut snapshot = single_pane_snapshot(window_id, WorkspaceId::new(), "launch-a");
+        let program = ResumeProgram {
+            argv: ["pi", "--session", "0199", "-t", "read,grep"].map(String::from).to_vec(),
+            cwd: Some(PathBuf::from("/tmp/proj")),
+        };
+        snapshot.launches[0].kind = LaunchKind::Ai {
+            provider: AiProvider::Pi,
+            resume_mode: AiResumeMode::Resume,
+            conversation_id: Some("/s/session.jsonl".to_owned()),
+        };
+        snapshot.launches[0].resume = Some(program.clone());
+
+        let rebuilt = promote_pi_replay_launches(prepare_replay(&snapshot), true);
+
+        // Only the program's own command goes out: an AI launch sent beside
+        // it would be `pi --session` without the read-only tool list.
+        let launch = &rebuilt.launches[0].session_launch;
+        assert_eq!(launch.resume_program, Some(program.clone()));
+        assert!(launch.ai_launch.is_none() && launch.shell_tool.is_none());
+        assert!(launch.command.is_none());
+        // The pane is a plain shell until its program announces itself, so a
+        // refused command cannot come back later as a flagless AI launch.
+        let pane = rebuilt.panes.values().next().expect("pane restored");
+        assert!(matches!(pane.launch_binding.kind, LaunchKind::Shell));
+        assert_eq!(pane.launch_binding.resume, Some(program.clone()));
+        // The prompt history still belongs to the conversation it was saved in.
+        assert_eq!(pane.last_conversation_id.as_deref(), Some("/s/session.jsonl"));
+
+        let reserialised =
+            snapshot_window_restore(window_id, &rebuilt.layout, &rebuilt.tabs, &rebuilt.panes);
+        assert_eq!(reserialised.launches[0].resume, Some(program));
+    }
+
     // @lat: [[client#GPUI Client Spike#Cold Restart Restore#Snapshot survives rebuild round trip]]
     #[test]
-    fn snapshot_downgrades_a_live_pi_ai_binding_to_the_legacy_shell_tool_shape() {
+    fn snapshot_keeps_a_pi_session_file_and_replays_it_as_a_resume() {
         let window_id = WindowId::new();
         let workspace_id = WorkspaceId::new();
         let snapshot = single_pane_snapshot(window_id, workspace_id, "launch-a");
         let mut rebuilt = prepare_replay(&snapshot);
-        // Stand in for a live tracked Pi launch this process created: cold
-        // replay promotes a legacy record the same way, so persisting it
-        // again must round-trip back to the legacy shape, not leak the
-        // in-memory AI representation to an older reader.
+        // Stand in for a live Pi pane whose extension named its session file.
         let pane = rebuilt.panes.values_mut().next().expect("pane restored");
         pane.launch_binding.kind = LaunchKind::Ai {
             provider: AiProvider::Pi,
-            resume_mode: AiResumeMode::New,
-            conversation_id: None,
+            resume_mode: AiResumeMode::Resume,
+            conversation_id: Some("/s/session.jsonl".to_owned()),
         };
 
         let reserialised =
             snapshot_window_restore(window_id, &rebuilt.layout, &rebuilt.tabs, &rebuilt.panes);
+        let replayed = promote_pi_replay_launches(prepare_replay(&reserialised), true);
 
-        assert!(matches!(
-            reserialised.launches[0].kind,
-            LaunchKind::ShellTool { tool: ShellTool::Pi }
-        ));
+        // The file has to survive the write and the replay: it is the only
+        // thing that tells the restarted Pi which session to reopen.
+        assert_eq!(
+            replayed.launches[0].session_launch.ai_launch,
+            Some(AiLaunchSpec {
+                provider: AiProvider::Pi,
+                resume_mode: AiResumeMode::Resume,
+                conversation_id: Some("/s/session.jsonl".to_owned()),
+            })
+        );
     }
 }

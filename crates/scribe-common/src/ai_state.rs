@@ -92,17 +92,18 @@ impl AiProvider {
         }
     }
 
-    #[must_use]
-    pub fn supports_resume(self) -> bool {
-        matches!(self, AiProvider::ClaudeCode | AiProvider::CodexCode)
-    }
-
+    /// Arguments that reopen a conversation; its id, when known, follows them.
+    ///
+    /// Claude Code and Codex also accept them bare and open a picker. Pi's
+    /// `--session` takes the session file as its value, so it is only usable
+    /// with an id.
     #[must_use]
     pub fn resume_args(self) -> &'static [&'static str] {
         match self {
             AiProvider::ClaudeCode => &["--resume"],
             AiProvider::CodexCode => &["resume"],
-            AiProvider::Pi | AiProvider::System => &[],
+            AiProvider::Pi => &["--session"],
+            AiProvider::System => &[],
         }
     }
 }
@@ -224,18 +225,15 @@ mod tests {
 
     // @lat: [[test#Test Harness#Pi Provider Compatibility#Provider identity and config]]
     #[test]
-    fn pi_is_user_visible_and_does_not_resume() {
+    fn pi_is_user_visible_and_resumes_by_session_file() {
         assert_eq!(AiProvider::Pi.id(), "pi");
         assert_eq!(AiProvider::from_id("pi"), Some(AiProvider::Pi));
         assert_eq!(AiProvider::Pi.display_name(), "Pi");
         assert_eq!(AiProvider::Pi.binary_name(), "pi");
-        assert!(!AiProvider::Pi.supports_resume());
-        assert_eq!(AiProvider::Pi.resume_args(), &[] as &[&str]);
+        assert_eq!(AiProvider::Pi.resume_args(), ["--session"]);
         assert!(AiProvider::all().contains(&AiProvider::Pi));
         assert!(!AiProvider::all().contains(&AiProvider::System));
-        assert!(AiProvider::ClaudeCode.supports_resume());
-        assert!(AiProvider::CodexCode.supports_resume());
-        assert!(!AiProvider::System.supports_resume());
+        assert_eq!(AiProvider::System.resume_args(), &[] as &[&str]);
     }
 
     #[test]

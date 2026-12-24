@@ -18,6 +18,7 @@ pub struct CreateOptions {
     pub ai_conversation_id: Option<String>,
     pub cwd: Option<PathBuf>,
     pub env_envelope_id: Option<String>,
+    pub resume_argv: Vec<String>,
 }
 
 /// Create a new terminal session via the daemon.
@@ -42,6 +43,7 @@ pub fn create(options: CreateOptions) -> Result<(), TestError> {
         ai_conversation_id: options.ai_conversation_id,
         cwd: options.cwd,
         env_envelope_id: options.env_envelope_id,
+        resume_argv: options.resume_argv,
     };
     let response = send_request(&request).map_err(|e| TestError::InfraError(e.to_string()))?;
 
@@ -89,6 +91,37 @@ pub fn print_window_id() -> Result<(), TestError> {
 /// envelope — a `CreateSession` without one can never persist its environment,
 /// which is what made env persistence unobservable from the harness.
 ///
+/// Print the resume command (OSC 7577) the server last reported for a
+/// session: its working directory, then one argument per line. Prints nothing
+/// when there is none.
+///
+/// # Errors
+///
+/// Returns [`TestError::InfraError`] when the daemon is unreachable.
+pub fn print_resume_program(session_id: &str) -> Result<(), TestError> {
+    let id = SessionId::from_str(session_id)
+        .map_err(|e| TestError::InfraError(format!("invalid session id: {e}")))?;
+
+    let response = send_request(&DaemonRequest::ResumeProgram { session_id: id })
+        .map_err(|e| TestError::InfraError(e.to_string()))?;
+
+    match response {
+        DaemonResponse::ResumeProgram { program } => {
+            let mut out = io::stdout();
+            for line in program.iter().flat_map(|program| {
+                let cwd = program.cwd.as_ref().map(|cwd| format!("cwd={}", cwd.display()));
+                cwd.into_iter().chain(program.argv.iter().cloned())
+            }) {
+                writeln!(out, "{line}")
+                    .map_err(|e| TestError::InfraError(format!("failed to write: {e}")))?;
+            }
+            Ok(())
+        }
+        DaemonResponse::Error { message } => Err(TestError::InfraError(message)),
+        other => Err(TestError::InfraError(format!("unexpected response: {other:?}"))),
+    }
+}
+
 /// # Errors
 ///
 /// Returns [`TestError::InfraError`] when the daemon is unreachable or did not

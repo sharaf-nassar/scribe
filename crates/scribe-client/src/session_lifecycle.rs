@@ -577,6 +577,7 @@ mod tests {
             ai_launch_origin: None,
             shell_tool: None,
             prompt_state: None,
+            resume_program: None,
         }
     }
 

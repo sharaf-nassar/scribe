@@ -525,7 +525,9 @@ async fn a_first_frame_config_reload_re_reads_the_file_and_registers_no_window()
     let (writer, _client) = ci_test_writer();
 
     file.write(REPAIRED);
-    let window = establish_local_first_frame(ClientMessage::ConfigReloaded, &server, &writer).await;
+    let window =
+        Box::pin(establish_local_first_frame(ClientMessage::ConfigReloaded, &server, &writer))
+            .await;
 
     assert_eq!(server.config.get().scrollback_lines, 4242, "the file was re-read");
     assert_eq!(window, None, "a reload request is not a window claim");

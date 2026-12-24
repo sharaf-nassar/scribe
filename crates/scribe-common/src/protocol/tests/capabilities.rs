@@ -232,7 +232,8 @@ fn from_lower_hex(hex: &str) -> Vec<u8> {
 }
 
 /// Every field that predates `protocol_generation` set to a non-default
-/// value, so none of those keys is skipped.
+/// value, so none of those keys is skipped. `program_resume` came after it
+/// and is left unannounced, which writes no key.
 fn fully_populated_hello() -> ClientMessage {
     ClientMessage::Hello {
         window_id: Some(golden_window(GOLDEN_WINDOW_ID)),
@@ -248,6 +249,7 @@ fn fully_populated_hello() -> ClientMessage {
         tab_transfer: true,
         ai_background_wait: true,
         lan_approval_dismiss: true,
+        program_resume: false,
         binary_output: true,
         protocol_generation: None,
     }
@@ -438,6 +440,48 @@ fn protocol_generation_is_additive_in_both_directions() {
         ServerMessage::bare_welcome(golden_window(GOLDEN_WINDOW_ID)),
         ServerMessage::Welcome { protocol_generation: None, .. }
     ));
+}
+
+/// The key `program_resume` (a 14-byte fixstr) followed by `true`.
+const PROGRAM_RESUME_KEY_AND_TRUE: &str = "ae70726f6772616d5f726573756d65c3";
+/// The key `binary_output` followed by `true`: the last pair of
+/// [`GOLDEN_FULL_HELLO`], which `program_resume` is declared just ahead of.
+const BINARY_OUTPUT_KEY_AND_TRUE: &str = "ad62696e6172795f6f7574707574c3";
+
+// @lat: [[test#Test Harness#Program Resume#The wire additions are additive]]
+#[test]
+fn hello_program_resume_is_additive_in_both_directions() {
+    // A build that does not announce it writes the bytes pinned before the
+    // field existed, and those bytes read back as "not announced".
+    for golden in [GOLDEN_FULL_HELLO, GOLDEN_BARE_HELLO] {
+        let old: ClientMessage =
+            rmp_serde::from_slice(&from_lower_hex(golden)).expect("decode old Hello");
+        assert!(matches!(old, ClientMessage::Hello { program_resume: false, .. }));
+    }
+
+    // A build that announces it writes one more pair and moves nothing else.
+    let mut announcing = fully_populated_hello();
+    if let ClientMessage::Hello { program_resume, .. } = &mut announcing {
+        *program_resume = true;
+    }
+    let hello = named_hex(&announcing);
+    let before_binary_output = GOLDEN_FULL_HELLO
+        .strip_prefix("8f")
+        .and_then(|pairs| pairs.strip_suffix(BINARY_OUTPUT_KEY_AND_TRUE))
+        .expect("a 15-key Hello map ending in binary_output");
+    assert_eq!(
+        hello,
+        format!(
+            "de0010{before_binary_output}{PROGRAM_RESUME_KEY_AND_TRUE}{BINARY_OUTPUT_KEY_AND_TRUE}"
+        )
+    );
+
+    // It reads back, and a schema without the field ignores it.
+    let bytes = from_lower_hex(&hello);
+    let decoded: ClientMessage = rmp_serde::from_slice(&bytes).expect("decode Hello");
+    assert!(matches!(decoded, ClientMessage::Hello { program_resume: true, .. }));
+    let _: HelloWithoutTabTransfer =
+        rmp_serde::from_slice(&bytes).expect("old server schema decodes new Hello");
 }
 
 // @lat: [[test#Test Harness#Pi Provider Compatibility#Local capability negotiation]]

@@ -6,7 +6,7 @@ use std::str::FromStr as _;
 
 use scribe_common::ids::{SessionId, WindowId, WorkspaceId};
 use scribe_common::protocol::{
-    CiRunDelta, ClientMessage, LanRefusal, REMOTE_PROTOCOL_VERSION, ServerMessage,
+    CiRunDelta, ClientMessage, LanRefusal, REMOTE_PROTOCOL_VERSION, ResumeProgram, ServerMessage,
     WorkspaceMoveOperation, WorkspaceMoveRefusal, WorkspaceMoveResult, WorkspaceTreeEdge,
 };
 use scribe_common::terminal_images::{
@@ -240,6 +240,7 @@ fn insert_local_fixtures(
             ai_background_wait: false,
             lan_approval_dismiss: false,
             binary_output: false,
+            program_resume: false,
             protocol_generation: None,
         },
     )?;
@@ -283,7 +284,61 @@ fn insert_local_fixtures(
             protocol_generation: None,
         },
     )?;
-    insert_generation_fixtures(values, model)
+    insert_generation_fixtures(values, model)?;
+    insert_program_resume_fixtures(values, model)
+}
+
+/// The command the Program Resume records carry: what a Pi started without
+/// flags reports, in the directory it was started in.
+fn fixture_resume_program() -> ResumeProgram {
+    ResumeProgram {
+        argv: ["pi", "--session", "0199-abc"].map(String::from).to_vec(),
+        cwd: Some(PathBuf::from("/work/scribe")),
+    }
+}
+
+/// The frames Program Resume (OSC 7577) added: the capability on `Hello`,
+/// the replay on `CreateSession`, and the server's word on a session's
+/// command. Records of their own, so the handshake records above keep the
+/// bytes they had before the field existed.
+fn insert_program_resume_fixtures(
+    values: &mut BTreeMap<String, Vec<u8>>,
+    model: &FixtureModel,
+) -> Result<(), String> {
+    let mut hello = ClientMessage::bare_hello(None);
+    if let ClientMessage::Hello { clipboard_gating, program_resume, .. } = &mut hello {
+        *clipboard_gating = true;
+        *program_resume = true;
+    }
+    insert_named(values, "local_hello_program_resume", &hello)?;
+    insert_named(
+        values,
+        "create_session_resume_program",
+        &ClientMessage::CreateSession {
+            workspace_id: model.workspace_id,
+            split_direction: None,
+            cwd: None,
+            size: None,
+            command: None,
+            ai_launch: None,
+            shell_tool: None,
+            env_envelope_id: Some("launch-42".to_owned()),
+            resume_program: Some(Box::new(fixture_resume_program())),
+        },
+    )?;
+    insert_named(
+        values,
+        "resume_program_changed",
+        &ServerMessage::ResumeProgramChanged {
+            session_id: model.session_id,
+            program: Some(fixture_resume_program()),
+        },
+    )?;
+    insert_named(
+        values,
+        "resume_program_cleared",
+        &ServerMessage::ResumeProgramChanged { session_id: model.session_id, program: None },
+    )
 }
 
 /// The handshake of a build that announces its local protocol generation.
@@ -503,6 +558,10 @@ fn decode_fixtures(
             "local_hello_generation" | "local_welcome_generation" => {
                 decode_generation_fixture(name, &bytes)?;
             }
+            "local_hello_program_resume"
+            | "create_session_resume_program"
+            | "resume_program_changed"
+            | "resume_program_cleared" => decode_program_resume_fixture(name, &bytes, model)?,
             "workspace_move_edge_insert_request"
             | "workspace_move_swap_request"
             | "workspace_move_tab_subtree_request" => {
@@ -576,6 +635,53 @@ fn decode_generation_fixture(name: &str, bytes: &[u8]) -> Result<(), String> {
         Ok(())
     } else {
         Err(format!("{name} lost its protocol generation: {announced:?}"))
+    }
+}
+
+/// A Program Resume record reads back with what it carried, and a peer built
+/// before the feature still reads the two client frames.
+fn decode_program_resume_fixture(
+    name: &str,
+    bytes: &[u8],
+    model: &FixtureModel,
+) -> Result<(), String> {
+    let lost = || format!("{name} lost what it carried");
+    let decode_error = |error| format!("decode {name}: {error}");
+    match name {
+        "local_hello_program_resume" => {
+            let _: LegacyClientMessage = rmp_serde::from_slice(bytes)
+                .map_err(|error| format!("legacy decode {name}: {error}"))?;
+            match rmp_serde::from_slice(bytes).map_err(decode_error)? {
+                ClientMessage::Hello { program_resume: true, .. } => Ok(()),
+                _ => Err(lost()),
+            }
+        }
+        "create_session_resume_program" => {
+            match rmp_serde::from_slice(bytes).map_err(decode_error)? {
+                ClientMessage::CreateSession {
+                    workspace_id,
+                    resume_program: Some(program),
+                    command: None,
+                    ai_launch: None,
+                    shell_tool: None,
+                    ..
+                } if workspace_id == model.workspace_id && *program == fixture_resume_program() => {
+                    Ok(())
+                }
+                _ => Err(lost()),
+            }
+        }
+        _ => {
+            let expected = (name == "resume_program_changed").then(fixture_resume_program);
+            match rmp_serde::from_slice(bytes).map_err(decode_error)? {
+                ServerMessage::ResumeProgramChanged { session_id, program }
+                    if session_id == model.session_id && program == expected =>
+                {
+                    Ok(())
+                }
+                _ => Err(lost()),
+            }
+        }
     }
 }
 

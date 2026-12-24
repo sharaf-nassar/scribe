@@ -16,8 +16,22 @@ use std::{collections::HashMap, path::PathBuf};
 
 use scribe_common::{
     ids::{SessionId, WorkspaceId},
-    protocol::{EnvStatusState, SessionContext, SessionInfo, ShellTool, WorkspaceListEntry},
+    protocol::{
+        EnvStatusState, ResumeProgram, SessionContext, SessionInfo, ShellTool, WorkspaceListEntry,
+    },
 };
+
+/// What the server has said about the command that brings a session's program
+/// back (`ResumeProgramChanged` / `SessionList`).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub enum ResumeWord {
+    /// Nothing yet. A pane replayed from a snapshot keeps the record it was
+    /// replayed with until the server speaks.
+    #[default]
+    Unsaid,
+    /// The command, or that there is none.
+    Said(Option<ResumeProgram>),
+}
 
 /// Chrome metadata for one session, as last reported by the server.
 ///
@@ -31,6 +45,8 @@ pub struct SessionChrome {
     pub launch_id: Option<String>,
     /// Launch-only tool identity retained for warm restore reconstruction.
     pub shell_tool: Option<ShellTool>,
+    /// The server's word on the command that brings the pane's program back.
+    pub resume_program: ResumeWord,
     /// Working directory from OSC 7 (`CwdChanged`).
     pub cwd: Option<PathBuf>,
     /// Git branch the server detected for `cwd` (`GitBranch`). `None` outside a
@@ -115,6 +131,12 @@ impl ChromeMetadata {
         self.cwd_revision = self.cwd_revision.wrapping_add(1);
     }
 
+    /// Record the command that brings a pane's program back, or that there
+    /// is no longer one (`ResumeProgramChanged`).
+    pub fn set_resume_program(&mut self, session_id: SessionId, program: Option<ResumeProgram>) {
+        self.sessions.entry(session_id).or_default().resume_program = ResumeWord::Said(program);
+    }
+
     /// Record a pane's git branch (`GitBranch`).
     ///
     /// `None` is a real value, not a no-op: the server clears the branch when
@@ -192,6 +214,7 @@ impl ChromeMetadata {
                 entry.launch_id = Some(launch_id);
             }
             entry.shell_tool = info.shell_tool;
+            entry.resume_program = ResumeWord::Said(info.resume_program.clone());
             // The list carries a snapshot, not a transition: only overwrite a
             // field the server actually knows a value for, so a live update
             // that raced ahead of the list is not rolled back to `None`.

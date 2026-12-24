@@ -18,6 +18,17 @@ temporary="$record.$$"
 } > "$temporary"
 mv "$temporary" "$record"
 
+# A current Pi tells the terminal how to bring its session back (OSC 7577).
+# The stub does the same once a test names the session, so a cold restore can
+# be checked against the command Pi itself asked for.
+resume_id_file=/tmp/pi-stub-resume-id
+if [ -r "$resume_id_file" ] && [ -n "${OSC7577_TOKEN:-}" ]; then
+    encode() { printf '%s' "$1" | base64 | tr -d '\n'; }
+    body="pid=$$:time=$(date +%s):argv=$(encode pi),$(encode --session),$(encode "$(cat "$resume_id_file")"):cwd=$(encode "$PWD")"
+    mac=$(printf '%s:%s' "$body" "$OSC7577_TOKEN" | sha256sum | cut -c1-64)
+    printf '\033]7577;%s:mac=%s\033\\' "$body" "$mac" > /dev/tty
+fi
+
 trap 'exit 0' HUP INT TERM
 while :; do
     sleep 1

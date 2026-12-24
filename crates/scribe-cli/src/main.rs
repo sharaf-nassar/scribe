@@ -689,6 +689,7 @@ async fn interactive_passthrough() -> Result<(), ScribeError> {
         ai_launch: None,
         shell_tool: None,
         env_envelope_id: Some(new_launch_id()),
+        resume_program: None,
     };
     write_message(&mut write_half, &create_msg).await?;
 

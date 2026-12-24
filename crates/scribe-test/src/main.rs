@@ -549,6 +549,10 @@ enum SessionAction {
         /// Existing environment-envelope identifier to restore.
         #[arg(long)]
         env_envelope_id: Option<String>,
+        /// One argument of a resume command (OSC 7577) to replay; repeat for
+        /// each. The server runs it only if `terminal.program_resume` trusts it.
+        #[arg(long, allow_hyphen_values = true)]
+        resume_argv: Vec<String>,
     },
     /// Attach to an existing (detached) session.
     Attach {
@@ -572,14 +576,20 @@ enum SessionAction {
         /// Session ID to look up.
         session_id: String,
     },
+    /// Print the resume command (OSC 7577) the server reported for a session.
+    ResumeProgram {
+        /// Session ID to look up.
+        session_id: String,
+    },
 }
 
 #[derive(Clone, Copy, clap::ValueEnum)]
 enum AiProviderArg {
     Claude,
     Codex,
-    /// Pi never resumes; the daemon picks the structured or the legacy
-    /// shell-tool launch shape from its own negotiated `Hello` capability.
+    /// The daemon picks the structured or the legacy shell-tool launch shape
+    /// from its own negotiated `Hello` capability; only the structured one
+    /// can carry a resume.
     Pi,
 }
 
@@ -904,6 +914,7 @@ fn run_session(action: SessionAction) -> Result<(), TestError> {
             ai_conversation_id,
             cwd,
             env_envelope_id,
+            resume_argv,
         } => session::create(session::CreateOptions {
             cols,
             rows,
@@ -912,12 +923,14 @@ fn run_session(action: SessionAction) -> Result<(), TestError> {
             ai_conversation_id,
             cwd,
             env_envelope_id,
+            resume_argv,
         }),
         SessionAction::Attach { session_id, cols, rows } => {
             session::attach(&session_id, cols, rows)
         }
         SessionAction::Close { session_id } => session::close(&session_id),
         SessionAction::EnvelopeId { session_id } => session::print_envelope_id(&session_id),
+        SessionAction::ResumeProgram { session_id } => session::print_resume_program(&session_id),
     }
 }
 
