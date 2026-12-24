@@ -230,6 +230,10 @@ pub(super) async fn disconnect(access: Access<'_>, attachment: &mut Attachment) 
     });
 }
 
+/// A desktop's exclusive `Hello` took the window. Every session's authority is
+/// revoked, claimed or not: this is the only fence between the new connection
+/// and a claim checked, or input admitted, before it. Its own attach does not
+/// repeat it.
 pub(super) async fn desktop_attached(server: &IpcServerState, window: WindowId) {
     let ids = server.workspace_manager.read().await.sessions_for_window(window);
     let changed: Vec<_> = {

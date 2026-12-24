@@ -1650,9 +1650,12 @@ impl AttachAuthority {
     ///   show it. No client has been told an orphan's generation, so moving
     ///   it loses nobody's typing.
     ///
-    /// Any other attach (a tab shown, a pane focused, a reconnect) changes no
-    /// control, and revoking there would drop what its user typed before the
-    /// new generation reached them. A shared join never revokes: sharing has
+    /// Any other attach (a tab shown, a pane focused, the attach that follows
+    /// a reconnect's `Hello`) changes no control, and revoking there would
+    /// drop what its user typed before the new generation reached them. The
+    /// fence for a new connection is its exclusive `Hello`, which revokes
+    /// every session of the window ([`mobile_control::desktop_attached`]);
+    /// this attach does not repeat it, so that one must stay. A shared join never revokes: sharing has
     /// no lease, and the other desktops' keys must stay valid.
     ///
     /// The size a phone gave the session ends with its control, so the size
