@@ -2041,13 +2041,8 @@ struct RestoreRuntime {
     /// once — and only if — this window's own replay confirms the server is
     /// cold. Zeroed on the way out so a redial cannot spawn them twice.
     siblings: usize,
-    /// The saved position still to be re-applied to the live window, with the
-    /// state to re-assert it under, taken by the first paint. `None` once
-    /// applied, or when nothing was persisted.
-    pending_position: Option<((i32, i32), WindowState)>,
-    /// Where that move was aiming, and when it was asked for. Kept until the
-    /// request has had time to be answered and the placement has been checked.
-    position_target: Option<((i32, i32), Instant)>,
+    /// How far the saved position has got on its way back to the live window.
+    position: PositionRestore,
     /// The monitor the saved position was captured on, for that check. `None`
     /// when the record names no monitor, which makes the check unanswerable.
     monitor: Option<String>,
@@ -2055,20 +2050,9 @@ struct RestoreRuntime {
     /// taken by the first paint. `None` once applied, or when the record was
     /// not captured minimized.
     pending_minimize: Option<WindowState>,
-    /// The maximized or fullscreen state the restored window still has to be
-    /// asserted into, taken by the first paint. `None` once applied, or for a
-    /// record whose state owns no `_NET_WM_STATE` atoms.
-    pending_state: Option<WindowState>,
-    /// Where that assert is aiming, when the last `_NET_WM_STATE_ADD` went
-    /// out, and how many have gone out. A client message sent before the
-    /// window manager has managed the window is dropped rather than queued —
-    /// EWMH 5.7 addresses mapped windows — and Mutter takes long enough to
-    /// map that the first-paint assert can lose that race. Kept until the
-    /// live state reads back as the one asserted, re-asserting on the same
-    /// [`RESTORE_DEBOUNCE`] the position verify waits, and given up after
-    /// [`STATE_ASSERT_ATTEMPTS`] so a window manager that refuses the state
-    /// is argued with a bounded number of times rather than looped against.
-    state_target: Option<StateAssert>,
+    /// How far the saved maximized or fullscreen state has got on its way
+    /// back to the live window.
+    state: StateRestore,
     /// The virtual desktop the restored window still has to be sent back to,
     /// taken by the first paint. `None` once applied, or when the record names
     /// no desktop.
@@ -2133,11 +2117,58 @@ const STATE_ASSERT_ATTEMPTS: u8 = 4;
 
 /// One in-flight window-state assert: what was asked, when the last add went
 /// out, and how many have gone out.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct StateAssert {
     state: WindowState,
     asked_at: Instant,
     attempts: u8,
+}
+
+/// A restored window's saved position on its way back.
+///
+/// One value rather than a "still to apply" and an "asked for" slot, so the
+/// move is in exactly one stage and "is it still in flight" has one answer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PositionRestore {
+    /// Still to be re-applied to the live window by the first paint, with the
+    /// state to re-assert it under.
+    Pending((i32, i32), WindowState),
+    /// Where the move was aiming and when it was asked for. Kept until the
+    /// request has had time to be answered and the placement has been checked.
+    Moved((i32, i32), Instant),
+    /// Applied and checked, not applicable here, or nothing was persisted.
+    Done,
+}
+
+impl PositionRestore {
+    const fn in_flight(self) -> bool {
+        !matches!(self, Self::Done)
+    }
+}
+
+/// A restored window's saved maximized or fullscreen state on its way back.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum StateRestore {
+    /// Still to be asserted by the first paint.
+    Pending(WindowState),
+    /// Where the assert is aiming, when the last `_NET_WM_STATE_ADD` went out,
+    /// and how many have gone out. A client message sent before the window
+    /// manager has managed the window is dropped rather than queued — EWMH 5.7
+    /// addresses mapped windows — and Mutter takes long enough to map that the
+    /// first-paint assert can lose that race. Kept until the live state reads
+    /// back as the one asserted, re-asserting on the same [`RESTORE_DEBOUNCE`]
+    /// the position verify waits, and given up after
+    /// [`STATE_ASSERT_ATTEMPTS`] so a window manager that refuses the state is
+    /// argued with a bounded number of times rather than looped against.
+    Asserted(StateAssert),
+    /// Landed, given up, or the record's state owns no `_NET_WM_STATE` atoms.
+    Done,
+}
+
+impl StateRestore {
+    const fn in_flight(self) -> bool {
+        !matches!(self, Self::Done)
+    }
 }
 
 /// How far a restored window's placement has got, which is what decides whether
@@ -2164,9 +2195,8 @@ enum RestorePlacement {
 impl RestorePlacement {
     /// Advance the placement and report whether the restore has converged.
     ///
-    /// `restore_pending` is true while [`RestoreRuntime::pending_position`],
-    /// [`RestoreRuntime::position_target`], [`RestoreRuntime::pending_state`],
-    /// or [`RestoreRuntime::state_target`] still hold work — a capture taken
+    /// `restore_pending` is [`RestoreRuntime::placement_pending`]: the saved
+    /// position or the saved state is still in flight — a capture taken
     /// while the state assert is in flight is the windowed reading the assert
     /// exists to undo, and persisting it demotes the record to windowed.
     /// [`TerminalView::verify_restored_position`] runs immediately before every
@@ -2198,12 +2228,10 @@ impl RestoreRuntime {
             // A window opened without a record has no placement to reach, so it
             // persists the bounds it came up at from the first capture.
             placement: RestorePlacement::Settled,
-            pending_position: None,
-            position_target: None,
+            position: PositionRestore::Done,
             monitor: None,
             pending_minimize: None,
-            pending_state: None,
-            state_target: None,
+            state: StateRestore::Done,
             pending_desktop: None,
             assigned_geometry: if restore_geometry.is_none() {
                 AssignedGeometry::Unread
@@ -2226,7 +2254,7 @@ impl RestoreRuntime {
             // A record with only a state to reach keeps the placement open
             // too: persisting the pre-assert reading would demote the record
             // to windowed exactly the way a pre-move reading misplaced one.
-            if runtime.pending_position.is_some() || runtime.pending_state.is_some() {
+            if runtime.placement_pending() {
                 runtime.placement = RestorePlacement::Restoring;
             }
         }
@@ -2274,24 +2302,25 @@ impl RestoreRuntime {
         // maximized" into "unmaximize". See [`monitor::assert_window_state`].
         // Minimized is not here — `pending_minimize` owns it, and the state a
         // minimized window unminimizes into is asserted the same way.
-        self.pending_state = matches!(
-            WindowGeometry::effective_state(&geometry),
-            WindowState::Maximized | WindowState::Fullscreen
-        )
-        .then(|| WindowGeometry::effective_state(&geometry));
+        self.state = match WindowGeometry::effective_state(&geometry) {
+            state @ (WindowState::Maximized | WindowState::Fullscreen) => {
+                StateRestore::Pending(state)
+            }
+            _ => StateRestore::Done,
+        };
         // A maximized or fullscreen window has a placement too: the window
         // manager owns its size, but the monitor it fills follows the origin,
         // and that origin is exactly the hint Mutter ignores. It is re-asserted
         // with the state lifted around the move (see `apply_saved_position`).
-        self.pending_position = geometry
-            .restore_origin()
-            .map(|origin| (origin, WindowGeometry::effective_state(&geometry)));
+        self.position = geometry.restore_origin().map_or(PositionRestore::Done, |origin| {
+            PositionRestore::Pending(origin, WindowGeometry::effective_state(&geometry))
+        });
         // The nil-UUID placeholder legacy records carry is not a connector name
         // and can never match one; verifying against it would warn on every
         // such start.
         self.monitor = self
-            .pending_position
-            .is_some()
+            .position
+            .in_flight()
             .then(|| geometry.monitor_name.clone())
             .flatten()
             .filter(|name| name != NIL_MONITOR_ID);
@@ -2305,11 +2334,42 @@ impl RestoreRuntime {
     /// [`x11_creation_bounds`] strips the state so GPUI emits no toggle — and
     /// the real state is asserted after the map, so every bounds reading
     /// taken while this holds describes a transient layout the assert exists
-    /// to replace. Both fields clear on a bounded schedule: the assert lands,
-    /// or [`STATE_ASSERT_ATTEMPTS`] gives up. Position, desktop, and minimize
+    /// to replace. It clears on a bounded schedule: the assert lands, or
+    /// [`STATE_ASSERT_ATTEMPTS`] gives up. Position, desktop, and minimize
     /// restores do not move the window's size and are deliberately not here.
-    fn size_restore_in_flight(&self) -> bool {
-        self.pending_state.is_some() || self.state_target.is_some()
+    const fn size_restore_in_flight(&self) -> bool {
+        self.state.in_flight()
+    }
+
+    /// Whether the restore still has a placement to reach: the saved position
+    /// or the saved state is queued or awaiting the window manager's answer.
+    ///
+    /// The one predicate geometry capture gates on. A reading taken while it
+    /// holds is the placement the restore is trying to undo.
+    const fn placement_pending(&self) -> bool {
+        self.position.in_flight() || self.state.in_flight()
+    }
+
+    /// Advance [`RestorePlacement`] against what is still pending and report
+    /// whether the restore has converged, so bounds changes are the user's.
+    fn placement_settled(&mut self) -> bool {
+        let pending = self.placement_pending();
+        self.placement.settled(pending)
+    }
+
+    /// Whether a cold-restart replay still has restored panes to fill.
+    const fn is_replaying(&self) -> bool {
+        self.replaying
+    }
+
+    /// A replay dispatched its launches; `launched` is whether there were any.
+    const fn begin_replay(&mut self, launched: bool) {
+        self.replaying = launched;
+    }
+
+    /// Every restored pane has adopted one of the replay's answers.
+    const fn finish_replay(&mut self) {
+        self.replaying = false;
     }
 
     /// Note that the persisted snapshot no longer matches the live layout.
@@ -3176,13 +3236,14 @@ impl TerminalView {
     /// Runs before [`Self::capture_geometry`] so the same frame records where
     /// the window actually landed rather than where it started.
     fn apply_saved_position(&mut self, window: &Window) {
-        let Some(((x, y), state)) = self.restore.pending_position.take() else { return };
-        if monitor::apply_saved_position(window, x, y, state) {
-            self.restore.position_target = Some(((x, y), Instant::now()));
+        let PositionRestore::Pending((x, y), state) = self.restore.position else { return };
+        self.restore.position = if monitor::apply_saved_position(window, x, y, state) {
             tracing::info!(x, y, ?state, "moving the restored window back to its saved position");
+            PositionRestore::Moved((x, y), Instant::now())
         } else {
             tracing::debug!(x, y, "no X11 window to reposition; keeping WM placement");
-        }
+            PositionRestore::Done
+        };
     }
 
     /// Put a restored window back into the maximized or fullscreen state its
@@ -3197,14 +3258,14 @@ impl TerminalView {
     /// idempotent, so doing it after a move that already restored the state
     /// costs one ignored client message.
     fn apply_saved_window_state(&mut self, window: &Window, cx: &mut Context<Self>) {
-        if let Some(state) = self.restore.pending_state.take() {
-            if monitor::assert_window_state(window, state) {
+        if let StateRestore::Pending(state) = self.restore.state {
+            self.restore.state = if monitor::assert_window_state(window, state) {
                 tracing::info!(?state, "asserting the restored window's saved state");
-                self.restore.state_target =
-                    Some(StateAssert { state, asked_at: Instant::now(), attempts: 1 });
+                StateRestore::Asserted(StateAssert { state, asked_at: Instant::now(), attempts: 1 })
             } else {
                 tracing::debug!(?state, "no X11 window state to assert; keeping what the WM chose");
-            }
+                StateRestore::Done
+            };
             return;
         }
         self.verify_restored_state(window, cx);
@@ -3224,7 +3285,8 @@ impl TerminalView {
     /// bounds the argument, and the give-up is logged so a refusing window
     /// manager is visible rather than silent.
     fn verify_restored_state(&mut self, window: &Window, cx: &mut Context<Self>) {
-        let Some(StateAssert { state, asked_at, attempts }) = self.restore.state_target else {
+        let StateRestore::Asserted(StateAssert { state, asked_at, attempts }) = self.restore.state
+        else {
             return;
         };
         if asked_at.elapsed() < RESTORE_DEBOUNCE {
@@ -3246,13 +3308,16 @@ impl TerminalView {
             return;
         }
         monitor::assert_window_state(window, state);
-        self.restore.state_target =
-            Some(StateAssert { state, asked_at: Instant::now(), attempts: attempts + 1 });
+        self.restore.state = StateRestore::Asserted(StateAssert {
+            state,
+            asked_at: Instant::now(),
+            attempts: attempts + 1,
+        });
     }
 
     /// Release deferred pane sizing on either an observed landing or bounded give-up.
     fn complete_restored_state(&mut self, observed: WindowState, cx: &mut Context<Self>) -> bool {
-        let Some(StateAssert { state, attempts, .. }) = self.restore.state_target else {
+        let StateRestore::Asserted(StateAssert { state, attempts, .. }) = self.restore.state else {
             return false;
         };
         if observed == state {
@@ -3267,7 +3332,7 @@ impl TerminalView {
         } else {
             return false;
         }
-        self.restore.state_target = None;
+        self.restore.state = StateRestore::Done;
         // A quiet cursor-hidden pane may have no other frame deadline.
         cx.notify();
         true
@@ -3371,11 +3436,13 @@ impl TerminalView {
     /// enforcing something real, and arguing with it is how a placement loop
     /// starts. It is logged instead, so the give-up is explicit.
     fn verify_restored_position(&mut self, window: &Window) {
-        let (want_x, want_y) = match self.restore.position_target {
-            Some((target, asked_at)) if asked_at.elapsed() >= RESTORE_DEBOUNCE => target,
+        let (want_x, want_y) = match self.restore.position {
+            PositionRestore::Moved(target, asked_at) if asked_at.elapsed() >= RESTORE_DEBOUNCE => {
+                target
+            }
             _ => return,
         };
-        self.restore.position_target = None;
+        self.restore.position = PositionRestore::Done;
         // The same root-relative reading capture persists: GPUI's cached
         // origin is raw `ConfigureNotify` data and can still hold a
         // frame-shifted value long after the window manager answered the move
@@ -3430,12 +3497,7 @@ impl TerminalView {
     /// the baseline, so a restore that landed on the wrong monitor leaves the
     /// record it was aiming at intact for the next start to try again from.
     fn capture_geometry(&mut self, window: &Window, cx: &App) {
-        let settled = self.restore.placement.settled(
-            self.restore.pending_position.is_some()
-                || self.restore.position_target.is_some()
-                || self.restore.pending_state.is_some()
-                || self.restore.state_target.is_some(),
-        );
+        let settled = self.restore.placement_settled();
         // RandR connector name where available; GPUI's X11 display uuid is a
         // nil placeholder and must never be persisted (see `monitor`).
         let monitor = monitor::persisted_monitor_name(window, cx);
@@ -7575,7 +7637,7 @@ impl TerminalView {
             regions = self.shell.region_count(cx),
             "replaying a cold-restart snapshot"
         );
-        self.restore.replaying = !launches.is_empty();
+        self.restore.begin_replay(!launches.is_empty());
         for launch in &launches {
             self.dispatch_replay_launch(launch, bindings.get(&launch.pane_id), &sizes);
         }
@@ -8843,7 +8905,7 @@ impl TerminalView {
     fn adopt_server_topology(&mut self, cx: &mut Context<Self>) -> bool {
         let parked = self.shared.server_topology.lock().ok().and_then(|mut slot| slot.take());
         let Some(topology) = parked else { return false };
-        if self.restore.replaying {
+        if self.restore.is_replaying() {
             tracing::info!("cold-restart replay in flight; ignoring the server workspace tree");
             return false;
         }
@@ -9034,9 +9096,11 @@ impl TerminalView {
         });
         // A replay queues every pane and `active` is the newest `SessionCreated`.
         // Let `fill_pending_panes` pair the FIFO launches and panes instead.
-        if let Some(session_id) =
-            tab_adoption_candidate(self.restore.replaying, active, &self.shell.assigned_sessions())
-        {
+        if let Some(session_id) = tab_adoption_candidate(
+            self.restore.is_replaying(),
+            active,
+            &self.shell.assigned_sessions(),
+        ) {
             changed |= self.adopt_unplaced_session(session_id, cx);
         }
         changed |= self.adopt_arrivals(cx);
@@ -9086,7 +9150,9 @@ impl TerminalView {
         let mut changed = false;
         for arrival in self.shared.focus.take_arrivals() {
             let assigned = self.shell.assigned_sessions();
-            if tab_adoption_candidate(self.restore.replaying, Some(arrival), &assigned).is_some() {
+            if tab_adoption_candidate(self.restore.is_replaying(), Some(arrival), &assigned)
+                .is_some()
+            {
                 changed |= self.adopt_arrival(arrival, cx);
             }
         }
@@ -9186,7 +9252,7 @@ impl TerminalView {
     /// from a server with nothing, so every unshown session it sees is one of
     /// its own answers.
     fn fill_pending_panes(&mut self, cx: &mut Context<Self>) -> bool {
-        if !self.restore.replaying {
+        if !self.restore.is_replaying() {
             return false;
         }
         let mut changed = false;
@@ -9207,7 +9273,7 @@ impl TerminalView {
         }
         if !self.shell.has_pending() {
             tracing::info!("cold-restart replay filled every restored pane");
-            self.restore.replaying = false;
+            self.restore.finish_replay();
         }
         changed
     }
@@ -26907,14 +26973,14 @@ mod tests {
         // Reading it arms the same restore the seeded path uses, so the record
         // becomes the baseline instead of being written over.
         runtime.adopt_geometry_record(record.clone());
-        assert_eq!(runtime.pending_position, Some(((64, 48), WindowState::Windowed)));
+        assert_eq!(runtime.position, PositionRestore::Pending((64, 48), WindowState::Windowed));
         assert_eq!(runtime.monitor.as_deref(), Some("DP-1"));
         assert_eq!(runtime.pending_desktop, Some(3));
         assert_eq!(runtime.geometry.as_ref(), Some(&record));
 
         // A windowed record has no `_NET_WM_STATE` atoms to assert, so nothing
         // is queued for the window state.
-        assert_eq!(runtime.pending_state, None);
+        assert_eq!(runtime.state, StateRestore::Done);
 
         // A window opened at its record named that window in `Hello`; there is
         // nothing left to adopt, and it starts out placing itself.
@@ -26944,17 +27010,17 @@ mod tests {
         // second is the one that has nothing else to fall back on — it was
         // never opened with `WindowBounds::Maximized` at all.
         let seeded = RestoreRuntime::from_seed(seed(Some(maximized.clone())));
-        assert_eq!(seeded.pending_state, Some(WindowState::Maximized));
+        assert_eq!(seeded.state, StateRestore::Pending(WindowState::Maximized));
         let mut adopted = RestoreRuntime::from_seed(seed(None));
         adopted.adopt_geometry_record(maximized);
-        assert_eq!(adopted.pending_state, Some(WindowState::Maximized));
+        assert_eq!(adopted.state, StateRestore::Pending(WindowState::Maximized));
 
         // Fullscreen owns an atom of its own and is queued the same way.
         let mut fullscreen = WindowGeometry::default();
         fullscreen.state = WindowState::Fullscreen;
         assert_eq!(
-            RestoreRuntime::from_seed(seed(Some(fullscreen))).pending_state,
-            Some(WindowState::Fullscreen)
+            RestoreRuntime::from_seed(seed(Some(fullscreen))).state,
+            StateRestore::Pending(WindowState::Fullscreen)
         );
 
         // A minimized record is asserted into the state it unminimizes *into*,
@@ -26965,7 +27031,7 @@ mod tests {
         minimized.restore_state = WindowState::Maximized;
         let runtime = RestoreRuntime::from_seed(seed(Some(minimized)));
         assert_eq!(runtime.pending_minimize, Some(WindowState::Maximized));
-        assert_eq!(runtime.pending_state, Some(WindowState::Maximized));
+        assert_eq!(runtime.state, StateRestore::Pending(WindowState::Maximized));
     }
 
     // @lat: [[client#Client#GPUI Client Spike#Cold Restart Restore#The state assert is verified and re-sent until it lands]]
@@ -26985,30 +27051,29 @@ mod tests {
         maximized.width = 2160;
         maximized.height = 3765;
         let mut runtime = RestoreRuntime::from_seed(seed(Some(maximized)));
-        assert_eq!(runtime.pending_position, None);
+        assert_eq!(runtime.position, PositionRestore::Done);
         assert_eq!(runtime.placement, RestorePlacement::Restoring);
 
         // While the assert holds work — queued or in flight — captures are
         // adopted as baseline, never persisted.
         let in_flight =
             StateAssert { state: WindowState::Maximized, asked_at: Instant::now(), attempts: 1 };
-        for target in [None, Some(in_flight)] {
-            runtime.state_target = target;
-            let pending = runtime.pending_state.is_some() || runtime.state_target.is_some();
-            assert!(!runtime.placement.settled(pending));
+        assert_eq!(runtime.state, StateRestore::Pending(WindowState::Maximized));
+        for state in [runtime.state, StateRestore::Asserted(in_flight)] {
+            runtime.state = state;
+            assert!(!runtime.placement_settled());
             assert_eq!(runtime.placement, RestorePlacement::Restoring);
-            runtime.pending_state = None;
         }
 
         // The assert clearing is what lets the placement converge, through the
         // same verify grace a position landing gets.
-        runtime.state_target = None;
-        assert!(!runtime.placement.settled(false));
+        runtime.state = StateRestore::Done;
+        assert!(!runtime.placement_settled());
         assert!(matches!(runtime.placement, RestorePlacement::Verifying(_)));
         if let RestorePlacement::Verifying(at) = &mut runtime.placement {
             *at = Instant::now().checked_sub(RESTORE_DEBOUNCE).unwrap();
         }
-        assert!(runtime.placement.settled(false));
+        assert!(runtime.placement_settled());
         assert_eq!(runtime.placement, RestorePlacement::Settled);
     }
 
@@ -27055,7 +27120,7 @@ mod tests {
                             terminal.resize(1, 1);
                         });
                         view.geometry.retain_announced(|_| false);
-                        view.restore.state_target = Some(StateAssert {
+                        view.restore.state = StateRestore::Asserted(StateAssert {
                             state: WindowState::Maximized,
                             attempts,
                             asked_at: Instant::now().checked_sub(RESTORE_DEBOUNCE).unwrap(),
@@ -27071,7 +27136,7 @@ mod tests {
                             "restore gate must defer sizing"
                         );
                         assert!(view.complete_restored_state(observed, cx));
-                        assert!(view.restore.state_target.is_none());
+                        assert!(!view.restore.state.in_flight());
                     });
                 })
                 .unwrap();
