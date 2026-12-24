@@ -422,6 +422,26 @@ async fn a_copy_goes_to_the_typist_before_last_when_the_last_one_leaves() {
     assert!(owner.is_left_alone().await, "the controller was picked over a typist");
 }
 
+/// The read `guest` is sent next, once it has said "always" to the prompt
+/// that comes before its first.
+async fn read_with_consent(guest: &mut Controller) -> scribe_common::protocol::PromptId {
+    loop {
+        let (request_id, prompted) = next_frame_matching(&mut guest.client, |frame| match frame {
+            ServerMessage::ClipboardPromptRequest { request_id, .. } => Some((request_id, true)),
+            ServerMessage::ClipboardBridgeReadRequest { request_id, .. } => {
+                Some((request_id, false))
+            }
+            _ => None,
+        })
+        .await;
+        if !prompted {
+            return request_id;
+        }
+        let decision = ClipboardDecision::AlwaysAllow;
+        guest.sends(ClientMessage::ClipboardPromptResponse { request_id, decision }).await;
+    }
+}
+
 /// A remote desktop's clipboard, given to a read while the share stood, must
 /// not reach the program once the share has ended. The answer is parked on a
 /// busy PTY when the owning machine stops sharing, which touches no session's
@@ -437,11 +457,7 @@ async fn a_remotes_parked_answer_is_withheld_once_its_share_has_ended() {
     let (pty, authority) = handles_of(&*fixture.server.live_sessions.read().await);
     for share_ends in [false, true] {
         program.write_all(READ).await.unwrap();
-        let request_id = next_frame_matching(&mut laptop.client, |frame| match frame {
-            ServerMessage::ClipboardBridgeReadRequest { request_id, .. } => Some(request_id),
-            _ => None,
-        })
-        .await;
+        let request_id = read_with_consent(&mut laptop).await;
         let busy = pty.lock().await;
         let payload = Ok("cGVlcg==".to_owned());
         laptop.sends(ClientMessage::ClipboardBridgeReadReply { request_id, payload }).await;
