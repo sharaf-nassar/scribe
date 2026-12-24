@@ -83,7 +83,7 @@ pub(super) fn remote() -> ControllerIdentity {
 
 /// The left session of a window nobody holds, on a machine that shares its
 /// windows, under `policy`.
-async fn unheld_window(policy: ClipboardPolicyConfig) -> TransferFixture {
+pub(super) async fn unheld_window(policy: ClipboardPolicyConfig) -> TransferFixture {
     let fixture = transfer_fixture([None, None]).await;
     fixture.server.remote_control.sharing.lock().unwrap().mode =
         scribe_config::SharingMode::FreeForAll;

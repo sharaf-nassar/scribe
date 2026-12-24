@@ -6,7 +6,7 @@
 //! in one of two states: still in the window, with output, input and control,
 //! or out of it, told why and then displaced, with nothing left attached.
 
-use super::clipboard_target::{Adopted, adopted, allowing, program_reads, remote};
+use super::clipboard_target::{Adopted, adopted, allowing, program_reads, remote, unheld_window};
 use super::reader_replies::{Asked, Controller, WRITE};
 use super::*;
 
@@ -279,4 +279,30 @@ async fn the_owning_machine_dismisses_ci_in_a_window_a_remote_started() {
     apply_ci_dismissal(&manager, &shares, &views, dismissal).await;
 
     assert_eq!(views.read().await.dismissed.get(&repo), Some(&vec!["head-a".to_owned()]));
+}
+
+/// `participant_limit` bounds the devices let in from outside. The owning
+/// machine is not one of them: it opens a window a remote has filled, and comes
+/// back to one, while a second device is refused.
+// @lat: [[server#Remote Control#Sharing#When the owning machine's view goes]]
+#[tokio::test]
+async fn the_participant_limit_does_not_keep_the_owning_machine_out() {
+    let fixture = unheld_window(allowing()).await;
+    fixture.server.remote_control.sharing.lock().unwrap().participant_limit = Some(1);
+    let session = fixture.left_session;
+    let laptop = Controller::joins(&fixture, remote(), ClaimIntent::Plain).await;
+
+    let opened = Controller::joins(&fixture, ControllerIdentity::Local, ClaimIntent::Join).await;
+    assert_eq!(is_in_the_window(&opened, session).await, (true, true), "kept out on opening it");
+    detach_client_window(opened.window_id, &fixture.server, &opened.writer, false).await;
+    let back = Controller::joins(&fixture, ControllerIdentity::Local, ClaimIntent::Plain).await;
+    assert_eq!(is_in_the_window(&back, session).await, (true, true), "kept out on coming back");
+
+    let second = Controller::joins(&fixture, remote(), ClaimIntent::Plain).await;
+    assert_eq!(
+        is_in_the_window(&second, session).await,
+        (false, false),
+        "the limit let one more in"
+    );
+    assert_eq!(is_in_the_window(&laptop, session).await, (true, true));
 }
