@@ -7487,13 +7487,9 @@ async fn handle_close_session(
 
     // Closing a window's last session closes the window: its client asks for
     // that as soon as the exit reaches it, too late to tell anyone else.
-    let closing = {
-        let wm = workspace_manager.read().await;
-        wm.window_for_session(session_id)
-            .filter(|&window| wm.sessions_for_window(window) == [session_id])
-    };
-    if let Some(window) = closing {
-        put_remotes_out(server, window, writer).await;
+    let from = workspace_manager.read().await.window_for_session(session_id);
+    if let Some(from) = from {
+        put_remotes_out(server, from, writer, Some(session_id)).await;
     }
 
     // Clear the ephemeral agent binding while the session remains in the
@@ -7604,9 +7600,23 @@ async fn handle_close_session(
 /// `SessionExited` per session and nothing else, and a remote window closes
 /// itself when its last session exits, so it vanished without a word. It is
 /// also only while they are registered that the sessions' sinks are taken out.
-async fn put_remotes_out(server: &IpcServerState, window_id: WindowId, closer: &SharedWriter) {
+///
+/// With `last`, `closer` is closing that session, which closes the window only
+/// if it is the last one. That is asked under the share lock the remotes are
+/// taken out under, so a session filed while this waited keeps them in.
+async fn put_remotes_out(
+    server: &IpcServerState,
+    window_id: WindowId,
+    closer: &SharedWriter,
+    last: Option<SessionId>,
+) {
     let out: Vec<_> = {
         let mut shares = server.window_shares.write().await;
+        if let Some(last) = last
+            && server.workspace_manager.read().await.sessions_for_window(window_id) != [last]
+        {
+            return;
+        }
         let Some(share) = shares.get_mut(&window_id) else { return };
         let out = share
             .participants
@@ -7648,7 +7658,7 @@ async fn handle_close_window(window_id: WindowId, context: &ClientDispatchContex
     let session_ids = context.server.workspace_manager.read().await.sessions_for_window(window_id);
     info!(%window_id, count = session_ids.len(), "closing window — destroying sessions");
 
-    put_remotes_out(context.server, window_id, context.writer).await;
+    put_remotes_out(context.server, window_id, context.writer, None).await;
 
     // Session removal below drops the registry field, but emitting the clear
     // first prevents an attached owner from holding a stale live-agent halo.
