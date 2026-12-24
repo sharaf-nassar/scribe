@@ -625,6 +625,45 @@ else
     echo "SKIP: agent skill install regressions require python3"
 fi
 
+# ── The two hook installers stay copies of each other where they are ─────
+# setup-claude-hooks.sh and setup-codex-hooks.sh carry three blocks that are
+# the same code: the --hook-source parsing, the Python prelude with its
+# runner, and the agent-skill install. They are deliberately not one sourced
+# file — every packaging list that missed the extra asset would turn each
+# install into a failure at `source` — so this is what keeps a fix to one
+# from being forgotten in the other.
+installer_block() {
+    awk -v first="$2" -v after="$3" '$0 ~ first {on=1} on && $0 ~ after {exit} on {print}' "$1"
+}
+installer_drift=0
+for installer_range in \
+    '--hook-source parsing|^HOOK_SOURCE=""$|^(CLAUDE|CODEX)_DIR=' \
+    'Python prelude and runner|^PYTHON_PRELUDE=|^# ── Step 2' \
+    'agent-skill install|^# ── Step 3|^__end_of_file__'; do
+    IFS='|' read -r installer_label installer_first installer_after <<< "$installer_range"
+    claude_block="$(installer_block "$repo_root/dist/setup-claude-hooks.sh" "$installer_first" "$installer_after")"
+    codex_block="$(installer_block "$repo_root/dist/setup-codex-hooks.sh" "$installer_first" "$installer_after")"
+    if [ "$installer_label" = "agent-skill install" ]; then
+        # The step differs in exactly its heading rule, the provider's skill
+        # directory and its closing message.
+        claude_block="$(sed -e '1d' -e '$d' -e 's#~/\.claude/skills#~/.PROVIDER/skills#' <<< "$claude_block")"
+        codex_block="$(sed -e '1d' -e '$d' -e 's#~/\.codex/skills#~/.PROVIDER/skills#' <<< "$codex_block")"
+    fi
+    if [ "$(wc -l <<< "$claude_block")" -lt 20 ]; then
+        echo "FAIL: could not find the ${installer_label} block in setup-claude-hooks.sh"
+        installer_drift=$((installer_drift + 1))
+    elif [ "$claude_block" != "$codex_block" ]; then
+        echo "FAIL: the ${installer_label} differs between setup-claude-hooks.sh and setup-codex-hooks.sh"
+        diff <(printf '%s\n' "$claude_block") <(printf '%s\n' "$codex_block") | sed 's/^/    | /'
+        installer_drift=$((installer_drift + 1))
+    fi
+done
+if [ "$installer_drift" -eq 0 ]; then
+    echo "PASS: the Claude and Codex installers agree on their three shared blocks"
+else
+    failures=$((failures + installer_drift))
+fi
+
 # ── Codex installer: every config.toml spelling, compared and run twice ──
 # One PASS/FAIL line per directory under tests/install/fixtures/codex; the
 # driver's docstring describes the fixture layout.
