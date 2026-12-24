@@ -1515,12 +1515,24 @@ impl IpcSink {
         }
     }
 
-    /// Ask the server to repaint a pane whose grid a panic cost it.
+    /// Ask the server to send a pane whose grid a panic cost it everything
+    /// again, by attaching to its session once more.
+    ///
+    /// The grid went with its committed image scene, so text alone does not
+    /// repair it. A `RequestSnapshot` is answered with a text replay only: the
+    /// server keeps believing this connection holds the scene, and every later
+    /// image update is a delta against one that is no longer here. An attach
+    /// is what makes the server owe the scene again, and it is the frame this
+    /// client already repeats for an attached session on every tab switch. The
+    /// size is left at zero so the server replays at the session's current
+    /// geometry instead of resizing the PTY; the rebuild reshapes the fresh
+    /// grid to match. Like every attach it is followed by its `Subscribe`.
     fn request_pane_repair(&self, session_id: SessionId) {
-        match self.request_snapshot(session_id) {
-            Ok(()) => {
-                tracing::warn!(%session_id, "requested a screen snapshot after a worker panic");
-            }
+        let attached = self
+            .attach_sessions(vec![session_id], vec![TerminalSize::default()])
+            .and_then(|()| self.subscribe(vec![session_id]));
+        match attached {
+            Ok(()) => tracing::warn!(%session_id, "re-attached a pane after a worker panic"),
             Err(error) => tracing::warn!(%session_id, %error, "panic repair request dropped"),
         }
     }
@@ -2860,14 +2872,43 @@ mod tests {
         drain.await.unwrap();
     }
 
-    /// Every `RequestSnapshot` queued so far, by pane.
+    /// Every pane a repair was asked for so far: one re-attach each.
     fn drain_snapshot_requests(out_rx: &mut OutboundReceiver) -> Vec<SessionId> {
         std::iter::from_fn(|| out_rx.try_recv())
             .filter_map(|message| match message {
-                ClientMessage::RequestSnapshot { session_id } => Some(session_id),
+                ClientMessage::AttachSessions { session_ids, .. } => session_ids.first().copied(),
                 _ => None,
             })
             .collect()
+    }
+
+    // @lat: [[test#GPUI IPC Bridge#A batch that panics does not close the drain]]
+    #[tokio::test]
+    async fn a_pane_is_repaired_by_attaching_again_so_its_images_come_back() {
+        let pane = SessionId::new();
+        let mut drain = ContainedDrain::start();
+        drain.panics_on_output.lock().unwrap().push(pane);
+        drain.in_tx.send(output(pane, b"x")).unwrap();
+        drain.in_tx.wait_applied().await.unwrap();
+
+        // An attach at no particular size, then its subscribe. A bare
+        // `RequestSnapshot` would bring back text and leave the image scene
+        // the dropped grid held missing for good.
+        let sent: Vec<ClientMessage> = std::iter::from_fn(|| drain.out_rx.try_recv()).collect();
+        let [attach, subscribe] = sent.as_slice() else { panic!("two frames, got {sent:?}") };
+        assert!(
+            matches!(
+                attach,
+                ClientMessage::AttachSessions { session_ids, dimensions }
+                    if *session_ids == [pane] && matches!(dimensions.as_slice(), [size] if !size.has_grid())
+            ),
+            "a sized attach would resize the PTY: {attach:?}"
+        );
+        assert!(matches!(
+            subscribe,
+            ClientMessage::Subscribe { session_ids } if *session_ids == [pane]
+        ));
+        drain.finish().await;
     }
 
     // @lat: [[test#GPUI IPC Bridge#A batch that panics does not close the drain]]
@@ -2892,7 +2933,7 @@ mod tests {
         in_tx.send(output(pane, b"lost")).unwrap();
         in_tx.wait_applied().await.expect("the drain closed after one panic");
         assert_eq!(*recovered.lock().unwrap(), vec![pane], "the caller repairs the batch's panes");
-        assert_eq!(drain_snapshot_requests(&mut out_rx), vec![pane], "and the server repaints");
+        assert_eq!(drain_snapshot_requests(&mut out_rx), vec![pane], "and the pane is re-attached");
 
         // The queue is still open, and the closure is still there to apply to.
         in_tx.send(output(pane, b"kept")).unwrap();
