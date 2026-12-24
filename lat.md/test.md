@@ -5218,6 +5218,8 @@ An `AgentRequest` first frame uses the bounded local transient pool and never re
 
 An `EnvPreflight` first frame is a transient action: it is answered with one `EnvPreflightResult` and leaves `window_shares` empty.
 
+`a_first_frame_config_reload_re_reads_the_file_and_registers_no_window` holds a `ConfigReloaded` first frame to the same rule: the file is re-read, no window comes back and `window_shares` stays empty, so the connection is never detached from a window and its closing cannot quit the settings window.
+
 The settings window sends the probe on a fresh socket with no `Hello`. It used to fall through to the legacy no-`Hello` claim, which registered a single-controller window for as long as the keystore took to answer. The test stubs the keystore probe so it never touches the runner's real secret store.
 
 ### Deferred restart uses the installed bundle

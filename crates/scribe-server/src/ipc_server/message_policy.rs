@@ -290,7 +290,11 @@ pub(super) fn first_frame(msg: &ClientMessage) -> FirstFrame {
         | ClientMessage::AddCurrentNetworkTrusted
         | ClientMessage::RemoveTrustedNetwork { .. }
         | ClientMessage::ListTrustedDevices
-        | ClientMessage::RevokeTrustedDevice { .. } => FirstFrame::Transient,
+        | ClientMessage::RevokeTrustedDevice { .. }
+        // A reload request needs no window. As a claim it registered one for
+        // a connection that has none, and closing that connection then looked
+        // like the last terminal window going away.
+        | ClientMessage::ConfigReloaded => FirstFrame::Transient,
         ClientMessage::SessionControlsReady
         | ClientMessage::ReclaimSession { .. }
         | ClientMessage::SessionControlDecision { .. }
@@ -300,7 +304,6 @@ pub(super) fn first_frame(msg: &ClientMessage) -> FirstFrame {
         | ClientMessage::CloseSession { .. }
         | ClientMessage::Resize { .. }
         | ClientMessage::AttachSessions { .. }
-        | ClientMessage::ConfigReloaded
         | ClientMessage::FocusChanged { .. }
         | ClientMessage::SearchRequest { .. }
         | ClientMessage::SearchClosed { .. }
@@ -373,10 +376,11 @@ mod tests {
 
     /// The frames that register no window when a local connection opens with
     /// them.
-    const TRANSIENT: [&str; 18] = [
+    const TRANSIENT: [&str; 19] = [
         "AddCurrentNetworkTrusted",
         "AgentRequest",
         "CheckForUpdates",
+        "ConfigReloaded",
         "DispatchAction",
         "EnvPreflight",
         "GetLanDialIdentity",
@@ -398,7 +402,7 @@ mod tests {
         ["PasteInput", "ReclaimSession", "SessionControlDecision", "SessionControlsReady"];
 
     /// The frames a local connection without `Hello` is given a window for.
-    const LEGACY_CLAIM: [&str; 38] = [
+    const LEGACY_CLAIM: [&str; 37] = [
         "ActionCompleted",
         "AgentPromptResponse",
         "AttachSessions",
@@ -408,7 +412,6 @@ mod tests {
         "CloseSession",
         "CloseWindow",
         "CloseWorkspace",
-        "ConfigReloaded",
         "CreateSession",
         "CreateWorkspace",
         "DismissCiRun",

@@ -525,6 +525,32 @@ async fn a_session_created_on_the_fallback_reaches_its_client_with_the_notice() 
     assert!(unexpected.is_err(), "a session with nothing seeded is sent no replay");
 }
 
+/// A connection whose first frame is `ConfigReloaded` wants the file re-read
+/// and nothing else. It is a one-shot request charged to the transient pool,
+/// it registers no window, and so it is never the "last client" whose
+/// departure quits the settings window: only a connection that was given a
+/// window is detached from one.
+// @lat: [[server#Configuration#Current config]]
+#[tokio::test]
+async fn a_first_frame_config_reload_re_reads_the_file_and_registers_no_window() {
+    let _switch = crate::github_ci::SWITCH_TEST_LOCK.lock().await;
+    assert!(is_transient_first_frame(&ClientMessage::ConfigReloaded));
+    let file = ConfigFile::new("[terminal]\nscrollback_lines = 100\n");
+    let shares = new_window_shares();
+    let server = server_on(file.loaded(), Arc::clone(&shares));
+    let (writer, _client) = ci_test_writer();
+    let attached_ids = AttachedSessionIds::default();
+
+    file.write(REPAIRED);
+    let window =
+        establish_local_first_frame(ClientMessage::ConfigReloaded, &server, &writer, &attached_ids)
+            .await;
+
+    assert_eq!(server.config.get().scrollback_lines, 4242, "the file was re-read");
+    assert_eq!(window, None, "a reload request is not a window claim");
+    assert!(shares.read().await.is_empty(), "no phantom window is registered");
+}
+
 /// The settings window saves `config.toml` and sends no `ConfigReloaded`; a
 /// `[remote]` edit made with no terminal window open reaches the server only
 /// through the trusted-network requests that window sends. Each of those

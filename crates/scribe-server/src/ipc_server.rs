@@ -4361,6 +4361,16 @@ async fn establish_local_lan_first_frame(
             handle_transient_revoke_trusted_device(server, device_id).await;
             None
         }
+        ClientMessage::ConfigReloaded => {
+            // A one-shot request to re-read `config.toml`: no reply frame and
+            // no window. As a legacy claim it registered a window for this
+            // connection, and closing it with no terminal window open looked
+            // like the last client leaving, which quits the settings window.
+            // Local-socket only by the same construction as `ListLanPeers`: a
+            // peer cannot make this machine re-read its file.
+            Box::pin(handle_config_reloaded(server)).await;
+            None
+        }
         other => match first_frame(&other) {
             FirstFrame::LegacyClaim => {
                 Some(handle_legacy_client(other, server, writer, attached_ids).await)
