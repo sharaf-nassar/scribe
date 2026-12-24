@@ -574,7 +574,7 @@ async fn a_queued_key_is_dropped_once_another_attach_displaced_its_connection() 
     send(&mut client, &key(id, b"late")).await;
     until("the key is waiting on the writer", || barrier.try_lock().is_err()).await;
     let (other, _other_client) = ci_test_writer();
-    lock_sinks(&sinks).begin_attach(&other, other.queue(), false);
+    lock_sinks(&sinks).begin_attach(&other, false);
     drop(busy_writer);
 
     until("the key's turn has come and gone", || barrier.try_lock().is_ok()).await;
