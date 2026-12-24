@@ -88,8 +88,7 @@ use crate::session_meta::{CwdSource, HandoffIdentity, SessionListing, SessionMet
 use crate::terminal_image_replay;
 use crate::terminal_image_sharing::{
     ImageCommitVerdict, PtyImageReply, SessionImageSharing, augment_device_attributes,
-    effective_connection_subset, images_master_enabled, plan_pty_replies,
-    set_images_master_enabled,
+    images_master_enabled, plan_pty_replies, set_images_master_enabled,
 };
 use crate::terminal_image_state::{
     CommittedImageRead, ObservedTerminalGridSpan, ProductionTerminalFeed, PtyReaderIngress,
@@ -3695,13 +3694,29 @@ async fn serve_connection<R>(
 ///
 /// The handle rather than the connection mutex, because the image fan-out runs
 /// inside the per-session sink lock where nothing may await.
+///
+/// What is recorded is what the renderer advertised, not what the master
+/// switch allows at this moment: the switch is applied each time the
+/// capability is read. A connection made while images were off, as every one
+/// is on the config fallback, therefore latches and receives images as soon
+/// as the switch is turned on, without reconnecting.
+// @lat: [[terminal-images#Terminal Images#Image Master Switch]]
 fn record_image_capabilities(
     writer: &SharedWriter,
     advertised: TerminalImageCapabilities,
 ) -> TerminalImageCapabilities {
-    let images = effective_connection_subset(advertised, images_master_enabled());
-    writer.queue().set_image_capabilities(images);
-    images
+    record_image_capabilities_under(writer, advertised, images_master_enabled())
+}
+
+/// [`record_image_capabilities`] under an explicit master switch: record what
+/// was advertised, answer with what that switch allows.
+fn record_image_capabilities_under(
+    writer: &SharedWriter,
+    advertised: TerminalImageCapabilities,
+    master_enabled: bool,
+) -> TerminalImageCapabilities {
+    writer.queue().set_image_capabilities(advertised);
+    writer.queue().image_capabilities_under(master_enabled)
 }
 
 /// Tear a served connection down after its message loop returns: on a sever, send

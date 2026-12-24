@@ -709,9 +709,26 @@ impl OutputSink {
         self.0.image_capabilities.store(pack_image_capabilities(capabilities), Ordering::Relaxed);
     }
 
-    /// Read this connection's advertised image-renderer capability.
+    /// The image subset this connection may use right now: what its renderer
+    /// advertised, within Scribe's v1 subset, and nothing while the master
+    /// switch is off.
     pub(crate) fn image_capabilities(&self) -> TerminalImageCapabilities {
-        unpack_image_capabilities(self.0.image_capabilities.load(Ordering::Relaxed))
+        self.image_capabilities_under(crate::terminal_image_sharing::images_master_enabled())
+    }
+
+    /// [`Self::image_capabilities`] under an explicit master switch.
+    ///
+    /// The switch is applied on every read rather than once at `Hello`, so a
+    /// connection made while images were off is capable again the moment they
+    /// are turned on.
+    pub(crate) fn image_capabilities_under(
+        &self,
+        master_enabled: bool,
+    ) -> TerminalImageCapabilities {
+        crate::terminal_image_sharing::effective_connection_subset(
+            unpack_image_capabilities(self.0.image_capabilities.load(Ordering::Relaxed)),
+            master_enabled,
+        )
     }
 
     /// What this connection advertised in its `Hello`.

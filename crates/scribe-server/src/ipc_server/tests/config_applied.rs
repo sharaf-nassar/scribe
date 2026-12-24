@@ -242,3 +242,44 @@ async fn a_session_restored_on_the_fallback_keeps_its_deeper_history_as_it_start
     assert_eq!(handles.scrollback_lines.load(Ordering::Relaxed), max_depth);
     assert!(manager.session_defaults().scrollback_lines < max_depth);
 }
+
+/// A connection made while the image master switch is off, as every
+/// connection is on the config fallback, is told it has no image subset. What
+/// its renderer advertised is kept all the same, so once the switch is on its
+/// next attach latches the session with the advertised capabilities. Without
+/// that, images stayed off in every open window until the client reconnected.
+// @lat: [[terminal-images#Terminal Images#Image Master Switch]]
+#[tokio::test]
+async fn a_connection_made_with_images_off_latches_once_they_are_on() {
+    let fixture = transfer_fixture([None, None]).await;
+    let advertised = TerminalImageCapabilities::V1;
+
+    let told = record_image_capabilities_under(&fixture.writer, advertised, false);
+    assert!(!told.runtime_enabled, "nothing is advertised while the switch is off");
+    assert!(!fixture.writer.queue().image_capabilities_under(false).runtime_enabled);
+
+    // The session lived through the off period too, and the switch comes back.
+    {
+        let sessions = fixture.server.live_sessions.read().await;
+        let mut sharing =
+            lock_image_sharing(&sessions[&fixture.left_session].handles.image_sharing);
+        sharing.set_master_enabled(false);
+        sharing.set_master_enabled(true);
+        assert!(!sharing.is_latched());
+    }
+
+    let ctx = ClientDispatchContext {
+        server: &fixture.server,
+        writer: &fixture.writer,
+        attached_ids: &fixture.attached_ids,
+        window_id: fixture.source_window,
+        is_remote: false,
+    };
+    let (admitted, _) =
+        admit_image_capable_sessions(vec![fixture.left_session], Vec::new(), &ctx).await;
+    assert_eq!(admitted, vec![fixture.left_session]);
+
+    let sessions = fixture.server.live_sessions.read().await;
+    let sharing = *lock_image_sharing(&sessions[&fixture.left_session].handles.image_sharing);
+    assert_eq!(sharing.effective(), advertised);
+}
