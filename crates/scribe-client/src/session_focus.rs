@@ -50,6 +50,17 @@ impl State {
     }
 }
 
+/// What one [`SessionFocus::settle`] pass decided.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Settled {
+    /// The session that holds focus from here on.
+    pub focused: Option<SessionId>,
+    /// The session the reader asked to show, when this pass took up such an
+    /// intent. A session that became focused this way moved there because the
+    /// reader attached it, not because the user moved pane focus.
+    pub shown: Option<SessionId>,
+}
+
 /// The window's focused session, shared by the view and the IPC reader.
 #[derive(Debug, Clone, Default)]
 pub struct SessionFocus(Arc<Mutex<State>>);
@@ -73,6 +84,17 @@ impl SessionFocus {
         }
     }
 
+    /// View only: the window's focused pane holds `session`, and nothing the
+    /// user did put it there (the layout settled after the reader's attach).
+    ///
+    /// Unlike [`Self::set_focused`] this keeps a pending intent: one the
+    /// reader posted while the view was settling is newer than this.
+    pub fn follow_layout(&self, session: SessionId) {
+        if let Ok(mut state) = self.0.lock() {
+            state.focused = Some(session);
+        }
+    }
+
     /// Reader only: ask the view to take up `intent`.
     pub fn post(&self, intent: AttachIntent) {
         if let Ok(mut state) = self.0.lock() {
@@ -86,15 +108,18 @@ impl SessionFocus {
     /// focus from here on. It runs under the store's lock, so an intent the
     /// reader posts while the view is deciding is kept for the next pass
     /// instead of being overwritten by this one's answer.
-    pub fn settle(
-        &self,
-        decide: impl FnOnce(Option<SessionId>) -> Option<SessionId>,
-    ) -> Option<SessionId> {
-        let Ok(mut state) = self.0.lock() else { return decide(None) };
-        let settled = decide(state.current());
-        state.focused = settled;
+    pub fn settle(&self, decide: impl FnOnce(Option<SessionId>) -> Option<SessionId>) -> Settled {
+        let Ok(mut state) = self.0.lock() else {
+            return Settled { focused: decide(None), shown: None };
+        };
+        let shown = match state.pending {
+            Some(AttachIntent::Show(session_id)) => Some(session_id),
+            Some(AttachIntent::Clear) | None => None,
+        };
+        let focused = decide(state.current());
+        state.focused = focused;
         state.pending = None;
-        settled
+        Settled { focused, shown }
     }
 }
 
@@ -118,7 +143,7 @@ mod tests {
             assert_eq!(current, None);
             Some(typed_into)
         });
-        assert_eq!(seen, Some(typed_into));
+        assert_eq!(seen, Settled { focused: Some(typed_into), shown: None });
         assert_eq!(focus.current(), Some(typed_into));
     }
 
@@ -130,7 +155,29 @@ mod tests {
         focus.set_focused(Some(clicked));
         assert_eq!(focus.current(), Some(clicked));
         // Nothing is left over to re-apply on the next pass.
-        assert_eq!(focus.settle(|current| current), Some(clicked));
+        assert_eq!(focus.settle(|current| current).focused, Some(clicked));
+    }
+
+    #[test]
+    fn settling_names_the_session_the_reader_asked_to_show() {
+        let focus = SessionFocus::default();
+        let (typed_into, created) = (SessionId::new(), SessionId::new());
+        focus.set_focused(Some(typed_into));
+        focus.post(AttachIntent::Show(created));
+        let settled = focus.settle(|current| current);
+        assert_eq!(settled, Settled { focused: Some(created), shown: Some(created) });
+        assert_eq!(focus.settle(|current| current).shown, None, "an intent is taken up once");
+    }
+
+    #[test]
+    fn following_the_layout_keeps_an_intent_posted_meanwhile() {
+        let focus = SessionFocus::default();
+        let (laid_out, created) = (SessionId::new(), SessionId::new());
+        focus.follow_layout(laid_out);
+        assert_eq!(focus.current(), Some(laid_out));
+        focus.post(AttachIntent::Show(created));
+        focus.follow_layout(laid_out);
+        assert_eq!(focus.current(), Some(created), "the reader's newer intent was dropped");
     }
 
     #[test]
@@ -138,8 +185,8 @@ mod tests {
         let focus = SessionFocus::default();
         let session = SessionId::new();
         focus.set_focused(Some(session));
-        assert_eq!(focus.settle(|current| current), Some(session));
-        assert_eq!(focus.settle(|_| None), None);
+        assert_eq!(focus.settle(|current| current).focused, Some(session));
+        assert_eq!(focus.settle(|_| None).focused, None);
         assert_eq!(focus.current(), None);
     }
 }
