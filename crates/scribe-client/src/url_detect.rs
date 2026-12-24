@@ -1573,7 +1573,26 @@ mod tests {
         fs::write(&path, "#!/bin/sh\nexit 1\n").expect("write failing opener");
         fs::set_permissions(&path, fs::Permissions::from_mode(0o755))
             .expect("mark failing opener executable");
+        wait_until_runnable(&path);
         path
+    }
+
+    /// Run a just-written script until the kernel lets it start.
+    ///
+    /// Another test thread that forks while this one still has the script
+    /// open for writing hands its child a copy of that descriptor until the
+    /// child execs, and the kernel refuses to run a file anyone holds open
+    /// for writing. The script is closed by the time this is called, so no
+    /// later fork can inherit it: once one run starts, every run will.
+    fn wait_until_runnable(path: &Path) {
+        for _ in 0..400 {
+            match Command::new(path).status() {
+                Err(error) if error.kind() == std::io::ErrorKind::ExecutableFileBusy => {
+                    thread::sleep(Duration::from_millis(5));
+                }
+                _ => return,
+            }
+        }
     }
 
     fn sleep_child() -> Child {
