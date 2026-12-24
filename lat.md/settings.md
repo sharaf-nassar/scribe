@@ -554,6 +554,16 @@ discards a pending closed-preset step, closes a color picker, clears a preset
 filter, closes its menu, then clears page search. Titlebar window controls claim
 Enter/Space only, letting settings-wide keys continue to the root.
 
+Closing the menu on Escape is the same close every other path runs, so the hovered preset's page-wide preview and the keyboard highlight go with it. The row under the pointer is removed with the menu and sends no hover-leave, which is why the close cannot rely on one.
+
+### Leaving a page
+
+A page changes in two ways, and both clear the same transient UI through [[crates/scribe-client/src/settings/window.rs#SettingsWindow#show_page]]: the status line, an open choice menu with its filter, highlight and preview, an open color palette, a listening shortcut row, and the shared scroller's offset.
+
+[[crates/scribe-client/src/settings/window.rs#SettingsWindow#select_page]] is a click or key in the contents list. It saves an open Smart Selection or exact-entry edit first and stays on the page when that edit is invalid. [[crates/scribe-client/src/settings/window.rs#SettingsWindow#align_page_to_search]] is a search that no longer matches the page it was typed on. The query has already changed, so it cannot refuse: a valid open edit is saved, as on every other way off its row, and an invalid one is dropped with the row.
+
+What a page loads on its first visit stays with the caller. The release list loads on both paths. The Remote page's trust refresh starts only from a direct visit or its Refresh action, never from a search keystroke; a search that lands there shows the "use Refresh" hint.
+
 Action controls route through [[crates/scribe-client/src/settings/window.rs#SettingsWindow#run_action]], which is the single live entry point into [[crates/scribe-client/src/settings/server_action.rs]] — the update check, the release list, the keystore preflight, and the whole LAN trust surface below.
 
 ### Color selection
