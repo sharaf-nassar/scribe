@@ -117,6 +117,10 @@ pub const UPGRADE_STATUS_FILE: &str = "upgrade-status";
 /// held every PTY. The file says the same things independently of logging.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum UpgradePhase {
+    /// The ACK is about to be sent. The installer must not signal this
+    /// process from here on: it cannot tell whether the ACK has left, and a
+    /// process stopped after it has is the loss of every session.
+    Committing,
     /// The ACK is sent. The old server exits on it, so from here this process
     /// is the only owner of every handed-off session: stopping it loses them.
     Committed,
@@ -129,43 +133,84 @@ impl UpgradePhase {
     /// package's upgrade path, so these are a compatibility surface.
     const fn word(self) -> &'static str {
         match self {
+            Self::Committing => "committing",
             Self::Committed => "committed",
             Self::Ready => "ready",
         }
     }
 }
 
-/// Set once this process has acknowledged a handoff.
-static HANDOFF_COMMITTED: AtomicBool = AtomicBool::new(false);
-
-/// Publishes that this process acknowledged the handoff and owns its sessions.
+/// The status file of one `--upgrade` process.
 ///
-/// Called at the ACK itself, not once the caller has the result back: a
-/// blocking wait for the singleton lock sits between the two, and an installer
-/// that saw no commit during that wait would stop the session owner.
-pub fn record_handoff_committed() {
-    HANDOFF_COMMITTED.store(true, Ordering::Release);
-    publish_upgrade_phase(UpgradePhase::Committed);
+/// A value rather than free functions so the order of the three phases can be
+/// driven against a scratch directory: the installer's whole decision hangs on
+/// that order, and nothing else in the build would notice if a call went
+/// missing.
+#[derive(Debug)]
+pub struct InstallerStatus {
+    runtime_dir: PathBuf,
+    pid: u32,
+    /// Set once this process has acknowledged a handoff.
+    acknowledged: AtomicBool,
 }
 
-/// Publishes that the server which took over a handoff is about to serve.
-/// A no-op for a process that never acknowledged one.
-pub fn record_serving_after_handoff() {
-    if HANDOFF_COMMITTED.load(Ordering::Acquire) {
-        publish_upgrade_phase(UpgradePhase::Ready);
+impl InstallerStatus {
+    /// A status file for process `pid` in `runtime_dir`.
+    #[must_use]
+    pub const fn new(runtime_dir: PathBuf, pid: u32) -> Self {
+        Self { runtime_dir, pid, acknowledged: AtomicBool::new(false) }
+    }
+
+    /// Publishes that the ACK is about to be sent.
+    ///
+    /// Written before the ACK so that an installer which freezes this process
+    /// and finds no marker knows the ACK has not left either: it may then stop
+    /// the process without having stopped the owner of the sessions. A failed
+    /// ACK after the marker ends in this process exiting, which the installer
+    /// reads as a dead successor.
+    pub fn committing(&self) {
+        self.publish(UpgradePhase::Committing);
+    }
+
+    /// Publishes that this process acknowledged the handoff and owns its
+    /// sessions.
+    ///
+    /// Called at the ACK itself, not once the caller has the result back: a
+    /// blocking wait for the singleton lock sits between the two, and the
+    /// installer retires a predecessor that is holding that lock only once it
+    /// reads this.
+    pub fn committed(&self) {
+        self.acknowledged.store(true, Ordering::Release);
+        self.publish(UpgradePhase::Committed);
+    }
+
+    /// Publishes that the server which took over a handoff is about to serve.
+    /// A no-op for a process that never acknowledged one.
+    pub fn serving(&self) {
+        if self.acknowledged.load(Ordering::Acquire) {
+            self.publish(UpgradePhase::Ready);
+        }
+    }
+
+    /// Best-effort: the status only informs the installer, so failing to
+    /// write it must never fail the handoff it describes.
+    fn publish(&self, phase: UpgradePhase) {
+        if let Err(error) = write_upgrade_status(&self.runtime_dir, phase, self.pid) {
+            tracing::warn!(%error, phase = phase.word(), "could not publish the upgrade status file");
+        }
     }
 }
 
-/// Best-effort: the status only informs the installer, so failing to write it
-/// must never fail the handoff it describes.
-fn publish_upgrade_phase(phase: UpgradePhase) {
-    let socket = scribe_common::socket::server_socket_path();
-    let Some(runtime_dir) = socket.parent() else {
-        return;
-    };
-    if let Err(error) = write_upgrade_status(runtime_dir, phase, std::process::id()) {
-        tracing::warn!(%error, phase = phase.word(), "could not publish the upgrade status file");
-    }
+/// This process's status file, beside its IPC socket.
+static INSTALLER_STATUS: OnceLock<InstallerStatus> = OnceLock::new();
+
+/// The status file through which this process reports a handoff it receives.
+pub fn installer_status() -> &'static InstallerStatus {
+    INSTALLER_STATUS.get_or_init(|| {
+        let socket = scribe_common::socket::server_socket_path();
+        let runtime_dir = socket.parent().map(Path::to_path_buf).unwrap_or_default();
+        InstallerStatus::new(runtime_dir, std::process::id())
+    })
 }
 
 /// Replaces `<runtime_dir>/upgrade-status` with `<phase> <pid>\n`.
@@ -311,6 +356,75 @@ mod tests {
             "ready 4242\n",
             "readiness replaces the commit, it does not append to it"
         );
+    }
+
+    // @lat: [[test#Test Harness#Post-upgrade announcement#The phases are published in the order the installer relies on]]
+    #[test]
+    fn the_phases_are_published_in_the_order_the_installer_relies_on() {
+        let dir = RuntimeDir::new("order");
+        let status = InstallerStatus::new(dir.0.clone(), 4242);
+
+        status.serving();
+        assert!(
+            !dir.0.join(UPGRADE_STATUS_FILE).exists(),
+            "a server that acknowledged no handoff says nothing"
+        );
+
+        status.committing();
+        assert_eq!(dir.status(), "committing 4242\n", "before the ACK: do not signal me");
+        status.committed();
+        assert_eq!(dir.status(), "committed 4242\n", "after the ACK: the old server may go");
+        status.serving();
+        assert_eq!(dir.status(), "ready 4242\n");
+    }
+
+    // @lat: [[test#Test Harness#Post-upgrade announcement#An ACK is never on the wire without its marker]]
+    #[test]
+    fn an_ack_is_never_on_the_wire_without_its_marker() {
+        use std::io::Read as _;
+        use std::os::fd::AsRawFd as _;
+
+        let dir = RuntimeDir::new("ack");
+        let status = InstallerStatus::new(dir.0.clone(), 4242);
+        let (ours, mut theirs) = std::os::unix::net::UnixStream::pair().unwrap();
+        let status_path = dir.0.join(UPGRADE_STATUS_FILE);
+
+        // What the installer may find the instant the old server has the ACK.
+        let old_server = std::thread::spawn(move || {
+            let mut ack = [0u8; 3];
+            theirs.read_exact(&mut ack).unwrap();
+            (ack, std::fs::read_to_string(status_path).unwrap_or_default())
+        });
+        crate::handoff::acknowledge_handoff(ours.as_raw_fd(), &status).unwrap();
+        let (ack, seen_with_ack) = old_server.join().unwrap();
+
+        assert_eq!(&ack, b"ACK");
+        assert!(
+            ["committing 4242\n", "committed 4242\n"].contains(&seen_with_ack.as_str()),
+            "the ACK was readable while the status file said {seen_with_ack:?}"
+        );
+        assert_eq!(dir.status(), "committed 4242\n", "the commit is recorded once the ACK is sent");
+    }
+
+    // @lat: [[test#Test Harness#Post-upgrade announcement#A failed ACK never reads as committed]]
+    #[test]
+    fn a_failed_ack_never_reads_as_committed() {
+        use std::os::fd::AsRawFd as _;
+
+        let dir = RuntimeDir::new("no-ack");
+        let status = InstallerStatus::new(dir.0.clone(), 4242);
+        let (ours, theirs) = std::os::unix::net::UnixStream::pair().unwrap();
+        drop(theirs);
+
+        assert!(crate::handoff::acknowledge_handoff(ours.as_raw_fd(), &status).is_err());
+        assert_eq!(
+            dir.status(),
+            "committing 4242\n",
+            "the old server never got an ACK, so nothing may retire it"
+        );
+
+        status.serving();
+        assert_eq!(dir.status(), "committing 4242\n", "and this process never claims to serve");
     }
 
     // @lat: [[test#Test Harness#Post-upgrade announcement#A status update leaves nothing but the status file]]

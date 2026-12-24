@@ -582,7 +582,7 @@ async fn run_server_loop(
     {
         warn!(%error, slot = slot.name(), "failed to start inactive launchd cleanup");
     }
-    updater::post_upgrade::record_serving_after_handoff();
+    updater::post_upgrade::installer_status().serving();
     info!("IPC server listening");
 
     // Every arm but the handoff one means "shut down": checkpoint, stop the
