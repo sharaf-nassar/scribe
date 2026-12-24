@@ -1228,6 +1228,14 @@ struct SessionExitHandles {
     attachment: SessionAttachment,
 }
 
+/// Per-session data carried through the attach pipeline in
+/// [`crate::attach_flow`], cloned off a [`LiveSession`] under the registry
+/// guard.
+///
+/// The pipeline does not fan out stored metadata (title, cwd, AI state, git
+/// branch, workspace info): those travel on the `SessionList`/`SessionInfo`
+/// response the client consumed before sending `AttachSessions`, so the attach
+/// reply collapses to `SessionCreated` + `SessionReplay` per session.
 pub struct AttachSessionData {
     pub session_id: SessionId,
     pub input_authority: crate::session_control::SharedAuthority,

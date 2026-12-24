@@ -1,5 +1,4 @@
 use std::collections::HashSet;
-use std::os::fd::OwnedFd;
 use std::sync::Arc;
 
 use futures_util::future::join_all;
@@ -11,8 +10,7 @@ use scribe_common::protocol::{ServerMessage, TerminalSize};
 use scribe_common::screen_replay::{SessionReplay, build_session_replay};
 
 use crate::ipc_server::{
-    AttachSessionData, AttachedSessionIds, ClientWriter, LiveSessionRegistry, SessionAttachment,
-    SessionCommit, SessionImageState, SharedImageSharing, SharedWriter, TermCommit,
+    AttachSessionData, AttachedSessionIds, LiveSessionRegistry, SharedWriter, TermCommit,
     TerminalGridTarget, begin_sink_attach, drain_image_replay_debt, finish_sink_attach,
     note_unpaced_resize_apply, resize_term, send_message, set_pty_winsize,
 };
@@ -35,52 +33,6 @@ const MAX_CONCURRENT_REPLAY_BUILDS: usize = 8;
 /// client, not one client's batch. Never closed, so `acquire` only ever fails
 /// in a build that has torn the runtime down under us.
 static REPLAY_BUILD_SLOTS: Semaphore = Semaphore::const_new(MAX_CONCURRENT_REPLAY_BUILDS);
-
-/// Per-session data carried through the attach pipeline.
-///
-/// The pipeline no longer needs to fan out stored metadata (title, cwd,
-/// AI state, git branch, workspace info): those fields travel on the
-/// `SessionList`/`SessionInfo` response the client consumed before sending
-/// `AttachSessions`, so the attach reply collapses to `SessionCreated` +
-/// `SessionReplay` per session.
-#[derive(Clone)]
-struct AttachEntry {
-    session_id: SessionId,
-    input_authority: crate::session_control::SharedAuthority,
-    workspace_id: scribe_common::ids::WorkspaceId,
-    shell_name: String,
-    ai_launch_origin: Option<bool>,
-    client_writer: ClientWriter,
-    attachment: SessionAttachment,
-    term: Arc<Mutex<alacritty_terminal::Term<scribe_pty::event_listener::ScribeEventListener>>>,
-    term_commit: SessionCommit,
-    terminal_images: SessionImageState,
-    image_sharing: SharedImageSharing,
-    resize_fd: Arc<OwnedFd>,
-    target_dims: Option<TerminalSize>,
-    exit_gate: Arc<crate::session_exit::SessionExitGate>,
-}
-
-impl From<AttachSessionData> for AttachEntry {
-    fn from(data: AttachSessionData) -> Self {
-        Self {
-            session_id: data.session_id,
-            input_authority: data.input_authority,
-            workspace_id: data.workspace_id,
-            shell_name: data.shell_name,
-            ai_launch_origin: data.ai_launch_origin,
-            client_writer: data.client_writer,
-            attachment: data.attachment,
-            term: data.term,
-            term_commit: data.term_commit,
-            terminal_images: data.terminal_images,
-            image_sharing: data.image_sharing,
-            resize_fd: data.resize_fd,
-            target_dims: data.target_dims,
-            exit_gate: data.exit_gate,
-        }
-    }
-}
 
 #[derive(Clone, Copy)]
 pub struct AttachClientContext<'a> {
@@ -143,14 +95,14 @@ async fn prepare_attach_entries(
     session_ids: &[SessionId],
     dimensions: &[TerminalSize],
     live_sessions: &LiveSessionRegistry,
-) -> Vec<AttachEntry> {
+) -> Vec<AttachSessionData> {
     let targets = distinct_attach_targets(session_ids, dimensions);
     let mut sessions = live_sessions.write().await;
     let mut entries = Vec::with_capacity(targets.len());
 
     for (session_id, target_dims) in targets {
         if let Some(session) = sessions.get_mut(&session_id) {
-            entries.push(AttachEntry::from(session.prepare_attach_data(session_id, target_dims)));
+            entries.push(session.prepare_attach_data(session_id, target_dims));
         } else {
             warn!(%session_id, "AttachSessions: session not found");
         }
@@ -171,7 +123,7 @@ async fn prepare_attach_entries(
 /// shared IPC writer is a `tokio::sync::Mutex`, which naturally serializes the
 /// final wire writes without blocking the parallel snapshot work.
 async fn attach_prepared_entries(
-    entries: Vec<AttachEntry>,
+    entries: Vec<AttachSessionData>,
     writer: &SharedWriter,
     live_sessions: &LiveSessionRegistry,
     attached_ids: &AttachedSessionIds,
@@ -224,7 +176,7 @@ async fn attach_prepared_entries(
 ///
 /// Returns whether the session ended up attached.
 async fn attach_one_session(
-    entry: &AttachEntry,
+    entry: &AttachSessionData,
     writer: &SharedWriter,
     live_sessions: &LiveSessionRegistry,
     attached_ids: &AttachedSessionIds,
@@ -273,7 +225,7 @@ async fn attach_one_session(
 /// A failed replay build reports cursor 0 so the flush replays everything it
 /// buffered — the client is better served by live output than by silence.
 async fn send_attach_replay(
-    entry: &AttachEntry,
+    entry: &AttachSessionData,
     writer: &SharedWriter,
     live_sessions: &LiveSessionRegistry,
 ) -> u64 {
@@ -327,7 +279,7 @@ async fn send_attach_replay(
 
 /// Point the session at the attaching connection's attached-session set, the
 /// last step of a completed attach.
-async fn install_session_attachment(entry: &AttachEntry, attached_ids: &AttachedSessionIds) {
+async fn install_session_attachment(entry: &AttachSessionData, attached_ids: &AttachedSessionIds) {
     *entry.attachment.lock().await = Some(Arc::clone(attached_ids));
     info!(session_id = %entry.session_id, "session attached to new client");
 }
@@ -419,8 +371,8 @@ mod tests {
         Term::new(build_term_config(1), &TestDimensions, listener)
     }
 
-    fn sample_entry(session_id: SessionId, workspace_id: WorkspaceId) -> AttachEntry {
-        AttachEntry {
+    fn sample_entry(session_id: SessionId, workspace_id: WorkspaceId) -> AttachSessionData {
+        AttachSessionData {
             session_id,
             input_authority: Arc::default(),
             workspace_id,
