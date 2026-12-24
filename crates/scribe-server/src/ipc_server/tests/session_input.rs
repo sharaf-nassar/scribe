@@ -1291,3 +1291,48 @@ async fn only_the_opted_in_sender_of_fenced_input_is_answered() {
     phone.assert_pty_idle();
     finish(phone).await;
 }
+
+/// The phone lets go while the program is not reading, so the restore waits
+/// to report focus first. The desktop resizes meanwhile and has its new size;
+/// neither the late restore nor an attach that names no grid may then bring
+/// back the one from before it.
+// @lat: [[server#Server#Sessions#Detach and Reattach#An attach moves the input generation only to end control]]
+#[tokio::test]
+async fn a_late_restore_does_not_undo_a_newer_desktop_resize() {
+    for attaches in [false, true] {
+        let (mut phone, _) = phone_at_its_own_size().await;
+        let server = phone.fixture.server.clone();
+        let session_id = phone.fixture.left_session;
+        let writer = Arc::clone(&server.live_sessions.read().await[&session_id].handles.pty_write);
+        let busy = writer.lock().await;
+        phone.authority().await.lock().unwrap().revoke();
+        let restore = mobile_control::after_control_change(&server, session_id);
+        tokio::pin!(restore);
+        assert!(futures_util::poll!(&mut restore).is_pending());
+
+        let size = TerminalSize { cols: 120, rows: 40, ..DESKTOP };
+        dispatch_message(ClientMessage::Resize { session_id, size }, &mut phone.desktop()).await;
+        await_winsize(&phone, (120, 40)).await;
+        if attaches {
+            let no_grid = TerminalSize::default();
+            handle_attach_sessions(&[session_id], &[no_grid], &mut phone.desktop()).await;
+        }
+        drop(busy);
+        restore.await;
+
+        assert_eq!(phone.winsize(), (120, 40), "attaches={attaches}");
+        assert_eq!(grid(phone.read().await), (120, 40), "attaches={attaches}");
+        finish(phone).await;
+    }
+}
+
+/// Wait out the resize pacer: the PTY reaches `size`.
+async fn await_winsize(phone: &Phone, size: (u16, u16)) {
+    tokio::time::timeout(std::time::Duration::from_secs(3), async {
+        while phone.winsize() != size {
+            tokio::time::sleep(std::time::Duration::from_millis(2)).await;
+        }
+    })
+    .await
+    .expect("the resize was never applied");
+}

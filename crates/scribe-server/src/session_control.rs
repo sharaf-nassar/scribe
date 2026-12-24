@@ -224,8 +224,13 @@ impl InputAuthority {
 
     /// A desktop size request during an override only updates the restore
     /// target. Returns whether the request was deferred.
+    ///
+    /// With no holder the caller applies `size`, which ends an override whose
+    /// restore has not been applied yet: a lease can end, or run out, some
+    /// time before that happens, and the older size must not follow this one.
     pub fn defer_desktop_resize(&mut self, size: TerminalSize, now: Instant) -> bool {
         if self.holder(now).is_none() {
+            self.geometry = None;
             return false;
         }
         match self.geometry.as_mut() {
@@ -420,6 +425,24 @@ mod tests {
         assert!(gate.pending(later).is_none());
         assert_eq!(gate.decide(lapsed, true, later), Err(ControlError::NotHolder));
         assert_eq!(gate.take_request_outcome(tablet, later), Some(false));
+    }
+
+    /// Between a lease running out and its connection expiring it, a desktop
+    /// resize is applied. The size to restore from before it goes with it.
+    #[test]
+    fn a_desktop_resize_after_a_lease_ran_out_leaves_nothing_to_restore() {
+        let size = |cols| TerminalSize { cols, rows: 30, cell_width: 8, cell_height: 16 };
+        let now = Instant::now();
+        let phone = ConnectionId(1);
+        let mut gate = InputAuthority::default();
+        let epoch = gate.claim(phone, "phone".into(), now).unwrap();
+        gate.begin_geometry_override(phone, epoch, size(80), now).unwrap();
+        assert!(gate.defer_desktop_resize(size(100), now), "the phone has the size");
+
+        let ran_out = now + LEASE_DURATION;
+        assert!(!gate.defer_desktop_resize(size(120), ran_out), "the desktop has it back");
+        assert!(gate.expire(phone, ran_out));
+        assert_eq!(gate.take_geometry_restore(ran_out), None);
     }
 
     /// A lease that has run out is not yet a lease that has been expired:
