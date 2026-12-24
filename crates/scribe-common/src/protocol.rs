@@ -1905,6 +1905,115 @@ impl SessionInfo {
         self.codex_task_label = None;
         self.prompt_state = None;
     }
+
+    /// Report a background wait as `Processing` for a peer that cannot decode
+    /// it, as [`AiState::make_background_wait_compatible`] does.
+    pub fn make_background_wait_compatible(&mut self) {
+        if let Some(ai_state) = &mut self.ai_state {
+            ai_state.state.make_background_wait_compatible();
+        }
+    }
+}
+
+/// Every [`ServerMessage`] that carries no [`AiProvider`] and no [`AiState`]
+/// for a `Hello` capability to govern, as one pattern.
+///
+/// [`ServerMessage::carries_ai_metadata`] and the downgrades behind it match
+/// on this in place of a wildcard arm. A new variant therefore does not
+/// compile until it is either listed here or given an arm there, and a
+/// variant that starts to carry AI metadata has to be taken off this list.
+macro_rules! server_frames_without_ai_metadata {
+    () => {
+        ServerMessage::SessionControls { .. }
+            | ServerMessage::PtyOutput { .. }
+            | ServerMessage::ScreenSnapshot { .. }
+            | ServerMessage::SessionReplay { .. }
+            | ServerMessage::AiStateCleared { .. }
+            | ServerMessage::CwdChanged { .. }
+            | ServerMessage::SessionContextChanged { .. }
+            | ServerMessage::TitleChanged { .. }
+            | ServerMessage::IconTitleChanged { .. }
+            | ServerMessage::CodexTaskLabelChanged { .. }
+            | ServerMessage::CodexTaskLabelCleared { .. }
+            | ServerMessage::WorkspaceNamed { .. }
+            | ServerMessage::CiRunState { .. }
+            | ServerMessage::CiRunDetails { .. }
+            | ServerMessage::SessionCreated { .. }
+            | ServerMessage::SessionExited { .. }
+            | ServerMessage::Bell { .. }
+            | ServerMessage::Error { .. }
+            | ServerMessage::GitBranch { .. }
+            | ServerMessage::WorkspaceInfo { .. }
+            | ServerMessage::BeadsBoard { .. }
+            | ServerMessage::BeadsIssueDetail { .. }
+            | ServerMessage::BeadsEpicGraph { .. }
+            | ServerMessage::IssueFocused { .. }
+            | ServerMessage::BeadsIssueWriteResult { .. }
+            | ServerMessage::WorkspaceTransferResult { .. }
+            | ServerMessage::WorkspaceMoveResult { .. }
+            | ServerMessage::SearchResults { .. }
+            | ServerMessage::Welcome { .. }
+            | ServerMessage::TerminalImageLive { .. }
+            | ServerMessage::TerminalImageReplay { .. }
+            | ServerMessage::TerminalImageCapabilityMismatch { .. }
+            | ServerMessage::WindowClosed { .. }
+            | ServerMessage::WindowList { .. }
+            | ServerMessage::RunAction { .. }
+            | ServerMessage::RunActionCorrelated { .. }
+            | ServerMessage::ActionDispatched { .. }
+            | ServerMessage::AgentRequestAccepted { .. }
+            // Its snapshot carries session states of its own. They are downgraded
+            // where the reply is built, by the request's flag and not by a `Hello`
+            // capability: see `AgentResponse::make_background_wait_compatible`.
+            | ServerMessage::AgentResponse(_)
+            | ServerMessage::AgentPromptRequest { .. }
+            | ServerMessage::AgentPromptDismiss { .. }
+            | ServerMessage::AgentActivity { .. }
+            | ServerMessage::QuitRequested
+            | ServerMessage::UpdateAvailable { .. }
+            | ServerMessage::UpdateProgress { .. }
+            | ServerMessage::UpdateCheckResult { .. }
+            | ServerMessage::ReleaseList { .. }
+            | ServerMessage::PromptMark { .. }
+            | ServerMessage::TrimScrollback { .. }
+            | ServerMessage::ScrollBottom { .. }
+            | ServerMessage::EnvPreflightResult { .. }
+            | ServerMessage::EnvStatus { .. }
+            | ServerMessage::ClipboardPromptRequest { .. }
+            | ServerMessage::ClipboardBridgeWrite { .. }
+            | ServerMessage::ClipboardBridgeReadRequest { .. }
+            | ServerMessage::WindowTakenOver { .. }
+            | ServerMessage::RemoteDisconnect { .. }
+            | ServerMessage::RemotePeerList { .. }
+            | ServerMessage::RemoteEnv { .. }
+            | ServerMessage::LanApprovalPending
+            | ServerMessage::LanApprovalResult { .. }
+            | ServerMessage::LanApprovalRequest { .. }
+            | ServerMessage::LanApprovalDismiss { .. }
+            | ServerMessage::LanPeerList { .. }
+            | ServerMessage::TrustedDeviceList { .. }
+            | ServerMessage::TrustedNetworkList { .. }
+            | ServerMessage::LanEnv { .. }
+            | ServerMessage::LanDialIdentity { .. }
+            | ServerMessage::ShareRoster { .. }
+            | ServerMessage::ShareEnded { .. }
+            | ServerMessage::MirrorViewport { .. }
+            | ServerMessage::MirrorScroll { .. }
+            | ServerMessage::MirrorFeed { .. }
+            | ServerMessage::MirrorOutput { .. }
+    };
+}
+
+/// The AI values one [`ServerMessage`] carries, for the downgrades to edit.
+enum AiMetadataMut<'a> {
+    /// Nothing a `Hello` AI capability governs.
+    None,
+    /// A provider tag on a frame that means nothing without it.
+    Provider(AiProvider),
+    /// One session's AI state.
+    State(&'a mut AiProcessState),
+    /// Session rows, each with its own AI state and provider hint.
+    Sessions(&'a mut [SessionInfo]),
 }
 
 impl ServerMessage {
@@ -1937,24 +2046,50 @@ impl ServerMessage {
         }
     }
 
+    /// Whether this frame can carry an [`AiProvider`] or [`AiState`] that a
+    /// peer has to have advertised support for. A sender checks it before it
+    /// copies a frame to downgrade it.
+    #[must_use]
+    pub const fn carries_ai_metadata(&self) -> bool {
+        match self {
+            ServerMessage::AiStateChanged { .. }
+            | ServerMessage::TaskLabelChanged { .. }
+            | ServerMessage::TaskLabelCleared { .. }
+            | ServerMessage::PromptReceived { .. }
+            | ServerMessage::SessionList { .. } => true,
+            server_frames_without_ai_metadata!() => false,
+        }
+    }
+
+    /// The one place that says where a frame keeps its AI values. Both
+    /// downgrades below read it, so neither restates the variants.
+    fn ai_metadata_mut(&mut self) -> AiMetadataMut<'_> {
+        match self {
+            ServerMessage::AiStateChanged { ai_state, .. } => AiMetadataMut::State(ai_state),
+            ServerMessage::TaskLabelChanged { provider, .. }
+            | ServerMessage::TaskLabelCleared { provider, .. }
+            | ServerMessage::PromptReceived { provider, .. } => AiMetadataMut::Provider(*provider),
+            ServerMessage::SessionList { sessions, .. } => AiMetadataMut::Sessions(sessions),
+            server_frames_without_ai_metadata!() => AiMetadataMut::None,
+        }
+    }
+
     /// Downgrade this frame for a peer that cannot deserialize
     /// [`AiProvider::Pi`]. Returns `false` when the frame must be withheld.
     pub fn make_pi_provider_compatible(&mut self, pi_provider: bool) -> bool {
         if pi_provider {
             return true;
         }
-        match self {
-            ServerMessage::AiStateChanged { ai_state, .. } => ai_state.provider != AiProvider::Pi,
-            ServerMessage::TaskLabelChanged { provider, .. }
-            | ServerMessage::TaskLabelCleared { provider, .. }
-            | ServerMessage::PromptReceived { provider, .. } => *provider != AiProvider::Pi,
-            ServerMessage::SessionList { sessions, .. } => {
+        match self.ai_metadata_mut() {
+            AiMetadataMut::None => true,
+            AiMetadataMut::Provider(provider) => provider != AiProvider::Pi,
+            AiMetadataMut::State(ai_state) => ai_state.provider != AiProvider::Pi,
+            AiMetadataMut::Sessions(sessions) => {
                 for session in sessions {
                     session.make_pi_provider_compatible(false);
                 }
                 true
             }
-            _ => true,
         }
     }
 
@@ -1962,16 +2097,15 @@ impl ServerMessage {
     /// did not advertise `Hello.ai_background_wait` and cannot decode it. Work
     /// is still underway, and `Processing` never raises a notification.
     pub fn make_background_wait_compatible(&mut self) {
-        match self {
-            ServerMessage::AiStateChanged { ai_state, .. } => {
-                ai_state.state.make_background_wait_compatible();
-            }
-            ServerMessage::SessionList { sessions, .. } => {
-                for state in sessions.iter_mut().filter_map(|session| session.ai_state.as_mut()) {
-                    state.state.make_background_wait_compatible();
+        match self.ai_metadata_mut() {
+            // A provider tag carries no state.
+            AiMetadataMut::None | AiMetadataMut::Provider(_) => {}
+            AiMetadataMut::State(ai_state) => ai_state.state.make_background_wait_compatible(),
+            AiMetadataMut::Sessions(sessions) => {
+                for session in sessions {
+                    session.make_background_wait_compatible();
                 }
             }
-            _ => {}
         }
     }
 }

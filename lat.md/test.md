@@ -2540,6 +2540,12 @@ A client that did not advertise `Hello.ai_background_wait` never receives a `Wai
 
 The server's per-connection output sink reports the state as `Processing` in both a live `AiStateChanged` and a `SessionList`, then delivers it unchanged once the capability is recorded.
 
+### One classification of AI frames
+
+Which server frames carry an AI provider or state is written once, beside `ServerMessage`, and both downgrades read it.
+
+`every_frame_carrying_ai_values_is_classified_once_for_both_downgrades` in `protocol/tests/agent.rs` takes the five carrying frames, each as Pi in a background wait. It requires `carries_ai_metadata` to name them, the Pi downgrade to withhold the four live frames and rewrite the session row, and the background-wait downgrade to leave only `Processing`. A frame with no AI values passes through both untouched. The exhaustiveness itself is the compiler's: see [[protocol#Protocol#Local Compatibility Shims#AI value downgrades]].
+
 ### Remote and handoff version gates
 
 Remote protocol v8 returns the existing typed incompatibility refusal to a v7 peer. Handoff state carrying Pi AI state or a Pi provider hint declares v8; a v8 receiver accepts v6-v8 senders, while v6/v7 receivers reject v8 before acknowledging.
