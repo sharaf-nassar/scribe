@@ -699,7 +699,7 @@ pub fn start_settings_listener(
     std::thread::Builder::new()
         .name("scribe-settings-singleton".to_owned())
         .spawn(move || {
-            while let Some(stream) = accept_settings_connection(&listener) {
+            while let Some(stream) = accept_connection(&listener, "settings singleton") {
                 let Some(request) = read_settings_request(&stream) else { continue };
                 if request_tx.send(request).is_err() {
                     // The window that would have acted on it is gone.
@@ -715,15 +715,17 @@ pub fn start_settings_listener(
 const ACCEPT_RETRY_BASE: Duration = Duration::from_millis(50);
 const ACCEPT_RETRY_MAX: Duration = Duration::from_secs(2);
 
-/// Accept the next connection, waiting out failures that will pass.
+/// Accept the next connection on a singleton socket, waiting out failures
+/// that will pass. `listener_name` says which socket in the log.
 ///
 /// `accept` fails for reasons that have nothing to do with the listener: the
 /// process is out of descriptors for a moment, a peer hung up between the
 /// handshake and the call. Ending the thread on those left the socket bound
-/// with nobody reading it, so the next `--settings` launch found it stale and
-/// opened a second settings process. Returns `None` only when the listener
+/// with nobody reading it, so the next launch found it stale: a second
+/// settings process for `--settings`, a second terminal client where the
+/// first should have been focused. Returns `None` only when the listener
 /// itself is no longer one.
-fn accept_settings_connection(listener: &UnixListener) -> Option<UnixStream> {
+pub fn accept_connection(listener: &UnixListener, listener_name: &str) -> Option<UnixStream> {
     let mut failures = 0_u32;
     loop {
         let error = match listener.accept() {
@@ -731,10 +733,15 @@ fn accept_settings_connection(listener: &UnixListener) -> Option<UnixStream> {
             Err(error) => error,
         };
         let Some(delay) = accept_retry_delay(&error, failures) else {
-            tracing::warn!(%error, "settings singleton listener stopped");
+            tracing::warn!(%error, listener = listener_name, "singleton listener stopped");
             return None;
         };
-        tracing::warn!(%error, ?delay, "settings singleton accept failed; trying again");
+        tracing::warn!(
+            %error,
+            ?delay,
+            listener = listener_name,
+            "singleton accept failed; trying again"
+        );
         failures = failures.saturating_add(1);
         std::thread::sleep(delay);
     }
