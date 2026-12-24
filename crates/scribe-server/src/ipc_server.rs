@@ -3493,7 +3493,8 @@ fn register_additive_join(
         info!(%window_id, "additive join refused: the window is held by a single controller");
         return (ClaimOutcome::LostControl { window_id, controller: current }, None);
     }
-    if let Some(limit) = share.participant_limit
+    if matches!(claim.controller, ControllerIdentity::Remote { .. })
+        && let Some(limit) = share.participant_limit
         && share.remote_participant_count() >= limit as usize
     {
         let current = share.controller_identity().cloned().unwrap_or(ControllerIdentity::Local);
