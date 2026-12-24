@@ -181,6 +181,12 @@ nothing else does, hooks do not see Xcode's environment, and without it Rust
 builds for its own floor while the TLS library's C builds for the newest
 SDK, and the two do not link.
 
+## Maintainability Audit
+
+`specs/032-maintainability-audit/audit.md` records the December 2026 audit: 160 verified findings, what changed for each, the decisions left to the owner and what still has to be checked by hand.
+
+`specs/032-maintainability-audit/findings/README.md` lists every finding with its outcome. The scope files beside it hold the evidence as written against base commit `872925f5`, so their line numbers do not match the current tree.
+
 ## Build Tooling
 
 Scripts and helpers used during local development builds.
