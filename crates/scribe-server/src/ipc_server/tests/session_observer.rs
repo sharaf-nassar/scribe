@@ -307,10 +307,10 @@ async fn queued_desktop_input_rechecks_authority_at_the_pty_write_boundary() {
     };
     let held = handoff.lock().await;
     let sessions = Arc::clone(&fixture.server.live_sessions);
-    let attached = Arc::clone(&fixture.attached_ids);
+    let sender = Arc::clone(&fixture.writer);
     let target = fixture.left_session;
     let queued = tokio::spawn(async move {
-        handle_key_input(target, (b"stale command\r", None), true, &sessions, &attached).await;
+        handle_key_input(target, (b"stale command\r", None), true, &sessions, &sender).await;
     });
     // Attention dismissal proves the first authorization check already passed.
     let attention_cleared = async {
@@ -352,14 +352,8 @@ async fn queued_desktop_input_rechecks_authority_at_the_pty_write_boundary() {
         let _write = writer.lock().await;
         authority.lock().unwrap().revoke();
     }
-    handle_key_input(
-        target,
-        (b"ok", None),
-        false,
-        &fixture.server.live_sessions,
-        &fixture.attached_ids,
-    )
-    .await;
+    handle_key_input(target, (b"ok", None), false, &fixture.server.live_sessions, &fixture.writer)
+        .await;
     let mut bytes = [0u8; 2];
     peer.read_exact(&mut bytes).unwrap();
     assert_eq!(&bytes, b"ok");

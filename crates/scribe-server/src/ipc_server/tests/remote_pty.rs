@@ -175,7 +175,7 @@ async fn sever_finishes_only_the_started_paste_without_replaying_a_prefix() {
     assert!(handoff.try_lock().is_err());
     // A local participant's focus report must wait for the closing marker.
     let focus =
-        handle_focus_changed(Some(id), None, &fixture.server.live_sessions, &fixture.attached_ids);
+        handle_focus_changed(Some(id), None, &fixture.server.live_sessions, &fixture.writer);
     tokio::join!(biased; focus, expect_bytes(&mut peer, suffix.as_bytes()));
     assert!(handoff.try_lock().is_ok());
     assert_eq!(peer.try_read(&mut [0]).unwrap_err().kind(), std::io::ErrorKind::WouldBlock);

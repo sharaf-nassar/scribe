@@ -520,22 +520,67 @@ async fn admitting_input_does_not_wait_behind_a_lane_job_nobody_is_running() {
     };
     let (mut client, task) = local_loop(&fixture);
 
-    // The first key's job is let as far as asking the attached set whether
-    // the window still has the session, and waits there. The second key's
-    // admission asks the same set and queues behind it.
+    // The first key's job is let as far as asking the workspace manager
+    // whether the window still owns the session, and waits there. A writer
+    // queues behind it, as any handler that changes the workspaces would, and
+    // the second key's admission asks the same question and queues behind
+    // that. Handed its place in line and never run, the job would hold the
+    // writer back, and the admission behind the writer, for good.
+    let workspaces = Arc::clone(&fixture.server.workspace_manager);
     let busy_writer = writer.lock().await;
     send(&mut client, &key(first_id, b"one")).await;
     until("the first key is waiting on the writer", || barrier.try_lock().is_err()).await;
-    let busy_attached = fixture.attached_ids.lock().await;
+    let busy_workspaces = workspaces.write().await;
     drop(busy_writer);
+    let_the_loop_run().await;
+    let rearranging = tokio::spawn({
+        let workspaces = Arc::clone(&workspaces);
+        async move { drop(workspaces.write().await) }
+    });
     let_the_loop_run().await;
     send(&mut client, &key(second_id, b"two")).await;
     let_the_loop_run().await;
 
-    drop(busy_attached);
+    drop(busy_workspaces);
     expect_bytes(&mut first, b"one").await;
     expect_bytes(&mut second, b"two").await;
+    timeout(LIMIT, rearranging).await.unwrap().unwrap();
     probe(&mut client, &mut fixture).await;
+    drop(client);
+    assert!(matches!(timeout(LIMIT, task).await.unwrap().unwrap(), LoopExit::Disconnected));
+}
+
+/// A key that waited in its lane asks again, when its turn comes, whether its
+/// connection is still attached, and asks the session's own sink set. Another
+/// connection's exclusive attach replaced that set while the key waited, so
+/// the key is dropped even though the window's share still names its sender
+/// as the controller.
+#[tokio::test]
+async fn a_queued_key_is_dropped_once_another_attach_displaced_its_connection() {
+    let mut fixture = transfer_fixture([None, None]).await;
+    let id = fixture.left_session;
+    let program = program_input(&fixture, id).await;
+    let (barrier, writer, sinks) = {
+        let sessions = fixture.server.live_sessions.read().await;
+        let handles = &sessions[&id].handles;
+        (
+            Arc::clone(&handles.input_handoff),
+            Arc::clone(&handles.pty_write),
+            Arc::clone(&handles.client_writer),
+        )
+    };
+    let (mut client, task) = local_loop(&fixture);
+
+    let busy_writer = writer.lock().await;
+    send(&mut client, &key(id, b"late")).await;
+    until("the key is waiting on the writer", || barrier.try_lock().is_err()).await;
+    let (other, _other_client) = ci_test_writer();
+    lock_sinks(&sinks).begin_attach(&other, other.queue(), false);
+    drop(busy_writer);
+
+    until("the key's turn has come and gone", || barrier.try_lock().is_ok()).await;
+    probe(&mut client, &mut fixture).await;
+    assert!(buffered(&program).is_empty(), "a displaced connection's key reached the program");
     drop(client);
     assert!(matches!(timeout(LIMIT, task).await.unwrap().unwrap(), LoopExit::Disconnected));
 }
