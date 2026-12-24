@@ -4,16 +4,22 @@ set -e
 
 # In a shared window (feature 015, D3) a client `Resize` is an informational
 # per-participant viewport report, not a direct grid-set: the server folds every
-# attached viewport into the smallest-wins authoritative grid and drives one
-# `TIOCSWINSZ` once the reports settle. A drag reports continuously, so the
-# debounce is what decides whether the shell pays one SIGWINCH or one per event.
+# attached viewport into the smallest-wins authoritative grid and applies it in
+# batches. The first reports are batched for 50ms and later batches are spaced
+# at least 250ms apart; a report only updates the pending size, so a continuous
+# drag neither postpones the next batch nor buys an apply of its own. A drag
+# reports continuously, so that pacing is what decides whether the shell pays a
+# few SIGWINCHes or one per event.
 #
-# This test drives a drag that lasts LONGER than one debounce window — the case
-# an uncancelled per-report timer gets wrong, because each timer matures 250ms
-# behind its own report and applies whatever the grid has shrunk to by then. It
-# pins the two halves a trailing debounce owes: the whole drag costs the
-# foreground process exactly ONE SIGWINCH, and the grid it lands on is the LAST
-# reported size — a trailing apply, not a stream of mid-drag ones.
+# This test drives a drag that lasts several batch intervals. It pins the two
+# halves the pacing owes: the drag costs the foreground process no more than
+# one SIGWINCH per interval it spans, where one apply per report would cost
+# sixteen, and the grid it lands on is the LAST reported size.
+#
+# The server used to wait for the reports to stop and apply once, and this
+# script used to require exactly one SIGWINCH. A drag that never paused then
+# never reflowed, so the server moved to the pacing above and the count here
+# is a bound, not one.
 
 ROWS=34
 FINAL_COLS=78
@@ -43,26 +49,37 @@ scribe-test send "$PANE" "winch=0; trap 'winch=\$((winch+1))' WINCH\n"
 scribe-test wait-idle "$PANE" --ms 500
 echo "PHASE 2 PASS: pane armed at 110x${ROWS}"
 
-# ── Phase 3: a drag that outlives the debounce window ─────────────
-# Reports stay closer together than the 250ms debounce, so no window ever
-# completes mid-drag, but the drag as a whole runs several windows long.
+# ── Phase 3: a drag that spans several batch intervals ────────────
+# Reports stay closer together than the 250ms interval, so every batch folds
+# several of them, and the drag as a whole runs several intervals long.
 START_MS=$(($(date +%s%N) / 1000000))
 for cols in 108 106 104 102 100 98 96 94 92 90 88 86 84 82 80 "$FINAL_COLS"; do
     scribe-test resize "$PANE" "$cols" "$ROWS"
     sleep 0.05
 done
 ELAPSED_MS=$(($(date +%s%N) / 1000000 - START_MS))
-echo "PHASE 3: 16 viewport reports spanned ${ELAPSED_MS}ms (debounce is 250ms)"
+echo "PHASE 3: 16 viewport reports spanned ${ELAPSED_MS}ms (batches are 250ms apart)"
 if [ "$ELAPSED_MS" -le 250 ]; then
-    echo "FAIL: the drag fit inside one debounce window; nothing was restarted"
+    echo "FAIL: the drag fit inside one batch interval; nothing was paced"
+    exit 1
+fi
+# The first batch lands 50ms after the first report and each later one at
+# least 250ms after the batch before it, the last no later than 250ms after
+# the final report. That is at most one per started interval plus two.
+MAX_APPLIES=$((ELAPSED_MS / 250 + 2))
+if [ "$MAX_APPLIES" -ge 16 ]; then
+    echo "FAIL: the drag ran so slowly (${ELAPSED_MS}ms) that paced applies and one per report look alike"
     exit 1
 fi
 
-# ── Phase 4: one trailing apply, at the last reported size ────────
+# ── Phase 4: paced applies, ending at the last reported size ──────
+# The pane judges its own count, since the harness can wait for output but
+# not read a number out of it. The command's echo cannot satisfy the wait:
+# it carries `$winch` where the output carries digits.
 scribe-test wait-idle "$PANE" --ms 800
-scribe-test send "$PANE" 'echo "drag winch=$winch rc=$(stty size)"\n'
-scribe-test wait-output "$PANE" "drag winch=1 rc=$ROWS $FINAL_COLS"
-echo "PHASE 4 PASS: the drag settled to a single apply at ${FINAL_COLS}x${ROWS}"
+scribe-test send "$PANE" "echo \"drag winch=\$winch \$([ \$winch -ge 1 ] && [ \$winch -le $MAX_APPLIES ] && echo paced || echo UNPACED) rc=\$(stty size)\"\n"
+scribe-test wait-output "$PANE" "drag winch=[0-9]+ paced rc=$ROWS $FINAL_COLS"
+echo "PHASE 4 PASS: the drag cost at most $MAX_APPLIES applies and settled at ${FINAL_COLS}x${ROWS}"
 
 # A focus change also reports one pane's size. No sibling should receive it.
 scribe-test send "$SIBLING" 'echo "sibling winch=$winch rc=$(stty size)"\n'
