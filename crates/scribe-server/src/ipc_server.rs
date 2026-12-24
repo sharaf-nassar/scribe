@@ -12283,6 +12283,7 @@ async fn handle_clipboard_store(
     }
     // Nobody to serve it: headless, and a headless write is dropped.
     let Some(target) = clipboard_target(state).await else { return };
+    supersede_prompt_for_another(state, &target).await;
     if policy.write_mode == ClipboardMode::Prompt {
         handle_clipboard_store_prompt(state, &target, selection, text).await;
         return;
@@ -12313,7 +12314,6 @@ async fn handle_clipboard_store_prompt(
         apply_clipboard_write_decision(state, verdict, selection, text).await;
         return;
     }
-    supersede_prompt_for_another(state, target).await;
     if state.clipboard_burst.outstanding_prompt.is_some() {
         defer_clipboard_write_during_prompt(state, selection, text);
         return;
@@ -12397,6 +12397,7 @@ async fn handle_clipboard_load(
     formatter: ClipboardReplyFormatter,
 ) {
     use scribe_common::config::ClipboardMode;
+    use scribe_common::protocol::ClipboardOp;
 
     if mobile_input_active(state).await {
         queue_empty_pty_reply(state, &formatter);
@@ -12416,7 +12417,21 @@ async fn handle_clipboard_load(
         queue_empty_pty_reply(state, &formatter);
         return;
     };
-    if policy_read == ClipboardMode::Prompt || !may_read_unasked(state, &target).await {
+    supersede_prompt_for_another(state, &target).await;
+    // What a device said for good about its own clipboard holds whatever
+    // this machine's policy says and whoever else is in the window.
+    if let Some(decision) = standing_clipboard_decision(state, &target, ClipboardOp::Read) {
+        let verdict = ClipboardVerdict { decision, to: Some(&target) };
+        apply_clipboard_read_decision(state, verdict, selection, formatter).await;
+        return;
+    }
+    // A read prompt still open is now `target`'s own, and its answer decides
+    // this read too: serving it unasked would go round the question on screen.
+    let asking = state.pending_clipboard_prompt.as_ref().map(|prompt| prompt.op);
+    if policy_read == ClipboardMode::Prompt
+        || asking == Some(ClipboardOp::Read)
+        || !may_read_unasked(state, &target).await
+    {
         handle_clipboard_load_prompt(state, &target, selection, formatter).await;
     } else {
         forward_clipboard_read_to(state, &target, selection, formatter).await;
@@ -12447,7 +12462,9 @@ async fn may_read_unasked(state: &PtyReaderState, target: &SharedWriter) -> bool
 /// for a guest's clipboard in allow mode ([`may_read_unasked`]) (spec 010
 /// FR-016 / FR-017): defer onto the bounded queue when a same-op prompt is
 /// open, reuse the cached decision when still within the burst window,
-/// otherwise open a fresh prompt. Mirror of [`handle_clipboard_store_prompt`].
+/// otherwise open a fresh prompt. Mirror of [`handle_clipboard_store_prompt`],
+/// except that its caller has already asked for `target`'s standing answer and
+/// ended a prompt waiting on anyone else.
 async fn handle_clipboard_load_prompt(
     state: &mut PtyReaderState,
     target: &SharedWriter,
@@ -12456,12 +12473,6 @@ async fn handle_clipboard_load_prompt(
 ) {
     use scribe_common::protocol::ClipboardOp;
 
-    if let Some(decision) = standing_clipboard_decision(state, target, ClipboardOp::Read) {
-        let verdict = ClipboardVerdict { decision, to: Some(target) };
-        apply_clipboard_read_decision(state, verdict, selection, formatter).await;
-        return;
-    }
-    supersede_prompt_for_another(state, target).await;
     if state.clipboard_burst.outstanding_prompt.is_some() {
         defer_clipboard_read_during_prompt(state, selection, &formatter);
         return;

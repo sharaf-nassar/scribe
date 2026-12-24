@@ -81,7 +81,7 @@ async fn exit_gate(fixture: &TransferFixture) -> Arc<SessionExitGate> {
 }
 
 /// Whether the program is sent anything within [`SILENCE`].
-async fn program_hears_nothing(program: &mut scribe_pty::async_fd::AsyncPtyFd) -> bool {
+pub(super) async fn program_hears_nothing(program: &mut scribe_pty::async_fd::AsyncPtyFd) -> bool {
     timeout(SILENCE, program.read(&mut [0u8; 16])).await.is_err()
 }
 

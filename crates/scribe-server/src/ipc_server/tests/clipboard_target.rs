@@ -9,7 +9,7 @@
 
 use super::reader_replies::{
     Asked, Controller, LAPTOP, READ, WRITE, expect_empty_clipboard_replies, program,
-    prompt_for_everything, reload_clipboard_policy,
+    program_hears_nothing, prompt_for_everything, reload_clipboard_policy,
 };
 use super::*;
 use scribe_common::config::{ClipboardMode, ClipboardPolicyConfig};
@@ -105,10 +105,13 @@ pub(super) fn adopted(
     })
 }
 
+/// Copies and reads allowed. No burst window, so nothing but a standing answer
+/// can stand in for a prompt.
 pub(super) fn allowing() -> ClipboardPolicyConfig {
     ClipboardPolicyConfig {
         read_mode: ClipboardMode::Allow,
         write_mode: ClipboardMode::Allow,
+        burst_window_ms: 0,
         ..ClipboardPolicyConfig::default()
     }
 }
@@ -432,4 +435,92 @@ async fn a_remotes_parked_answer_is_withheld_once_its_share_has_ended() {
         drop(busy);
         expect_empty_clipboard_replies(&mut program, 1).await;
     }
+}
+
+/// "Always deny" is a device's word about its own clipboard, and no "allow" of
+/// this machine's overrides it, also not once the device has the window to
+/// itself and would otherwise be read under that policy.
+// @lat: [[server#Sessions#Clipboard Gating#Who a request goes to]]
+#[tokio::test]
+async fn a_devices_always_deny_outlasts_the_owning_machine_in_the_window() {
+    // The policy allowed reads all along, and the device was asked as a guest.
+    let Adopted { fixture, mut program, mut laptop, owner } = adopted(allowing()).await;
+    program.write_all(READ).await.unwrap();
+    laptop.answers(ClipboardDecision::AlwaysDeny).await;
+    expect_empty_clipboard_replies(&mut program, 1).await;
+    detach_client_window(owner.window_id, &fixture.server, &owner.writer, false).await;
+    program.write_all(READ).await.unwrap();
+    expect_empty_clipboard_replies(&mut program, 1).await;
+    assert!(laptop.is_left_alone().await, "the policy overrode the device's \"always deny\"");
+}
+
+/// The same when the "allow" came later, from the owning machine's user
+/// answering "always" about their own clipboard.
+// @lat: [[server#Sessions#Clipboard Gating#Who a request goes to]]
+#[tokio::test]
+async fn the_owners_always_allow_does_not_lift_a_devices_always_deny() {
+    let Adopted { fixture, mut program, mut laptop, mut owner } =
+        adopted(prompt_for_everything()).await;
+    program.write_all(READ).await.unwrap();
+    laptop.answers(ClipboardDecision::AlwaysDeny).await;
+    expect_empty_clipboard_replies(&mut program, 1).await;
+    owner.types(fixture.left_session).await;
+    program.write_all(READ).await.unwrap();
+    owner.answers(ClipboardDecision::AlwaysAllow).await;
+    assert_eq!(owner.asked().await, Asked::Read);
+
+    // Its client leaves without having answered that read, which ends empty.
+    detach_client_window(owner.window_id, &fixture.server, &owner.writer, false).await;
+    expect_empty_clipboard_replies(&mut program, 1).await;
+    program.write_all(READ).await.unwrap();
+    expect_empty_clipboard_replies(&mut program, 1).await;
+    assert!(laptop.is_left_alone().await, "the owner's \"always\" overrode the device's");
+}
+
+/// A guest is asked and walks away, and the program's next paste is for
+/// someone at the owning machine, whose clipboard needs no asking. The guest's
+/// question ends there: its late "allow" must not have the program told the
+/// guest's clipboard after, and as if in answer to, a later request.
+// @lat: [[server#Sessions#Clipboard Gating#Who a request goes to]]
+#[tokio::test]
+async fn a_read_served_elsewhere_unasked_ends_the_guests_prompt() {
+    let Adopted { fixture, mut program, mut laptop, mut owner } = adopted(allowing()).await;
+    program.write_all(READ).await.unwrap();
+    let Asked::Prompt(guests) = laptop.asked().await else { panic!("not prompted") };
+
+    owner.types(fixture.left_session).await;
+    program.write_all(READ).await.unwrap();
+    expect_empty_clipboard_replies(&mut program, 1).await;
+    let request_id = next_frame_matching(&mut owner.client, |frame| match frame {
+        ServerMessage::ClipboardBridgeReadRequest { request_id, .. } => Some(request_id),
+        _ => None,
+    })
+    .await;
+    let payload = Ok("mine".to_owned());
+    owner.sends(ClientMessage::ClipboardBridgeReadReply { request_id, payload }).await;
+    program_reads(&mut program, b"bWluZQ==\x07").await;
+
+    let decision = ClipboardDecision::AllowOnce;
+    laptop.sends(ClientMessage::ClipboardPromptResponse { request_id: guests, decision }).await;
+    assert!(laptop.is_left_alone().await, "a question that was over was still answered");
+    assert!(program_hears_nothing(&mut program).await, "one request got two replies");
+}
+
+/// The owning machine's client leaves with the remote's prompt still on
+/// screen. The window is the remote's alone now and the policy would read it
+/// unasked, but its user is being asked: the next read waits for that answer.
+// @lat: [[server#Sessions#Clipboard Gating#Who a request goes to]]
+#[tokio::test]
+async fn a_read_waits_for_the_prompt_already_on_the_same_screen() {
+    let Adopted { fixture, mut program, mut laptop, owner } = adopted(allowing()).await;
+    program.write_all(READ).await.unwrap();
+    let Asked::Prompt(request_id) = laptop.asked().await else { panic!("not prompted") };
+    detach_client_window(owner.window_id, &fixture.server, &owner.writer, false).await;
+
+    program.write_all(READ).await.unwrap();
+    assert!(laptop.is_left_alone().await, "read unasked with the question still on screen");
+    let decision = ClipboardDecision::DenyOnce;
+    laptop.sends(ClientMessage::ClipboardPromptResponse { request_id, decision }).await;
+    expect_empty_clipboard_replies(&mut program, 2).await;
+    assert!(program_hears_nothing(&mut program).await, "a request got more than one reply");
 }
