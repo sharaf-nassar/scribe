@@ -19,8 +19,11 @@ use scribe_common::protocol::{
     LayoutDirection, PaneTreeNode, WorkspaceTreeEdge, WorkspaceTreeError, WorkspaceTreeNode,
 };
 
+use crate::divider;
 use crate::layout::{
-    FocusDirection, LayoutNode, LayoutTree, PaneId, Rect, SplitDirection, alloc_pane_id,
+    FocusDirection, LayoutNode, LayoutTree, PaneId, Rect, SplitDirection, SplitNode, SplitView,
+    alloc_pane_id, candidate_distance, clamp_ratio, equalize, first_leaf, set_ratio_between,
+    wrapped_candidate_distance,
 };
 use crate::workspace_drag::WorkspaceDropZone;
 
@@ -43,6 +46,26 @@ pub enum WindowNode {
     Workspace(WorkspaceSlot),
     /// A split dividing space between two workspace sub-trees.
     Split { direction: SplitDirection, ratio: f32, first: Box<WindowNode>, second: Box<WindowNode> },
+}
+
+/// The window tree's leaves are whole slots; the split rules it shares with
+/// the pane tree only need the workspace id that names one.
+impl SplitNode for WindowNode {
+    type LeafId = WorkspaceId;
+
+    fn view(&self) -> SplitView<'_, Self> {
+        match self {
+            Self::Workspace(slot) => SplitView::Leaf(slot.workspace_id),
+            Self::Split { first, second, .. } => SplitView::Split(first, second),
+        }
+    }
+
+    fn split_mut(&mut self) -> Option<(&mut f32, &mut Self, &mut Self)> {
+        match self {
+            Self::Workspace(_) => None,
+            Self::Split { ratio, first, second, .. } => Some((ratio, first, second)),
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -539,37 +562,9 @@ fn collect_workspace_rects(node: &WindowNode, rect: Rect, out: &mut Vec<(Workspa
     match node {
         WindowNode::Workspace(slot) => out.push((slot.workspace_id, rect)),
         WindowNode::Split { direction, ratio, first, second } => {
-            let (r1, r2) = split_rect(rect, *direction, *ratio);
+            let (r1, r2) = rect.split(*direction, *ratio);
             collect_workspace_rects(first, r1, out);
             collect_workspace_rects(second, r2, out);
-        }
-    }
-}
-
-/// Divide a rect into two sub-rects along the given direction.
-fn split_rect(rect: Rect, direction: SplitDirection, ratio: f32) -> (Rect, Rect) {
-    match direction {
-        SplitDirection::Horizontal => {
-            let left_w = rect.width * ratio;
-            let first = Rect { x: rect.x, y: rect.y, width: left_w, height: rect.height };
-            let second = Rect {
-                x: rect.x + left_w,
-                y: rect.y,
-                width: rect.width - left_w,
-                height: rect.height,
-            };
-            (first, second)
-        }
-        SplitDirection::Vertical => {
-            let top_h = rect.height * ratio;
-            let first = Rect { x: rect.x, y: rect.y, width: rect.width, height: top_h };
-            let second = Rect {
-                x: rect.x,
-                y: rect.y + top_h,
-                width: rect.width,
-                height: rect.height - top_h,
-            };
-            (first, second)
         }
     }
 }
@@ -728,7 +723,7 @@ fn node_from_tree(tree: &WorkspaceTreeNode) -> WindowNode {
         }),
         WorkspaceTreeNode::Split { direction, ratio, first, second } => WindowNode::Split {
             direction: direction_from_protocol(*direction),
-            ratio: ratio.clamp(0.1, 0.9),
+            ratio: clamp_ratio(*ratio),
             first: Box::new(node_from_tree(first)),
             second: Box::new(node_from_tree(second)),
         },
@@ -828,7 +823,7 @@ pub fn pane_tree_to_layout_node(tree: &PaneTreeNode) -> (LayoutNode, Vec<(Sessio
             (
                 LayoutNode::Split {
                     direction: direction_from_protocol(*direction),
-                    ratio: ratio.clamp(0.1, 0.9),
+                    ratio: clamp_ratio(*ratio),
                     first: Box::new(first_node),
                     second: Box::new(second_node),
                 },
@@ -842,11 +837,8 @@ pub fn pane_tree_to_layout_node(tree: &PaneTreeNode) -> (LayoutNode, Vec<(Sessio
 // Workspace divider support
 // ---------------------------------------------------------------------------
 
-/// Divider line thickness in pixels (matches pane divider).
-const WORKSPACE_DIVIDER_THICKNESS: f32 = 1.0;
-
-/// Hit-test tolerance: mouse within this many pixels counts as on the divider.
-const WORKSPACE_HIT_TOLERANCE: f32 = 4.0;
+// A workspace divider is the same seam a pane divider is, one level up: its
+// line, its pointer target and its drag-to-ratio math are `crate::divider`'s.
 
 /// A divider between two workspace regions, positioned in pixel coordinates.
 pub struct WorkspaceDivider {
@@ -890,21 +882,12 @@ pub fn hit_test_workspace_divider(
 
 /// Return the full pointer target around a workspace divider line.
 pub fn workspace_divider_hit_rect(divider: &WorkspaceDivider) -> Rect {
-    let r = &divider.rect;
-    Rect {
-        x: r.x - WORKSPACE_HIT_TOLERANCE,
-        y: r.y - WORKSPACE_HIT_TOLERANCE,
-        width: r.width + WORKSPACE_HIT_TOLERANCE * 2.0,
-        height: r.height + WORKSPACE_HIT_TOLERANCE * 2.0,
-    }
+    divider::hit_rect(&divider.rect)
 }
 
 /// Create a `WorkspaceDividerDrag` from a workspace divider.
 pub fn start_workspace_drag(divider: &WorkspaceDivider) -> WorkspaceDividerDrag {
-    let (parent_extent, parent_origin) = match divider.direction {
-        SplitDirection::Horizontal => (divider.parent_rect.width, divider.parent_rect.x),
-        SplitDirection::Vertical => (divider.parent_rect.height, divider.parent_rect.y),
-    };
+    let (parent_extent, parent_origin) = divider.parent_rect.along(divider.direction);
     WorkspaceDividerDrag {
         first_workspace: divider.first_workspace,
         second_workspace: divider.second_workspace,
@@ -918,11 +901,7 @@ pub fn start_workspace_drag(divider: &WorkspaceDivider) -> WorkspaceDividerDrag 
 ///
 /// `mouse_pos` is the x or y coordinate depending on direction.
 pub fn workspace_drag_ratio(drag: &WorkspaceDividerDrag, mouse_pos: f32) -> f32 {
-    if drag.parent_extent <= 0.0 {
-        return 0.5;
-    }
-    let relative = mouse_pos - drag.parent_origin;
-    (relative / drag.parent_extent).clamp(0.1, 0.9)
+    divider::ratio_at(drag.parent_extent, drag.parent_origin, mouse_pos)
 }
 
 impl WindowLayout {
@@ -947,13 +926,13 @@ impl WindowLayout {
         second_ws: WorkspaceId,
         new_ratio: f32,
     ) -> bool {
-        set_workspace_ratio_in(&mut self.root, first_ws, second_ws, new_ratio)
+        set_ratio_between(&mut self.root, first_ws, second_ws, new_ratio)
     }
 
     /// Reset every split ratio so all workspace regions get equal space,
     /// weighting each split by the leaf count on either side.
     pub fn equalize_all_workspace_ratios(&mut self) {
-        equalize_workspace_node(&mut self.root);
+        equalize(&mut self.root);
     }
 }
 
@@ -967,11 +946,11 @@ fn collect_workspace_dividers_inner(
         return;
     };
 
-    let (r1, r2) = split_rect(rect, *direction, *ratio);
+    let (r1, r2) = rect.split(*direction, *ratio);
 
-    let divider_rect = workspace_divider_rect_between(&r1, *direction);
-    let first_workspace = first_leaf_workspace_of(first);
-    let second_workspace = first_leaf_workspace_of(second);
+    let divider_rect = divider::divider_rect_between(&r1, *direction);
+    let first_workspace = first_leaf(&**first);
+    let second_workspace = first_leaf(&**second);
 
     out.push(WorkspaceDivider {
         rect: divider_rect,
@@ -985,152 +964,14 @@ fn collect_workspace_dividers_inner(
     collect_workspace_dividers_inner(second, r2, out);
 }
 
-/// Compute the first leaf workspace ID in a subtree (depth-first).
-fn first_leaf_workspace_of(node: &WindowNode) -> WorkspaceId {
-    match node {
-        WindowNode::Workspace(slot) => slot.workspace_id,
-        WindowNode::Split { first, .. } => first_leaf_workspace_of(first),
-    }
-}
-
-/// Compute the pixel rect of a workspace divider between two adjacent rects.
-fn workspace_divider_rect_between(r1: &Rect, direction: SplitDirection) -> Rect {
-    let half = WORKSPACE_DIVIDER_THICKNESS / 2.0;
-    match direction {
-        SplitDirection::Horizontal => {
-            let x = r1.x + r1.width - half;
-            Rect { x, y: r1.y, width: WORKSPACE_DIVIDER_THICKNESS, height: r1.height }
-        }
-        SplitDirection::Vertical => {
-            let y = r1.y + r1.height - half;
-            Rect { x: r1.x, y, width: r1.width, height: WORKSPACE_DIVIDER_THICKNESS }
-        }
-    }
-}
-
 /// Check if a mouse position is within hit-test tolerance of a workspace divider.
 fn is_within_workspace_divider(divider: &WorkspaceDivider, mouse_x: f32, mouse_y: f32) -> bool {
-    let expanded = workspace_divider_hit_rect(divider);
-    mouse_x >= expanded.x
-        && mouse_x <= expanded.x + expanded.width
-        && mouse_y >= expanded.y
-        && mouse_y <= expanded.y + expanded.height
-}
-
-/// Find the split whose first subtree contains `first_ws` and whose second
-/// subtree contains `second_ws`, then update its ratio.
-fn set_workspace_ratio_in(
-    node: &mut WindowNode,
-    first_ws: WorkspaceId,
-    second_ws: WorkspaceId,
-    new_ratio: f32,
-) -> bool {
-    let WindowNode::Split { ratio, first, second, .. } = node else {
-        return false;
-    };
-
-    if contains_workspace(first, first_ws) && contains_workspace(second, second_ws) {
-        *ratio = new_ratio.clamp(0.1, 0.9);
-        return true;
-    }
-
-    set_workspace_ratio_in(first, first_ws, second_ws, new_ratio)
-        || set_workspace_ratio_in(second, first_ws, second_ws, new_ratio)
-}
-
-/// Return `true` if the given workspace ID exists anywhere in the subtree.
-fn contains_workspace(node: &WindowNode, target: WorkspaceId) -> bool {
-    match node {
-        WindowNode::Workspace(s) => s.workspace_id == target,
-        WindowNode::Split { first, second, .. } => {
-            contains_workspace(first, target) || contains_workspace(second, target)
-        }
-    }
-}
-
-/// Count the number of leaf (workspace) nodes in a subtree.
-fn count_workspace_leaves(node: &WindowNode) -> u32 {
-    match node {
-        WindowNode::Workspace(_) => 1,
-        WindowNode::Split { first, second, .. } => {
-            count_workspace_leaves(first) + count_workspace_leaves(second)
-        }
-    }
-}
-
-/// Recursively set split ratios so every leaf gets equal space.
-///
-/// For a split with `L` leaves on the left and `R` on the right, the ratio
-/// is set to `L / (L + R)`.  This ensures each leaf gets `1 / total_leaves`
-/// of the available space regardless of tree shape.
-fn equalize_workspace_node(node: &mut WindowNode) {
-    if let WindowNode::Split { ratio, first, second, .. } = node {
-        let left = count_workspace_leaves(first);
-        let right = count_workspace_leaves(second);
-        let left_f = f32::from(u16::try_from(left).unwrap_or(u16::MAX));
-        let total_f = f32::from(u16::try_from(left + right).unwrap_or(u16::MAX));
-        *ratio = left_f / total_f;
-        equalize_workspace_node(first);
-        equalize_workspace_node(second);
-    }
+    divider::hits(&divider.rect, mouse_x, mouse_y)
 }
 
 // ---------------------------------------------------------------------------
 // Workspace directional focus helpers
 // ---------------------------------------------------------------------------
-
-fn ranges_overlap_ws(a_start: f32, a_end: f32, b_start: f32, b_end: f32) -> bool {
-    a_start < b_end && b_start < a_end
-}
-
-fn workspace_candidate_distance(
-    current: Rect,
-    candidate: Rect,
-    direction: FocusDirection,
-) -> Option<f32> {
-    match direction {
-        FocusDirection::Right => {
-            let past_edge = candidate.x >= current.x + current.width - 1.0;
-            let y_overlap = ranges_overlap_ws(
-                current.y,
-                current.y + current.height,
-                candidate.y,
-                candidate.y + candidate.height,
-            );
-            (past_edge && y_overlap).then_some(candidate.x - (current.x + current.width))
-        }
-        FocusDirection::Left => {
-            let past_edge = candidate.x + candidate.width <= current.x + 1.0;
-            let y_overlap = ranges_overlap_ws(
-                current.y,
-                current.y + current.height,
-                candidate.y,
-                candidate.y + candidate.height,
-            );
-            (past_edge && y_overlap).then_some(current.x - (candidate.x + candidate.width))
-        }
-        FocusDirection::Down => {
-            let past_edge = candidate.y >= current.y + current.height - 1.0;
-            let x_overlap = ranges_overlap_ws(
-                current.x,
-                current.x + current.width,
-                candidate.x,
-                candidate.x + candidate.width,
-            );
-            (past_edge && x_overlap).then_some(candidate.y - (current.y + current.height))
-        }
-        FocusDirection::Up => {
-            let past_edge = candidate.y + candidate.height <= current.y + 1.0;
-            let x_overlap = ranges_overlap_ws(
-                current.x,
-                current.x + current.width,
-                candidate.x,
-                candidate.x + candidate.width,
-            );
-            (past_edge && x_overlap).then_some(current.y - (candidate.y + candidate.height))
-        }
-    }
-}
 
 fn best_workspace_candidate_in_direction(
     current_rect: Rect,
@@ -1143,7 +984,7 @@ fn best_workspace_candidate_in_direction(
         if id == current_id {
             continue;
         }
-        let Some(dist) = workspace_candidate_distance(current_rect, rect, direction) else {
+        let Some(dist) = candidate_distance(current_rect, rect, direction) else {
             continue;
         };
         if best.is_none_or(|(_, best_dist)| dist < best_dist) {
@@ -1165,9 +1006,7 @@ fn wrapped_workspace_candidate_in_direction(
         if id == current_id {
             continue;
         }
-        let Some(dist) =
-            wrapped_workspace_candidate_distance(current_rect, rect, direction, viewport)
-        else {
+        let Some(dist) = wrapped_candidate_distance(current_rect, rect, direction, viewport) else {
             continue;
         };
         if best.is_none_or(|(_, best_dist)| dist < best_dist) {
@@ -1175,55 +1014,6 @@ fn wrapped_workspace_candidate_in_direction(
         }
     }
     best.map(|(id, _)| id)
-}
-
-fn wrapped_workspace_candidate_distance(
-    current: Rect,
-    candidate: Rect,
-    direction: FocusDirection,
-    viewport: Rect,
-) -> Option<f32> {
-    let viewport_right = viewport.x + viewport.width;
-    let viewport_bottom = viewport.y + viewport.height;
-
-    match direction {
-        FocusDirection::Right => {
-            let y_overlap = ranges_overlap_ws(
-                current.y,
-                current.y + current.height,
-                candidate.y,
-                candidate.y + candidate.height,
-            );
-            y_overlap.then_some(candidate.x - viewport.x)
-        }
-        FocusDirection::Left => {
-            let y_overlap = ranges_overlap_ws(
-                current.y,
-                current.y + current.height,
-                candidate.y,
-                candidate.y + candidate.height,
-            );
-            y_overlap.then_some(viewport_right - (candidate.x + candidate.width))
-        }
-        FocusDirection::Down => {
-            let x_overlap = ranges_overlap_ws(
-                current.x,
-                current.x + current.width,
-                candidate.x,
-                candidate.x + candidate.width,
-            );
-            x_overlap.then_some(candidate.y - viewport.y)
-        }
-        FocusDirection::Up => {
-            let x_overlap = ranges_overlap_ws(
-                current.x,
-                current.x + current.width,
-                candidate.x,
-                candidate.x + candidate.width,
-            );
-            x_overlap.then_some(viewport_bottom - (candidate.y + candidate.height))
-        }
-    }
 }
 
 // ---------------------------------------------------------------------------

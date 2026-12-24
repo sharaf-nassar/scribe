@@ -78,6 +78,50 @@ impl Rect {
     pub fn contains(self, px: f32, py: f32) -> bool {
         px >= self.x && px < self.x + self.width && py >= self.y && py < self.y + self.height
     }
+
+    /// Divide this rect into the two sub-rects of a split: the first child
+    /// takes `ratio` of the extent along `direction`, the second the rest.
+    ///
+    /// The one place a split's geometry is computed. Pane rects, workspace
+    /// region rects and both kinds of divider all derive from it, so they
+    /// cannot disagree about where a seam is.
+    #[must_use]
+    pub fn split(self, direction: SplitDirection, ratio: f32) -> (Self, Self) {
+        match direction {
+            SplitDirection::Horizontal => {
+                let left_w = self.width * ratio;
+                let first = Self { x: self.x, y: self.y, width: left_w, height: self.height };
+                let second = Self {
+                    x: self.x + left_w,
+                    y: self.y,
+                    width: self.width - left_w,
+                    height: self.height,
+                };
+                (first, second)
+            }
+            SplitDirection::Vertical => {
+                let top_h = self.height * ratio;
+                let first = Self { x: self.x, y: self.y, width: self.width, height: top_h };
+                let second = Self {
+                    x: self.x,
+                    y: self.y + top_h,
+                    width: self.width,
+                    height: self.height - top_h,
+                };
+                (first, second)
+            }
+        }
+    }
+
+    /// This rect's extent and origin along a split's axis: width and `x` for
+    /// a side-by-side split, height and `y` for a stacked one.
+    #[must_use]
+    pub const fn along(self, direction: SplitDirection) -> (f32, f32) {
+        match direction {
+            SplitDirection::Horizontal => (self.width, self.x),
+            SplitDirection::Vertical => (self.height, self.y),
+        }
+    }
 }
 
 /// Which edges of a pane border the viewport (external edges).
@@ -175,11 +219,138 @@ pub enum LayoutNode {
     },
 }
 
-/// Minimum split ratio to prevent degenerate panes.
-const MIN_RATIO: f32 = 0.1;
+/// Minimum split ratio, so neither side of a split can be squeezed away.
+///
+/// The bounds hold for every split in the client: pane splits and workspace
+/// splits, whether the ratio comes from a divider drag, a restored layout or
+/// the wire. [`clamp_ratio`] applies them.
+pub const MIN_RATIO: f32 = 0.1;
 
-/// Maximum split ratio to prevent degenerate panes.
-const MAX_RATIO: f32 = 0.9;
+/// Maximum split ratio; see [`MIN_RATIO`].
+pub const MAX_RATIO: f32 = 0.9;
+
+/// Bring a split ratio inside `[MIN_RATIO, MAX_RATIO]`.
+#[must_use]
+pub const fn clamp_ratio(ratio: f32) -> f32 {
+    ratio.clamp(MIN_RATIO, MAX_RATIO)
+}
+
+/// One node of a binary split tree, as the rules both trees share see it.
+pub enum SplitView<'a, N: SplitNode> {
+    /// A leaf, by what names it.
+    Leaf(N::LeafId),
+    /// A split's first and second child.
+    Split(&'a N, &'a N),
+}
+
+/// A binary split tree whose leaves can be told apart by an id.
+///
+/// The pane tree ([`LayoutNode`]) and the workspace tree
+/// (`workspace_layout::WindowNode`) keep their own node types, because their
+/// leaves differ (a pane id, a whole workspace slot). What does not differ is
+/// every rule that only asks "which leaves are under this split": those are
+/// written once below against this trait.
+pub trait SplitNode: Sized {
+    /// What names a leaf: a pane id, a workspace id.
+    type LeafId: Copy + PartialEq;
+
+    /// This node as a leaf id or a pair of children.
+    fn view(&self) -> SplitView<'_, Self>;
+
+    /// This split's ratio and children, or `None` for a leaf.
+    fn split_mut(&mut self) -> Option<(&mut f32, &mut Self, &mut Self)>;
+}
+
+/// Whether the subtree under `node` has the leaf `target`.
+pub fn contains_leaf<N: SplitNode>(node: &N, target: N::LeafId) -> bool {
+    match node.view() {
+        SplitView::Leaf(id) => id == target,
+        SplitView::Split(first, second) => {
+            contains_leaf(first, target) || contains_leaf(second, target)
+        }
+    }
+}
+
+/// The first leaf under `node`, depth-first.
+pub fn first_leaf<N: SplitNode>(node: &N) -> N::LeafId {
+    match node.view() {
+        SplitView::Leaf(id) => id,
+        SplitView::Split(first, _) => first_leaf(first),
+    }
+}
+
+/// How many leaves are under `node`.
+pub fn leaf_count<N: SplitNode>(node: &N) -> u32 {
+    match node.view() {
+        SplitView::Leaf(_) => 1,
+        SplitView::Split(first, second) => leaf_count(first) + leaf_count(second),
+    }
+}
+
+/// Find the split that holds `first` in its first subtree and `second` in
+/// its second, and set its ratio to `new_ratio`, clamped by [`clamp_ratio`].
+/// Returns whether such a split exists.
+///
+/// A leaf on each side names exactly one split. One leaf does not: it is the
+/// first leaf of every split nested along its edge, so a rule keyed on it
+/// alone resizes an inner split when an outer divider is dragged. That is the
+/// bug this rule replaced, first in the workspace tree and later in the pane
+/// tree; there is one copy now so it cannot be fixed in one tree only.
+pub fn set_ratio_between<N: SplitNode>(
+    node: &mut N,
+    first: N::LeafId,
+    second: N::LeafId,
+    new_ratio: f32,
+) -> bool {
+    let Some((ratio, first_child, second_child)) = node.split_mut() else {
+        return false;
+    };
+
+    if contains_leaf(&*first_child, first) && contains_leaf(&*second_child, second) {
+        *ratio = clamp_ratio(new_ratio);
+        return true;
+    }
+
+    set_ratio_between(first_child, first, second, new_ratio)
+        || set_ratio_between(second_child, first, second, new_ratio)
+}
+
+/// Recursively set split ratios so every leaf gets equal space.
+///
+/// For a split with `L` leaves on the left and `R` on the right, the ratio
+/// is set to `L / (L + R)`.  This ensures each leaf gets `1 / total_leaves`
+/// of the available space regardless of tree shape.
+pub fn equalize<N: SplitNode>(node: &mut N) {
+    let Some((ratio, first, second)) = node.split_mut() else {
+        return;
+    };
+
+    let left = leaf_count(&*first);
+    let right = leaf_count(&*second);
+    let left_f = f32::from(u16::try_from(left).unwrap_or(u16::MAX));
+    let total_f = f32::from(u16::try_from(left + right).unwrap_or(u16::MAX));
+    *ratio = left_f / total_f;
+    equalize(first);
+    equalize(second);
+}
+
+impl SplitNode for LayoutNode {
+    type LeafId = PaneId;
+
+    fn view(&self) -> SplitView<'_, Self> {
+        match self {
+            Self::Leaf(id) => SplitView::Leaf(*id),
+            Self::Split { first, second, .. } => SplitView::Split(first, second),
+        }
+    }
+
+    fn split_mut(&mut self) -> Option<(&mut f32, &mut Self, &mut Self)> {
+        match self {
+            Self::Leaf(_) => None,
+            Self::Split { ratio, first, second, .. } => Some((ratio, first, second)),
+        }
+    }
+}
 
 /// Default ratio for new splits.
 const DEFAULT_RATIO: f32 = 0.5;
@@ -274,12 +445,12 @@ impl LayoutTree {
     /// The ratio is clamped to `[MIN_RATIO, MAX_RATIO]`. Returns `true` if the
     /// split was found and the ratio was set, `false` otherwise.
     pub fn set_ratio_between(&mut self, first: PaneId, second: PaneId, new_ratio: f32) -> bool {
-        set_ratio_node(&mut self.root, first, second, new_ratio)
+        set_ratio_between(&mut self.root, first, second, new_ratio)
     }
 
     /// Set every split node's ratio to `DEFAULT_RATIO` (0.5).
     pub fn equalize_all_ratios(&mut self) {
-        equalize_node(&mut self.root);
+        equalize(&mut self.root);
     }
 
     /// Find the nearest pane in the given direction from `current`.
@@ -295,7 +466,7 @@ impl LayoutTree {
         direction: FocusDirection,
         rects: &[(PaneId, Rect, PaneEdges)],
     ) -> Option<PaneId> {
-        if !contains_pane(&self.root, current) {
+        if !contains_leaf(&self.root, current) {
             return None;
         }
         let current_rect = rects.iter().find(|(id, _, _)| *id == current).map(|(_, r, _)| r)?;
@@ -318,38 +489,10 @@ fn collect_rects(
     match node {
         LayoutNode::Leaf(id) => out.push((*id, rect, edges)),
         LayoutNode::Split { direction, ratio, first, second } => {
-            let (r1, r2) = split_rect(rect, *direction, *ratio);
+            let (r1, r2) = rect.split(*direction, *ratio);
             let (e1, e2) = split_edges(edges, *direction);
             collect_rects(first, r1, e1, out);
             collect_rects(second, r2, e2, out);
-        }
-    }
-}
-
-/// Divide a rect into two sub-rects along the given direction.
-fn split_rect(rect: Rect, direction: SplitDirection, ratio: f32) -> (Rect, Rect) {
-    match direction {
-        SplitDirection::Horizontal => {
-            let left_w = rect.width * ratio;
-            let first = Rect { x: rect.x, y: rect.y, width: left_w, height: rect.height };
-            let second = Rect {
-                x: rect.x + left_w,
-                y: rect.y,
-                width: rect.width - left_w,
-                height: rect.height,
-            };
-            (first, second)
-        }
-        SplitDirection::Vertical => {
-            let top_h = rect.height * ratio;
-            let first = Rect { x: rect.x, y: rect.y, width: rect.width, height: top_h };
-            let second = Rect {
-                x: rect.x,
-                y: rect.y + top_h,
-                width: rect.width,
-                height: rect.height - top_h,
-            };
-            (first, second)
         }
     }
 }
@@ -459,80 +602,23 @@ fn cycle_pane(leaves: &[PaneId], current: PaneId) -> PaneId {
     )
 }
 
-/// Check whether `node` contains a leaf with `target`.
-fn contains_pane(node: &LayoutNode, target: PaneId) -> bool {
-    match node {
-        LayoutNode::Leaf(id) => *id == target,
-        LayoutNode::Split { first, second, .. } => {
-            contains_pane(first, target) || contains_pane(second, target)
-        }
-    }
-}
-
-/// Recursively find the split with `first_pane` in its first subtree and
-/// `second_pane` in its second, and set its ratio to `new_ratio`, clamping to
-/// `[MIN_RATIO, MAX_RATIO]`.
-fn set_ratio_node(
-    node: &mut LayoutNode,
-    first_pane: PaneId,
-    second_pane: PaneId,
-    new_ratio: f32,
-) -> bool {
-    let LayoutNode::Split { ratio, first, second, .. } = node else {
-        return false;
-    };
-
-    if contains_pane(first, first_pane) && contains_pane(second, second_pane) {
-        *ratio = new_ratio.clamp(MIN_RATIO, MAX_RATIO);
-        return true;
-    }
-
-    set_ratio_node(first, first_pane, second_pane, new_ratio)
-        || set_ratio_node(second, first_pane, second_pane, new_ratio)
-}
-
-/// Count the number of leaf (pane) nodes in a subtree.
-fn count_pane_leaves(node: &LayoutNode) -> u32 {
-    match node {
-        LayoutNode::Leaf(_) => 1,
-        LayoutNode::Split { first, second, .. } => {
-            count_pane_leaves(first) + count_pane_leaves(second)
-        }
-    }
-}
-
-/// Recursively set split ratios so every leaf pane gets equal space.
-///
-/// For a split with `L` leaves on the left and `R` on the right, the ratio
-/// is set to `L / (L + R)`.  This ensures each pane gets `1 / total_panes`
-/// of the available space regardless of tree shape.
-fn equalize_node(node: &mut LayoutNode) {
-    let LayoutNode::Split { ratio, first, second, .. } = node else {
-        return;
-    };
-
-    let left = count_pane_leaves(first);
-    let right = count_pane_leaves(second);
-    let left_f = f32::from(u16::try_from(left).unwrap_or(u16::MAX));
-    let total_f = f32::from(u16::try_from(left + right).unwrap_or(u16::MAX));
-    *ratio = left_f / total_f;
-    equalize_node(first);
-    equalize_node(second);
-}
-
 // ---------------------------------------------------------------------------
 // Directional focus helpers
 // ---------------------------------------------------------------------------
 
 /// Return `true` when the closed interval `[a_start, a_end]` overlaps with
 /// `[b_start, b_end]` by a non-zero amount.
-fn ranges_overlap(a_start: f32, a_end: f32, b_start: f32, b_end: f32) -> bool {
+pub(crate) fn ranges_overlap(a_start: f32, a_end: f32, b_start: f32, b_end: f32) -> bool {
     a_start < b_end && b_start < a_end
 }
 
 /// Score a candidate pane for directional focus and return the movement-axis
 /// distance if the candidate satisfies the spatial constraints.
-fn candidate_distance(current: Rect, candidate: Rect, direction: FocusDirection) -> Option<f32> {
+pub(crate) fn candidate_distance(
+    current: Rect,
+    candidate: Rect,
+    direction: FocusDirection,
+) -> Option<f32> {
     match direction {
         FocusDirection::Right => {
             let past_edge = candidate.x >= current.x + current.width - 1.0;
@@ -639,7 +725,7 @@ fn rect_bounds(rects: &[(PaneId, Rect, PaneEdges)]) -> Option<Rect> {
     Some(Rect { x: min_x, y: min_y, width: max_x - min_x, height: max_y - min_y })
 }
 
-fn wrapped_candidate_distance(
+pub(crate) fn wrapped_candidate_distance(
     current: Rect,
     candidate: Rect,
     direction: FocusDirection,
