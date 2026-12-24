@@ -152,6 +152,8 @@ Both paths rejoin semicolon-separated OSC parameters, so `\e]2;alpha;beta\e\\` a
 
 Server-side PTY replies reuse alacritty_terminal callbacks so standard terminal probes are answered from the live session state instead of ad-hoc parsers.
 
+The answers are queued and written from the reader's loop, so a program that is not reading its input cannot park the reader; see [[server#Sessions#Reader replies]].
+
 `Event::PtyWrite` covers device attributes, cursor-position reports, mode reports, and kitty keyboard protocol replies emitted by alacritty_terminal. `Event::ColorRequest` resolves dynamic color queries against the configured Scribe theme when no runtime override exists, so OSC 4/10/11/12 style palette requests return the actual ANSI, foreground, background, or cursor colours instead of black fallbacks.
 
 The theme comes from the cached config snapshot, not a fresh load and parse per query, so a 256-index OSC 4 probe costs one config read the first time the process answers a colour query and zero disk reads after that. `ConfigReloaded` drops the snapshot, so a theme edit is reflected by the next query without a server restart.

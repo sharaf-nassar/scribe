@@ -6,6 +6,7 @@ mod message_policy;
 mod mobile_control;
 mod output;
 mod pty_input;
+mod pty_replies;
 mod remote_policy;
 mod session_access;
 mod session_handles;
@@ -115,6 +116,7 @@ pub use output::{
 };
 use output::{RepairTarget, keep_batch_cost, shutdown_output_queue};
 use pty_input::{LegacyInputData, LegacyInputHandles};
+use pty_replies::{ClipboardReply, PtyReplies, PtyReply};
 use remote_policy::{RemoteAccess, remote_access};
 use session_handles::SessionHandles;
 
@@ -939,6 +941,10 @@ struct PtyReaderState {
     /// a session being handed to a successor stops consuming its PTY (see
     /// [`crate::session_exit::ReaderPause`]).
     pause: PauseWaiter,
+    /// What this reader owes the program: terminal query answers queued for
+    /// the PTY and written from the read loop, so the reader is never parked
+    /// on a program that is not reading its input.
+    replies: PtyReplies,
     /// Where this reader is in the settle that precedes a park. See
     /// [`settle_then_park`].
     pause_settle: PauseSettle,
@@ -8319,6 +8325,7 @@ fn spawn_pty_reader(inputs: PtyReaderInputs, runtime: SessionRuntimeContext<'_>)
         pty_read: inputs.pty_read,
         cancel: exit_gate.subscribe(),
         pause: exit_gate.subscribe_pause(),
+        replies: PtyReplies::new(inputs.ids.session, Arc::clone(&inputs.handles.pty_write)),
         pause_settle: PauseSettle::Idle,
         handles: inputs.handles,
         ansi_processor: inputs.ansi_processor,
@@ -11648,25 +11655,52 @@ impl PauseSettle {
 /// this task simply ends with the process. Cancellation still wins, so a
 /// close or shutdown that lands during a pause stops the reader through the
 /// ordinary exit funnel instead of waiting on a resume that may never come.
+///
+/// # Answers owed to the program
+///
+/// The acknowledgement also means this reader writes nothing to the PTY until
+/// it is resumed. Once the successor acknowledges, the session is its to
+/// type into, and an answer arriving late from this process would land in
+/// the middle of that input. So the answers still queued in [`PtyReplies`]
+/// get the settle to go out, and no longer: after the stream has gone quiet
+/// they have what is left of [`PAUSE_SETTLE_MAX`], with nothing more read. A
+/// program that is not reading its input therefore cannot hold the park up.
+/// What has not gone out by then stays in the queue, untouched while parked:
+/// a failed handoff resumes the reader and they are written, and a committed
+/// one loses them with this process, which is what became of an answer still
+/// in flight at a handoff before there was a queue. A reader that skips the
+/// settle, because it already acknowledged or the handoff stopped waiting
+/// for it, writes nothing on its way to the park either.
+///
+/// [`PtyReplies::hold`] runs before the acknowledgement so that a parked
+/// reader does not sit on the PTY writer: keystrokes still reach the program
+/// during the pause. The one exception is an answer the PTY took only part
+/// of, which keeps the writer until a resume so that nothing can land inside
+/// it.
 async fn settle_then_park(state: &mut PtyReaderState, buf: &mut [u8]) -> PtyReadAction {
     // A reader the handoff has stopped waiting for was snapshotted without
     // its acknowledgement. Whatever it reads now is lost to the successor,
     // and after the ACK it would be reading the successor's PTY, so it skips
     // the settle and goes to rest at once.
+    let now = tokio::time::Instant::now();
     let settle_left = if state.handles.exit_gate.is_pause_wait_abandoned() {
         std::time::Duration::ZERO
     } else {
-        state.pause_settle.remaining(tokio::time::Instant::now())
+        state.pause_settle.remaining(now)
     };
     if !settle_left.is_zero() {
         let quiet_gap = settle_left.min(PAUSE_SETTLE_QUIET_GAP);
         let read = tokio::select! {
             () = state.cancel.cancelled() => return PtyReadAction::End(ReaderStop::Cancelled),
             () = state.pause.resumed() => return PtyReadAction::Continue,
+            () = state.replies.written() => return PtyReadAction::Continue,
             read = tokio::time::timeout(quiet_gap, read_pty_bytes(&mut state.pty_read, buf)) => read,
         };
         if let Ok(read_result) = read {
             return read_action(state, read_result);
+        }
+        if let Some(interrupted) = write_replies_until(state, now + settle_left).await {
+            return interrupted;
         }
     }
 
@@ -11677,13 +11711,37 @@ async fn settle_then_park(state: &mut PtyReaderState, buf: &mut [u8]) -> PtyRead
     // Spent before the acknowledgement goes up and not restored on the way
     // out: see `PauseSettle::Spent`.
     state.pause_settle = PauseSettle::Spent;
+    state.replies.hold();
     state.handles.exit_gate.set_reader_parked(true);
+    // No arm here writes: see "Answers owed to the program" above.
     let action = tokio::select! {
         () = state.cancel.cancelled() => PtyReadAction::End(ReaderStop::Cancelled),
         () = state.pause.resumed() => PtyReadAction::Continue,
     };
     state.handles.exit_gate.set_reader_parked(false);
     action
+}
+
+/// Give the answers still owed to the program until `settle_end` to reach the
+/// PTY, reading nothing. Returns the action to take when the session was
+/// cancelled or the pause lifted first, and `None` when the reader should go
+/// on to park, with whatever was not written still queued.
+async fn write_replies_until(
+    state: &mut PtyReaderState,
+    settle_end: tokio::time::Instant,
+) -> Option<PtyReadAction> {
+    let out_of_time = tokio::time::sleep_until(settle_end);
+    tokio::pin!(out_of_time);
+    while !state.replies.is_idle() && !state.handles.exit_gate.is_pause_wait_abandoned() {
+        tokio::select! {
+            biased;
+            () = state.cancel.cancelled() => return Some(PtyReadAction::End(ReaderStop::Cancelled)),
+            () = state.pause.resumed() => return Some(PtyReadAction::Continue),
+            () = &mut out_of_time => break,
+            () = state.replies.written() => {}
+        }
+    }
+    None
 }
 
 /// Apply the bytes a synchronized update is still buffering and leave sync
@@ -11714,17 +11772,19 @@ async fn flush_pending_sync_update(state: &mut PtyReaderState) {
 }
 
 /// Race a PTY read against the reader's cancellation signal, the handoff pause
-/// request, the optional ANSI sync-timeout sleep, and the OSC 52
-/// [`ClipboardCommand`] channel. Returns `Some(read_result)` when the PTY
-/// produced bytes (or an error/EOF) or the reader was cancelled, and `None`
-/// when a pause was requested, the sync timeout fired, or a clipboard command
-/// was consumed — all "continue the outer loop" signals for
+/// request, the optional ANSI sync-timeout sleep, the OSC 52
+/// [`ClipboardCommand`] channel, and the answers still owed to the program
+/// ([`PtyReplies`]). Returns `Some(read_result)` when the PTY produced bytes
+/// (or an error/EOF) or the reader was cancelled, and `None` when a pause was
+/// requested, the sync timeout fired, a clipboard command was consumed, or an
+/// owed answer was written — all "continue the outer loop" signals for
 /// [`next_pty_read_action`], which settles and parks on a requested pause
 /// before it comes back here.
 ///
 /// Every branch is cancel-safe (`AsyncReadExt::read`,
-/// [`next_clipboard_command`], `sleep_until`, and the gate's `watch`-backed
-/// waiters), so losing a race never drops a wakeup or a byte.
+/// [`next_clipboard_command`], `sleep_until`, [`PtyReplies::written`], and the
+/// gate's `watch`-backed waiters), so losing a race never drops a wakeup or a
+/// byte.
 async fn select_pty_read_or_clipboard(
     state: &mut PtyReaderState,
     buf: &mut [u8],
@@ -11739,6 +11799,7 @@ async fn select_pty_read_or_clipboard(
             }
             () = state.cancel.cancelled() => Some(ReadResult::Cancelled),
             () = state.pause.requested() => None,
+            () = state.replies.written() => None,
             result = read_pty_bytes(&mut state.pty_read, buf) => Some(result),
             cmd = next_clipboard_command(&mut state.clipboard_command_rx) => {
                 handle_clipboard_command(state, cmd).await;
@@ -11749,6 +11810,7 @@ async fn select_pty_read_or_clipboard(
         tokio::select! {
             () = state.cancel.cancelled() => Some(ReadResult::Cancelled),
             () = state.pause.requested() => None,
+            () = state.replies.written() => None,
             result = read_pty_bytes(&mut state.pty_read, buf) => Some(result),
             cmd = next_clipboard_command(&mut state.clipboard_command_rx) => {
                 handle_clipboard_command(state, cmd).await;
@@ -11940,7 +12002,7 @@ async fn process_pty_chunk(state: &mut PtyReaderState, bytes: &[u8]) {
     for reply in replies {
         debug!(session_id = %state.session_id, sequence = reply.sequence.0,
             bytes = reply.bytes.len(), "writing terminal image reply to PTY");
-        write_term_response(&state.handles.pty_write, state.session_id, &reply.bytes).await;
+        send_pty_reply(state, PtyReply::Bytes(reply.bytes)).await;
     }
 
     maybe_capture_preserved_ai_scrollback_baseline(state).await;
@@ -12257,10 +12319,7 @@ async fn deliver_focus_state_when_reporting_enables(state: &mut PtyReaderState) 
         focused,
         "focus reporting enabled; delivering current focus state"
     );
-    let mut pty_write = state.handles.pty_write.lock().await;
-    if let Err(e) = pty_write.write_all(event).await {
-        debug!("initial focus event write failed: {e}");
-    }
+    send_pty_reply(state, PtyReply::Bytes(event.to_vec())).await;
 }
 
 const FOCUS_GAINED: &[u8] = b"\x1b[I";
@@ -12766,8 +12825,7 @@ async fn handle_session_event(
         SessionEvent::ColorRequest(index, format) => {
             let color = current_term_color(&state.handles.term, index).await;
             let response = format(color);
-            write_term_response(&state.handles.pty_write, state.session_id, response.as_bytes())
-                .await;
+            send_pty_reply(state, PtyReply::Bytes(response.into_bytes())).await;
         }
         SessionEvent::PtyWrite(text) => {
             // The authoritative Term answers DA1 for this session; Sixel
@@ -12775,14 +12833,12 @@ async fn handle_session_event(
             // once and only while the capability is actually live.
             let sixel_enabled = lock_image_sharing(&state.handles.image_sharing).images_enabled();
             let response = augment_device_attributes(&text, sixel_enabled);
-            write_term_response(&state.handles.pty_write, state.session_id, response.as_bytes())
-                .await;
+            send_pty_reply(state, PtyReply::Bytes(response.into_owned().into_bytes())).await;
         }
         SessionEvent::TextAreaSizeRequest(format) => {
             let size = current_window_size(state).await;
             let response = format(size);
-            write_term_response(&state.handles.pty_write, state.session_id, response.as_bytes())
-                .await;
+            send_pty_reply(state, PtyReply::Bytes(response.into_bytes())).await;
         }
     }
 }
@@ -13011,7 +13067,7 @@ async fn handle_clipboard_load(
     use scribe_common::config::ClipboardMode;
 
     if mobile_input_active(state).await {
-        spawn_empty_pty_reply(state, &formatter);
+        queue_empty_pty_reply(state, &formatter);
         return;
     }
     let policy_read = state.clipboard_burst.policy.read_mode;
@@ -13024,11 +13080,11 @@ async fn handle_clipboard_load(
 
     match policy_read {
         ClipboardMode::Deny => {
-            spawn_empty_pty_reply(state, &formatter);
+            queue_empty_pty_reply(state, &formatter);
         }
         ClipboardMode::Allow => {
             if headless {
-                spawn_empty_pty_reply(state, &formatter);
+                queue_empty_pty_reply(state, &formatter);
                 return;
             }
             let request_id = allocate_prompt_id();
@@ -13045,7 +13101,7 @@ async fn handle_clipboard_load(
         }
         ClipboardMode::Prompt => {
             if headless {
-                spawn_empty_pty_reply(state, &formatter);
+                queue_empty_pty_reply(state, &formatter);
                 return;
             }
             handle_clipboard_load_prompt(state, selection, formatter).await;
@@ -13109,7 +13165,7 @@ fn defer_clipboard_read_during_prompt(
             session_id = %state.session_id,
             "OSC 52 read ignored: prompt in flight for different op",
         );
-        spawn_empty_pty_reply(state, formatter);
+        queue_empty_pty_reply(state, formatter);
         return;
     }
     let deferred = crate::clipboard_state::DeferredRequest {
@@ -13125,21 +13181,16 @@ fn defer_clipboard_read_during_prompt(
             cap = crate::clipboard_state::MAX_PENDING_FOR_PROMPT,
             "OSC 52 read dropped: pending_for_prompt cap reached",
         );
-        spawn_empty_pty_reply(state, formatter);
+        queue_empty_pty_reply(state, formatter);
     }
 }
 
-/// Spawn a fire-and-forget task that delivers an empty OSC 52 reply to the
-/// PTY for the given formatter. Used by deny / headless / overflow paths
-/// where the PTY-side program must not block on a never-emitted reply.
-fn spawn_empty_pty_reply(state: &PtyReaderState, formatter: &ClipboardReplyFormatter) {
-    let response = formatter("");
-    let pty_write = Arc::clone(&state.handles.pty_write);
-    let session_id = state.session_id;
-    let bytes = response.into_bytes();
-    tokio::spawn(async move {
-        write_term_response(&pty_write, session_id, &bytes).await;
-    });
+/// Queue an empty OSC 52 reply for the given formatter. Used by deny /
+/// headless / overflow paths where the PTY-side program must not block on a
+/// never-emitted reply. The read loop writes it, in order with every other
+/// reply.
+fn queue_empty_pty_reply(state: &mut PtyReaderState, formatter: &ClipboardReplyFormatter) {
+    state.replies.push(PtyReply::Bytes(formatter("").into_bytes()));
 }
 
 /// Apply a resolved `ClipboardDecision` to a Write request whose payload
@@ -13190,8 +13241,7 @@ async fn apply_clipboard_read_decision(
         .await;
     } else {
         // Deny: PTY-side program sees an empty OSC 52 reply (UX-002).
-        let response = formatter("");
-        write_term_response(&state.handles.pty_write, state.session_id, response.as_bytes()).await;
+        send_pty_reply(state, PtyReply::Bytes(formatter("").into_bytes())).await;
     }
 }
 
@@ -13363,16 +13413,8 @@ async fn handle_clipboard_bridge_read_reply(
         .await
         .get(&state.session_id)
         .map(|session| Arc::clone(&session.handles.input_authority));
-    if let Err(error) = write_clipboard_reply(
-        &state.handles.pty_write,
-        authority,
-        &formatter,
-        &payload.unwrap_or_default(),
-    )
-    .await
-    {
-        debug!(session_id = %state.session_id, %error, "clipboard reply write failed");
-    }
+    let reply = ClipboardReply::new(authority, formatter, payload.unwrap_or_default());
+    send_pty_reply(state, PtyReply::Clipboard(reply)).await;
 }
 
 async fn write_clipboard_reply(
@@ -13561,14 +13603,44 @@ async fn current_window_size(state: &PtyReaderState) -> alacritty_terminal::even
     }
 }
 
-async fn write_term_response(
-    pty_write: &Arc<Mutex<WriteHalf<scribe_pty::async_fd::AsyncPtyFd>>>,
-    session_id: SessionId,
-    data: &[u8],
-) {
-    let mut writer = pty_write.lock().await;
-    if let Err(e) = writer.write_all(data).await {
-        debug!(%session_id, error = %e, "failed to write terminal response to PTY");
+/// How long the reader waits for an answer it has just queued before it goes
+/// back to draining the PTY with the answer still on its way.
+///
+/// A PTY takes an answer at once unless the program has stopped reading its
+/// input, so in practice the wait is over before it starts and the answer is
+/// out before the reader looks at anything else, as it always was. When the
+/// program is not reading, this is how long its output stands still, once per
+/// backlog, where it used to stand still until the program read or died.
+const PTY_REPLY_WAIT: std::time::Duration = std::time::Duration::from_secs(2);
+
+/// Queue `reply` for the session's program and wait a bounded moment for the
+/// queue to empty.
+///
+/// The wait ends early when the session is cancelled or a handoff asks the
+/// reader to pause, and is skipped while an earlier wait on the same backlog
+/// already ran out. Whatever is still queued afterwards is written from the
+/// read loop (see [`PtyReplies`]).
+async fn send_pty_reply(state: &mut PtyReaderState, reply: PtyReply) {
+    state.replies.push(reply);
+    // A handoff that stopped waiting for this reader may already have been
+    // acknowledged, and then the PTY is the successor's to write to. The
+    // answer stays queued; see `settle_then_park`.
+    if state.handles.exit_gate.is_pause_wait_abandoned() {
+        return;
+    }
+    let wait = tokio::time::sleep(PTY_REPLY_WAIT);
+    tokio::pin!(wait);
+    while state.replies.awaited() {
+        tokio::select! {
+            biased;
+            () = state.cancel.cancelled() => return,
+            () = state.replies.written() => {}
+            () = state.pause.requested() => return,
+            () = &mut wait => {
+                state.replies.leave_behind();
+                return;
+            }
+        }
     }
 }
 
@@ -14854,6 +14926,7 @@ mod tests {
     mod ci_delivery;
     mod config_applied;
     mod local_input;
+    mod reader_replies;
     mod remote_pty;
     mod session_graphics;
     mod session_input;

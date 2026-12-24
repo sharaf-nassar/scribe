@@ -62,6 +62,10 @@
 //! this server keeps serving) or the process exits (the handoff succeeded).
 //! Unread output waits in the kernel's PTY buffer for whichever server reads
 //! next, so for as long as the pause lasts no pane shows new output.
+//!
+//! A parked reader does not write to its PTY either. The terminal-query
+//! answers it still owes the program are held until a resume, because after
+//! the successor acknowledges, the PTY is the successor's to write to.
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
@@ -127,8 +131,8 @@ pub struct SessionExitGate {
     /// lowered if that handoff fails. Independent of `cancel_tx`: a paused
     /// reader is not ending and must never reach the exit funnel.
     pause_tx: watch::Sender<bool>,
-    /// The reader's acknowledgement that it is parked and issuing no reads.
-    /// Only the reader task writes it.
+    /// The reader's acknowledgement that it is parked: it issues no reads and
+    /// writes no terminal-query answers. Only the reader task writes it.
     parked: watch::Sender<bool>,
     /// Set when a handoff gave up waiting for this reader to park and went on
     /// to snapshot without it. From then on anything the reader takes off the
@@ -238,8 +242,8 @@ impl SessionExitGate {
     }
 
     /// Record whether the reader task is parked. Called only by the reader:
-    /// `true` once it has stopped issuing reads for a requested pause, `false`
-    /// as it leaves the park.
+    /// `true` once it has stopped reading and writing the PTY for a requested
+    /// pause, `false` as it leaves the park.
     pub fn set_reader_parked(&self, parked: bool) {
         self.parked.send_replace(parked);
     }
@@ -449,8 +453,8 @@ impl ReaderPause {
     /// Returns how many had not acknowledged by then.
     ///
     /// A reader inside a chunk finishes it first, and one wedged in an inline
-    /// await (a PTY reply write to a child that stopped reading) cannot
-    /// acknowledge at all, so the wait is bounded: the caller proceeds with
+    /// await (a lock another task is holding for long) cannot acknowledge at
+    /// all, so the wait is bounded: the caller proceeds with
     /// whatever parked rather than stalling the upgrade. A straggler's pause
     /// stays requested, so it still parks the moment it gets back to its loop.
     pub async fn wait_parked(&self, timeout: Duration) -> usize {
