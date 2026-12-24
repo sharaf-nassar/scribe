@@ -232,3 +232,68 @@ async fn a_local_hangup_does_not_wait_for_a_pane_that_is_not_reading() {
     let _finished = timeout(LIMIT, barrier.lock()).await.unwrap();
     assert_eq!(program.try_read(&mut [0]).unwrap_err().kind(), std::io::ErrorKind::WouldBlock);
 }
+
+/// Ctrl+C at a pane that is not responding: the user wants what they typed
+/// since thrown away, not run when the program comes back. The interrupt
+/// takes the place of the keys and pastes still waiting in the lane. It does
+/// not overtake the write that had already started.
+#[tokio::test]
+async fn an_interrupt_key_discards_the_typing_queued_behind_a_blocked_write() {
+    let mut fixture = transfer_fixture([None, None]).await;
+    let busy_id = fixture.left_session;
+    let mut busy = program_input(&fixture, busy_id).await;
+    let (writer, term) = {
+        let sessions = fixture.server.live_sessions.read().await;
+        let handles = &sessions[&busy_id].handles;
+        (Arc::clone(&handles.pty_write), Arc::clone(&handles.term))
+    };
+    // The program asked for focus reports, so one can sit in the lane too.
+    let mut parser: vte::ansi::Processor = vte::ansi::Processor::new();
+    parser.advance(&mut *term.lock().await, b"\x1b[?1004h");
+    let held = writer.lock().await;
+    let (mut client, task) = local_loop(&fixture);
+
+    send(&mut client, &key(busy_id, b"started;")).await;
+    send(&mut client, &key(busy_id, b"typed")).await;
+    send(&mut client, &ClientMessage::FocusChanged { gained: Some(busy_id), lost: None }).await;
+    send(&mut client, &paste(busy_id, "pasted")).await;
+    send(&mut client, &key(busy_id, b"\x03")).await;
+    send(&mut client, &key(busy_id, b";after;")).await;
+    // The interrupt byte inside a longer frame is ordinary input: it
+    // discards nothing, and here it would have discarded ";after;".
+    send(&mut client, &key(busy_id, b"x\x03y")).await;
+    probe(&mut client, &mut fixture).await;
+
+    // The started write, the focus report in its place, the interrupt, and
+    // what was typed after it.
+    drop(held);
+    expect_bytes(&mut busy, b"started;\x1b[I\x03;after;x\x03y").await;
+    assert_eq!(busy.try_read(&mut [0]).unwrap_err().kind(), std::io::ErrorKind::WouldBlock);
+    drop(client);
+    assert!(matches!(timeout(LIMIT, task).await.unwrap().unwrap(), LoopExit::Disconnected));
+}
+
+/// A lane that overflowed refuses input until it empties, but not the
+/// interrupt: it clears the backlog and the lane takes input again.
+#[tokio::test]
+async fn an_interrupt_key_is_taken_by_a_lane_that_is_refusing_input() {
+    let mut fixture = transfer_fixture([None, None]).await;
+    let busy_id = fixture.left_session;
+    let mut busy = program_input(&fixture, busy_id).await;
+    let writer = Arc::clone(&fixture.server.live_sessions.read().await[&busy_id].handles.pty_write);
+    let held = writer.lock().await;
+    let (mut client, task) = local_loop(&fixture);
+
+    for _ in 0..1027 {
+        send(&mut client, &key(busy_id, b"k")).await;
+    }
+    send(&mut client, &key(busy_id, b"\x1a")).await;
+    send(&mut client, &key(busy_id, b"next")).await;
+    probe(&mut client, &mut fixture).await;
+
+    drop(held);
+    expect_bytes(&mut busy, b"k\x1anext").await;
+    assert_eq!(busy.try_read(&mut [0]).unwrap_err().kind(), std::io::ErrorKind::WouldBlock);
+    drop(client);
+    assert!(matches!(timeout(LIMIT, task).await.unwrap().unwrap(), LoopExit::Disconnected));
+}
