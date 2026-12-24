@@ -2545,7 +2545,7 @@ Most windows here were opened by the owning machine's user and shared, and the s
 
 After either pair of frames nothing of the remote is left on the window: no place in the share, no sink, no mirror feed ([[crates/scribe-server/src/ipc_server.rs#end_share_for]]). Killing a window puts the remotes out before its sessions end ([[crates/scribe-server/src/ipc_server.rs#put_remotes_out]]), and moving its last workspace away tells them in place of the `WindowClosed` a second client on this machine gets. They used to be sent only each session's exit, and a remote window closes itself on its last one, so it vanished without a word. [[crates/scribe-server/src/ipc_server.rs#handle_quit_all]] marks every share the owning machine is in to end with its client, and asks only this machine's clients to exit: a remote desktop alone in a window keeps it, where it used to be told to quit as if it were part of this machine's app.
 
-An owning machine that comes back with a plain claim naming a window it left running this way, which is what a restore or a redial sends, joins it again and is still told of its other windows. Any other plain local claim of a connected window gets a different one, and that is what this one got before, an empty window beside the real one.
+An owning machine that comes back with a plain claim naming a shared window that only remotes are in, which is what a restore or a redial sends, joins it and is still told of its other windows. It is the one it left running this way, or its own that a remote took over before sharing was switched on. Any other plain local claim of a connected window gets a different one, and that is what this one got before, an empty window beside the real one.
 
 #### A remote never displaces a shared window
 
