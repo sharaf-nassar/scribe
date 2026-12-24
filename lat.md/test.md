@@ -6291,6 +6291,16 @@ exported A2 layout/paint and A3 paint geometry constant matches it.
 `beads_board.rs` and `beads_flow.rs` consume those exports, so a regenerated
 mock mismatch fails loudly instead of drifting.
 
+The seam is complete in both directions. Each geometry block is read as an
+open map, and the test fails unless its keys are exactly the ones checked
+against a constant plus the ones listed with a reason for having none
+(derived sums, CSS keywords, the mock's canvas width). Each typography role's
+font size is checked the same way against the per-role size constant paint
+uses. Weights, line heights and letter spacing in the typography block are
+not mirrored. One listed exception is a real mismatch rather than a
+non-number: A3 `band_pad_right` is 10 in the mock, and the band pads both
+sides with `band_pad_left`.
+
 The same checker parses the coverage table in
 [specs/028-beads-board-contract.md](../specs/028-beads-board-contract.md),
 the only ownership inventory: every normative row needs one owner bead and

@@ -1880,9 +1880,8 @@ const DRAG_TARGET_WASH: f32 = 0.15;
 /// A collapsed tab's own `‹` cue (not the lane overflow `‹CHEV_*` marks
 /// above): 11x11px, a 7px gap off the tab's bottom edge, 2px corner radius
 /// for the chip its hot background paints. Not part of the generated machine
-/// contract, the same way `PINNED_LANE_SHARE` in `beads_board_a2` is not:
-/// `gen-contract.py` extracts no `.dr .tab .cue` box geometry, only the
-/// structural CSS it already asserts against.
+/// contract: `gen-contract.py` extracts no `.dr .tab .cue` box geometry, only
+/// the structural CSS it already asserts against.
 const TAB_CUE_SIZE: f32 = 11.0;
 const TAB_CUE_RADIUS: f32 = 2.0;
 const TAB_CUE_MARGIN_BOTTOM: f32 = 7.0;
@@ -2583,7 +2582,7 @@ fn scale_button(
         .justify_center()
         // The mock's `+`/`−` are the board's own sans; GPUI has no generic
         // `sans-serif` family, so the glyphs simply inherit the UI face.
-        .text_size(px(11.0))
+        .text_size(px(beads_board_a2::ZOOM_GLYPH_SIZE))
         .line_height(px(ZOOM_GLYPH_H))
         // Quiet at rest, lifting to title ink on hover/focus (A2-C8).
         .text_color(colors.quiet)
@@ -2917,7 +2916,7 @@ fn lane_head(lane: &QueueLane<'_>, state_color: Rgba, ctx: LaneCtx<'_>) -> AnyEl
         .child(
             div()
                 .flex_none()
-                .text_size(px(9.5))
+                .text_size(px(beads_board_a2::QNAME_SIZE))
                 .line_height(px(beads_board_a2::HEAD_H))
                 .font_weight(FontWeight(700.0))
                 .text_color(name_color)
@@ -2927,7 +2926,7 @@ fn lane_head(lane: &QueueLane<'_>, state_color: Rgba, ctx: LaneCtx<'_>) -> AnyEl
             div()
                 .flex_none()
                 .font_family(TERMINAL_FONT_FAMILY)
-                .text_size(px(11.0))
+                .text_size(px(beads_board_a2::QCOUNT_SIZE))
                 .line_height(px(beads_board_a2::HEAD_H))
                 .font_weight(FontWeight(600.0))
                 .text_color(count_color)
@@ -2944,7 +2943,7 @@ fn lane_head(lane: &QueueLane<'_>, state_color: Rgba, ctx: LaneCtx<'_>) -> AnyEl
                     div()
                         .min_w(px(0.0))
                         .truncate()
-                        .text_size(px(9.5))
+                        .text_size(px(beads_board_a2::EPIC_SIZE))
                         .line_height(px(14.0))
                         .text_color(colors.muted)
                         .child(name.to_owned())
@@ -3235,7 +3234,7 @@ fn collapsed_tab(
             .flex()
             .items_center()
             .font_family(TERMINAL_FONT_FAMILY)
-            .text_size(px(11.0))
+            .text_size(px(beads_board_a2::TAB_COUNT_SIZE))
             .text_color(count_color)
             .child(lane.total.to_string()),
     )
@@ -3336,8 +3335,8 @@ fn tab_spine(spine: &str, color: Rgba) -> AnyElement {
         .gap(px(1.0))
         .children(spine.chars().map(move |glyph| {
             div()
-                .text_size(px(9.5))
-                .line_height(px(10.5))
+                .text_size(px(beads_board_a2::TAB_SPINE_SIZE))
+                .line_height(px(beads_board_a2::TAB_SPINE_LINE_H))
                 .font_weight(FontWeight(700.0))
                 .text_color(color)
                 .child(glyph.to_string())
@@ -3519,7 +3518,7 @@ fn drawer_head(lane: &QueueLane<'_>, state_color: Rgba, colors: &BeadsBoardColor
         .child(
             div()
                 .flex_none()
-                .text_size(px(9.5))
+                .text_size(px(beads_board_a2::QNAME_SIZE))
                 .line_height(px(beads_board_a2::HEAD_H))
                 .font_weight(FontWeight(700.0))
                 .text_color(name_color)
@@ -3529,7 +3528,7 @@ fn drawer_head(lane: &QueueLane<'_>, state_color: Rgba, colors: &BeadsBoardColor
             div()
                 .flex_none()
                 .font_family(TERMINAL_FONT_FAMILY)
-                .text_size(px(11.0))
+                .text_size(px(beads_board_a2::QCOUNT_SIZE))
                 .line_height(px(beads_board_a2::HEAD_H))
                 .font_weight(FontWeight(600.0))
                 .text_color(colors.queue_name)
@@ -3540,7 +3539,7 @@ fn drawer_head(lane: &QueueLane<'_>, state_color: Rgba, colors: &BeadsBoardColor
                 .ml(px(2.0))
                 .min_w(px(0.0))
                 .truncate()
-                .text_size(px(9.5))
+                .text_size(px(beads_board_a2::EPIC_SIZE))
                 .line_height(px(14.0))
                 .text_color(colors.muted)
                 .child(name.to_owned())
@@ -3842,7 +3841,7 @@ fn row_title_line(
                 .flex_none()
                 .w(metrics.at(beads_board_a2::ROW_PRIORITY_W))
                 .font_family(TERMINAL_FONT_FAMILY)
-                .text_size(metrics.at(9.5))
+                .text_size(metrics.at(beads_board_a2::ROW_PRIORITY_SIZE))
                 .line_height(metrics.at(beads_board_a2::ROW_TITLE_H))
                 .font_weight(FontWeight(700.0))
                 .text_color(mark)
@@ -3853,7 +3852,7 @@ fn row_title_line(
                 .flex_1()
                 .min_w(px(0.0))
                 .truncate()
-                .text_size(metrics.at(12.0))
+                .text_size(metrics.at(beads_board_a2::ROW_TITLE_SIZE))
                 .line_height(metrics.at(beads_board_a2::ROW_TITLE_H))
                 .font_weight(FontWeight(600.0))
                 .text_color(colors.title)
@@ -3887,7 +3886,7 @@ fn row_sub_line(row: &RowView<'_>, now_epoch_s: i64, card: CardContext<'_>) -> A
                 div()
                     .flex_none()
                     .font_family(TERMINAL_FONT_FAMILY)
-                    .text_size(metrics.at(9.5))
+                    .text_size(metrics.at(beads_board_a2::ROW_ID_SIZE))
                     .line_height(metrics.at(beads_board_a2::ROW_SUB_H))
                     .font_weight(FontWeight(500.0))
                     .text_color(colors.muted),
@@ -3898,7 +3897,7 @@ fn row_sub_line(row: &RowView<'_>, now_epoch_s: i64, card: CardContext<'_>) -> A
             div()
                 .flex_none()
                 .font_family(TERMINAL_FONT_FAMILY)
-                .text_size(metrics.at(9.5))
+                .text_size(metrics.at(beads_board_a2::ROW_AGE_SIZE))
                 .line_height(metrics.at(beads_board_a2::ROW_SUB_H))
                 .font_weight(FontWeight(500.0))
                 .text_color(colors.quiet)
@@ -3924,7 +3923,7 @@ fn row_sub_line(row: &RowView<'_>, now_epoch_s: i64, card: CardContext<'_>) -> A
                             div()
                                 .min_w(px(0.0))
                                 .truncate()
-                                .text_size(metrics.at(9.5))
+                                .text_size(metrics.at(beads_board_a2::EPIC_SIZE))
                                 .line_height(metrics.at(beads_board_a2::ROW_SUB_H))
                                 .text_color(colors.muted),
                             colors,
