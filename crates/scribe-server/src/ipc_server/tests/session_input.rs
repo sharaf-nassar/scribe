@@ -1182,3 +1182,112 @@ async fn an_inventory_is_read_in_the_same_turn_it_is_sent() {
     }
     finish(phone).await;
 }
+
+/// An exclusive `Hello` moves the generation of every session of its window,
+/// and the attach that follows it does not move it again.
+// @lat: [[server#Server#Sessions#Detach and Reattach#An attach moves the input generation only to end control]]
+#[tokio::test]
+async fn a_new_connections_hello_fences_what_came_before_it() {
+    let mut phone = phone(64 * 1024).await;
+    let server = phone.fixture.server.clone();
+    let (window, session) = (phone.fixture.source_window, phone.fixture.left_session);
+    let sessions = [session, phone.fixture.right_session];
+    let generations = async || {
+        let live = server.live_sessions.read().await;
+        sessions.map(|id| live[&id].handles.input_authority.lock().unwrap().generation())
+    };
+    let before = generations().await;
+    detach_client_window(window, &server, &phone.fixture.writer, false).await;
+
+    let (writer, _client) = ci_test_writer();
+    let conn = ConnState { server: &server, writer: &writer };
+    let hello = ClientMessage::bare_hello(Some(window));
+    let assigned = claim_hello_window(hello, conn, &ControllerIdentity::Local, None).await;
+    assert_eq!(assigned, Some(window));
+    assert_eq!(generations().await, before.map(|generation| generation + 1));
+
+    phone.fixture.writer = writer;
+    phone.desktop_attach().await;
+    phone.assert_attach_fenced(before[0]).await;
+    assert_eq!(generations().await, before.map(|generation| generation + 1));
+    finish(phone).await;
+}
+
+/// A phone's claim that was allowed before the desktop arrived, and is granted
+/// only after, is refused.
+// @lat: [[server#Server#Sessions#Detach and Reattach#An attach moves the input generation only to end control]]
+#[tokio::test]
+async fn a_claim_checked_before_a_desktops_hello_is_refused_after_it() {
+    use futures_util::FutureExt as _;
+    let mut phone = phone(64 * 1024).await;
+    opt_in(&mut phone.fixture).await;
+    assert!(matches!(phone.read().await, Response::Frame { .. }));
+    let authority = phone.authority().await;
+    let server = phone.fixture.server.clone();
+    let window = phone.fixture.source_window;
+    let writer = Arc::clone(
+        &server.live_sessions.read().await[&phone.fixture.left_session].handles.pty_write,
+    );
+    let policy = server.window_shares.write().await;
+    let message =
+        Request::Claim { request_id: phone.id(), attachment_id: phone.attachment.clone() };
+    let hello_then_release = || {
+        // It fences first, and then waits for the held policy to say so.
+        let fenced = mobile_control::desktop_attached(&server, window).now_or_never();
+        assert!(fenced.is_none());
+        drop(policy);
+    };
+    let result =
+        request_blocked_on_policy(&mut phone.socket, &message, &writer, hello_then_release).await;
+    assert!(matches!(result, Response::Refused { reason: Refusal::ControlLost, .. }));
+    assert!(authority.lock().unwrap().holder(std::time::Instant::now()).is_none());
+    finish(phone).await;
+}
+
+/// The answer to fenced input goes to whoever sent it and to nobody else, and
+/// only to a connection of the window that opted in.
+// @lat: [[server#Server#Sessions#Detach and Reattach#An attach moves the input generation only to end control]]
+#[tokio::test]
+async fn only_the_opted_in_sender_of_fenced_input_is_answered() {
+    async fn is_told<R: tokio::io::AsyncRead + Unpin>(reader: &mut R) -> bool {
+        let quiet = std::time::Duration::from_millis(200);
+        tokio::time::timeout(quiet, read_message::<ServerMessage, _>(reader)).await.is_ok()
+    }
+    let mut phone = phone(64 * 1024).await;
+    let session = phone.fixture.left_session;
+    let window_id = phone.fixture.source_window;
+    let server = phone.fixture.server.clone();
+    let mut other = add_transfer_viewer(&phone.fixture).await;
+    let stale = || stamped_key(session, b"stale", 99);
+
+    // Not opted in.
+    dispatch_message(stale(), &mut phone.desktop()).await;
+    assert!(!is_told(&mut phone.fixture.client_read).await, "a client that never opted in");
+
+    {
+        let mut shares = server.window_shares.write().await;
+        for participant in shares.get_mut(&window_id).unwrap().participants.values_mut() {
+            participant.session_controls = SessionControlSupport::Supported;
+        }
+    }
+    dispatch_message(stale(), &mut phone.desktop()).await;
+    assert!(is_told(&mut phone.fixture.client_read).await, "the sender");
+    assert!(!is_told(&mut other.client_read).await, "another participant");
+
+    // Displaced: out of the share, its sink still in place for a moment.
+    let gone = Arc::clone(&other.writer);
+    server
+        .window_shares
+        .write()
+        .await
+        .get_mut(&window_id)
+        .unwrap()
+        .remove_participant_by_writer(&gone);
+    let mut displaced =
+        ClientDispatchContext { server: &server, writer: &gone, window_id, is_remote: true };
+    dispatch_message(stale(), &mut displaced).await;
+    assert!(!is_told(&mut other.client_read).await, "a displaced connection");
+    assert!(!is_told(&mut phone.fixture.client_read).await, "the window it lost");
+    phone.assert_pty_idle();
+    finish(phone).await;
+}
