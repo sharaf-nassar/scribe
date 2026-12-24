@@ -15,6 +15,10 @@
 //!    permit and the session's input authority at the generation the input
 //!    was admitted under. Input that waited through a control change is
 //!    dropped whole.
+//!    A key or a paste then marks its sender as the one driving the session,
+//!    before the bytes go out: the program may copy the moment it reads them,
+//!    and that copy is the sender's (`clipboard_target`). A focus report is
+//!    not typing and marks nobody.
 //! 4. **Commit.** Once a byte is out, the rest is written by a task of its
 //!    own, so the caller going away cannot leave half a paste behind. The
 //!    writer is released between chunks so terminal replies keep flowing.
@@ -68,8 +72,10 @@ pub(super) struct LegacyInputHandles {
     /// through it.
     pub(super) tty: Arc<std::os::fd::OwnedFd>,
     /// The session's sink set, which records whether the sender is still
-    /// attached when the input's turn comes.
+    /// attached when the input's turn comes, and that it typed.
     pub(super) sinks: super::ClientWriter,
+    /// The connection the input came from.
+    pub(super) sender: super::SharedWriter,
 }
 
 /// One desktop input, as its frame carried it.
@@ -156,6 +162,7 @@ async fn transact<P>(
     entitled: impl Future<Output = bool>,
     mut permit: impl FnMut(&mut Context<'_>) -> Poll<Option<P>>,
 ) -> io::Result<()> {
+    let typing = !matches!(data, LegacyInputData::Focus(_));
     let handoff = Arc::clone(&handles.handoff).lock_owned().await;
     let mut writer = Arc::clone(&handles.writer).lock_owned().await;
     let bytes = encode(handles, data).await;
@@ -169,6 +176,9 @@ async fn transact<P>(
         let Some(_held) = ready!(permit(cx)) else { return Poll::Ready(Ok(None)) };
         if !crate::session_control::permits_legacy_at(&handles.authority, handles.generation) {
             return Poll::Ready(Ok(None));
+        }
+        if typing {
+            super::lock_sinks(&handles.sinks).note_typed(&handles.sender);
         }
         std::pin::Pin::new(&mut *writer).poll_write(cx, first).map_ok(Some)
     })

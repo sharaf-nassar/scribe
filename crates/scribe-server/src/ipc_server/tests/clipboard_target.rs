@@ -1,0 +1,306 @@
+//! Whose clipboard an OSC 52 request of a shared session reaches: the
+//! connection driving the session, and the window's controller only when
+//! nobody is.
+//!
+//! The story these pin is a remote desktop that creates a window on this
+//! machine. The owning machine's client then opens that window by itself and,
+//! being local, becomes its controller, so every copy the remote user made
+//! went to a clipboard in another room.
+
+use super::reader_replies::{
+    Asked, Controller, LAPTOP, READ, WRITE, expect_empty_clipboard_replies, program,
+    prompt_for_everything, reload_clipboard_policy,
+};
+use super::*;
+use scribe_common::config::{ClipboardMode, ClipboardPolicyConfig};
+use scribe_common::protocol::ClipboardDecision;
+
+impl Controller {
+    /// Claim the fixture's window as `who` with `intent` and attach its left
+    /// session, both through the frames' own handlers.
+    async fn joins(
+        fixture: &TransferFixture,
+        who: ControllerIdentity,
+        intent: ClaimIntent,
+    ) -> Self {
+        let (writer, client) = ci_test_writer();
+        if matches!(who, ControllerIdentity::Remote { .. }) {
+            writer.set_remote_device(LAPTOP);
+        }
+        writer.queue().set_capability(Cap::ClipboardGating, true);
+        let claim = HelloClaim {
+            requested_window_id: Some(fixture.source_window),
+            intent,
+            terminal_images: TerminalImageCapabilities::default(),
+            controller: &who,
+        };
+        let window = handle_client_hello(claim, &fixture.server, &writer).await;
+        assert_eq!(window, fixture.source_window, "the claim landed on another window");
+        let joined = Self::over(fixture, (writer, client));
+        let attach = ClientMessage::AttachSessions {
+            session_ids: vec![fixture.left_session],
+            dimensions: Vec::new(),
+        };
+        joined.sends(attach).await;
+        joined
+    }
+
+    async fn sends(&self, msg: ClientMessage) {
+        let mut context = ClientDispatchContext {
+            server: &self.server,
+            writer: &self.writer,
+            window_id: self.window_id,
+            is_remote: self.writer.remote_device().is_some(),
+        };
+        dispatch_message(msg, &mut context).await;
+    }
+
+    async fn types(&self, session_id: SessionId) {
+        let data = b"x".to_vec();
+        self.sends(ClientMessage::KeyInput {
+            session_id,
+            data,
+            dismisses_attention: false,
+            generation: None,
+        })
+        .await;
+    }
+}
+
+/// The left session of a window `laptop` created and typed in, which the
+/// owning machine's client then opened without anyone using it, and the
+/// session's program.
+struct Adopted {
+    fixture: TransferFixture,
+    program: scribe_pty::async_fd::AsyncPtyFd,
+    laptop: Controller,
+    owner: Controller,
+}
+
+fn remote() -> ControllerIdentity {
+    ControllerIdentity::Remote { device_name: "laptop".to_owned() }
+}
+
+/// The left session of a window nobody holds, on a machine that shares its
+/// windows, under `policy`.
+async fn unheld_window(policy: ClipboardPolicyConfig) -> TransferFixture {
+    let fixture = transfer_fixture([None, None]).await;
+    fixture.server.remote_control.sharing.lock().unwrap().mode =
+        scribe_config::SharingMode::FreeForAll;
+    detach_client_window(fixture.source_window, &fixture.server, &fixture.writer, false).await;
+    reload_clipboard_policy(&fixture, policy).await;
+    fixture
+}
+
+fn adopted(
+    policy: ClipboardPolicyConfig,
+) -> std::pin::Pin<Box<dyn Future<Output = Adopted> + Send>> {
+    Box::pin(async move {
+        let fixture = unheld_window(policy).await;
+        let (_writer, program) = program(&fixture).await;
+        let laptop = Controller::joins(&fixture, remote(), ClaimIntent::Plain).await;
+        laptop.types(fixture.left_session).await;
+        let owner = Controller::joins(&fixture, ControllerIdentity::Local, ClaimIntent::Join).await;
+        Adopted { fixture, program, laptop, owner }
+    })
+}
+
+fn allowing() -> ClipboardPolicyConfig {
+    ClipboardPolicyConfig {
+        read_mode: ClipboardMode::Allow,
+        write_mode: ClipboardMode::Allow,
+        ..ClipboardPolicyConfig::default()
+    }
+}
+
+/// The copy goes to the person working in the session, on their machine, and
+/// to nobody else; a paste asks the same person's clipboard. Once someone at
+/// the owning machine types in the window it is their session to copy from.
+// @lat: [[server#Sessions#Clipboard Gating#Who a request goes to]]
+#[tokio::test]
+async fn a_copy_goes_to_whoever_is_driving_the_session() {
+    let Adopted { fixture, mut program, mut laptop, mut owner } = adopted(allowing()).await;
+
+    for (request, served) in [(WRITE, Asked::Write), (READ, Asked::Read)] {
+        program.write_all(request).await.unwrap();
+        assert_eq!(laptop.asked().await, served);
+        assert!(owner.is_left_alone().await, "the machine nobody is at was served {served:?}");
+    }
+
+    owner.types(fixture.left_session).await;
+    program.write_all(WRITE).await.unwrap();
+    assert_eq!(owner.asked().await, Asked::Write);
+    assert!(laptop.is_left_alone().await, "a copy reached two clipboards");
+}
+
+/// Read the program's input until it has been sent `needle`.
+async fn program_reads(program: &mut scribe_pty::async_fd::AsyncPtyFd, needle: &[u8]) {
+    use tokio::io::AsyncReadExt as _;
+    let mut seen = Vec::new();
+    tokio::time::timeout(std::time::Duration::from_secs(3), async {
+        while !seen.windows(needle.len()).any(|window| window == needle) {
+            let mut chunk = [0u8; 16];
+            let len = program.read(&mut chunk).await.unwrap();
+            seen.extend_from_slice(chunk.get(..len).unwrap());
+        }
+    })
+    .await
+    .expect("the program was never sent it");
+}
+
+/// Looking at a window is not driving it: the focus report a click produces
+/// is input the program gets, but it moves no clipboard.
+// @lat: [[server#Sessions#Clipboard Gating#Who a request goes to]]
+#[tokio::test]
+async fn a_focus_report_does_not_take_the_clipboard() {
+    let Adopted { fixture, mut program, mut laptop, mut owner } = adopted(allowing()).await;
+    // The program asks for focus reports and is told at once that it has none.
+    program.write_all(b"\x1b[?1004h").await.unwrap();
+    program_reads(&mut program, b"\x1b[O").await;
+    let gained = ClientMessage::FocusChanged { gained: Some(fixture.left_session), lost: None };
+    owner.sends(gained).await;
+    program_reads(&mut program, b"\x1b[I").await;
+    program.write_all(WRITE).await.unwrap();
+    assert_eq!(laptop.asked().await, Asked::Write);
+    assert!(owner.is_left_alone().await);
+}
+
+/// A remote desktop that typed and was then detached from the session is not
+/// sent the next copy. It goes to the controller.
+// @lat: [[server#Sessions#Clipboard Gating#Who a request goes to]]
+#[tokio::test]
+async fn a_copy_falls_back_to_the_controller_once_the_typist_is_gone() {
+    let Adopted { fixture, mut program, mut laptop, mut owner } = adopted(allowing()).await;
+    {
+        let sessions = fixture.server.live_sessions.read().await;
+        lock_sinks(&sessions[&fixture.left_session].handles.client_writer).detach(&laptop.writer);
+    }
+    program.write_all(WRITE).await.unwrap();
+    assert_eq!(owner.asked().await, Asked::Write);
+    assert!(laptop.is_left_alone().await, "a detached connection was sent a copy");
+}
+
+/// The share says who belongs to the window. One that typed and is out of it
+/// is not sent the next copy, though its sink is still in place for the
+/// moment between the two.
+// @lat: [[server#Sessions#Clipboard Gating#Who a request goes to]]
+#[tokio::test]
+async fn a_typist_out_of_the_share_is_sent_no_copy() {
+    let Adopted { fixture, mut program, mut laptop, mut owner } = adopted(allowing()).await;
+    fixture
+        .server
+        .window_shares
+        .write()
+        .await
+        .get_mut(&fixture.source_window)
+        .unwrap()
+        .remove_participant_by_writer(&laptop.writer)
+        .unwrap();
+    program.write_all(WRITE).await.unwrap();
+    assert_eq!(owner.asked().await, Asked::Write);
+    assert!(laptop.is_left_alone().await, "a connection out of the share was sent a copy");
+}
+
+/// A driving connection that cannot handle clipboard frames is passed over,
+/// not left to swallow the request.
+// @lat: [[server#Sessions#Clipboard Gating#Who a request goes to]]
+#[tokio::test]
+async fn a_typist_without_a_clipboard_is_passed_over() {
+    let Adopted { fixture: _fixture, mut program, mut laptop, mut owner } =
+        adopted(allowing()).await;
+    laptop.writer.queue().set_capability(Cap::ClipboardGating, false);
+    program.write_all(WRITE).await.unwrap();
+    assert_eq!(owner.asked().await, Asked::Write);
+    assert!(laptop.is_left_alone().await);
+}
+
+/// In prompt mode the person who will get the copy is the one asked, and the
+/// only one whose answer counts. Their "always" is kept for their device, and
+/// the owning machine is still asked about its own clipboard.
+// @lat: [[server#Sessions#Clipboard Gating#Who a request goes to]]
+#[tokio::test]
+async fn the_prompt_for_a_copy_goes_to_the_connection_that_will_get_it() {
+    let Adopted { fixture, mut program, mut laptop, mut owner } =
+        adopted(prompt_for_everything()).await;
+    program.write_all(WRITE).await.unwrap();
+    let Asked::Prompt(request_id) = laptop.asked().await else { panic!("not prompted") };
+
+    let allow = |decision| ClientMessage::ClipboardPromptResponse { request_id, decision };
+    owner.sends(allow(ClipboardDecision::AllowOnce)).await;
+    assert!(laptop.is_left_alone().await, "someone else's answer was taken");
+    assert!(owner.is_left_alone().await, "someone else's answer was taken");
+    laptop.sends(allow(ClipboardDecision::AlwaysAllow)).await;
+    assert_eq!(laptop.asked().await, Asked::Write);
+    program.write_all(WRITE).await.unwrap();
+    assert_eq!(laptop.asked().await, Asked::Write, "asked again after \"always allow\"");
+
+    owner.types(fixture.left_session).await;
+    program.write_all(WRITE).await.unwrap();
+    assert!(
+        matches!(owner.asked().await, Asked::Prompt(_)),
+        "one device's \"always\" was spent on the owning machine's clipboard"
+    );
+}
+
+/// A session has one prompt at a time. One left unanswered by whoever was
+/// driving must not hold up, or decide, a request made for someone else.
+// @lat: [[server#Sessions#Clipboard Gating#Who a request goes to]]
+#[tokio::test]
+async fn an_unanswered_prompt_does_not_hold_up_the_next_driver() {
+    let Adopted { fixture, mut program, mut laptop, mut owner } =
+        adopted(prompt_for_everything()).await;
+    program.write_all(READ).await.unwrap();
+    let Asked::Prompt(request_id) = laptop.asked().await else { panic!("not prompted") };
+
+    owner.types(fixture.left_session).await;
+    program.write_all(WRITE).await.unwrap();
+    expect_empty_clipboard_replies(&mut program, 1).await;
+    owner.answers(ClipboardDecision::AllowOnce).await;
+    assert_eq!(owner.asked().await, Asked::Write);
+
+    // The laptop's late answer names a request that is over.
+    let late = ClientMessage::ClipboardPromptResponse {
+        request_id,
+        decision: ClipboardDecision::AllowOnce,
+    };
+    laptop.sends(late).await;
+    assert!(laptop.is_left_alone().await && owner.is_left_alone().await);
+}
+
+/// The answer is used after it is given. A connection that lost the window in
+/// between is sent nothing for it, and neither is anyone else.
+// @lat: [[server#Sessions#Clipboard Gating#Who a request goes to]]
+#[tokio::test]
+async fn an_allow_is_worth_nothing_once_its_connection_lost_the_window() {
+    let Adopted { fixture, mut program, mut laptop, mut owner } =
+        adopted(prompt_for_everything()).await;
+    program.write_all(READ).await.unwrap();
+    let Asked::Prompt(request_id) = laptop.asked().await else { panic!("not prompted") };
+    {
+        let sessions = fixture.server.live_sessions.read().await;
+        let session = &sessions[&fixture.left_session];
+        lock_sinks(&session.handles.client_writer).detach(&laptop.writer);
+        let allow = ClipboardCommand::PromptResponse {
+            request_id,
+            decision: ClipboardDecision::AllowOnce,
+            from: Arc::clone(&laptop.writer),
+        };
+        assert!(session.clipboard_command_tx.send(allow).is_ok());
+    }
+    expect_empty_clipboard_replies(&mut program, 1).await;
+    assert!(laptop.is_left_alone().await && owner.is_left_alone().await);
+}
+
+/// Under take control only the controller types, so it is both the driver and
+/// the fallback: a machine that takes the window over gets its copies though
+/// the one before it typed last.
+// @lat: [[server#Sessions#Clipboard Gating#Who a request goes to]]
+#[tokio::test]
+async fn under_take_control_a_copy_goes_to_the_controller() {
+    let Adopted { fixture, mut program, mut laptop, owner: _owner } = adopted(allowing()).await;
+    let mut taken =
+        Controller::joins(&fixture, ControllerIdentity::Local, ClaimIntent::Takeover).await;
+    program.write_all(WRITE).await.unwrap();
+    assert_eq!(taken.asked().await, Asked::Write);
+    assert!(laptop.is_left_alone().await);
+}

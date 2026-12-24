@@ -10,7 +10,7 @@ const LIMIT: Duration = Duration::from_secs(3);
 
 /// The left session's PTY writer, as its reader holds it, and the program's
 /// end of that PTY in raw mode.
-async fn program(
+pub(super) async fn program(
     fixture: &TransferFixture,
 ) -> (
     Arc<Mutex<tokio::io::WriteHalf<scribe_pty::async_fd::AsyncPtyFd>>>,
@@ -521,7 +521,7 @@ async fn next_clipboard_read_prompt(
 
 /// Read the program's side until it holds `wanted` OSC 52 replies, and
 /// require every one of them to be empty.
-async fn expect_empty_clipboard_replies(
+pub(super) async fn expect_empty_clipboard_replies(
     program: &mut scribe_pty::async_fd::AsyncPtyFd,
     wanted: usize,
 ) {
@@ -814,12 +814,11 @@ async fn a_peers_clipboard_decision_is_not_reused_after_the_owner_takes_the_wind
     );
 }
 
-/// What a decision allows is served through the connection that made it. The
-/// window's controller can change between an answer and its use, and the
-/// reader used to look the controller up again at that point: one
-/// connection's "allow" then asked another connection for its clipboard.
-/// Here the host is asked, the window passes to someone else before the
-/// reader has heard of it, and the host's answer arrives.
+/// What a decision allows is served through the connection that made it. Who
+/// a request goes to can change between an answer and its use, and the
+/// reader used to look that up again at that point: one connection's "allow"
+/// then asked another connection for its clipboard. Here the host is asked,
+/// someone else starts driving the session, and the host's answer arrives.
 // @lat: [[server#Sessions#Clipboard Gating#Only the addressee answers]]
 #[tokio::test]
 async fn a_clipboard_allow_is_served_through_the_connection_that_gave_it() {
@@ -832,15 +831,24 @@ async fn a_clipboard_allow_is_served_through_the_connection_that_gave_it() {
 
     let (other, mut other_client) = ci_test_writer();
     other.queue().set_capability(Cap::ClipboardGating, true);
-    let share = WindowShare::new_single_controller(Participant::local(&other));
-    server.window_shares.write().await.insert(window_id, share);
+    {
+        let mut shares = server.window_shares.write().await;
+        let share = shares.get_mut(&window_id).unwrap();
+        share.mode = scribe_config::SharingMode::FreeForAll;
+        share.control = ControlState::FreeForAll;
+        share.add_participant(remote_peer(&other));
+    }
     attach_alongside(&server.live_sessions, id, &other).await;
     let allow = ClipboardCommand::PromptResponse {
         request_id,
         decision: scribe_common::protocol::ClipboardDecision::AllowOnce,
         from: Arc::clone(&fixture.writer),
     };
-    assert!(server.live_sessions.read().await[&id].clipboard_command_tx.send(allow).is_ok());
+    {
+        let sessions = server.live_sessions.read().await;
+        lock_sinks(&sessions[&id].handles.client_writer).note_typed(&other);
+        assert!(sessions[&id].clipboard_command_tx.send(allow).is_ok());
+    }
 
     let asked = timeout(LIMIT, next_clipboard_frame(&mut fixture.client_read)).await.unwrap();
     assert!(matches!(asked, ServerMessage::ClipboardBridgeReadRequest { .. }), "{asked:?}");
@@ -848,15 +856,15 @@ async fn a_clipboard_allow_is_served_through_the_connection_that_gave_it() {
     assert!(stray.is_err(), "another connection's clipboard was asked for: {stray:?}");
 }
 
-const LAPTOP: crate::lan::trust::DeviceId = [7; 32];
+pub(super) const LAPTOP: crate::lan::trust::DeviceId = [7; 32];
 const TABLET: crate::lan::trust::DeviceId = [9; 32];
-const READ: &[u8] = b"\x1b]52;c;?\x07";
+pub(super) const READ: &[u8] = b"\x1b]52;c;?\x07";
 /// An OSC 52 write of "hi".
-const WRITE: &[u8] = b"\x1b]52;c;aGk=\x07";
+pub(super) const WRITE: &[u8] = b"\x1b]52;c;aGk=\x07";
 
 /// A policy that prompts for reads and writes and has no burst window, so
 /// nothing but an "always" can spare a second prompt.
-fn prompt_for_everything() -> scribe_common::config::ClipboardPolicyConfig {
+pub(super) fn prompt_for_everything() -> scribe_common::config::ClipboardPolicyConfig {
     scribe_common::config::ClipboardPolicyConfig {
         read_mode: scribe_common::config::ClipboardMode::Prompt,
         write_mode: scribe_common::config::ClipboardMode::Prompt,
@@ -866,7 +874,7 @@ fn prompt_for_everything() -> scribe_common::config::ClipboardPolicyConfig {
 }
 
 /// Push `policy` to the left session's reader, as a config reload does.
-async fn reload_clipboard_policy(
+pub(super) async fn reload_clipboard_policy(
     fixture: &TransferFixture,
     policy: scribe_common::config::ClipboardPolicyConfig,
 ) {
@@ -884,7 +892,7 @@ async fn prompting_for_everything() -> (TransferFixture, scribe_pty::async_fd::A
 
 /// What a connection is sent about the clipboard.
 #[derive(Debug, PartialEq, Eq)]
-enum Asked {
+pub(super) enum Asked {
     /// A prompt: the user is asked.
     Prompt(scribe_common::protocol::PromptId),
     /// A request for its clipboard, with nobody asked.
@@ -917,10 +925,10 @@ impl Asked {
 }
 
 /// A connection that controls the fixture's window, and its client's end.
-struct Controller {
-    server: IpcServerState,
-    window_id: WindowId,
-    writer: SharedWriter,
+pub(super) struct Controller {
+    pub(super) server: IpcServerState,
+    pub(super) window_id: WindowId,
+    pub(super) writer: SharedWriter,
     client: tokio::net::UnixStream,
 }
 
@@ -937,7 +945,7 @@ impl Controller {
         Self::over(fixture, takes_over(fixture, &ControllerIdentity::Local).await)
     }
 
-    fn over(
+    pub(super) fn over(
         fixture: &TransferFixture,
         (writer, client): (SharedWriter, tokio::net::UnixStream),
     ) -> Self {
@@ -945,19 +953,19 @@ impl Controller {
     }
 
     /// The next thing this connection is sent about the clipboard.
-    async fn asked(&mut self) -> Asked {
+    pub(super) async fn asked(&mut self) -> Asked {
         timeout(LIMIT, Asked::next(&mut self.client))
             .await
             .expect("the controller was sent nothing about the clipboard")
     }
 
     /// Whether this connection is sent nothing about the clipboard for a while.
-    async fn is_left_alone(&mut self) -> bool {
+    pub(super) async fn is_left_alone(&mut self) -> bool {
         timeout(SILENCE, self.asked()).await.is_err()
     }
 
     /// Answer the prompt this connection is about to be sent.
-    async fn answers(&mut self, decision: scribe_common::protocol::ClipboardDecision) {
+    pub(super) async fn answers(&mut self, decision: scribe_common::protocol::ClipboardDecision) {
         let Asked::Prompt(request_id) = self.asked().await else {
             panic!("the controller was not prompted");
         };

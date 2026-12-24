@@ -1038,6 +1038,8 @@ Spec 010's bridge is verbatim from the winit client's `App` methods:  services a
 
 The running client reaches all of the above: it announces `clipboard_gating: true` in `Hello`, so the server routes OSC 52 through it instead of taking the headless-deny path, and it answers every frame that comes back.
 
+A remote window is no different: it serves the host's frames from this machine's clipboard, which is how a copy made on the host arrives here ([[server#Sessions#Clipboard Gating#Who a request goes to]]).
+
 Nothing is performed on the IPC reader thread. arboard is a window-thread resource and the FR-019 focus gate can only be judged against a live window, so  folds `ClipboardPromptRequest`, `ClipboardBridgeWrite`, and `ClipboardBridgeReadRequest` into the shared  — a parked prompt plus a bounded job queue — and the window-lifecycle tick drains it through . A frame arriving before the capability was negotiated is dropped, exactly as the winit client drops one: without that bit the server should not have sent it. The queue is bounded at  because a PTY program can emit OSC 52 far faster than a 200 ms tick drains.
 
 The confirmation modal resolves through the same  path every other dialog uses:  correlates the choice back to the parked `request_id` and sends it through , the one seam the two spec-010 client answers leave by. The reply is not optional — the server holds the PTY-side program until the id resolves — so Esc and a backdrop click send a deliberate `DenyOnce` rather than nothing, and an `Always*` choice additionally persists the axis through .
@@ -3370,7 +3372,7 @@ Only windows in a shared mode are opened. A window a device controls exclusively
 
 Only the process that owns the terminal singleton adopts, so an owner and its restore children cannot each open the same window. Each window id is tried once per process, which stops a failed open from retrying every poll.
 
-The opened window is passive until someone here uses it. A shared grid is the smallest attached view's ([[server#Remote Control#Sharing]]), so a window nobody is looking at would otherwise shrink the terminal of the person working remotely: until its first click, or the first time the user comes to it, [[crates/scribe-client/src/main.rs#TerminalView#publish_pane_sizes]] reports nothing for it and [[crates/scribe-client/src/main.rs#TerminalView#stream_session]] attaches with no grid. The second matters as much as the first: rebuilding the layout from the server's workspace tree attaches every visible pane, and a window a remote client made always has a tree. It also takes no keys in that state, so a window that appears under someone's hands cannot type into the remote user's shell: a passive window is a keyboard owner of its own ([[crates/scribe-client/src/key_router.rs#KeyboardOwner]], asked by presses and composed text alike), ranked above everything a local window can show, and it consumes both.
+The opened window is passive until someone here uses it. A shared grid is the smallest attached view's ([[server#Remote Control#Sharing]]), so a window nobody is looking at would otherwise shrink the terminal of the person working remotely: until its first click, or the first time the user comes to it, [[crates/scribe-client/src/main.rs#TerminalView#publish_pane_sizes]] reports nothing for it and [[crates/scribe-client/src/main.rs#TerminalView#stream_session]] attaches with no grid. The second matters as much as the first: rebuilding the layout from the server's workspace tree attaches every visible pane, and a window a remote client made always has a tree. It also takes no keys in that state, so a window that appears under someone's hands cannot type into the remote user's shell: a passive window is a keyboard owner of its own ([[crates/scribe-client/src/key_router.rs#KeyboardOwner]], asked by presses and composed text alike), ranked above everything a local window can show, and it consumes both. Nor does the pointer moving or scrolling over it report to a program that tracks the mouse. Having sent no input, it does not take the remote user's copies either, though the owning machine is now the window's controller: they go to the machine being typed on ([[server#Sessions#Clipboard Gating#Who a request goes to]]).
 
 It does not keep the focus it was given for appearing. The window that was active when it opened is activated again from [[crates/scribe-client/src/main.rs#TerminalView#on_activation]]. An activation within one second of opening is taken to be the window manager's, not the user's. The window that did the opening shows a toast naming the device.
 
@@ -3380,7 +3382,7 @@ From then on it is an ordinary local window. The local client is the share's own
 
 #### A passive window takes no keys or composed text
 
-A press and an IME commit in a window that opened on its own send nothing to the PTY. After the window is used, the same press and the same text arrive.
+A press, an IME commit and a mouse report in a window that opened on its own send nothing to the PTY. After the window is used, the same three arrive.
 
 #### Only shared remote windows are adopted
 
