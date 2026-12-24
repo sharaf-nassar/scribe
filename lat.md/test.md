@@ -7422,8 +7422,8 @@ production-local `(516,15)`: `left=12/504=0.0238` versus `top=15/681=0.0220`,
 so Top wins outright. The 38136 changed pixels are `168x227`, the intersection
 of the expected left third and actual top third; `zone_at` at
 `crates/scribe-client/src/workspace_drag.rs:289-317` is correct and unchanged.
-After capturing the standalone-pill composed frame, the script measures its
-top and status bands, derives grid top/bottom/height, and routes every pointer
+The script measures its top band before the split and its status band on the
+standalone-pill frame, derives grid top/bottom/height, and routes every pointer
 target and overlay crop through those bounds. The shared
 `measure_bar_height` reports the bar's height, the first row below the bar,
 so the measured grid top is the row the overlays start on. Each of the five
@@ -7433,7 +7433,9 @@ and so cannot change the fully covered pixels of the prompt under it, and that
 number varied between runs. Before its delayed standalone
 pill receives a tab, it uses that pill's measured span to guard an ink-free
 post-pill titlebar patch, and crosses the native move threshold while asserting
-and restoring the X11 window position. Wire/tree oracles cover swap, all edge
+and restoring the X11 window position. The wire tap holds that tab back for 3s,
+nothing slow runs before the press, and the tree must still show the region
+without a tab once the gesture ends. Wire/tree oracles cover swap, all edge
 inserts, horizontal corner ties, Escape and disappearance cleanup, PTY
 isolation, standalone-pill rendering, and exact tear-out preservation. The matching
 `tests/e2e/visual/workspace-drag-palette.sh` drives every directional action

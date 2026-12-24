@@ -2,7 +2,7 @@
 [ "${SCRIBE_E2E_SANDBOX:-0}" = "1" ] || { echo "FATAL: this script only runs inside the scribe visual e2e container." >&2; exit 99; }
 # e2e-timeout: 420
 # e2e-env: SCRIBE_SHARE_TAP=1
-# e2e-env: SCRIBE_SHARE_TAP_SESSION_CREATED_DELAY_MS=1200
+# e2e-env: SCRIBE_SHARE_TAP_SESSION_CREATED_DELAY_MS=3000
 set -euo pipefail
 
 . /tests/visual/lib.bash
@@ -158,8 +158,16 @@ for _ in $(seq 1 80); do
 done
 [ -n "${ids:-}" ] || fail "initial workspace tree never became live"
 
+# The bar keeps its height across a split, so take it from the single region:
+# the zero-tab state below only lasts as long as the relay holds the answer.
+shot 00-single-region.png
+GRID_TOP=$(measure_bar_height /output/00-single-region.png 0 100 workspace-top)
+title_y=$((GRID_TOP / 2))
+
 # Split into two side-by-side regions. The relay holds SessionCreated for the
-# configured delay, making the real zero-tab standalone pill observable.
+# configured delay, making the real zero-tab standalone pill observable. Once
+# the tab lands its project frame covers the target pressed here, so nothing
+# slow may run before the press.
 reset_record
 send_keys ctrl+alt+backslash
 ids=$(oracle wait-leaves 2 0) || fail "workspace split never reported two leaves"
@@ -167,12 +175,6 @@ read -r a b <<<"$ids"
 [ "$(oracle leaf-session-count "$b")" -eq 0 ] \
     || fail "standalone workspace received a flex tab before chrome move"
 shot 00-standalone-pill.png
-GRID_TOP=$(measure_bar_height /output/00-standalone-pill.png 0 100 workspace-top)
-STATUS_H=$(measure_status_height \
-    /output/00-standalone-pill.png "$(( WIN_H - 100 ))" 100 workspace-status)
-GRID_BOTTOM=$(( WIN_H - STATUS_H ))
-GRID_H=$(( GRID_BOTTOM - GRID_TOP ))
-[ "$GRID_H" -gt 0 ] || fail "measured grid height $GRID_H is not positive"
 right_ink=$(convert /output/00-standalone-pill.png \
     -crop "88x${GRID_TOP}+$((WIN_W / 2))+0" +repage \
     -colorspace Gray -threshold 35% -format '%[fx:mean*w*h]' info:)
@@ -183,7 +185,6 @@ echo "PHASE 0 PASS: neutral standalone pill appeared before its delayed tab"
 # Empty titlebar chrome still belongs to compositor window move, not the new
 # pill drag. The pill's measured center fixes its 88px span; capture and guard
 # an ink-free post-pill target patch before pressing it.
-title_y=$((GRID_TOP / 2))
 empty_x=$((WIN_W / 2 + PILL_CENTER_X * 2 + 12))
 [ "$empty_x" -lt "$WIN_W" ] || fail "zero-tab pill leaves no blank titlebar target"
 blank_target=/output/00-standalone-blank-target.png
@@ -206,6 +207,8 @@ xdotool mousemove --sync "$((WIN_X + empty_x + 8))" "$((WIN_Y + title_y))"
 sleep 0.1
 xdotool mousemove --sync "$((WIN_X + empty_x + 80))" "$((WIN_Y + title_y + 50))"
 xdotool mouseup 1
+[ "$(oracle leaf-session-count "$b")" -eq 0 ] \
+    || fail "the standalone workspace's tab arrived before the chrome drag ended"
 sleep 0.2
 info=$(xwininfo -id "$WID")
 new_x=$(printf '%s\n' "$info" | awk '/Absolute upper-left X/ { print $4 }')
@@ -222,6 +225,12 @@ focus_window "$WID"
 [ "$WIN_X" -eq "$old_x" ] && [ "$WIN_Y" -eq "$old_y" ] \
     || fail "zero-tab empty chrome did not restore window origin ($WIN_X,$WIN_Y)"
 echo "PHASE 6 PASS: zero-tab empty chrome moved and restored the window ($old_x,$old_y -> $new_x,$new_y)"
+
+STATUS_H=$(measure_status_height \
+    /output/00-standalone-pill.png "$(( WIN_H - 100 ))" 100 workspace-status)
+GRID_BOTTOM=$(( WIN_H - STATUS_H ))
+GRID_H=$(( GRID_BOTTOM - GRID_TOP ))
+[ "$GRID_H" -gt 0 ] || fail "measured grid height $GRID_H is not positive"
 
 ids=$(oracle wait-leaves 2 1) || fail "split workspaces never received tabs"
 read -r a b <<<"$ids"
@@ -388,20 +397,19 @@ click_rel "$PILL_CENTER_X" "$title_y"
 # Pill selection leaves keyboard focus in titlebar chrome; return it to the
 # first region before issuing pane/tab chords.
 click_rel "$((WIN_W / 4))" "$((GRID_TOP + GRID_H / 4))"
-send_keys ctrl+shift+t
-pane_adopts_before=$(grep -acF 'pane adopted a session' "$CLIENT_LOG" 2>/dev/null || true)
-send_keys ctrl+shift+backslash
-for _ in $(seq 1 60); do
-    pane_adopts_after=$(grep -acF 'pane adopted a session' "$CLIENT_LOG" 2>/dev/null || true)
-    [ "$pane_adopts_after" -gt "$pane_adopts_before" ] && break
-    sleep 0.2
-done
-[ "${pane_adopts_after:-0}" -gt "$pane_adopts_before" ] \
-    || fail "pane split never adopted a session before tear-out"
-# The tap deliberately delays each SessionCreated to expose standalone pills;
-# a pane split can therefore still be adopting its sibling after the first
-# pane arrives. Wait out both relay slots before snapshotting the exact leaf.
-sleep 3
+# The relay delays each SessionCreated, so wait for each chord's own session
+# before going on: the split has to land in the new tab, and the program in the
+# split's pane.
+create_and_adopt() {
+    local before
+    before=$(count_log 'adopting a freshly created session')
+    send_keys "$1"
+    wait_for_log_growth 'adopting a freshly created session' "$before" 20 \
+        || fail "$2 never adopted its session before tear-out"
+    sleep 0.5
+}
+create_and_adopt ctrl+shift+t "the new tab"
+create_and_adopt ctrl+shift+backslash "the pane split"
 program_cmd="sh -c 'echo \$\$ > /tmp/workspace-drag-program.pid; exec sleep 300' & echo WORKSPACE_DRAG_PROGRAM_ALIVE"
 xdotool type --clearmodifiers --delay 1 "$program_cmd"
 xdotool key --clearmodifiers Return
