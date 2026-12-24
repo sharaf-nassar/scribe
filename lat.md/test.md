@@ -6474,6 +6474,10 @@ Up is pressed in the terminal and a dialog opens before it comes up. The applica
 
 A key goes down in one pane and the focus moves to another before it comes up. Neither pane receives the release.
 
+##### A mirror pairs releases the same way
+
+Through the mirror's key path, a key the session saw go down gets one release, and neither a bound chord the mirror drops nor the guarded Ctrl+Z sends one.
+
 ##### Vi mode pairs a release with its press, not with the modifiers at release
 
 Ctrl+C reaches the application in vi mode, and its release still does after Ctrl is let go first. A swallowed bare key sends no release even with Ctrl held at release, and neither does a bound chord.

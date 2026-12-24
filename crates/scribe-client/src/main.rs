@@ -23221,6 +23221,34 @@ mod tests {
         assert_eq!(drain_key_input(&mut backend), [UP_PRESS.to_vec()]);
     }
 
+    // @lat: [[test#GPUI Client Headless Suites#GPUI Negotiated Keyboard Routing#A release follows its press#A mirror pairs releases the same way]]
+    #[gpui::test]
+    fn a_mirror_pairs_releases_the_same_way(cx: &mut gpui::TestAppContext) {
+        let mut backend = suspend_test_backend();
+        let shared = backend.shared.clone();
+        let window = release_reporting_window(cx, &backend);
+        let none = gpui::Modifiers::default();
+        let ctrl = gpui::Modifiers { control: true, ..Default::default() };
+        let shift = gpui::Modifiers { shift: true, ..Default::default() };
+        with_view(window, cx, |view, view_cx| {
+            let session = view.focused_session().unwrap();
+            let mut owed = key_router::ForwardedPresses::default();
+            // A key the session sees go down comes up, once.
+            view.mirror_key_down(session, &key_down("up", none), &mut owed, view_cx);
+            view.mirror_key_up(session, &key_up("up", none), &mut owed);
+            view.mirror_key_up(session, &key_up("up", none), &mut owed);
+            // A bound chord is dropped by the mirror, and so is its release.
+            view.mirror_key_down(session, &key_down("pageup", shift), &mut owed, view_cx);
+            view.mirror_key_up(session, &key_up("pageup", shift), &mut owed);
+            // The suspend guard swallows Ctrl+Z for a session Scribe launched
+            // as AI; the release pairs with that swallowed press.
+            shared.ai_launch_origin.lock().unwrap().insert(session, true);
+            view.mirror_key_down(session, &key_down("z", ctrl), &mut owed, view_cx);
+            view.mirror_key_up(session, &key_up("z", none), &mut owed);
+        });
+        assert_eq!(drain_key_input(&mut backend), [UP_PRESS.to_vec(), UP_RELEASE.to_vec()]);
+    }
+
     // @lat: [[test#GPUI Client Headless Suites#GPUI Negotiated Keyboard Routing#A release follows its press#A forwarded press gets its release whoever owns the keyboard]]
     #[gpui::test]
     fn a_forwarded_press_gets_its_release_whoever_owns_the_keyboard(cx: &mut gpui::TestAppContext) {
