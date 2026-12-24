@@ -98,6 +98,7 @@ use crate::workspace_manager::{
 use crate::workspace_transfer::RecordedWorkspaceMove;
 use capabilities::{Cap, ConnectionCaps};
 use message_policy::{FirstFrame, Guard, Route, first_frame, guard, route};
+pub use mobile_control::refresh_focus_soon;
 #[cfg(test)]
 use output::OUTPUT_QUEUE_PTY_BYTES;
 #[cfg(test)]
@@ -1566,6 +1567,17 @@ fn window_may_attach(owner: Option<WindowId>, window_id: WindowId, is_remote: bo
     owner.map_or(!is_remote, |owner| owner == window_id)
 }
 
+/// What installing an attaching connection's sink did to a phone's control
+/// of the session.
+pub struct SinkAttach {
+    /// A phone's lease or petition ended here, so the program's focus state
+    /// may have to follow the desktop again.
+    pub claim_ended: bool,
+    /// The desktop size a phone's own size had replaced. Its override ended
+    /// here, so whoever gets this owns putting the session at a desktop size.
+    pub restore: Option<TerminalSize>,
+}
+
 impl AttachAuthority {
     fn of(context: &ClientDispatchContext<'_>) -> Self {
         Self {
@@ -1614,7 +1626,7 @@ impl AttachAuthority {
     /// Install an attaching connection's sink on a session in the buffering
     /// state (see [`AttachedSinks::begin_attach`]), unless the connection has
     /// lost the right to attach it while the attach was queued. Returns
-    /// whether the sink went in.
+    /// `None` if the sink did not go in.
     ///
     /// The share registry and the workspace manager are read-locked, in that
     /// order, across the check and the install. Whatever ends the
@@ -1642,27 +1654,34 @@ impl AttachAuthority {
     /// control, and revoking there would drop what its user typed before the
     /// new generation reached them. A shared join never revokes: sharing has
     /// no lease, and the other desktops' keys must stay valid.
+    ///
+    /// The size a phone gave the session ends with its control, so the size
+    /// to restore is taken in the same step. Left behind, the phone's later
+    /// release or disconnect would put that old size over the attach's own.
     pub async fn begin_sink_attach(
         &self,
         entry: &AttachSessionData,
         writer: &SharedWriter,
         additive: bool,
-    ) -> bool {
+    ) -> Option<SinkAttach> {
         let shares = self.window_shares.read().await;
         let workspaces = self.workspace_manager.read().await;
         if !self.permits(&shares, &workspaces, entry.session_id, writer) {
-            return false;
+            return None;
         }
         let displaced = lock_sinks(&entry.client_writer).begin_attach(writer, additive);
-        if !additive {
-            let adopting = workspaces.window_for_session(entry.session_id).is_none();
-            let mut input =
-                entry.input_authority.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-            if displaced || adopting || input.has_claim_on_record() {
-                input.revoke();
-            }
+        if additive {
+            return Some(SinkAttach { claim_ended: false, restore: None });
         }
-        true
+        let adopting = workspaces.window_for_session(entry.session_id).is_none();
+        let mut input =
+            entry.input_authority.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let claim_ended = input.has_claim_on_record();
+        if displaced || adopting || claim_ended {
+            input.revoke();
+        }
+        let restore = input.take_geometry_restore(std::time::Instant::now());
+        Some(SinkAttach { claim_ended, restore })
     }
 
     /// Finish an attach of sessions no window owned: make each a session of
