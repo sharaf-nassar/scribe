@@ -6150,7 +6150,10 @@ The lanes case is the one that matters most: the original defect looked itself
 up *before* testing whether the workspace was in Flow, so it blanked ordinary
 boards too. The invariant they encode is
 [[client#Client#Beads Flow Layout Engine#Flow mode entry, exit, and scrolling]]'s:
-nothing reachable from the paint path may lock the board store.
+nothing reachable from the paint path may lock the board store. Since the
+strip became a cached view the root releases the guard before the strip
+renders, so a paint-time lock would no longer hang; it would read past the
+cache diff instead, and the same rule forbids it.
 
 ### Cached view placement
 
