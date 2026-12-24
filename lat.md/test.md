@@ -8142,6 +8142,12 @@ While a trust refresh is in flight, a second refresh, Trust it, Remove and Revok
 
 The update check and the keystore probe still start, being different kinds, and the manual keystore check is refused while the gated toggle's probe runs. Finishing a kind frees it. Action keys that complete locally claim nothing.
 
+#### A result does not replace a newer message
+
+A finished action writes the status line only while the line is still its own: its pending line, the answer a refused click got on its account, or nothing. A line written since by anything else stays.
+
+A page change keeps the pending line of an action that is still running and clears it like any other once the action has finished. A click refused because one of its kind is running is told to try again, naming what it waits behind. The env-persistence toggle flipped on while a keystore probe is in flight is not refused: it waits for that probe, and the probe's answer reports on the toggle rather than on the manual check.
+
 #### A worker that cannot start is a request that did not complete
 
 When the OS refuses a worker thread, the job is dropped unrun and its result channel closes, which callers already show as "the request did not complete". Nothing panics.

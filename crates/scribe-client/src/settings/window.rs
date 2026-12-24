@@ -113,8 +113,9 @@ mod server_actions;
 use choice_menu::ChoiceMenu;
 use input_field::InputField;
 use server_actions::{
-    ActionsInFlight, CHECK_FOR_UPDATES_ACTION, SERVER_ACTION_TIMEOUT, ServerAction, TrustMutation,
-    TrustState, UPDATE_CHECK_TIMEOUT, fetch_trust, mutate_trust,
+    ActionsInFlight, CHECK_FOR_UPDATES_ACTION, KEYSTORE_PENDING, SERVER_ACTION_TIMEOUT,
+    ServerAction, ServerActionKind, TrustMutation, TrustState, UPDATE_CHECK_TIMEOUT, busy_line,
+    completion_owns_status, fetch_trust, mutate_trust,
 };
 
 /// Fixed viewport for the nested release document; the page itself remains scrollable.
@@ -365,6 +366,9 @@ pub struct SettingsWindow {
     /// that would start a second one of a kind is refused until the first has
     /// delivered its result.
     actions: ActionsInFlight,
+    /// The env-persistence toggle's key, when it was flipped on while a
+    /// keystore probe was already running. That probe's answer decides it.
+    env_enable_waiting: Option<String>,
     focus_handle: FocusHandle,
     search_handle: FocusHandle,
     search_query: String,
@@ -1044,6 +1048,7 @@ impl SettingsWindow {
             smart_rule_scroll: ScrollHandle::new(),
             trust: TrustState::default(),
             actions: ActionsInFlight::default(),
+            env_enable_waiting: None,
             focus_handle: cx.focus_handle(),
             search_handle: cx.focus_handle().tab_index(0),
             search_query: String::new(),
@@ -1502,7 +1507,13 @@ impl SettingsWindow {
     /// Remote page's trust refresh.
     fn show_page(&mut self, page: SettingsPage) {
         self.page = page;
-        self.status = None;
+        // The status line is cleared with the page, unless it is the pending
+        // line of a server action still running: that result is on its way,
+        // and clearing the line that announces it would make it appear out of
+        // nowhere on whichever page is showing when it lands.
+        if !self.status.as_deref().is_some_and(|line| self.actions.is_waiting_line(line)) {
+            self.status = None;
+        }
         // A dropdown belongs to one control on one page; leaving the page must
         // not leave its menu floating over the next one, and a row that was
         // listening for a shortcut is not on screen to say so any more.
@@ -2833,34 +2844,45 @@ impl SettingsWindow {
     /// Start a server-backed action on a worker, unless one of its kind is
     /// still in flight.
     ///
-    /// The pending line is painted at once and stays until `done` replaces it.
-    /// A refused start re-asserts the line of the action already running, so a
-    /// second click says what it is waiting for instead of doing nothing
-    /// visible. `done` runs on the GPUI thread after the kind has been
-    /// released, so it may start a follow-up action.
+    /// The pending line is painted at once. A refused start says which action
+    /// it is waiting behind, so a second click is answered instead of doing
+    /// nothing visible. `done` runs on the GPUI thread after the kind has been
+    /// released, so it may start a follow-up action, and returns the line that
+    /// reports the result.
+    ///
+    /// That line is written only if the status line is still this action's
+    /// own: its pending line, a refused click's "try again", or nothing. The
+    /// window has one status line and several things can finish in any order.
+    /// If something newer has spoken since (another action's result, an edit
+    /// that was or was not saved), that stays, and this result is dropped
+    /// rather than replacing a message the user has not read with an older
+    /// one.
     fn run_server_action<T: Send + 'static>(
         &mut self,
         action: ServerAction,
         cx: &mut Context<Self>,
         work: impl FnOnce() -> T + Send + 'static,
-        done: impl FnOnce(&mut Self, T, &mut Context<Self>) + 'static,
+        done: impl FnOnce(&mut Self, T, &mut Context<Self>) -> Option<String> + 'static,
     ) {
         if let Err(running) = self.actions.begin(&action) {
-            self.status = Some(running);
+            self.status = Some(busy_line(&running));
             cx.notify();
             return;
         }
-        let kind = action.kind;
-        self.status = Some(action.pending);
+        let ServerAction { kind, pending } = action;
+        self.status = Some(pending.clone());
         cx.notify();
         Self::spawn_server_work(cx, work, move |this, result, ctx| {
             this.actions.finish(kind);
-            match result {
-                Some(result) => done(this, result, ctx),
-                None => {
-                    this.status =
-                        Some("The request to Scribe did not complete. Try again.".to_owned());
-                }
+            // Decided before `done` runs: `done` may commit an edit, and a
+            // commit reports on the status line itself.
+            let owns_status = completion_owns_status(this.status.as_deref(), &pending);
+            let report = result.map_or_else(
+                || Some("The request to Scribe did not complete. Try again.".to_owned()),
+                |outcome| done(this, outcome, ctx),
+            );
+            if owns_status && let Some(line) = report {
+                this.status = Some(line);
             }
             ctx.notify();
         });
@@ -2936,13 +2958,41 @@ impl SettingsWindow {
     /// flight is refused by the in-flight guard rather than starting a second
     /// probe whose answer would race the first.
     fn enable_env_persistence(&mut self, key: &str, cx: &mut Context<Self>) {
+        if self.actions.is_running(ServerActionKind::Keystore) {
+            // A probe is already in flight, and its answer is the one this
+            // click needs. Rather than swallow the click, hand it to that
+            // probe: when it returns, it decides this toggle.
+            self.env_enable_waiting = Some(key.to_owned());
+            self.status = Some(KEYSTORE_PENDING.to_owned());
+            cx.notify();
+            return;
+        }
         let key = key.to_owned();
         self.run_server_action(
             ServerAction::keystore_probe(),
             cx,
             || server_action::request_env_preflight(SERVER_ACTION_TIMEOUT),
-            move |this, outcome, ctx| this.finish_env_preflight(&key, outcome, ctx),
+            move |this, outcome, ctx| this.finish_keystore_probe(Some(key), &outcome, ctx),
         );
+    }
+
+    /// Apply a keystore probe's answer, returning the line that reports it.
+    ///
+    /// `enabling` is the toggle's key when the gated toggle started the probe.
+    /// A toggle flipped on while some other probe was running waits in
+    /// `env_enable_waiting` and is answered here too, so the manual check's
+    /// "can be enabled" is never shown to someone who just asked to enable it.
+    fn finish_keystore_probe(
+        &mut self,
+        enabling: Option<String>,
+        outcome: &EnvPreflightOutcome,
+        cx: &mut Context<Self>,
+    ) -> Option<String> {
+        let waiting = self.env_enable_waiting.take();
+        enabling.or(waiting).map_or_else(
+            || Some(env_preflight_summary(outcome)),
+            |key| self.finish_env_preflight(&key, outcome, cx),
+        )
     }
 
     /// Apply the gated toggle's probe result: commit and confirm on success,
@@ -2951,30 +3001,25 @@ impl SettingsWindow {
     /// This runs some time after the click, so the click's precondition is
     /// checked again: the edit is written only if the toggle is still off. The
     /// window may have left the page meanwhile; the commit and its status line
-    /// are the same either way.
+    /// are the same either way. `None` means the commit already reported.
     fn finish_env_preflight(
         &mut self,
         key: &str,
-        outcome: EnvPreflightOutcome,
+        outcome: &EnvPreflightOutcome,
         cx: &mut Context<Self>,
-    ) {
+    ) -> Option<String> {
         const PASSED: &str = "Keystore preflight passed; environment persistence is on.";
         match outcome {
             EnvPreflightOutcome::Ok if self.control_value(key).as_bool() == Some(true) => {
-                self.status = Some(PASSED.to_owned());
+                Some(PASSED.to_owned())
             }
-            EnvPreflightOutcome::Ok if self.commit(key, Value::Bool(true), cx) => {
-                self.status = Some(PASSED.to_owned());
+            EnvPreflightOutcome::Ok => {
+                self.commit(key, Value::Bool(true), cx).then(|| PASSED.to_owned())
             }
-            EnvPreflightOutcome::Ok => {}
             EnvPreflightOutcome::Err(error) => {
-                self.status = Some(format!(
-                    "Environment persistence stays off — {}",
-                    preflight_reason(&error)
-                ));
+                Some(format!("Environment persistence stays off — {}", preflight_reason(error)))
             }
         }
-        cx.notify();
     }
 
     /// The option set a choice control actually offers, which is the declared
@@ -3275,7 +3320,7 @@ impl SettingsWindow {
         match key {
             REFRESH_TRUST_ACTION => {
                 self.run_server_action(action, cx, fetch_trust, |this, fetched, _| {
-                    this.status = Some(this.refresh_trust_status(fetched));
+                    Some(this.refresh_trust_status(fetched))
                 });
             }
             ADD_CURRENT_NETWORK_ACTION => self.start_trusting_current_network(action, cx),
@@ -3283,13 +3328,13 @@ impl SettingsWindow {
                 action,
                 cx,
                 || server_action::request_env_preflight(SERVER_ACTION_TIMEOUT),
-                |this, outcome, _| this.status = Some(env_preflight_summary(&outcome)),
+                |this, outcome, ctx| this.finish_keystore_probe(None, &outcome, ctx),
             ),
             CHECK_FOR_UPDATES_ACTION => self.run_server_action(
                 action,
                 cx,
                 || server_action::request_update_check(UPDATE_CHECK_TIMEOUT),
-                |this, state, _| this.status = Some(update_check_summary(&state)),
+                |_, state, _| Some(update_check_summary(&state)),
             ),
             // Unreachable: `ServerAction::for_key` names exactly the keys
             // handled above. Kept loud rather than silent.
@@ -3310,9 +3355,7 @@ impl SettingsWindow {
                     server_action::request_remove_trusted_network(request_id, SERVER_ACTION_TIMEOUT)
                 })
             },
-            move |this, mutation, _| {
-                this.status = Some(this.remove_trusted_network_status(&id, mutation));
-            },
+            move |this, mutation, _| Some(this.remove_trusted_network_status(&id, mutation)),
         );
     }
 
@@ -3331,9 +3374,7 @@ impl SettingsWindow {
                     server_action::request_revoke_trusted_device(request_id, SERVER_ACTION_TIMEOUT)
                 })
             },
-            move |this, mutation, _| {
-                this.status = Some(this.revoke_trusted_device_status(&device_id, mutation));
-            },
+            move |this, mutation, _| Some(this.revoke_trusted_device_status(&device_id, mutation)),
         );
     }
 
@@ -3361,7 +3402,7 @@ impl SettingsWindow {
                     server_action::request_add_current_network(SERVER_ACTION_TIMEOUT)
                 })
             },
-            |this, mutation, _| this.status = Some(this.trust_current_network_status(mutation)),
+            |this, mutation, _| Some(this.trust_current_network_status(mutation)),
         );
     }
 
@@ -9498,6 +9539,71 @@ mod tests {
                 } else {
                     assert_eq!(status, super::EDIT_AGAINST_FALLBACK_STATUS);
                 }
+            })
+            .expect("settings window");
+    }
+
+    // @lat: [[test#GPUI Settings Window#Server actions run off the UI thread#A result does not replace a newer message]]
+    #[gpui::test]
+    fn a_toggle_flipped_during_a_keystore_probe_is_answered_by_that_probe(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        use crate::settings::model::ENV_PERSISTENCE_KEY;
+        use crate::settings::server_action::EnvPreflightOutcome;
+        use scribe_common::protocol::PreflightError;
+
+        settings_window(cx)
+            .update(cx, |settings, _window, window_cx| {
+                // The manual "Check keystore availability" probe is in flight.
+                let probe = super::ServerAction::keystore_probe();
+                settings.actions.begin(&probe).expect("nothing is running yet");
+
+                // Turning env persistence on now starts no second probe and is
+                // not swallowed: it waits for the one that is running.
+                settings.enable_env_persistence(ENV_PERSISTENCE_KEY, window_cx);
+                assert_eq!(settings.env_enable_waiting.as_deref(), Some(ENV_PERSISTENCE_KEY));
+                assert_eq!(settings.status.as_deref(), Some(probe.pending.as_str()));
+
+                // The probe fails. The user is told about the toggle they
+                // flipped, not about a check they could run.
+                let locked = EnvPreflightOutcome::Err(PreflightError::KeychainLocked);
+                let report = settings.finish_keystore_probe(None, &locked, window_cx);
+                assert_eq!(
+                    report.as_deref(),
+                    Some("Environment persistence stays off — the login keychain is locked")
+                );
+                assert!(settings.env_enable_waiting.is_none());
+
+                // With no toggle waiting, the manual check reports as itself.
+                let refused = EnvPreflightOutcome::Err(PreflightError::KeystoreAccessDenied);
+                let manual = settings.finish_keystore_probe(None, &refused, window_cx);
+                assert_eq!(
+                    manual.as_deref(),
+                    Some("Keystore preflight failed — keystore access was denied")
+                );
+            })
+            .expect("settings window");
+    }
+
+    // @lat: [[test#GPUI Settings Window#Server actions run off the UI thread#A result does not replace a newer message]]
+    #[gpui::test]
+    fn a_page_change_keeps_the_pending_line_of_an_action_still_running(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        settings_window(cx)
+            .update(cx, |settings, _window, _window_cx| {
+                let check = super::ServerAction::for_key(super::CHECK_FOR_UPDATES_ACTION)
+                    .expect("a server-backed action");
+                settings.actions.begin(&check).expect("nothing is running yet");
+                settings.status = Some(check.pending.clone());
+
+                settings.show_page(SettingsPage::Keybindings);
+                assert_eq!(settings.status.as_deref(), Some(check.pending.as_str()));
+
+                // Once it has finished, the line is an ordinary one again.
+                settings.actions.finish(check.kind);
+                settings.show_page(SettingsPage::Appearance);
+                assert!(settings.status.is_none());
             })
             .expect("settings window");
     }
