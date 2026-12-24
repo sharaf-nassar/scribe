@@ -1147,3 +1147,38 @@ async fn an_attach_that_ends_a_lease_reports_the_desktops_focus_again() {
     assert_eq!(&told.await.unwrap().expect("no focus report"), b"\x1b[O");
     finish(phone).await;
 }
+
+/// Two inventories may not pass each other on the way to a client: the one it
+/// is left with must be the newest. Each is read and queued as one step, so
+/// one that has to wait is read after the wait.
+#[tokio::test]
+async fn an_inventory_is_read_in_the_same_turn_it_is_sent() {
+    let mut phone = phone(64 * 1024).await;
+    opt_in(&mut phone.fixture).await;
+    let session = phone.fixture.left_session;
+    let before = phone.generation().await;
+    let server = phone.fixture.server.clone();
+    let earlier = server.remote_control.inventory_order.lock().await;
+
+    let writer = Arc::clone(&phone.fixture.writer);
+    let window_id = phone.fixture.source_window;
+    let mut desktop =
+        ClientDispatchContext { server: &server, writer: &writer, window_id, is_remote: false };
+    let notice = session_access::notify_desktop_window(&server, window_id);
+    let answer = dispatch_message(stamped_key(session, b"stale", before + 7), &mut desktop);
+    tokio::pin!(notice, answer);
+    assert!(futures_util::poll!(&mut notice).is_pending());
+    assert!(futures_util::poll!(&mut answer).is_pending());
+    phone.authority().await.lock().unwrap().revoke();
+    drop(earlier);
+    tokio::join!(notice, answer);
+
+    for sent in ["the notice", "the answer to a fenced key"] {
+        let frame = next_frame(&mut phone.fixture.client_read, sent).await;
+        let ServerMessage::SessionControls { generations, .. } = frame else {
+            panic!("expected {sent}, got {frame:?}")
+        };
+        assert_eq!(generations.get(&session), Some(&(before + 1)), "{sent} is out of date");
+    }
+    finish(phone).await;
+}

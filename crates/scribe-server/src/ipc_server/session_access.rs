@@ -90,6 +90,7 @@ pub(super) async fn reclaim_desktop(
 }
 
 pub(super) async fn notify_desktop_window(server: &IpcServerState, window_id: super::WindowId) {
+    let _order = server.remote_control.inventory_order.lock().await;
     let message = inventory(server, window_id).await;
     let writers: Vec<_> = {
         let shares = server.window_shares.read().await;
@@ -124,6 +125,7 @@ pub(super) async fn send_inventory(context: &super::ClientDispatchContext<'_>) {
             participant.session_controls == super::SessionControlSupport::Supported
         });
     if supported {
+        let _order = context.server.remote_control.inventory_order.lock().await;
         let message = inventory(context.server, context.window_id).await;
         super::send_message(context.writer, &message).await;
     }
@@ -131,6 +133,11 @@ pub(super) async fn send_inventory(context: &super::ClientDispatchContext<'_>) {
 
 /// Who controls each of the window's sessions and its input generation, with
 /// the open requests and the machine's connected devices.
+///
+/// The caller holds `RemoteControl::inventory_order` until it has queued the
+/// answer. A registry read guard would not do: readers share it, and a control
+/// change needs none. An inventory that overtook a newer one would leave the
+/// client stamping, or refusing, keys by a generation that has gone.
 async fn inventory(server: &IpcServerState, window_id: super::WindowId) -> super::ServerMessage {
     let ids = server.workspace_manager.read().await.sessions_for_window(window_id);
     let mut generations = std::collections::HashMap::new();

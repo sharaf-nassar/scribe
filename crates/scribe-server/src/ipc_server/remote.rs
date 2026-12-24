@@ -271,6 +271,10 @@ pub struct RemoteControl {
     /// id: its name and the session it has open. Desktop windows are told this
     /// list so the owning machine always shows who is connected.
     devices: std::sync::Mutex<HashMap<u64, ConnectedDevice>>,
+    /// Held from reading the session controls to queueing them, so that no
+    /// desktop is sent an older inventory after a newer one. Taken before any
+    /// registry guard and never while holding one.
+    pub(super) inventory_order: tokio::sync::Mutex<()>,
     /// Monotonic allocator for sever-registry connection ids, shared across
     /// transports so every live connection has a process-unique id.
     next_conn_id: AtomicU64,
@@ -427,6 +431,7 @@ impl RemoteControl {
             reload: tokio::sync::Notify::new(),
             sharing: std::sync::Mutex::new(SharingSnapshot::default()),
             devices: std::sync::Mutex::new(HashMap::new()),
+            inventory_order: tokio::sync::Mutex::new(()),
             next_conn_id: AtomicU64::new(0),
             tailnet: TransportControl::new(REMOTE_CONNECTION_CAP, REMOTE_PENDING_HANDSHAKE_CAP),
             lan: TransportControl::new(LAN_CONNECTION_CAP, LAN_PENDING_HANDSHAKE_CAP),
