@@ -514,6 +514,9 @@ enum ReplayAction {
         #[arg(long)]
         json: Option<PathBuf>,
     },
+    /// Read one recorded `SessionReplay` payload as JSON on stdin and print the
+    /// text it rebuilds: its history, then its visible grid.
+    Decode,
     /// Assert that the replayed screen matches the server's own screen.
     AssertMatches {
         /// Target session ID.
@@ -926,6 +929,7 @@ fn run_replay(action: ReplayAction) -> Result<(), TestError> {
             replay::status(&session_id, min_frames, expect_frames, timeout)
         }
         ReplayAction::Screen { session_id, json } => replay::screen(&session_id, json.as_deref()),
+        ReplayAction::Decode => replay::decode(io::stdin().lock()),
         ReplayAction::AssertMatches { session_id } => replay::assert_matches(&session_id),
     }
 }
