@@ -841,6 +841,20 @@ fn stepper_number(value: f64) -> Value {
     }
 }
 
+/// Where one −/+ press takes a stepper from `current`.
+///
+/// Inside the range this is a plain clamped step. The value can also start
+/// outside it: a settings range is narrower than what a file may hold for the
+/// keys the runtime honours as given, and an unset prompt-bar size reads the
+/// terminal font size. From there a press still never moves against its own
+/// direction: `+` on a value already above the range leaves it where it is
+/// rather than pulling it down to the maximum, and `−` steps it down, where
+/// the write path then holds it to the range.
+fn stepped_value(current: f64, delta: f64, (min, max): (f64, f64)) -> f64 {
+    let next = current + delta;
+    if delta > 0.0 { next.min(max).max(current) } else { next.max(min).min(current) }
+}
+
 /// A keystroke that names only a modifier: a recording row waits through it
 /// rather than reading Ctrl-on-its-own as the shortcut.
 fn is_modifier_key(key: &str) -> bool {
@@ -3012,9 +3026,15 @@ impl SettingsWindow {
     }
 
     fn step(&mut self, key: &str, bounds: (f64, f64), delta: f64, cx: &mut Context<Self>) {
-        let (min, max) = bounds;
-        let current = self.control_value(key).as_f64().unwrap_or(min);
-        let next = (current + delta).clamp(min, max);
+        let current = self.control_value(key).as_f64().unwrap_or(bounds.0);
+        let next = stepped_value(current, delta, bounds);
+        // Nothing to write: the value is at the end the press points to, or
+        // already past it. Committing it anyway would hand an out-of-range
+        // value back to the write path, which would pull it into the range,
+        // against the press.
+        if (next - current).abs() < f64::EPSILON {
+            return;
+        }
         if !self.commit_control_value(key, stepper_number(next), cx) {
             return;
         }
@@ -9294,6 +9314,23 @@ mod tests {
         let bounds = centered_settings_bounds(anchor, size(px(1040.0), px(720.0)), display);
 
         assert_eq!(bounds.origin, point(px(280.0), px(140.0)));
+    }
+
+    // @lat: [[test#GPUI Settings Window#Shared numeric ranges#A step never moves against its direction]]
+    #[test]
+    fn a_step_from_outside_the_range_never_moves_against_its_direction() {
+        let range = (8.0, 32.0);
+        // Inside the range a step is a clamped step.
+        assert!((super::stepped_value(14.0, 1.0, range) - 15.0).abs() < f64::EPSILON);
+        assert!((super::stepped_value(32.0, 1.0, range) - 32.0).abs() < f64::EPSILON);
+        assert!((super::stepped_value(8.0, -1.0, range) - 8.0).abs() < f64::EPSILON);
+        // Above it, `+` stays put instead of dropping to the maximum, and `−`
+        // steps down.
+        assert!((super::stepped_value(60.0, 1.0, range) - 60.0).abs() < f64::EPSILON);
+        assert!((super::stepped_value(60.0, -1.0, range) - 59.0).abs() < f64::EPSILON);
+        // Below it, the mirror image.
+        assert!((super::stepped_value(2.0, -1.0, range) - 2.0).abs() < f64::EPSILON);
+        assert!((super::stepped_value(2.0, 1.0, range) - 3.0).abs() < f64::EPSILON);
     }
 
     // @lat: [[test#GPUI Settings Window#Saved geometry round trips]]

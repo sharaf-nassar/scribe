@@ -178,9 +178,9 @@ pub fn import_profile(name: &str, path: &Path, activate: bool) -> Result<String,
     let content = std::fs::read_to_string(path).map_err(|e| ScribeError::ConfigError {
         reason: format!("failed to read {}: {e}", path.display()),
     })?;
-    let mut config: ScribeConfig = toml::from_str(&content)
+    let parsed: ScribeConfig = toml::from_str(&content)
         .map_err(|e| ScribeError::ConfigError { reason: format!("profile parse error: {e}") })?;
-    config.appearance = config.appearance.clamped();
+    let config = parsed.clamped();
 
     let mut store = load_profile_store()?;
     store.profiles.insert(profile_name.clone(), config.clone());

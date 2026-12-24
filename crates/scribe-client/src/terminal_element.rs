@@ -55,7 +55,7 @@ use crate::terminal::{Cell, Content, CursorPlacement, Flags, ShellCursorShape, V
 
 /// Smallest font size the grid will paint at, so a bad `appearance.font_size`
 /// edit (0, negative) can never collapse the grid to nothing.
-const MIN_FONT_SIZE: f32 = 6.0;
+const MIN_FONT_SIZE: f32 = scribe_common::config::FONT_SIZE_BOUND.min;
 
 /// Row height as a multiple of the font size, before `appearance.line_padding`
 /// is added. Matches the ~1.35 leading the legacy atlas used for its cell box.

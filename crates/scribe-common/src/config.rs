@@ -80,6 +80,101 @@ impl<'de> Deserialize<'de> for KeyComboList {
 }
 
 // ---------------------------------------------------------------------------
+// Numeric bounds
+// ---------------------------------------------------------------------------
+
+/// An inclusive numeric range for one setting.
+///
+/// Each range below is the only statement of its numbers. The settings window
+/// builds the control's stepper from it and its write path clamps with it, so
+/// the two cannot drift apart the way separately typed literals did.
+///
+/// There are two kinds, told apart by name:
+///
+/// - `*_BOUND` is a limit on the setting itself. [`ScribeConfig::clamped`]
+///   applies it whenever a config is read from a file, so no part of the
+///   program ever sees a value outside it.
+/// - `*_SETTINGS_RANGE` is only what the settings window offers and writes.
+///   The runtime acts on these values as given (a listener port, a timeout, a
+///   participant limit), so a file may hold a value outside the range and
+///   loading does not change it.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Bound<T> {
+    pub min: T,
+    pub max: T,
+}
+
+impl<T: Copy + PartialOrd> Bound<T> {
+    #[must_use]
+    pub const fn new(min: T, max: T) -> Self {
+        Self { min, max }
+    }
+
+    /// `value`, moved to the nearer end when it lies outside the range. A
+    /// value that compares with neither end (a float NaN) is returned as is.
+    #[must_use]
+    pub fn clamp(self, value: T) -> T {
+        if value < self.min {
+            self.min
+        } else if value > self.max {
+            self.max
+        } else {
+            value
+        }
+    }
+}
+
+/// Terminal font size in pixels. The renderer never draws below the lower end,
+/// which is why it is the floor here too.
+pub const FONT_SIZE_BOUND: Bound<f32> = Bound::new(6.0, 72.0);
+/// Regular and bold font weight, on the OpenType 100–900 scale.
+pub const FONT_WEIGHT_BOUND: Bound<u16> = Bound::new(100, 900);
+/// Extra pixels between text rows.
+pub const LINE_PADDING_BOUND: Bound<u16> = Bound::new(0, 20);
+/// Window background opacity.
+pub const OPACITY_BOUND: Bound<f32> = Bound::new(0.0, 1.0);
+/// `appearance.scrollbar_width`, a key the GPUI client no longer draws from.
+pub const SCROLLBAR_WIDTH_BOUND: Bound<f32> = Bound::new(0.0, 20.0);
+/// Width of the focused pane's border.
+pub const FOCUS_BORDER_WIDTH_BOUND: Bound<f32> = Bound::new(1.0, 10.0);
+/// Vertical room added around the tab row.
+pub const TAB_BAR_PADDING_BOUND: Bound<f32> = Bound::new(0.0, 20.0);
+/// Height of the status bar.
+pub const STATUS_BAR_HEIGHT_BOUND: Bound<f32> = Bound::new(8.0, 48.0);
+/// Height of a tab.
+pub const TAB_HEIGHT_BOUND: Bound<f32> = Bound::new(16.0, 60.0);
+/// An explicit prompt-bar font size. Unset, the bar follows the terminal font
+/// and this does not apply.
+pub const PROMPT_BAR_FONT_SIZE_BOUND: Bound<f32> = Bound::new(8.0, 32.0);
+/// Height of the AI state indicator bar.
+pub const INDICATOR_HEIGHT_BOUND: Bound<f32> = Bound::new(1.0, 10.0);
+/// Scrollback depth; see [`MAX_SCROLLBACK_LINES`].
+pub const SCROLLBACK_LINES_BOUND: Bound<u32> = Bound::new(0, MAX_SCROLLBACK_LINES);
+/// OSC 52 write cap; see [`CLIPBOARD_MAX_WRITE_BYTES_CEILING`].
+pub const CLIPBOARD_MAX_WRITE_BYTES_BOUND: Bound<u64> =
+    Bound::new(0, CLIPBOARD_MAX_WRITE_BYTES_CEILING);
+
+/// Shortest update-check interval the server runs, in seconds. A shorter
+/// stored interval is raised to this on load.
+pub const UPDATE_CHECK_INTERVAL_MIN_SECS: u64 = 300;
+/// The update-check interval the settings window offers, in whole hours. A
+/// file may hold a longer interval, or one between five minutes and an hour.
+pub const UPDATE_CHECK_INTERVAL_HOURS_SETTINGS_RANGE: Bound<u64> = Bound::new(1, 168);
+/// Auto-clear timeout of an AI indicator state, in seconds. A negative value
+/// means nothing and is raised to zero on load; the upper end is not enforced.
+pub const AI_STATE_TIMEOUT_SECS_SETTINGS_RANGE: Bound<f32> = Bound::new(0.0, 120.0);
+/// Pulse period of an AI indicator state, in milliseconds. Slower pulses in a
+/// file are honoured across the whole `u32` range.
+pub const AI_STATE_PULSE_MS_SETTINGS_RANGE: Bound<u32> = Bound::new(0, 5000);
+/// Desktop notification timeout in seconds, used with the custom timeout mode.
+pub const NOTIFICATION_TIMEOUT_SECS_SETTINGS_RANGE: Bound<u32> = Bound::new(0, 120);
+/// A remote-control listener port (tailnet and LAN alike). The server binds
+/// whatever the file says.
+pub const REMOTE_PORT_SETTINGS_RANGE: Bound<u16> = Bound::new(1024, 65535);
+/// Remote participants per shared window, where `0` stands for no limit.
+pub const REMOTE_PARTICIPANT_LIMIT_SETTINGS_RANGE: Bound<u32> = Bound::new(0, 64);
+
+// ---------------------------------------------------------------------------
 // Top-level config
 // ---------------------------------------------------------------------------
 
@@ -284,20 +379,60 @@ fn default_tab_height() -> f32 {
 // how the reported grid came to be wider than the rendered one.
 
 impl AppearanceConfig {
-    /// Return a copy of this config with all float fields clamped to valid ranges.
-    ///
-    /// - `font_size`: clamped to `[4.0, 72.0]`
-    /// - `opacity`: clamped to `[0.0, 1.0]`
-    /// - `scrollbar_width`: clamped to `[0.0, 20.0]`
+    /// Return a copy with every bounded appearance value held to its
+    /// [`Bound`].
     #[must_use]
     pub fn clamped(self) -> Self {
         Self {
-            font_size: self.font_size.clamp(4.0, 72.0),
-            opacity: self.opacity.clamp(0.0, 1.0),
-            scrollbar_width: self.scrollbar_width.clamp(0.0, 20.0),
-            focus_border_width: self.focus_border_width.clamp(1.0, 10.0),
+            font_size: FONT_SIZE_BOUND.clamp(self.font_size),
+            font_weight: FONT_WEIGHT_BOUND.clamp(self.font_weight),
+            font_weight_bold: FONT_WEIGHT_BOUND.clamp(self.font_weight_bold),
+            line_padding: LINE_PADDING_BOUND.clamp(self.line_padding),
+            opacity: OPACITY_BOUND.clamp(self.opacity),
+            scrollbar_width: SCROLLBAR_WIDTH_BOUND.clamp(self.scrollbar_width),
+            focus_border_width: FOCUS_BORDER_WIDTH_BOUND.clamp(self.focus_border_width),
+            tab_bar_padding: TAB_BAR_PADDING_BOUND.clamp(self.tab_bar_padding),
+            status_bar_height: STATUS_BAR_HEIGHT_BOUND.clamp(self.status_bar_height),
+            tab_height: TAB_HEIGHT_BOUND.clamp(self.tab_height),
             ..self
         }
+    }
+}
+
+impl ScribeConfig {
+    /// Return a copy with every `*_BOUND` applied, plus the two floors the
+    /// runtime itself enforces (the update-check interval and a state timeout).
+    ///
+    /// Every path that reads a config from a file goes through this, so a
+    /// hand-edited value outside a bound is corrected before anything uses it
+    /// rather than at the first place that happens to clamp. The
+    /// `*_SETTINGS_RANGE` values are left alone; see [`Bound`].
+    #[must_use]
+    pub fn clamped(mut self) -> Self {
+        self.appearance = self.appearance.clamped();
+
+        let terminal = &mut self.terminal;
+        terminal.scrollback_lines = SCROLLBACK_LINES_BOUND.clamp(terminal.scrollback_lines);
+        terminal.prompt_bar.font_size =
+            terminal.prompt_bar.font_size.map(|size| PROMPT_BAR_FONT_SIZE_BOUND.clamp(size));
+        terminal.ai_session.indicator_height =
+            INDICATOR_HEIGHT_BOUND.clamp(terminal.ai_session.indicator_height);
+        terminal.clipboard_policy.max_write_bytes =
+            CLIPBOARD_MAX_WRITE_BYTES_BOUND.clamp(terminal.clipboard_policy.max_write_bytes);
+        let states = &mut terminal.ai_session.ai_states;
+        for entry in [
+            &mut states.processing,
+            &mut states.waiting_for_input,
+            &mut states.permission_prompt,
+            &mut states.error,
+            &mut states.waiting_for_background,
+        ] {
+            entry.timeout_secs = entry.timeout_secs.max(AI_STATE_TIMEOUT_SECS_SETTINGS_RANGE.min);
+        }
+
+        self.update.check_interval_secs =
+            self.update.check_interval_secs.max(UPDATE_CHECK_INTERVAL_MIN_SECS);
+        self
     }
 }
 
@@ -2330,7 +2465,7 @@ pub fn load_config_from(config_path: &Path) -> Result<ScribeConfig, ScribeError>
     let mut config: ScribeConfig = toml::from_str(&content)
         .map_err(|e| ScribeError::ConfigError { reason: format!("config parse error: {e}") })?;
 
-    config.appearance = config.appearance.clamped();
+    config = config.clamped();
 
     #[cfg(target_os = "macos")]
     if migrate_legacy_macos_keybindings(&mut config, &content) {
@@ -2558,6 +2693,180 @@ mod tests {
     };
     use crate::agent::AgentPolicyMode;
     use crate::ai_state::AiProvider;
+
+    /// The appearance values every bound applies to, as comparable numbers.
+    fn bounded_appearance(config: &ScribeConfig) -> [f64; 10] {
+        let a = &config.appearance;
+        [
+            f64::from(a.font_size),
+            f64::from(a.font_weight),
+            f64::from(a.font_weight_bold),
+            f64::from(a.line_padding),
+            f64::from(a.opacity),
+            f64::from(a.scrollbar_width),
+            f64::from(a.focus_border_width),
+            f64::from(a.tab_bar_padding),
+            f64::from(a.status_bar_height),
+            f64::from(a.tab_height),
+        ]
+    }
+
+    fn assert_close(actual: impl Into<f64>, expected: impl Into<f64>, what: &str) {
+        let (actual, expected) = (actual.into(), expected.into());
+        assert!((actual - expected).abs() < 1e-6, "{what}: {actual} is not {expected}");
+    }
+
+    fn assert_appearance(config: &ScribeConfig, expected: [f64; 10]) {
+        for (index, (actual, wanted)) in
+            bounded_appearance(config).into_iter().zip(expected).enumerate()
+        {
+            assert_close(actual, wanted, &format!("bounded appearance value {index}"));
+        }
+    }
+
+    fn loaded(text: &str) -> ScribeConfig {
+        toml::from_str::<ScribeConfig>(text).expect("parses").clamped()
+    }
+
+    // @lat: [[test#Test Harness#Config bounds#A loaded config is inside every bound]]
+    #[test]
+    fn values_above_a_bound_load_at_its_maximum() {
+        let big = loaded(
+            r#"
+[appearance]
+font_size = 500.0
+font_weight = 5000
+font_weight_bold = 5000
+line_padding = 900
+opacity = 7.0
+scrollbar_width = 500.0
+focus_border_width = 500.0
+tab_bar_padding = 500.0
+status_bar_height = 500.0
+tab_height = 500.0
+
+[terminal]
+scrollback_lines = 4000000000
+prompt_bar_font_size = 500.0
+indicator_height = 500.0
+
+[terminal.ai_states.error]
+color = "ansi:1"
+pulse_ms = 60000
+timeout_secs = 9000.0
+
+[update]
+check_interval_secs = 31536000
+
+[notifications]
+timeout_secs = 9000
+
+[remote]
+port = 80
+participant_limit = 500
+
+[remote.lan]
+port = 443
+"#,
+        );
+        assert_appearance(
+            &big,
+            [
+                f64::from(super::FONT_SIZE_BOUND.max),
+                f64::from(super::FONT_WEIGHT_BOUND.max),
+                f64::from(super::FONT_WEIGHT_BOUND.max),
+                f64::from(super::LINE_PADDING_BOUND.max),
+                f64::from(super::OPACITY_BOUND.max),
+                f64::from(super::SCROLLBAR_WIDTH_BOUND.max),
+                f64::from(super::FOCUS_BORDER_WIDTH_BOUND.max),
+                f64::from(super::TAB_BAR_PADDING_BOUND.max),
+                f64::from(super::STATUS_BAR_HEIGHT_BOUND.max),
+                f64::from(super::TAB_HEIGHT_BOUND.max),
+            ],
+        );
+        assert_eq!(big.terminal.scrollback_lines, super::MAX_SCROLLBACK_LINES);
+        assert_eq!(big.terminal.prompt_bar.font_size, Some(super::PROMPT_BAR_FONT_SIZE_BOUND.max));
+        assert_close(
+            big.terminal.ai_session.indicator_height,
+            super::INDICATOR_HEIGHT_BOUND.max,
+            "indicator height",
+        );
+
+        // What the runtime acts on as given is not narrowed by loading: a slow
+        // pulse, a long timeout or interval, a chosen port, a large limit.
+        let error = &big.terminal.ai_session.ai_states.error;
+        assert_eq!(error.pulse_ms, 60_000);
+        assert_close(error.timeout_secs, 9000.0, "state timeout");
+        assert_eq!(big.update.check_interval_secs, 31_536_000);
+        assert_eq!(big.notifications.timeout_secs, 9000);
+        assert_eq!((big.remote.port, big.remote.lan.port), (80, 443));
+        assert_eq!(big.remote.participant_limit, Some(500));
+    }
+
+    // @lat: [[test#Test Harness#Config bounds#A loaded config is inside every bound]]
+    #[test]
+    fn values_below_a_bound_load_at_its_minimum() {
+        let small = loaded(
+            r#"
+[appearance]
+font_size = 1.0
+font_weight = 1
+font_weight_bold = 1
+opacity = -3.0
+scrollbar_width = -3.0
+focus_border_width = 0.0
+tab_bar_padding = -3.0
+status_bar_height = 1.0
+tab_height = 1.0
+
+[terminal]
+prompt_bar_font_size = 1.0
+indicator_height = 0.0
+
+[terminal.ai_states.error]
+color = "ansi:1"
+timeout_secs = -5.0
+
+[update]
+check_interval_secs = 1
+"#,
+        );
+        assert_appearance(
+            &small,
+            [
+                f64::from(super::FONT_SIZE_BOUND.min),
+                f64::from(super::FONT_WEIGHT_BOUND.min),
+                f64::from(super::FONT_WEIGHT_BOUND.min),
+                f64::from(super::LINE_PADDING_BOUND.min),
+                f64::from(super::OPACITY_BOUND.min),
+                f64::from(super::SCROLLBAR_WIDTH_BOUND.min),
+                f64::from(super::FOCUS_BORDER_WIDTH_BOUND.min),
+                f64::from(super::TAB_BAR_PADDING_BOUND.min),
+                f64::from(super::STATUS_BAR_HEIGHT_BOUND.min),
+                f64::from(super::TAB_HEIGHT_BOUND.min),
+            ],
+        );
+        assert_eq!(
+            small.terminal.prompt_bar.font_size,
+            Some(super::PROMPT_BAR_FONT_SIZE_BOUND.min)
+        );
+        assert_close(
+            small.terminal.ai_session.indicator_height,
+            super::INDICATOR_HEIGHT_BOUND.min,
+            "indicator height",
+        );
+        // The two floors the runtime enforces itself.
+        assert_close(small.terminal.ai_session.ai_states.error.timeout_secs, 0.0, "state timeout");
+        assert_eq!(small.update.check_interval_secs, super::UPDATE_CHECK_INTERVAL_MIN_SECS);
+
+        // An unset prompt-bar size stays unset, and defaults are untouched.
+        let untouched = ScribeConfig::default().clamped();
+        assert_eq!(untouched.terminal.prompt_bar.font_size, None);
+        assert_eq!(
+            toml::to_string(&untouched).expect("serializes"),
+            toml::to_string(&ScribeConfig::default()).expect("serializes")
+        );
+    }
 
     // @lat: [[test#Test Harness#Pi Provider Compatibility#Provider identity and config]]
     // @lat: [[test#Test Harness#Mobile Shared Input]]

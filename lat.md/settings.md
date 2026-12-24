@@ -227,7 +227,7 @@ Reset badge colors restores the eight default palette entries and releases any a
 
 The "Remote" page controls feature 013's opt-in Tailscale remote-control listener via the `[remote]` TOML table (), off by default. `remote.enabled` is the "Allow remote control from my devices" toggle; `remote.port` is the advanced TCP port.
 
-Both route through , which clamps the port to 1024–65535 — the same range the webview stepper enforces — so a hand-crafted IPC cannot persist an out-of-range value. The page's Tailscale line is the UX-003 statement of who may connect: the devices approved on this computer, the same as on the local network ([[crates/scribe-client/src/settings/window.rs#SettingsWindow#tailnet_note]]). When the host reports Tailscale absent it reads "Tailscale not detected" instead; the host resolves which over IPC with a `GetRemoteEnv` probe ([[crates/scribe-client/src/settings/server_action.rs#request_remote_env]]), failing closed to not detected on any error per FR-015. The line once named the Tailscale account this machine was signed in to, when that account's devices were who could connect; a tagged machine has no account, and showed a placeholder. Saving triggers the file-watcher → `ConfigReloaded` round-trip, which starts, stops, or rebinds the listener live (); the server is never restarted. The separate feature-014 LAN opt-in is .
+Both route through the settings write path, which clamps the port to 1024–65535 with the same constant the stepper is built from ([[common#Configuration#Numeric bounds]]). That range is what the settings window writes; a port typed into the file is bound as written. The page's Tailscale line is the UX-003 statement of who may connect: the devices approved on this computer, the same as on the local network ([[crates/scribe-client/src/settings/window.rs#SettingsWindow#tailnet_note]]). When the host reports Tailscale absent it reads "Tailscale not detected" instead; the host resolves which over IPC with a `GetRemoteEnv` probe ([[crates/scribe-client/src/settings/server_action.rs#request_remote_env]]), failing closed to not detected on any error per FR-015. The line once named the Tailscale account this machine was signed in to, when that account's devices were who could connect; a tagged machine has no account, and showed a placeholder. Saving triggers the file-watcher → `ConfigReloaded` round-trip, which starts, stops, or rebinds the listener live (); the server is never restarted. The separate feature-014 LAN opt-in is .
 
 ### Local Network Keys
 
@@ -496,6 +496,12 @@ A keybinding write goes through the same serialized map [[crates/scribe-client/s
 Outside the table are the keys that cannot be rows. Four families are computed: `theme.<color>`, `ai_states.<state>.<field>`, `workspaces.badge_colors.<n>` and `keybindings.<action>`. The structural commands are `workspaces.add_root`, `workspaces.remove_root`, `workspaces.reset_badge_colors`, `terminal.smart_selection` and its reset. Those remain functions in the two modules.
 
 A control row in [[crates/scribe-client/src/settings/model.rs#page_controls]] still names its key, because the page inventory is a separate fact from how a key is stored.
+
+### Steppers and their ranges
+
+A stepper's range is not typed in the page model. [[crates/scribe-client/src/settings/model.rs#stepper]] takes the shared range constant, and the key's entry in the field table clamps a write with the same constant ([[common#Configuration#Numeric bounds]]).
+
+A value can still sit outside a stepper's range: a settings range is narrower than what a file may hold, and an unset prompt-bar size reads the terminal font size. [[crates/scribe-client/src/settings/window.rs#stepped_value]] never moves such a value against the pressed direction. A press that would not change the value writes nothing, so `+` on a value already above the range leaves it alone and `−` steps it down, where the write path holds it to the range.
 
 ### Page model
 

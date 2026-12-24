@@ -20,7 +20,14 @@
 //! colors and text. Enums go through their serde tokens in both directions, so
 //! the token a choice control offers is by construction the token accepted.
 
-use scribe_common::config::{AiIntegrationToggle, CLIPBOARD_MAX_WRITE_BYTES_CEILING, ScribeConfig};
+use scribe_common::config::{
+    AiIntegrationToggle, CLIPBOARD_MAX_WRITE_BYTES_BOUND, FOCUS_BORDER_WIDTH_BOUND,
+    FONT_SIZE_BOUND, FONT_WEIGHT_BOUND, INDICATOR_HEIGHT_BOUND, LINE_PADDING_BOUND,
+    NOTIFICATION_TIMEOUT_SECS_SETTINGS_RANGE, OPACITY_BOUND, PROMPT_BAR_FONT_SIZE_BOUND,
+    REMOTE_PARTICIPANT_LIMIT_SETTINGS_RANGE, REMOTE_PORT_SETTINGS_RANGE, SCROLLBACK_LINES_BOUND,
+    SCROLLBAR_WIDTH_BOUND, STATUS_BAR_HEIGHT_BOUND, ScribeConfig, TAB_BAR_PADDING_BOUND,
+    TAB_HEIGHT_BOUND, UPDATE_CHECK_INTERVAL_HOURS_SETTINGS_RANGE,
+};
 use serde_json::{Value, json};
 
 use super::apply::{apply_optional_hex_color, apply_theme_preset_key};
@@ -86,28 +93,15 @@ macro_rules! flag {
     };
 }
 
-/// A number stored exactly as given.
-macro_rules! number {
-    ($key:literal, $kind:ty, $($field:tt)+) => {
-        Field {
-            key: $key,
-            read: |config| json!(config.$($field)+),
-            write: |config, value| {
-                config.$($field)+ = numeric::<$kind>(value, $key)?;
-                Ok(())
-            },
-        }
-    };
-}
-
-/// A number clamped into `min..=max` on the way in.
+/// A number held to its shared range on the way in. The range is the same
+/// constant the control's stepper is built from.
 macro_rules! bounded {
-    ($key:literal, $kind:ty, $min:expr, $max:expr, $($field:tt)+) => {
+    ($key:literal, $kind:ty, $range:expr, $($field:tt)+) => {
         Field {
             key: $key,
             read: |config| json!(config.$($field)+),
             write: |config, value| {
-                config.$($field)+ = numeric::<$kind>(value, $key)?.clamp($min, $max);
+                config.$($field)+ = $range.clamp(numeric::<$kind>(value, $key)?);
                 Ok(())
             },
         }
@@ -155,8 +149,8 @@ macro_rules! integration {
 
 /// Every fixed key the settings window reads or writes.
 ///
-/// Ranges written here are the ones the write path enforces; the matching
-/// stepper bounds live on the controls in [`super::model`].
+/// Every range named here is a constant from [`scribe_common::config`], the
+/// same one the control's stepper in [`super::model`] is built from.
 static FIELDS: &[Field] = &[
     // ── Appearance ───────────────────────────────────────────────
     Field {
@@ -170,19 +164,29 @@ static FIELDS: &[Field] = &[
             Ok(())
         },
     },
-    number!("appearance.font_size", f32, appearance.font_size),
-    number!("appearance.font_weight", u16, appearance.font_weight),
-    number!("appearance.bold_weight", u16, appearance.font_weight_bold),
+    bounded!("appearance.font_size", f32, FONT_SIZE_BOUND, appearance.font_size),
+    bounded!("appearance.font_weight", u16, FONT_WEIGHT_BOUND, appearance.font_weight),
+    bounded!("appearance.bold_weight", u16, FONT_WEIGHT_BOUND, appearance.font_weight_bold),
     flag!("appearance.ligatures", appearance.ligatures),
-    number!("appearance.line_padding", u16, appearance.line_padding),
+    bounded!("appearance.line_padding", u16, LINE_PADDING_BOUND, appearance.line_padding),
     choice!("appearance.cursor_shape", appearance.cursor_shape),
     flag!("appearance.cursor_blink", appearance.cursor_blink),
-    number!("appearance.opacity", f32, appearance.opacity),
-    bounded!("appearance.scrollbar_width", f32, 2.0, 20.0, appearance.scrollbar_width),
-    bounded!("appearance.tab_bar_padding", f32, 0.0, 20.0, appearance.tab_bar_padding),
-    bounded!("appearance.status_bar_height", f32, 8.0, 48.0, appearance.status_bar_height),
-    bounded!("appearance.tab_height", f32, 16.0, 60.0, appearance.tab_height),
-    bounded!("appearance.focus_border_width", f32, 1.0, 10.0, appearance.focus_border_width),
+    bounded!("appearance.opacity", f32, OPACITY_BOUND, appearance.opacity),
+    bounded!("appearance.scrollbar_width", f32, SCROLLBAR_WIDTH_BOUND, appearance.scrollbar_width),
+    bounded!("appearance.tab_bar_padding", f32, TAB_BAR_PADDING_BOUND, appearance.tab_bar_padding),
+    bounded!(
+        "appearance.status_bar_height",
+        f32,
+        STATUS_BAR_HEIGHT_BOUND,
+        appearance.status_bar_height
+    ),
+    bounded!("appearance.tab_height", f32, TAB_HEIGHT_BOUND, appearance.tab_height),
+    bounded!(
+        "appearance.focus_border_width",
+        f32,
+        FOCUS_BORDER_WIDTH_BOUND,
+        appearance.focus_border_width
+    ),
     tint!("appearance.focus_border_color", appearance.focus_border_color),
     tint!("appearance.prompt_bar_first_row_bg", appearance.prompt_bar_first_row_bg),
     tint!("appearance.prompt_bar_second_row_bg", appearance.prompt_bar_second_row_bg),
@@ -210,7 +214,7 @@ static FIELDS: &[Field] = &[
         write: apply_theme_preset_key,
     },
     // ── Terminal ─────────────────────────────────────────────────
-    number!("terminal.scrollback_lines", u32, terminal.scrollback_lines),
+    bounded!("terminal.scrollback_lines", u32, SCROLLBACK_LINES_BOUND, terminal.scrollback_lines),
     flag!("terminal.copy_on_select", terminal.clipboard.copy_on_select),
     flag!("terminal.claude_copy_cleanup", terminal.clipboard.claude_copy_cleanup),
     flag!("terminal.natural_scroll", terminal.scroll.natural_scroll),
@@ -235,13 +239,18 @@ static FIELDS: &[Field] = &[
         },
         write: |config, value| {
             let size = numeric::<f32>(value, "terminal.prompt_bar_font_size")?;
-            config.terminal.prompt_bar.font_size = Some(size.clamp(8.0, 32.0));
+            config.terminal.prompt_bar.font_size = Some(PROMPT_BAR_FONT_SIZE_BOUND.clamp(size));
             Ok(())
         },
     },
     choice!("terminal.prompt_bar_position", terminal.prompt_bar.position),
     flag!("terminal.preserve_ai_scrollback", terminal.ai_session.preserve_ai_scrollback),
-    bounded!("terminal.indicator_height", f32, 1.0, 10.0, terminal.ai_session.indicator_height),
+    bounded!(
+        "terminal.indicator_height",
+        f32,
+        INDICATOR_HEIGHT_BOUND,
+        terminal.ai_session.indicator_height
+    ),
     flag!("terminal.status_bar_stats.cpu", terminal.status_bar_stats.usage.compute.cpu),
     flag!("terminal.status_bar_stats.memory", terminal.status_bar_stats.usage.memory),
     flag!("terminal.status_bar_stats.gpu", terminal.status_bar_stats.usage.compute.gpu),
@@ -254,8 +263,7 @@ static FIELDS: &[Field] = &[
     bounded!(
         "terminal.clipboard.max_write_bytes",
         u64,
-        0,
-        CLIPBOARD_MAX_WRITE_BYTES_CEILING,
+        CLIPBOARD_MAX_WRITE_BYTES_BOUND,
         terminal.clipboard_policy.max_write_bytes
     ),
     flag!("terminal.clipboard.focus_gate_writes", terminal.clipboard_policy.focus_gate_writes),
@@ -273,8 +281,9 @@ static FIELDS: &[Field] = &[
         key: "update.check_interval_hours",
         read: |config| json!(config.update.check_interval_secs / 3600),
         write: |config, value| {
-            let hours = numeric::<u64>(value, "update.check_interval_hours")?.clamp(1, 168);
-            config.update.check_interval_secs = hours * 3600;
+            let hours = numeric::<u64>(value, "update.check_interval_hours")?;
+            config.update.check_interval_secs =
+                UPDATE_CHECK_INTERVAL_HOURS_SETTINGS_RANGE.clamp(hours) * 3600;
             Ok(())
         },
     },
@@ -282,15 +291,20 @@ static FIELDS: &[Field] = &[
     flag!("notifications.enabled", notifications.enabled),
     choice!("notifications.condition", notifications.condition),
     choice!("notifications.timeout_mode", notifications.timeout_mode),
-    number!("notifications.timeout_secs", u32, notifications.timeout_secs),
+    bounded!(
+        "notifications.timeout_secs",
+        u32,
+        NOTIFICATION_TIMEOUT_SECS_SETTINGS_RANGE,
+        notifications.timeout_secs
+    ),
     // ── Remote ───────────────────────────────────────────────────
     // Feature 013 (tailnet) and 014 (LAN): two separate opt-in listeners. The
     // server applies all of these live on `ConfigReloaded`; it is never
     // restarted for them.
     flag!("remote.enabled", remote.enabled),
-    bounded!("remote.port", u16, 1024, 65535, remote.port),
+    bounded!("remote.port", u16, REMOTE_PORT_SETTINGS_RANGE, remote.port),
     flag!("remote.lan.enabled", remote.lan.enabled),
-    bounded!("remote.lan.port", u16, 1024, 65535, remote.lan.port),
+    bounded!("remote.lan.port", u16, REMOTE_PORT_SETTINGS_RANGE, remote.lan.port),
     // Feature 015: who may type into a shared window, and how a phone takes
     // control while one device types.
     choice!("remote.sharing_mode", remote.sharing_mode),
@@ -300,7 +314,8 @@ static FIELDS: &[Field] = &[
         key: "remote.participant_limit",
         read: |config| json!(config.remote.participant_limit.unwrap_or(0)),
         write: |config, value| {
-            let limit = numeric::<u32>(value, "remote.participant_limit")?;
+            let limit = REMOTE_PARTICIPANT_LIMIT_SETTINGS_RANGE
+                .clamp(numeric::<u32>(value, "remote.participant_limit")?);
             config.remote.participant_limit = (limit != 0).then_some(limit);
             Ok(())
         },

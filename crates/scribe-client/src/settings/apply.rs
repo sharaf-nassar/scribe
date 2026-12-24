@@ -226,11 +226,12 @@ fn apply_ai_state_key(
         }
         "pulse_ms" => {
             let v: u32 = parse_number(value, "pulse_ms")?;
-            entry.pulse_ms = v;
+            entry.pulse_ms = scribe_common::config::AI_STATE_PULSE_MS_SETTINGS_RANGE.clamp(v);
         }
         "timeout_secs" => {
             let v: f32 = parse_number(value, "timeout_secs")?;
-            entry.timeout_secs = v.max(0.0);
+            entry.timeout_secs =
+                scribe_common::config::AI_STATE_TIMEOUT_SECS_SETTINGS_RANGE.clamp(v);
         }
         _ => return Err(format!("unknown claude state field: {field}")),
     }
