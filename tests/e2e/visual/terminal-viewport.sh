@@ -22,6 +22,8 @@
 # which exports SESSION and starts with `terminal.scroll_pin = false`.
 set -e
 
+. /tests/visual/lib.bash
+
 CLIENT_LOG="${SCRIBE_CLIENT_LOG:-/output/client.log}"
 SERVER_LOG="${SCRIBE_SERVER_LOG:-/output/server.log}"
 CONFIG_FILE="${XDG_CONFIG_HOME:?the entrypoint must export XDG_CONFIG_HOME}/scribe/config.toml"
@@ -57,13 +59,6 @@ WIN_Y=0
 WIN_W=0
 WIN_H=0
 
-find_window() {
-    local wid
-    wid=$(xdotool search --class '[Ss]cribe' 2>/dev/null | tail -1)
-    [ -z "$wid" ] && wid=$(xdotool search --name '[Ss]cribe' 2>/dev/null | tail -1)
-    printf '%s' "$wid"
-}
-
 focus() {
     local wid
     wid=$(find_window)
@@ -91,14 +86,6 @@ capture() {
         -crop "${WIN_W}x${WIN_H}+${WIN_X}+${WIN_Y}" +repage "$1"
 }
 
-window_ink() {
-    local value
-    value=$(convert "$1" \
-        -gravity North -crop "${WIN_W}x$(( WIN_H - STATUS_BAR_INSET_PX ))+0+0" +repage \
-        -colorspace Gray -threshold 35% -format "%[fx:mean*w*h]" info:)
-    printf '%s' "${value%.*}"
-}
-
 window_diff() {
     local value
     value=$(compare -metric AE "$1" "$2" null: 2>&1 || true)
@@ -116,11 +103,6 @@ grid_diff() {
         \( "$2" -crop "${WIN_W}x${h}+0+${GRID_TOP_INSET_PX}" +repage \) \
         null: 2>&1 || true)
     printf '%s' "${value%%.*}"
-}
-
-send_keys() {
-    xdotool key --clearmodifiers "$@"
-    sleep 0.5
 }
 
 set_scroll_pin() {
@@ -158,33 +140,6 @@ jump_to_bottom() {
         $(( WIN_Y + WIN_H - 150 + y + h / 2 ))
     xdotool click 1
     sleep 0.5
-}
-
-count_log() {
-    grep -acF "$1" "$CLIENT_LOG" 2>/dev/null || true
-}
-
-# Wait until the client log holds more copies of a pattern than `baseline`.
-wait_for_log_growth() {
-    local pattern="$1" baseline="$2" timeout_secs="${3:-15}" started now
-    started=$(date +%s)
-    while true; do
-        now=$(count_log "$pattern")
-        if [ "$now" -gt "$baseline" ]; then
-            return 0
-        fi
-        if [ $(("$(date +%s)" - started)) -ge "$timeout_secs" ]; then
-            return 1
-        fi
-        sleep 0.3
-    done
-}
-
-# The most recent client log line containing $1, with the tracing formatter's
-# ANSI colour codes stripped — they sit between the field name and its value
-# (`offset\e[0m=\e[0m1`), so an unstripped line matches no `field=value` test.
-last_log_line() {
-    grep -F "$1" "$CLIENT_LOG" 2>/dev/null | tail -1 | sed -e 's/\x1b\[[0-9;]*m//g'
 }
 
 # Post one provider hook event for $SESSION straight to the server, exactly as

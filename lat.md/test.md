@@ -3509,6 +3509,14 @@ Mid-session loss belongs to the real GPUI lifecycle suites: `tests/e2e/visual/se
 
 Visual end-to-end tests run the real `scribe-client` window headlessly (`docker/Dockerfile.visual`) and assert against screenshots written to `/output`.
 
+### Shared helper library
+
+`tests/e2e/visual/lib.bash` holds the X11 and log helpers the visual scripts used to copy into each file. A script sources it first, so a helper the script defines itself still replaces the shared one.
+
+It defines `find_window`, `focus`, `send_keys`, `shot`, `count_log`, `last_log_line`, `wait_for_log_growth`, `launch_client`, `wait_for_client_exit`, `pixel_diff`, `window_ink` and `oracle`, each with the body most scripts already carried. The 46 scripts that source it dropped only local definitions that bash prints identically to the library's (`declare -f`; arithmetic spacing and the order of bare `local` names aside), so no script ended up with a different helper. Helpers call each other by name at run time, so the shared `focus` uses a script's own `find_window` when it has one.
+
+A script whose rig needs something else keeps its own definition after the source line: a different settle time, a window looked up by name, geometry cached in `WIN_*`. `focus` is the least shared for that reason — 9 scripts use the library's and 36 keep one of 25 other bodies. `FOCUS_SETTLE_S` (0.8 s) is where the wait after activating a window is tied to the client's 300 ms `REACTIVATION_DEBOUNCE` in `crates/scribe-client/src/x11_focus.rs`, which swallows keys sent sooner. Eighteen local `focus` copies still sleep 0.3 s, on that debounce rather than past it; moving one onto the shared helper lengthens its waits and needs its own run.
+
 ### Collapsed CI run bar visual contract
 
 `just e2e-visual-ci-run-bar` checks the approved collapsed trace against a live client in a `--network none` container; `just e2e-visual-ci-details` separately checks expansion and interaction.

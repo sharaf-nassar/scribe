@@ -5,6 +5,8 @@
 # @lat: [[test#Visual E2E Tests#Paste confirmation blocks risky bytes]]
 set -euo pipefail
 
+. /tests/visual/lib.bash
+
 SESSION="${SESSION:?paste confirmation requires the shared-pane rig}"
 RISKY_MARKER=RISKY_PASTE_PROBE
 PLAIN_MARKER=PLAIN_PASTE_PROBE
@@ -32,12 +34,6 @@ focus() {
 shot() {
     focus
     import -window "$WID" +repage "$1" 2>/dev/null || fail "could not capture Scribe window"
-}
-
-pixel_diff() {
-    local value
-    value=$(compare -metric AE "$1" "$2" null: 2>&1 || true)
-    printf '%s' "${value%%.*}"
 }
 
 paste_clipboard() {

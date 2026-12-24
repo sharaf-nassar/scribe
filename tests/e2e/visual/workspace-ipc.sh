@@ -52,9 +52,10 @@
 # SCRIBE_SHARE_TAP=1, xdotool, scrot, imagemagick, python3.
 set -e
 
+. /tests/visual/lib.bash
+
 RECORD="${SHARE_WIRE_RECORD:-/output/share-wire.jsonl}"
 ORACLE=/tests/visual/workspace-tree-oracle.py
-oracle() { python3 "$ORACLE" "$RECORD" "$@"; }
 CONTROL="${SHARE_TAP_CONTROL:-$XDG_RUNTIME_DIR/scribe/share-tap.sock}"
 CLIENT_LOG="${SCRIBE_CLIENT_LOG:-/output/client.log}"
 SERVER_LOG="${SCRIBE_SERVER_LOG:-/output/server.log}"
@@ -94,13 +95,6 @@ WIN_X=0
 WIN_Y=0
 WIN_W=0
 WIN_H=0
-
-find_window() {
-    local wid
-    wid=$(xdotool search --class '[Ss]cribe' 2>/dev/null | tail -1)
-    [ -z "$wid" ] && wid=$(xdotool search --name '[Ss]cribe' 2>/dev/null | tail -1)
-    printf '%s' "$wid"
-}
 
 # Focus the client and cache its on-screen geometry so a full-screen capture can
 # be cropped down to the window, and the window down to one of its bands.
@@ -165,11 +159,6 @@ status_left_diff() {
     printf '%s' "${value%%.*}"
 }
 
-send_keys() {
-    xdotool key --clearmodifiers "$@"
-    sleep 0.5
-}
-
 inject() {
     scribe-test share-inject --control "$CONTROL" "$1"
     sleep 0.8
@@ -181,21 +170,6 @@ count_in() {
 
 count_log() {
     count_in "$CLIENT_LOG" "$1"
-}
-
-wait_for_log_growth() {
-    local pattern="$1" baseline="$2" timeout_secs="${3:-15}" now started
-    started=$(date +%s)
-    while true; do
-        now=$(count_log "$pattern")
-        if [ "$now" -gt "$baseline" ]; then
-            return 0
-        fi
-        if [ $(( "$(date +%s)" - started )) -ge "$timeout_secs" ]; then
-            return 1
-        fi
-        sleep 0.3
-    done
 }
 
 fail() {

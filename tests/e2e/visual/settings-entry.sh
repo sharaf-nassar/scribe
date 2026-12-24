@@ -42,6 +42,8 @@
 # SESSION, SCRIBE_CLIENT_PID and SCRIBE_CLIENT_LOG.
 set -e
 
+. /tests/visual/lib.bash
+
 CLIENT_LOG="${SCRIBE_CLIENT_LOG:-/output/client.log}"
 SERVER_LOG="${SCRIBE_SERVER_LOG:-/output/server.log}"
 CONFIG_FILE="${XDG_CONFIG_HOME:?the entrypoint must export XDG_CONFIG_HOME}/scribe/config.toml"
@@ -169,12 +171,6 @@ focus_terminal() {
     TERM_H=$(printf '%s\n' "$info" | awk '/^  Height:/ { print $2 }')
 }
 
-shot() {
-    sleep 0.3
-    scrot -o "$1"
-    echo "captured $1"
-}
-
 # Count lit pixels inside the settings window's on-screen rectangle.
 settings_ink() {
     local wid info x y w h value
@@ -215,11 +211,6 @@ settings_changed_pixels() {
         -crop "${w}x${h}+${x}+${y}" +repage -colorspace Gray -threshold 3% \
         -format "%[fx:mean*w*h]" info:)
     printf '%s' "${value%.*}"
-}
-
-send_keys() {
-    xdotool key --clearmodifiers "$@"
-    sleep 0.5
 }
 
 type_text() {
@@ -351,25 +342,6 @@ elif command == "assert-first":
 else:
     raise SystemExit(f"unknown badge color helper command: {command}")
 PY
-}
-
-count_log() {
-    grep -acF "$1" "$CLIENT_LOG" 2>/dev/null || true
-}
-
-wait_for_log_growth() {
-    local pattern="$1" baseline="$2" timeout_secs="${3:-15}" started now
-    started=$(date +%s)
-    while true; do
-        now=$(count_log "$pattern")
-        if [ "$now" -gt "$baseline" ]; then
-            return 0
-        fi
-        if [ $(( "$(date +%s)" - started )) -ge "$timeout_secs" ]; then
-            return 1
-        fi
-        sleep 0.3
-    done
 }
 
 count_server_reloads() {

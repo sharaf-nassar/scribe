@@ -37,6 +37,8 @@
 # Requires: visual container with SCRIBE_SHARE_TAP=1; xdotool, scrot, python3.
 set -e
 
+. /tests/visual/lib.bash
+
 CLIENT_LOG="${SCRIBE_CLIENT_LOG:-/output/client.log}"
 RECORD="${SHARE_WIRE_RECORD:-/output/share-wire.jsonl}"
 STATE_DIR="${XDG_STATE_HOME:?the entrypoint must export XDG_STATE_HOME}/scribe"
@@ -58,13 +60,6 @@ fail() {
 }
 
 count_log() { grep -c "$1" "$CLIENT_LOG" 2>/dev/null || true; }
-
-# The most recent client log line containing $1, with the tracing formatter's
-# ANSI colour codes stripped — they sit between a field name and its value
-# (`level\e[0m=\e[0m-1`), so an unstripped line matches no `field=value` test.
-last_log_line() {
-    grep -F "$1" "$CLIENT_LOG" 2>/dev/null | tail -1 | sed -e 's/\x1b\[[0-9;]*m//g'
-}
 
 # The `zoom = N` line of the newest geometry record on disk, or empty.
 recorded_zoom() {
@@ -180,16 +175,6 @@ list_windows() {
 }
 find_window() { list_windows | tail -1; }
 
-focus() {
-    local wid
-    wid=$(find_window)
-    [ -n "$wid" ] || fail "no Scribe window found"
-    xdotool windowactivate --sync "$wid" 2>/dev/null \
-        || xdotool windowfocus --sync "$wid" 2>/dev/null || true
-    # Past the X11 focus guard's 300 ms reactivation debounce.
-    sleep 0.8
-}
-
 window_position() {
     local wid
     wid=$(find_window)
@@ -198,33 +183,9 @@ window_position() {
     printf '%s %s' "$X" "$Y"
 }
 
-shot() {
-    sleep 0.3
-    scrot -o "$1"
-    echo "captured $1"
-}
-
 send_keys() {
     xdotool key --clearmodifiers "$@"
     sleep 0.6
-}
-
-wait_for_client_exit() {
-    local timeout_secs="$1" started
-    started=$(date +%s)
-    while pgrep -f 'scribe-client' >/dev/null 2>&1; do
-        if [ $(( "$(date +%s)" - started )) -ge "$timeout_secs" ]; then
-            return 1
-        fi
-        sleep 0.3
-    done
-    return 0
-}
-
-launch_client() {
-    scribe-client >>"$CLIENT_LOG" 2>&1 &
-    xdotool search --sync --name "Scribe" >/dev/null 2>&1 || true
-    sleep 2
 }
 
 # ── Phase 0: one window with one adopted tab ──────────────────────

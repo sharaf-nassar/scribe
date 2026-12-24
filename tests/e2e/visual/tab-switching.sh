@@ -41,6 +41,8 @@
 # Requires: visual container with SCRIBE_SHARED_PANE=1 and SCRIBE_SHARE_TAP=1.
 set -euo pipefail
 
+. /tests/visual/lib.bash
+
 . /tests/visual/tab-geometry-common.bash
 
 RECORD="${SHARE_WIRE_RECORD:-/output/share-wire.jsonl}"
@@ -439,35 +441,6 @@ jitter_click_terminal_at() {
     sleep 0.1
     xdotool mouseup 1
     sleep 0.8
-}
-
-shot() {
-    sleep 0.3
-    scrot -o "$1"
-    echo "captured $1"
-}
-
-count_log() {
-    grep -acF "$1" "$CLIENT_LOG" 2>/dev/null || true
-}
-
-wait_for_log_growth() {
-    local pattern="$1" baseline="$2" timeout_secs="${3:-15}" now started
-    started=$(date +%s)
-    while true; do
-        now=$(count_log "$pattern")
-        if [ "$now" -gt "$baseline" ]; then
-            return 0
-        fi
-        if [ $(( "$(date +%s)" - started )) -ge "$timeout_secs" ]; then
-            return 1
-        fi
-        sleep 0.3
-    done
-}
-
-last_log_line() {
-    grep -F "$1" "$CLIENT_LOG" 2>/dev/null | tail -1 | sed -e 's/\x1b\[[0-9;]*m//g'
 }
 
 fail() {

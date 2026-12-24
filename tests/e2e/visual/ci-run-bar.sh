@@ -6,6 +6,8 @@
 [ "${SCRIBE_E2E_SANDBOX:-0}" = "1" ] || { echo "FATAL: Docker E2E only" >&2; exit 99; }
 set -euo pipefail
 
+. /tests/visual/lib.bash
+
 TITLEBAR_H=36
 BAR_H=40
 # The active tab joins the pane border before the bar appears. Compare inside it.
@@ -110,12 +112,6 @@ wait_requests() {
 state_mask() {
     convert "$1" -crop "${STATE_W}x${BAR_H}+0+${TITLEBAR_H}" +repage \
         -colorspace Gray -threshold 12% "$2"
-}
-
-pixel_diff() {
-    local value
-    value=$(compare -metric AE "$1" "$2" null: 2>&1 || true)
-    printf '%s' "${value%%.*}"
 }
 
 mask_ink() {

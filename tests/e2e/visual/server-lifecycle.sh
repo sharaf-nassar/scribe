@@ -33,6 +33,8 @@
 # server's lifecycle and must be free to stop it).
 set -e
 
+. /tests/visual/lib.bash
+
 CLIENT_LOG="${SCRIBE_CLIENT_LOG:-/output/client.log}"
 UID_DIR="${SCRIBE_RUNTIME_DIR:?the entrypoint must export SCRIBE_RUNTIME_DIR}"
 SOCKET="$UID_DIR/server.sock"
@@ -75,13 +77,6 @@ wait_for_client_exit() {
         sleep 0.3
     done
     return 0
-}
-
-find_window() {
-    local wid
-    wid=$(xdotool search --class '[Ss]cribe' 2>/dev/null | tail -1)
-    [ -z "$wid" ] && wid=$(xdotool search --name '[Ss]cribe' 2>/dev/null | tail -1)
-    printf '%s' "$wid"
 }
 
 # ── Phase 0: tear the first client and the server down ────────────

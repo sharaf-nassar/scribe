@@ -19,6 +19,8 @@
 # means the running client ignored the edit.
 set -euo pipefail
 
+. /tests/visual/lib.bash
+
 . /tests/visual/tab-geometry-common.bash
 
 CONFIG_FILE="${XDG_CONFIG_HOME:?the entrypoint must export XDG_CONFIG_HOME}/scribe/config.toml"
@@ -58,13 +60,6 @@ fail() {
     echo "--- client log tail ---" >&2
     tail -60 "$CLIENT_LOG" 2>/dev/null >&2 || true
     exit 1
-}
-
-find_window() {
-    local wid
-    wid=$(xdotool search --class '[Ss]cribe' 2>/dev/null | tail -1)
-    [ -z "$wid" ] && wid=$(xdotool search --name '[Ss]cribe' 2>/dev/null | tail -1)
-    printf '%s' "$wid"
 }
 
 focus() {

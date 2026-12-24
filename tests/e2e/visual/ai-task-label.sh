@@ -32,6 +32,8 @@
 # SESSION, SCRIBE_CLIENT_PID and SCRIBE_CLIENT_LOG.
 set -e
 
+. /tests/visual/lib.bash
+
 CLIENT_LOG="${SCRIBE_CLIENT_LOG:-/output/client.log}"
 HOOK_SOCK="${SCRIBE_RUNTIME_DIR:-/run/user/$(id -u)/scribe}/server.sock"
 
@@ -56,13 +58,6 @@ CLEARED_DELTA_MAX="${CLEARED_DELTA_MAX:-2}"
 # Stop exactly at their shared bottom edge so the terminal cursor cannot blink
 # into a comparison that is meant to cover only the tab strip.
 TAB_BAND_HEIGHT=54
-
-find_window() {
-    local wid
-    wid=$(xdotool search --class '[Ss]cribe' 2>/dev/null | tail -1)
-    [ -z "$wid" ] && wid=$(xdotool search --name '[Ss]cribe' 2>/dev/null | tail -1)
-    printf '%s' "$wid"
-}
 
 focus() {
     local wid
@@ -134,27 +129,6 @@ hook() {
 hook_label() {
     printf '{"label":"%s"}' "$2" \
         | hook --provider="$1" --event=task_label_changed --payload-stdin
-}
-
-# Count matching lines in the client log (0 when the log does not exist yet).
-count_log() {
-    grep -acF "$1" "$CLIENT_LOG" 2>/dev/null || true
-}
-
-# Wait until the client log holds more copies of a pattern than `baseline`.
-wait_for_log_growth() {
-    local pattern="$1" baseline="$2" timeout_secs="${3:-15}" started now
-    started=$(date +%s)
-    while true; do
-        now=$(count_log "$pattern")
-        if [ "$now" -gt "$baseline" ]; then
-            return 0
-        fi
-        if [ $(("$(date +%s)" - started)) -ge "$timeout_secs" ]; then
-            return 1
-        fi
-        sleep 0.3
-    done
 }
 
 fail() {

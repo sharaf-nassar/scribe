@@ -4,6 +4,8 @@
 # e2e-env: SCRIBE_SHARE_TAP=1
 set -euo pipefail
 
+. /tests/visual/lib.bash
+
 # @lat: [[test#Test Harness#Visual E2E Tests#Tab drag between and out of windows]]
 # Every layout below is written in logical pixels; `dev` scales it for a HiDPI
 # run (`GPUI_X11_SCALE_FACTOR=2`, see `e2e-visual-tab-drag-cross-window-hidpi`).
@@ -11,7 +13,6 @@ set -euo pipefail
 RECORD="${SHARE_WIRE_RECORD:-/output/share-wire.jsonl}"
 CLIENT_LOG="${SCRIBE_CLIENT_LOG:-/output/client.log}"
 ORACLE=/tests/visual/workspace-tree-oracle.py
-oracle() { python3 "$ORACLE" "$RECORD" "$@"; }
 
 fail() {
     echo "FAIL: $1" >&2

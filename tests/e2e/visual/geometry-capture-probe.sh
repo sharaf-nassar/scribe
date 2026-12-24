@@ -24,6 +24,8 @@
 # Requires: visual container; xdotool, python3.
 set -e
 
+. /tests/visual/lib.bash
+
 CLIENT_LOG="${SCRIBE_CLIENT_LOG:-/output/client.log}"
 STATE_DIR="${XDG_STATE_HOME:?the entrypoint must export XDG_STATE_HOME}/scribe"
 GEOMETRY_DIR="$STATE_DIR/windows"
@@ -48,15 +50,6 @@ list_windows() {
         || xdotool search --onlyvisible --name '[Ss]cribe' 2>/dev/null || true
 }
 find_window() { list_windows | tail -1; }
-
-focus() {
-    local wid
-    wid=$(find_window)
-    [ -n "$wid" ] || fail "no Scribe window found"
-    xdotool windowactivate --sync "$wid" 2>/dev/null \
-        || xdotool windowfocus --sync "$wid" 2>/dev/null || true
-    sleep 0.8
-}
 
 # Root-relative position and size of the live window, per xdotool (which
 # resolves through TranslateCoordinates, so it is always root-relative).

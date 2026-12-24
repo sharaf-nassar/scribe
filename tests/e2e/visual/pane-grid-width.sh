@@ -4,6 +4,8 @@
 [ "${SCRIBE_E2E_SANDBOX:-0}" = "1" ] || { echo "FATAL: this script only runs inside the scribe e2e container (use just e2e-func / e2e-visual)." >&2; exit 99; }
 set -e
 
+. /tests/visual/lib.bash
+
 # Visual E2E: the columns the client publishes must be the columns it paints.
 #
 # The client owns no PTY. It measures its grid band, divides by the cell box,
@@ -58,13 +60,6 @@ fail() {
     grep -o "published a pane's grid size.*" "$CLIENT_LOG" | tail -10 >&2 || true
     echo "--- screenshots in /output: pane-grid-*.png ---" >&2
     exit 1
-}
-
-find_window() {
-    local wid
-    wid=$(xdotool search --class '[Ss]cribe' 2>/dev/null | tail -1)
-    [ -z "$wid" ] && wid=$(xdotool search --name '[Ss]cribe' 2>/dev/null | tail -1)
-    printf '%s' "$wid"
 }
 
 focus() {

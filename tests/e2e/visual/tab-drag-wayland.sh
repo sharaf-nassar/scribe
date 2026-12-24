@@ -5,6 +5,8 @@
 # e2e-env: SCRIBE_DISPLAY_SERVER=wayland
 set -euo pipefail
 
+. /tests/visual/lib.bash
+
 # @lat: [[test#Test Harness#Visual E2E Tests#Tab drag on Wayland]]
 # Runs under SCRIBE_DISPLAY_SERVER=wayland (`just e2e-visual-tab-drag-wayland`):
 # the client is a Wayland client of a real sway. The pointer is driven with
@@ -16,7 +18,6 @@ set -euo pipefail
 RECORD="${SHARE_WIRE_RECORD:-/output/share-wire.jsonl}"
 CLIENT_LOG="${SCRIBE_CLIENT_LOG:-/output/client.log}"
 ORACLE=/tests/visual/workspace-tree-oracle.py
-oracle() { python3 "$ORACLE" "$RECORD" "$@"; }
 
 fail() {
     echo "FAIL: $1" >&2

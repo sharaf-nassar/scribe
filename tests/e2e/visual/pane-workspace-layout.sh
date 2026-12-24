@@ -50,6 +50,8 @@
 #   -e SCRIBE_EXTRA_CONFIG=$'[keybindings]\nworkspace_focus_left = "ctrl+alt+h"'
 set -e
 
+. /tests/visual/lib.bash
+
 # The chord `workspace_focus_left` is bound to for this run. Kept in a variable
 # so the rebind above and the keypress below can never drift.
 WORKSPACE_FOCUS_LEFT_CHORD="${WORKSPACE_FOCUS_LEFT_CHORD:-ctrl+alt+h}"
@@ -141,11 +143,6 @@ window_diff() {
         \( "$2" -crop "${WIN_W}x${WIN_H}+${WIN_X}+${WIN_Y}" +repage \) \
         null: 2>&1 || true)
     printf '%s' "${value%%.*}"
-}
-
-send_keys() {
-    xdotool key --clearmodifiers "$@"
-    sleep 0.5
 }
 
 type_line() {

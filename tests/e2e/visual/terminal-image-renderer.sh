@@ -4,6 +4,8 @@
 # @lat: [[test#Layered GPUI Terminal Images#Renderer phases and lifecycle stay pixel-stable]]
 set -euo pipefail
 
+. /tests/visual/lib.bash
+
 OUT=/output/terminal-images/linux/renderer
 LOG="$OUT/renderer.log"
 CLEAN_LOG="$OUT/renderer-clean.log"
@@ -47,12 +49,6 @@ capture() {
     local wid
     wid=$(focus)
     import -window "$wid" "$1"
-}
-
-pixel_diff() {
-    local value
-    value=$(compare -metric AE "$1" "$2" null: 2>&1 || true)
-    printf '%s' "${value%%.*}"
 }
 
 log_value() {

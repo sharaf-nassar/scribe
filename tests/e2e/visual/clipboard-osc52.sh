@@ -40,6 +40,8 @@
 # xdotool, scrot, xclip, python3.
 set -e
 
+. /tests/visual/lib.bash
+
 RECORD="${SHARE_WIRE_RECORD:-/output/share-wire.jsonl}"
 CLIENT_LOG="${SCRIBE_CLIENT_LOG:-/output/client.log}"
 
@@ -193,8 +195,6 @@ wait_for_count() {
     done
 }
 
-count_log() { grep -acF "$1" "$CLIENT_LOG" 2>/dev/null || true; }
-
 wait_for_log_growth() {
     local pattern="$1" baseline="$2" timeout_secs="${3:-15}" started
     started=$(date +%s)
@@ -253,11 +253,6 @@ pixel_diff() {
         \( "$2" -crop "$crop" +repage \) \
         null: 2>&1 || true)
     printf '%s' "${out%%.*}"
-}
-
-send_keys() {
-    xdotool key --clearmodifiers "$@"
-    sleep 0.5
 }
 
 type_line() {
