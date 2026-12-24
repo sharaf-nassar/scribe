@@ -1135,8 +1135,8 @@ The pause is the bounded reader park described in [[server#Server#Handoff#Reader
 
 [[crates/scribe-server/src/terminal_image_state.rs#SessionTerminal#export_handoff]]
 captures all three. The scene travels as the same bounded burst
-[[crates/scribe-server/src/terminal_image_replay.rs#plan_replay|the replay
-planner]] builds for a late attacher, so there is exactly one way to stage a
+[[crates/scribe-server/src/terminal_image_replay.rs#plan_replay|the replay planner]]
+builds for a late attacher, so there is exactly one way to stage a
 scene rather than a second handoff-only format, and the max-scene chunk ceiling
 is inherited for free. On the handoff path the session's reader is parked
 between chunks before this runs, so no decode is in flight: quiescence is the
@@ -1206,8 +1206,8 @@ produces.
 together, while one session may legitimately retain 128 MiB of canonical
 pixels. [[crates/scribe-server/src/terminal_image_handoff.rs#HandoffImageExport]]
 charges each session's scene against
-[[crates/scribe-server/src/terminal_image_handoff.rs#MAX_HANDOFF_IMAGE_BYTES|a
-128 MiB image ceiling]] shared across the payload.
+[[crates/scribe-server/src/terminal_image_handoff.rs#MAX_HANDOFF_IMAGE_BYTES|a 128 MiB image ceiling]]
+shared across the payload.
 
 A scene that does not fit is exported *empty*, never truncated, and the session
 still carries its generation, output cursor, and framing. That session shows no
