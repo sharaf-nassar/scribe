@@ -32,6 +32,10 @@ SERVER_BIN_PATH="/usr/bin/${SERVER_BIN_NAME}"
 CLIENT_BIN_PATH="/usr/bin/${CLIENT_BIN_NAME}"
 SERVICE_NAME="${SERVER_BIN_NAME}"
 SHARE_DIR="/usr/share/${APP_SLUG}"
+# Where preinst keeps the client binary it is about to replace, for the
+# Vulkan guard to restore. Under /run, which is root's: this file is copied
+# back over /usr/bin by root, so nobody else may be able to write it.
+CLIENT_STASH_DIR="/run/${APP_SLUG}-upgrade"
 # How long the successor has to take the sessions over from the old server.
 # One that has not by then is stopped: the old server is still serving them.
 HOT_RELOAD_READY_TIMEOUT_SECS="${HOT_RELOAD_READY_TIMEOUT_SECS:-30}"
@@ -740,19 +744,36 @@ launch_user_binary() {
     run_user_command sh -c 'nohup "$1" >/dev/null 2>&1 &' _ "$binary"
 }
 
+# client_stash_is_trusted PATH
+# Whether PATH is a copy this script may install over /usr/bin: a plain file,
+# in a real directory, both owned by whoever runs this script (root).
+client_stash_is_trusted() {
+    local me=""
+
+    me="$(id -u)"
+    [ -d "$CLIENT_STASH_DIR" ] && [ ! -L "$CLIENT_STASH_DIR" ] || return 1
+    [ "$(stat -c '%u' "$CLIENT_STASH_DIR" 2>/dev/null || true)" = "$me" ] || return 1
+    regular_state_file "$1" || return 1
+    [ "$(stat -c '%u' "$1" 2>/dev/null || true)" = "$me" ]
+}
+
 probe_client_vulkan() {
-    local stash_path="${STATE_DIR}/upgrade-client-binary"
+    local stash_path="${CLIENT_STASH_DIR}/client-binary"
+
+    # Packages before the root-owned stash left one in the user's state
+    # directory. It is never restored from; clear it away.
+    rm -f "${STATE_DIR}/upgrade-client-binary" "${STATE_DIR}/upgrade-client-stashed" 2>/dev/null || true
 
     CLIENT_VULKAN_READY=1
     if run_user_command "$CLIENT_BIN_PATH" --vulkan-probe; then
-        rm -f "$stash_path" "${STATE_DIR}/upgrade-client-stashed" 2>/dev/null || true
+        rm -f "$stash_path" 2>/dev/null || true
         return 0
     fi
 
     CLIENT_VULKAN_READY=0
     echo ""
     echo "  ⚠  ${APP_DISPLAY_NAME} client Vulkan probe failed."
-    if [ -r "$stash_path" ]; then
+    if client_stash_is_trusted "$stash_path"; then
         if cp "$stash_path" "$CLIENT_BIN_PATH" 2>/dev/null; then
             chmod 0755 "$CLIENT_BIN_PATH" 2>/dev/null || true
             echo "     Restored the previous client; terminal sessions remain alive."

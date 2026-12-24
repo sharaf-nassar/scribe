@@ -427,20 +427,47 @@ sleep 60 &
 session_pid=$!
 LAUNCHER_PIDS+=("$session_pid")
 STATE_DIR="$probe_fixture/state"
+CLIENT_STASH_DIR="$probe_fixture/stash"
 CLIENT_BIN_PATH="$probe_fixture/scribe-client"
 APP_DISPLAY_NAME="Scribe"
-mkdir -p "$STATE_DIR"
-cat > "$CLIENT_BIN_PATH" <<'EOF'
-#!/bin/sh
-[ "$1" = "--vulkan-probe" ] && exit 1
-exit 0
-EOF
-cat > "${STATE_DIR}/upgrade-client-binary" <<'EOF'
-#!/bin/sh
-[ "$1" = "--vulkan-probe" ] && exit 0
-exit 0
-EOF
-chmod +x "$CLIENT_BIN_PATH" "${STATE_DIR}/upgrade-client-binary"
+mkdir -p "$STATE_DIR" "$CLIENT_STASH_DIR"
+failing_client() {
+    printf '#!/bin/sh\n[ "$1" = "--vulkan-probe" ] && exit 1\nexit 0\n' > "$CLIENT_BIN_PATH"
+    chmod +x "$CLIENT_BIN_PATH"
+}
+working_client_at() {
+    printf '#!/bin/sh\n[ "$1" = "--vulkan-probe" ] && exit 0\nexit 0\n' > "$1"
+    chmod +x "$1"
+}
+
+# The copy root installs over /usr/bin comes only from the stash directory
+# that belongs to root. One sitting in the user's state directory, where
+# older packages kept it and where any process of the user can swap it, is
+# never installed; nor is one reached through a symlink.
+failing_client
+working_client_at "${STATE_DIR}/upgrade-client-binary"
+probe_client_vulkan >/dev/null 2>&1
+if "$CLIENT_BIN_PATH" --vulkan-probe; then
+    echo "FAIL: Vulkan guard installed a client taken from the user's state directory"
+    failures=$((failures + 1))
+elif [ -e "${STATE_DIR}/upgrade-client-binary" ]; then
+    echo "FAIL: Vulkan guard left a legacy stash in the user's state directory"
+    failures=$((failures + 1))
+else
+    working_client_at "$probe_fixture/planted"
+    ln -s "$probe_fixture/planted" "$CLIENT_STASH_DIR/client-binary"
+    probe_client_vulkan >/dev/null 2>&1
+    if "$CLIENT_BIN_PATH" --vulkan-probe; then
+        echo "FAIL: Vulkan guard installed a client through a symlinked stash"
+        failures=$((failures + 1))
+    else
+        echo "PASS: Vulkan guard restores only from the root-owned stash"
+    fi
+    rm -f "$CLIENT_STASH_DIR/client-binary"
+fi
+
+failing_client
+working_client_at "$CLIENT_STASH_DIR/client-binary"
 
 guard_output="$probe_fixture/guard-output"
 if probe_client_vulkan >"$guard_output" 2>&1; then
