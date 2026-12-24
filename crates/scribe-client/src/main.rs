@@ -12993,9 +12993,8 @@ impl TerminalView {
         let Some(overlay) = self.find_overlay.as_ref() else {
             return Vec::new();
         };
-        let rows = content.rows.len();
         let cols = content.rows.first().map_or(0, |row| row.len());
-        overlay.read(cx).highlights(rows, cols, content.display_offset)
+        overlay.read(cx).highlights(&content.viewport_map(), cols)
     }
 
     fn query_input_action(&self, event: &KeyDownEvent) -> FindInputAction {

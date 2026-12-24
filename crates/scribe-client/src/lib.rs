@@ -128,6 +128,7 @@ pub mod titlebar;
 pub mod update;
 pub mod url_detect;
 pub mod vi_mode;
+pub mod viewport;
 pub mod window_chrome;
 pub mod window_lifecycle;
 pub mod window_state;

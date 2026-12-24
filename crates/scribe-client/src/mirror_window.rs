@@ -1131,7 +1131,14 @@ pub fn rewrap(history: &[Arc<Vec<Cell>>], content: &Content, cols: usize, rows: 
         let row = row.checked_sub(start)?;
         Some(ShellCursor { point: ViewportPoint { row, col }, shape: cursor.shape })
     });
-    Content { rows: visible, display_offset: 0, pin_rows: 0, vi_cursor: None, shell_cursor }
+    Content {
+        rows: visible,
+        display_offset: 0,
+        pin_rows: 0,
+        first_pin_line: 0,
+        vi_cursor: None,
+        shell_cursor,
+    }
 }
 
 /// `rows` re-wrapped rows ending `below` rows above the bottom of `lines`,

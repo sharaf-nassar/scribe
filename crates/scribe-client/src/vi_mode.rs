@@ -31,8 +31,8 @@ pub fn vi_motion(term: &mut Term<VoidListener>, motion: ViMotion) {
     term.vi_motion(motion);
 }
 
-/// Current vi-cursor position in absolute grid coordinates (row 0 = viewport
-/// top, negative rows = scrollback).
+/// Current vi-cursor position in grid-line coordinates (row 0 = top of the
+/// live screen, negative rows = scrollback).
 pub fn vi_cursor(term: &Term<VoidListener>) -> SelectionPoint {
     let point = term.vi_mode_cursor.point;
     SelectionPoint { row: point.line.0, col: point.column.0 }
