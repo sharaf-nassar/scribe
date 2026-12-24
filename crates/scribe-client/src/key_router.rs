@@ -90,15 +90,22 @@ impl TerminalView {
         pressed.is_none_or(|input| translate_key_action(&input, self.config.bindings()).is_none())
     }
 
-    /// Note that `event`'s press was sent to the focused pane's PTY, so its
-    /// release is owed there. `mode` is the pane's keyboard mode at the press.
-    pub(super) fn note_press_sent(&mut self, event: &gpui::KeyDownEvent, mode: TerminalMode) {
-        let session = self.focused_session();
+    /// Note that `event`'s press was sent to `session`'s PTY, so its release
+    /// is owed there. `mode` is that pane's keyboard mode at the press. The
+    /// caller passes the session it sent to, so the record cannot name
+    /// another one.
+    pub(super) fn note_press_sent(
+        &mut self,
+        session: SessionId,
+        event: &gpui::KeyDownEvent,
+        mode: TerminalMode,
+    ) {
         let reports_releases = mode.kitty.report_event_types();
-        self.keys.forwarded.sent(session, &event.keystroke.key, reports_releases);
+        self.keys.forwarded.sent(Some(session), &event.keystroke.key, reports_releases);
     }
 
-    /// Whether `event` releases a key whose press the focused pane's PTY got.
+    /// Whether `event` releases a key whose press `session`'s PTY got, where
+    /// `session` is the focused session the caller read once for this event.
     ///
     /// A release follows its press, not the keyboard owner at the time it
     /// arrives: it is forwarded when the application saw the key go down and
@@ -106,12 +113,16 @@ impl TerminalView {
     /// vi mode, the Beads editor, the suspend guard). `mode` is the pane's
     /// keyboard mode now; an application that no longer reports releases is
     /// owed none.
-    pub(super) fn release_is_owed(&mut self, event: &gpui::KeyUpEvent, mode: TerminalMode) -> bool {
+    pub(super) fn release_is_owed(
+        &mut self,
+        session: Option<SessionId>,
+        event: &gpui::KeyUpEvent,
+        mode: TerminalMode,
+    ) -> bool {
         if !mode.kitty.report_event_types() {
             self.keys.forwarded.clear();
             return false;
         }
-        let session = self.focused_session();
         self.keys.forwarded.take_release(session, &event.keystroke.key)
     }
 

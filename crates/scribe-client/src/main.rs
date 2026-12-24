@@ -14586,14 +14586,15 @@ impl TerminalView {
         if self.run_share_key(event, cx) {
             return;
         }
-        if self
-            .focused_session()
-            .is_some_and(|session| self.guards_suspend(session, &event.keystroke))
-        {
+        // The focused session is read once. The reader can re-point it between
+        // two reads, and a press has to be encoded for, sent to and recorded
+        // under one and the same session.
+        let session = self.focused_session();
+        if session.is_some_and(|session| self.guards_suspend(session, &event.keystroke)) {
             return;
         }
-        let mode = self.focused_terminal_mode();
-        let codex = self.focused_pane_is_codex();
+        let mode = self.focused_terminal_mode(session);
+        let codex = session.is_some_and(|session| self.session_is_codex(session));
         let bytes = KeyInput::from_key_down(event)
             .as_ref()
             .and_then(|input| codex_alt_enter_newline_bytes(input, codex, mode.kitty))
@@ -14601,7 +14602,7 @@ impl TerminalView {
         let Some(bytes) = bytes else { return };
 
         tracing::debug!(key = %event.keystroke.key, "encoding a keystroke for the PTY");
-        if let Some(session_id) = self.focused_session()
+        if let Some(session_id) = session
             && let Ok(mut ai) = self.shared.ai.lock()
         {
             ai.tracker.clear_attention_states(session_id);
@@ -14615,11 +14616,12 @@ impl TerminalView {
         // Typing dismisses a selection, exactly as it does in the winit client:
         // the highlighted region describes content the shell is about to
         // overwrite, so leaving it up would highlight the wrong cells.
-        if self.focused_pane().is_some_and(|pane| pane.clear_selection()) {
+        let Some(session) = session else { return };
+        if self.pane_for(session).is_some_and(|pane| pane.clear_selection()) {
             cx.notify();
         }
-        self.send_key_bytes(bytes);
-        self.note_press_sent(event, mode);
+        self.send_session_key_bytes(session, bytes);
+        self.note_press_sent(session, event, mode);
     }
 
     /// Encode a release only through the generic level-4 encoder.
@@ -14635,12 +14637,14 @@ impl TerminalView {
     /// binding, vi mode, the Beads editor or the suspend guard consumed it)
     /// sees nothing.
     fn on_key_up(&mut self, event: &KeyUpEvent) {
-        let mode = self.focused_terminal_mode();
-        if !self.release_is_owed(event, mode) {
+        // One read of the focused session, for the same reason as on a press.
+        let session = self.focused_session();
+        let mode = self.focused_terminal_mode(session);
+        if !self.release_is_owed(session, event, mode) {
             return;
         }
-        if let Some(bytes) = encode_key_up(event, mode) {
-            self.send_key_bytes(bytes);
+        if let (Some(session), Some(bytes)) = (session, encode_key_up(event, mode)) {
+            self.send_session_key_bytes(session, bytes);
         }
     }
 
@@ -14648,9 +14652,10 @@ impl TerminalView {
     ///
     /// Read for every generic press/repeat/release so focus changes, alternate
     /// screens, and Kitty push/pop operations take effect on the next event.
-    fn focused_terminal_mode(&self) -> TerminalMode {
-        self.focused_session()
-            .map_or_else(TerminalMode::legacy, |session| self.session_terminal_mode(session))
+    /// `focused` is the focused session as the caller read it for this event:
+    /// one key event reads the focus once and uses that answer throughout.
+    fn focused_terminal_mode(&self, focused: Option<SessionId>) -> TerminalMode {
+        focused.map_or_else(TerminalMode::legacy, |session| self.session_terminal_mode(session))
     }
 
     /// [`Self::focused_terminal_mode`] for any one session's pane.
@@ -14659,10 +14664,6 @@ impl TerminalView {
         self.pane_for(session_id)
             .and_then(|pane| pane.keyboard_mode(enhanced))
             .unwrap_or_else(TerminalMode::legacy)
-    }
-
-    fn focused_pane_is_codex(&self) -> bool {
-        self.focused_session().is_some_and(|session| self.session_is_codex(session))
     }
 
     fn session_is_codex(&self, session_id: SessionId) -> bool {
@@ -22935,7 +22936,7 @@ mod tests {
                     let frame = pane.frame().unwrap();
                     assert!(frame.selection_spans.is_empty());
                     assert_eq!(frame.content.display_offset, 0);
-                    assert!(!view.focused_terminal_mode().app_cursor);
+                    assert!(!view.focused_terminal_mode(view.focused_session()).app_cursor);
                     pane.with_terminal(|term| assert!(term.scroll(Scroll::Delta(1))));
                     let generation = shared.generation.generation.load(Ordering::Acquire);
                     view.snap_to_bottom_for_input(session, b"x");
@@ -22968,7 +22969,7 @@ mod tests {
                     pane.with_terminal(|terminal| terminal.feed_output(if kitty { b"\x1b[>3u" } else { b"\x1b[<u" }));
                 }
                 shared.focus.post(AttachIntent::Show(session));
-                assert_eq!(view.focused_terminal_mode().kitty.report_event_types(), kitty);
+                assert_eq!(view.focused_terminal_mode(view.focused_session()).kitty.report_event_types(), kitty);
                 let before = shared.tabs.lock().unwrap().live_session_ids();
                 let mut event = key_down("z", ctrl);
                 view.handle_root_key_down(&event, window, cx);
@@ -22981,7 +22982,7 @@ mod tests {
                 view.on_key_up(&KeyUpEvent { keystroke: key_down("z", gpui::Modifiers::default()).keystroke });
                 assert!(backend.ipc.out_rx.try_recv().is_none(), "paired release leaked after focus/modifier change");
                 view.handle_root_key_down(&key_down("z", ctrl), window, cx);
-                let expected = encode_key_down(&key_down("z", ctrl), view.focused_terminal_mode()).unwrap();
+                let expected = encode_key_down(&key_down("z", ctrl), view.focused_terminal_mode(view.focused_session())).unwrap();
                 assert!(matches!(backend.ipc.out_rx.try_recv(), Some(ClientMessage::KeyInput { session_id, data, .. }) if session_id == shell && data == expected));
                 if !kitty { assert_eq!(expected, b"\x1a"); }
             }
