@@ -4539,11 +4539,13 @@ Unit tests for the GPUI client's ported  scanner —  over Zed's Alacritty fork 
 
 Controlled children prove [[crates/scribe-client/src/url_detect.rs#wait_for_open]] stays bounded: cancellation and a short injected deadline both kill, reap, and join a hung `sleep`.
 
-Starting a succeeding child before cancelling the hung one proves latest-click supersession does not block the new result. A controlled fixture script exiting 1 (no fixed system path is portable: `/bin/false` lives in `/usr/bin` on macOS) proves a spawned `code --goto` child stays the final command and never invokes the fallback opener. A unique missing opener preserves `ErrorKind::NotFound` and the final command name, while target fixtures retain URL scheme, absolute file URI path, and resolved absolute path metadata for the classifier's stat gate. OSC 8 absolute image targets, including spaces and colon suffixes, survive detection verbatim, pass the activation gate, and retain path metadata without a scheme. Allowlisted URLs still pass; unknown schemes, empty targets, and option-like strings remain gated.
+Starting a succeeding child before cancelling the hung one proves latest-click supersession does not block the new result. The system `false` executable (`/usr/bin/false` on macOS, `/bin/false` on Linux) exits 1 to prove a spawned `code --goto` child stays the final command and never invokes the fallback opener. Using an existing executable avoids a race with concurrent forks that can leave a freshly written script busy. A unique missing opener preserves `ErrorKind::NotFound` and the final command name, while target fixtures retain URL scheme, absolute file URI path, and resolved absolute path metadata for the classifier's stat gate. OSC 8 absolute image targets, including spaces and colon suffixes, survive detection verbatim, pass the activation gate, and retain path metadata without a scheme. Allowlisted URLs still pass; unknown schemes, empty targets, and option-like strings remain gated.
 
 ### Explicit hyperlink segment geometry
 
- collapses a multi-row OSC 8 run into exact per-row s, and `Osc8CellRange::contains` hit-tests a partial middle row by its own segment bounds rather than a bounding rectangle, so hover coverage stays exact.
+Hovering either half of a wrapped OSC 8 path in adjacent table columns returns both segments of that path alone. Hit tests exclude gutters and cells outside a partial middle row.
+
+The two-column fixture emits runs in A, B, A, B order and expects exactly two targets. A separate case checks that different IDs, different URIs, independent anonymous opens and runs separated by a blank row stay distinct.
 
 ### Delimited absolute paths retain their root
 

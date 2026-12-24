@@ -4830,9 +4830,9 @@ Cells consumed as continuation tails are masked from later line scans () so a jo
 
 OSC 8 explicit hyperlinks are surfaced as a distinct `SpanKind::Osc8Hyperlink` so the displayed text can be inspected separately from the destination URI. Parsing lives upstream in `alacritty_terminal`'s VTE Perform impl.
 
- is the client-side discovery pass: it iterates the visible grid and emits `UrlSpan { kind: Osc8Hyperlink, url, .. }` values from contiguous cells sharing the same hyperlink. Same-id, same-URI runs that restart within one row merge while retaining exact per-run `RowSegment` geometry, so unlinked gutter or blank filler does not break hover coverage. The pass runs **before** the heuristic pass; the heuristic pass then skips cells already covered by an OSC 8 span (FR-004 precedence) but continues to function unchanged for cells outside one (FR-014).  returns `Osc8Hyperlink` before `Url` and `Path` on overlap.
+[[crates/scribe-client/src/url_detect.rs#scan_osc8_hyperlinks]] tracks the last visible span for each OSC 8 ID and URI pair. Runs on the same or consecutive rows form one hover target even when other links appear between them, as in adjacent table columns. A skipped row or a different destination starts a separate span. Alacritty gives each anonymous open its own ID.
 
-The `id=` parameter reconnects same-URI multi-segment hyperlinks separated by unlinked cells when their runs are adjacent or on consecutive rows, including wrapped lines and program-side hard breaks. A later or different-URI run remains separate; anonymous same-URI links also remain separate because upstream gives each open its own id.
+[[crates/scribe-client/src/url_detect.rs#flush_osc8_span]] appends each matching run's `RowSegment` values to the original span without changing the order of first appearance. Hover and click use the combined segments. The heuristic pass excludes each run separately (FR-004), leaving gaps available for URL and path detection (FR-014).
 
 URI length is capped at 2048 bytes (FR-010). Upstream VTE (in the `std` build Scribe uses) does not cap OSC sequence length, so Scribe applies the cap in `scan_osc8_hyperlinks` itself; URIs longer than the cap are treated as absent and the affected cells fall back to the heuristic detector.
 

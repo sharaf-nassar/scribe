@@ -266,10 +266,17 @@ Hover both cells and Ctrl+click each.
   AAA.
 - Hovering "span-B" shows `https://example.com/BBB`; Ctrl+click opens
   BBB.
-- The two spans MUST NOT merge into a single span (per FR-005
-  per-open-sequence scope clarified in spec.md Clarifications session
-  2026-05-21). The later `id=demo` does not retroactively redirect the
-  earlier span and is not retroactively redirected by it.
+- The two spans MUST NOT merge because their URIs differ (FR-005).
+
+### Scenario 7: Wrapped paths in adjacent columns (FR-005)
+
+```bash
+printf '\e]8;id=a;file:///src/a.rs\e\\/src/\e]8;;\e\\ | \e]8;id=b;file:///lib/b.rs\e\\/lib/\e]8;;\e\\\n'
+printf '\e]8;id=a;file:///src/a.rs\e\\a.rs\e]8;;\e\\  | \e]8;id=b;file:///lib/b.rs\e\\b.rs\e]8;;\e\\\n'
+```
+
+Hover each of the four fragments. Both parts of the hovered path should
+underline together. The separator and the other column should stay plain.
 
 ---
 

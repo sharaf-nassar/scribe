@@ -11,6 +11,7 @@
 //! and these helpers carry no state.
 
 use std::{
+    collections::HashMap,
     ffi::OsStr,
     io::ErrorKind,
     path::{Path, PathBuf},
@@ -242,11 +243,8 @@ struct LogicalCell {
 // OSC 8 URI in the cache, activation falls back to the heuristic
 // detector).
 //
-// Span boundary rule: contiguous cells whose `cell.hyperlink()` compare
-// equal merge into one `UrlSpan`. A later run with the same id + URI also
-// joins that span when it starts no more than one row later, preserving
-// multi-row links around unlinked gutter or filler cells. Other boundaries
-// close the active span and start a new one if applicable.
+// Alacritty compares and hashes both ID and URI and assigns a unique ID
+// to each anonymous open. A reused ID alone cannot redirect another link.
 
 /// Spec-mandated maximum URI length in bytes (FR-010, kitty-style 2 KiB cap).
 const OSC8_MAX_URI_BYTES: usize = 2048;
@@ -294,14 +292,8 @@ fn scan_visible_urls(term: &Term<VoidListener>) -> Vec<UrlSpan> {
     spans
 }
 
-/// Exact cell coverage of one OSC 8 span (absolute grid coords).
-///
-/// A merged span can have unlinked gaps, so segments stay authoritative for
-/// masking and hit-testing.
-#[derive(Clone)]
+/// Exact cells to exclude from heuristic detection for one OSC 8 run.
 struct Osc8CellRange {
-    link: Option<Hyperlink>,
-    row_end: i32,
     segments: Vec<RowSegment>,
 }
 
@@ -326,37 +318,28 @@ impl Osc8CellRange {
 /// as absent (FR-010) — the affected cells carry no OSC 8 URI in the cache
 /// and fall through to the heuristic detector.
 fn scan_osc8_hyperlinks(term: &Term<VoidListener>, out: &mut Vec<UrlSpan>) -> Vec<Osc8CellRange> {
-    let mut ranges = Vec::new();
-    let mut active: Option<Osc8SpanBuilder> = None;
+    let mut sink = Osc8WalkSink { active: None, out, ranges: Vec::new(), latest: HashMap::new() };
 
     // `display_iter()` yields cells in row-major order across the visible
     // grid. `point.line.0` carries the same `Line(screen_row -
     // display_offset)` value the heuristic pass stores via `row_abs` in
     // `collect_wrapped_logical_line`, so no row-coordinate translation is
     // needed here.
-    let iter = term.grid().display_iter();
-    {
-        let mut sink = Osc8WalkSink { active: &mut active, out, ranges: &mut ranges };
-        for indexed in iter {
-            let point: Point = indexed.point;
-            let row_for_span = point.line.0;
-            let col_for_span = point.column.0;
-            let cell_link = indexed.cell.hyperlink();
-            process_osc8_cell(&mut sink, cell_link, row_for_span, col_for_span);
-        }
+    for indexed in term.grid().display_iter() {
+        let point: Point = indexed.point;
+        process_osc8_cell(&mut sink, indexed.cell.hyperlink(), point.line.0, point.column.0);
     }
-    flush_osc8_span(&mut active, out, &mut ranges);
-    tracing::trace!(span_count = ranges.len(), "osc8: scan_visible_urls");
-    ranges
+    flush_osc8_span(&mut sink);
+    tracing::trace!(span_count = sink.out.len(), "osc8: scan_visible_urls");
+    sink.ranges
 }
 
-/// Sink for the OSC 8 cell-walk pass — bundles the per-call mutable
-/// references so the boundary handler can stay below clippy's argument
-/// count limit while still threading state across the iteration.
 struct Osc8WalkSink<'a> {
-    active: &'a mut Option<Osc8SpanBuilder>,
+    active: Option<Osc8SpanBuilder>,
     out: &'a mut Vec<UrlSpan>,
-    ranges: &'a mut Vec<Osc8CellRange>,
+    ranges: Vec<Osc8CellRange>,
+    // Row-major order interleaves wrapped links in neighboring columns.
+    latest: HashMap<Hyperlink, usize>,
 }
 
 /// Exact geometry accumulated for an OSC 8 run while scanning the grid.
@@ -388,61 +371,23 @@ impl Osc8SpanBuilder {
     }
 }
 
-/// Update the active-span aggregator with the hyperlink seen on the next
-/// cell. Split out of the display-iter loop body to keep clippy's
-/// excessive-nesting lint happy and to make the boundary rule
-/// (`None ↔ Some` and Arc-change transitions) easy to inspect.
+/// Accumulate contiguous cells so we only look up the destination span once per run.
 fn process_osc8_cell(
     sink: &mut Osc8WalkSink<'_>,
     cell_link: Option<Hyperlink>,
     row: i32,
     col: usize,
 ) {
-    // Borrow the active hyperlink (if any) for comparison — avoids the
-    // per-cell `Hyperlink::clone` (one atomic refcount op each) the
-    // previous shape did unconditionally on every grid cell. The borrow
-    // ends before any mutation of `sink.active`.
-    let active_same = matches!((sink.active.as_ref(), cell_link.as_ref()), (Some(a), Some(b)) if hyperlink_same(&a.link, b));
-    if active_same {
-        if let Some(entry) = sink.active.as_mut() {
-            entry.extend(row, col);
+    if let Some(active) = sink.active.as_mut() {
+        if cell_link.as_ref() == Some(&active.link) {
+            active.extend(row, col);
+            return;
         }
-        return;
+        flush_osc8_span(sink);
     }
-    match (sink.active.is_some(), cell_link) {
-        (false, None) => {}
-        (false, Some(link)) => {
-            if hyperlink_uri_is_acceptable(&link) {
-                *sink.active = Some(Osc8SpanBuilder::new(link, row, col));
-            }
-        }
-        (true, Some(next)) => {
-            flush_osc8_span(sink.active, sink.out, sink.ranges);
-            if hyperlink_uri_is_acceptable(&next) {
-                *sink.active = Some(Osc8SpanBuilder::new(next, row, col));
-            }
-        }
-        (true, None) => {
-            flush_osc8_span(sink.active, sink.out, sink.ranges);
-        }
+    if let Some(link) = cell_link.filter(hyperlink_uri_is_acceptable) {
+        sink.active = Some(Osc8SpanBuilder::new(link, row, col));
     }
-}
-
-/// Hyperlink equivalence used to detect a single OSC 8 open/close run.
-///
-/// Upstream wraps the URI + id pair in `Arc<HyperlinkInner>` so all cells
-/// tagged inside one run share the same Arc identity. `PartialEq` on
-/// `Hyperlink` compares via the inner Arc, so structurally-equal hyperlinks
-/// emitted by two adjacent runs would compare equal too — but the upstream
-/// auto-generated `_alacritty` id suffix increments per anonymous open
-/// (see `term/cell.rs:88-94`), so the IDs differ and `PartialEq` separates
-/// them correctly. For explicit `id=` reuse across non-adjacent runs the
-/// `id` string still appears the same to upstream and they collapse into
-/// one Arc; per FR-005 we treat that as the same span when contiguous,
-/// and the contiguity check (cells must be adjacent in iteration order)
-/// guarantees a later separately-opened run starts a new span anyway.
-fn hyperlink_same(a: &Hyperlink, b: &Hyperlink) -> bool {
-    a == b
 }
 
 fn hyperlink_uri_is_acceptable(link: &Hyperlink) -> bool {
@@ -450,38 +395,33 @@ fn hyperlink_uri_is_acceptable(link: &Hyperlink) -> bool {
     !uri.is_empty() && uri.len() <= OSC8_MAX_URI_BYTES
 }
 
-fn flush_osc8_span(
-    active: &mut Option<Osc8SpanBuilder>,
-    out: &mut Vec<UrlSpan>,
-    ranges: &mut Vec<Osc8CellRange>,
-) {
+fn flush_osc8_span(sink: &mut Osc8WalkSink<'_>) {
     let Some(Osc8SpanBuilder { link, row_start, col_start, row_end, col_end, segments }) =
-        active.take()
+        sink.active.take()
     else {
         return;
     };
-    if let Some(previous) = ranges.last_mut().filter(|previous| {
-        previous.link.as_ref().is_some_and(|previous_link| hyperlink_same(previous_link, &link))
-            && row_start <= previous.row_end.saturating_add(1)
-    }) && let Some(span) = out.last_mut()
+    if let Some(&index) = sink.latest.get(&link)
+        && let Some(span) = sink.out.get_mut(index)
+        && row_start <= span.row_end.saturating_add(1)
     {
         span.row_end = row_end;
         span.col_end = col_end;
         span.segments.extend_from_slice(&segments);
-        previous.row_end = row_end;
-        previous.segments.extend_from_slice(&segments);
-        return;
+    } else {
+        let url = link.uri().to_owned();
+        sink.latest.insert(link, sink.out.len());
+        sink.out.push(UrlSpan {
+            row: row_start,
+            col_start,
+            row_end,
+            col_end,
+            url,
+            kind: SpanKind::Osc8Hyperlink,
+            segments: segments.clone(),
+        });
     }
-    out.push(UrlSpan {
-        row: row_start,
-        col_start,
-        row_end,
-        col_end,
-        url: link.uri().to_owned(),
-        kind: SpanKind::Osc8Hyperlink,
-        segments: segments.clone(),
-    });
-    ranges.push(Osc8CellRange { link: Some(link), row_end, segments });
+    sink.ranges.push(Osc8CellRange { segments });
 }
 
 /// Returns `true` when the cell at `(row, col)` falls inside any OSC 8 span.
@@ -1582,20 +1522,6 @@ mod tests {
         OpenTarget { scheme: Some("https".to_owned()), resolved_path: None }
     }
 
-    /// An executable that ignores its arguments and exits 1.
-    ///
-    /// Written into the test fixture because no fixed path is portable:
-    /// `/bin/false` lives in `/usr/bin` on macOS, and shells disagree on the
-    /// exit code for an unrecognized option.
-    fn failing_opener(dir: &TestDir) -> PathBuf {
-        use std::os::unix::fs::PermissionsExt as _;
-        let path = dir.path().join("exit-1.sh");
-        fs::write(&path, "#!/bin/sh\nexit 1\n").expect("write failing opener");
-        fs::set_permissions(&path, fs::Permissions::from_mode(0o755))
-            .expect("mark failing opener executable");
-        path
-    }
-
     fn sleep_child() -> Child {
         Command::new("/bin/sleep").arg("30").spawn().expect("spawn controlled hung child")
     }
@@ -1676,7 +1602,9 @@ mod tests {
     fn code_nonzero_is_final_and_classified_with_code() {
         let fixture = TestDir::new();
         let fallback = fixture.path().join("missing-opener");
-        let code_cmd = failing_opener(&fixture);
+        // Executing a freshly written script races concurrent forks on Linux (ETXTBSY).
+        let code_cmd =
+            Path::new(if cfg!(target_os = "macos") { "/usr/bin/false" } else { "/bin/false" });
         let existing = std::env::current_exe().expect("test executable exists");
         let raw = format!("{}:19", existing.display());
         let (spawn, target) = open_path_observed_with_commands(
@@ -1916,8 +1844,6 @@ mod tests {
         );
 
         let partial_middle = Osc8CellRange {
-            link: None,
-            row_end: 22,
             segments: vec![
                 RowSegment { row: 20, col_start: 5, col_end: 7 },
                 RowSegment { row: 21, col_start: 2, col_end: 4 },
@@ -1973,16 +1899,50 @@ mod tests {
     }
 
     #[test]
-    fn keeps_distant_same_uri_anonymous_osc8_links_separate() {
+    fn merges_interleaved_osc8_paths_in_adjacent_columns() {
         let output = concat!(
-            "\x1b]8;;https://example.com/target\x1b\\FIRST\x1b]8;;\x1b\\\r\n\r\n\r\n",
-            "\x1b]8;;https://example.com/target\x1b\\SECOND\x1b]8;;\x1b\\"
+            "\x1b]8;id=a;file:///src/a.rs\x1b\\/src/\x1b]8;;\x1b\\ | ",
+            "\x1b]8;id=b;file:///lib/b.rs\x1b\\/lib/\x1b]8;;\x1b\\\r\n",
+            "\x1b]8;id=a;file:///src/a.rs\x1b\\a.rs\x1b]8;;\x1b\\  | ",
+            "\x1b]8;id=b;file:///lib/b.rs\x1b\\b.rs\x1b]8;;\x1b\\"
         );
-        let term = term_with_output(20, 4, output.as_bytes());
+        let term = term_with_output(20, 2, output.as_bytes());
+        let mut cache = PaneUrlCache::new();
+        cache.refresh(&term);
+
+        assert_eq!(cache.visible_spans().len(), 2);
+        assert!(cache.url_at(0, 6).is_none());
+        assert!(cache.url_at(1, 6).is_none());
+        for (col, target) in [(0, "file:///src/a.rs"), (8, "file:///lib/b.rs")] {
+            for row in 0..=1 {
+                let span = cache.url_at(row, col).unwrap();
+                assert_eq!(span.url, target);
+                assert_eq!(
+                    span.segments,
+                    [
+                        RowSegment { row: 0, col_start: col, col_end: col + 4 },
+                        RowSegment { row: 1, col_start: col, col_end: col + 3 },
+                    ]
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn keeps_distinct_or_distant_osc8_runs_separate() {
+        let output = concat!(
+            "\x1b]8;id=a;file:///one\x1b\\A\x1b]8;;\x1b\\ ",
+            "\x1b]8;id=a;file:///two\x1b\\B\x1b]8;;\x1b\\ ",
+            "\x1b]8;id=b;file:///one\x1b\\C\x1b]8;;\x1b\\ ",
+            "\x1b]8;;file:///one\x1b\\D\x1b]8;;\x1b\\ ",
+            "\x1b]8;;file:///one\x1b\\E\x1b]8;;\x1b\\\r\n\r\n",
+            "\x1b]8;id=a;file:///one\x1b\\F\x1b]8;;\x1b\\"
+        );
+        let term = term_with_output(20, 3, output.as_bytes());
         let spans = osc8_spans(&term);
 
-        assert_eq!(spans.len(), 2);
-        assert!(spans.iter().all(|span| span.0 == "https://example.com/target"));
+        assert_eq!(spans.len(), 6);
+        assert!(spans.iter().all(|(_, segments)| segments.len() == 1));
     }
 
     // @lat: [[test#GPUI URL Detection#A relative path resolves against the pane's CWD]]
