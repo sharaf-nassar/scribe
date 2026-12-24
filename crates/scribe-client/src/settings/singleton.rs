@@ -699,14 +699,7 @@ pub fn start_settings_listener(
     std::thread::Builder::new()
         .name("scribe-settings-singleton".to_owned())
         .spawn(move || {
-            loop {
-                let stream = match listener.accept() {
-                    Ok((stream, _)) => stream,
-                    Err(error) => {
-                        tracing::warn!(%error, "settings singleton listener stopped");
-                        return;
-                    }
-                };
+            while let Some(stream) = accept_settings_connection(&listener) {
                 let Some(request) = read_settings_request(&stream) else { continue };
                 if request_tx.send(request).is_err() {
                     // The window that would have acted on it is gone.
@@ -716,6 +709,51 @@ pub fn start_settings_listener(
         })
         .map_err(|error| format!("failed to start settings singleton listener: {error}"))?;
     Ok(request_rx)
+}
+
+/// Shortest and longest wait between `accept` attempts after one failed.
+const ACCEPT_RETRY_BASE: Duration = Duration::from_millis(50);
+const ACCEPT_RETRY_MAX: Duration = Duration::from_secs(2);
+
+/// Accept the next connection, waiting out failures that will pass.
+///
+/// `accept` fails for reasons that have nothing to do with the listener: the
+/// process is out of descriptors for a moment, a peer hung up between the
+/// handshake and the call. Ending the thread on those left the socket bound
+/// with nobody reading it, so the next `--settings` launch found it stale and
+/// opened a second settings process. Returns `None` only when the listener
+/// itself is no longer one.
+fn accept_settings_connection(listener: &UnixListener) -> Option<UnixStream> {
+    let mut failures = 0_u32;
+    loop {
+        let error = match listener.accept() {
+            Ok((stream, _)) => return Some(stream),
+            Err(error) => error,
+        };
+        let Some(delay) = accept_retry_delay(&error, failures) else {
+            tracing::warn!(%error, "settings singleton listener stopped");
+            return None;
+        };
+        tracing::warn!(%error, ?delay, "settings singleton accept failed; trying again");
+        failures = failures.saturating_add(1);
+        std::thread::sleep(delay);
+    }
+}
+
+/// How long to wait before accepting again after `error`, the wait doubling
+/// with each consecutive failure up to [`ACCEPT_RETRY_MAX`]; or `None` when
+/// the descriptor is no longer a listening socket and retrying cannot help.
+fn accept_retry_delay(error: &std::io::Error, consecutive_failures: u32) -> Option<Duration> {
+    use nix::errno::Errno;
+
+    if matches!(
+        error.raw_os_error().map(Errno::from_raw),
+        Some(Errno::EBADF | Errno::EINVAL | Errno::ENOTSOCK)
+    ) {
+        return None;
+    }
+    let doubled = ACCEPT_RETRY_BASE.saturating_mul(2_u32.saturating_pow(consecutive_failures));
+    Some(doubled.min(ACCEPT_RETRY_MAX))
 }
 
 /// Authenticate one accepted connection and decode the request it carries.
@@ -977,6 +1015,32 @@ mod tests {
         cleanup_socket(&socket_path);
         second_thread.join().expect("second acquire thread should exit");
         drop(std::fs::remove_dir_all(&dir));
+    }
+
+    // @lat: [[test#GPUI Settings Window#Singleton focus handoff]]
+    #[test]
+    fn a_failed_accept_is_waited_out_unless_the_listener_is_gone() {
+        use nix::errno::Errno;
+
+        let failed = |errno: Errno| std::io::Error::from_raw_os_error(errno as i32);
+
+        // Out of descriptors, a peer that hung up, an interrupted call: all
+        // pass, so the listener waits and tries again, a little longer each
+        // time and never longer than the cap.
+        for errno in
+            [Errno::EMFILE, Errno::ENFILE, Errno::ECONNABORTED, Errno::EINTR, Errno::ENOMEM]
+        {
+            assert_eq!(accept_retry_delay(&failed(errno), 0), Some(ACCEPT_RETRY_BASE), "{errno}");
+        }
+        assert_eq!(accept_retry_delay(&failed(Errno::EMFILE), 1), Some(ACCEPT_RETRY_BASE * 2));
+        assert_eq!(accept_retry_delay(&failed(Errno::EMFILE), 3), Some(ACCEPT_RETRY_BASE * 8));
+        assert_eq!(accept_retry_delay(&failed(Errno::EMFILE), 12), Some(ACCEPT_RETRY_MAX));
+        assert_eq!(accept_retry_delay(&failed(Errno::EMFILE), u32::MAX), Some(ACCEPT_RETRY_MAX));
+
+        // The descriptor is not a listening socket any more: stop.
+        for errno in [Errno::EBADF, Errno::EINVAL, Errno::ENOTSOCK] {
+            assert_eq!(accept_retry_delay(&failed(errno), 0), None, "{errno}");
+        }
     }
 
     // @lat: [[test#Test Harness#Terminal Client Singleton#Dead owner socket is reclaimed]]

@@ -8034,6 +8034,8 @@ The first launch becomes the primary; a second launch against the same paths sen
 
 The primary's own listener thread, the one the standalone window starts, then accepts the connection, verifies the peer UID and delivers that exact focus request. A frame naming an unknown command is dropped, and the server's `{"cmd":"quit"}` frame behind it is delivered as a quit.
 
+A failed `accept` does not end that thread: descriptor exhaustion, an aborted connection and an interrupted call are waited out with a delay that doubles up to two seconds, and only an error that says the descriptor is no longer a listening socket stops it.
+
 ### Saved geometry round trips
 
 A geometry record written by the settings window reads back unchanged, with or without a position, and a file the retired app wrote still loads.
