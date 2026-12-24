@@ -19,8 +19,8 @@ use crate::viewport::ViewportMap;
 
 /// Granularity of a terminal selection.
 ///
-/// Mirrors the winit client's `mouse_state::SelectionMode`; the GPUI client
-/// owns its own copy because the mouse-state module is ported in a later bead.
+/// The granularity the live client selects with. `mouse_state` still carries
+/// the winit client's enum of the same name, which nothing in the client uses.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SelectionMode {
     /// Select individual cells.
@@ -392,14 +392,17 @@ fn next_cell_point(term: &Term<VoidListener>, point: SelectionPoint) -> Option<S
 
 /// The row extent of a wrapped logical line.
 #[derive(Debug, Clone, Copy)]
-struct LogicalLine {
-    first: i32,
-    last: i32,
+pub(crate) struct LogicalLine {
+    pub(crate) first: i32,
+    pub(crate) last: i32,
 }
 
 /// Find the full extent of the logical line that contains `row`, following
 /// WRAPLINE flags to join screen rows that belong to the same logical line.
-fn logical_line_at(term: &Term<VoidListener>, row: i32) -> LogicalLine {
+///
+/// The one definition of a logical line: selection and smart selection both
+/// delimit lines here.
+pub(crate) fn logical_line_at(term: &Term<VoidListener>, row: i32) -> LogicalLine {
     let topmost = term.grid().topmost_line().0;
     let bottommost = term.grid().bottommost_line().0;
     let last_col = Column(term.grid().columns().saturating_sub(1));
