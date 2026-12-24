@@ -7107,7 +7107,7 @@ impl TerminalView {
                 self.adopt_assigned_geometry(window_id, cx);
             }
         }
-        self.retire_refused_creates(cx);
+        self.retire_refused_bindings();
         self.sync_launch_bindings();
         // Prompt rows ride the snapshot's launch records, so a prompt-history
         // change is snapshot staleness exactly as a layout change is.
@@ -7161,23 +7161,23 @@ impl TerminalView {
         self.restore.geometry_dirty_since = None;
     }
 
-    /// Retire what this window queued for creates the server refused by name.
+    /// Retire the launch bindings of creates the server refused by name, and
+    /// hand the refusals on to the shell.
     ///
     /// The reader has already failed whatever was waiting on the request.
     /// What is left lives on this thread: the launch binding the request
-    /// queued, which would otherwise be handed to some later session, and a
-    /// split's empty pane, which would otherwise claim the next session to
-    /// arrive. Runs before either can be paired with anything — at the top of
-    /// the reconcile pass and ahead of the binding sync.
-    fn retire_refused_creates(&mut self, cx: &mut Context<Self>) {
+    /// queued, which would otherwise be handed to some later session, and the
+    /// pane it queued. The binding goes here, ahead of the binding sync and at
+    /// the top of the reconcile pass; the pane goes in
+    /// [`Self::retire_refused_panes`], which has to wait for the pass to apply
+    /// parked workspace metadata first.
+    fn retire_refused_bindings(&mut self) {
         let refused = self.sink.take_refused_creates();
-        let mut closed_pane = false;
-        for launch_id in &refused {
-            drop(take_requested_binding(&mut self.restore.requested, Some(launch_id)));
-            closed_pane |= self.shell.retire_pending_launch(launch_id, cx);
-        }
         if refused.is_empty() {
             return;
+        }
+        for launch_id in &refused {
+            drop(take_requested_binding(&mut self.restore.requested, Some(launch_id)));
         }
         // The first shell's binding waits in its own slot until a session is live.
         if let Ok(mut initial) = self.shared.initial_session.binding.lock()
@@ -7185,11 +7185,63 @@ impl TerminalView {
         {
             *initial = None;
         }
-        if closed_pane {
-            tracing::info!(panes = self.shell.pane_count(cx), "closed the pane of a refused split");
-            self.focus_pane_session(cx);
-            self.after_layout_change(cx);
+        self.shell.queue_refused_launches(refused);
+    }
+
+    /// Retire the panes that were waiting on creates the server refused.
+    ///
+    /// Left queued, such a pane would claim some later session, and during a
+    /// replay the tab roots would pair off against one answer fewer than the
+    /// panes do. Runs inside the reconcile pass, after parked workspace
+    /// metadata is applied and before any session is paired with a pane: a
+    /// workspace split asks for its workspace before it asks for its seed, so
+    /// by the time the seed's refusal is here the region is on the server's id
+    /// and can be closed there.
+    fn retire_refused_panes(&mut self, cx: &mut Context<Self>) -> bool {
+        let mut changed = false;
+        for retired in self.shell.retire_refused_launches(cx) {
+            if let Some(pane) = retired.pane {
+                self.restore.restored_prompts.remove(&pane);
+            }
+            if let Some(workspace_id) = retired.closed_region {
+                self.close_workspace(workspace_id);
+            }
+            changed |= retired.changed;
         }
+        if changed {
+            tracing::info!(
+                panes = self.shell.pane_count(cx),
+                regions = self.shell.region_count(cx),
+                "retired what a refused create had queued"
+            );
+            self.focus_pane_session(cx);
+        }
+        changed
+    }
+
+    /// Tell the shell which launch each live session answers, before a
+    /// reconcile pass pairs sessions with the panes and restored tabs that
+    /// wait for them.
+    ///
+    /// The reader records the id in the shared chrome metadata the moment a
+    /// `SessionCreated` names it, ahead of putting the session in the strip,
+    /// so a session visible here already has its report.
+    fn report_session_launches(&mut self) {
+        if !self.shell.awaits_sessions() {
+            return;
+        }
+        let Ok(tabs) = self.shared.tabs.lock() else { return };
+        let live = tabs.live_session_ids();
+        drop(tabs);
+        let Ok(metadata) = self.shared.chrome_metadata.lock() else { return };
+        let launches = live
+            .into_iter()
+            .filter_map(|session_id| {
+                Some((session_id, metadata.session(session_id)?.launch_id.clone()?))
+            })
+            .collect();
+        drop(metadata);
+        self.shell.set_launch_reports(launches);
     }
 
     /// Reconcile one live session with its retained launch metadata.
@@ -8335,11 +8387,10 @@ impl TerminalView {
         if queued.is_some() {
             self.restore.requested.push_back(binding);
         }
-        if as_pane {
-            // The split queued its pane just before this call. Naming the
-            // launch it waits on lets a refusal close that pane.
-            self.shell.name_pending_launch(&launch_id);
-        }
+        // The split, or the workspace split, queued its pane just before this
+        // call. Naming the launch it waits on gives that session this pane
+        // whatever arrives first, and lets a refusal retire it.
+        self.shell.name_pending_launch(&launch_id);
         let session_launch = SessionLaunch {
             workspace_id,
             size: self.focused_pane_size,
@@ -8755,9 +8806,10 @@ impl TerminalView {
     /// `fill_pending_panes` consumes pending panes: the active session is the
     /// newest arrival while replay panes and launches are FIFO.
     fn reconcile_panes(&mut self, cx: &mut Context<Self>) {
-        // A split whose create the server refused gives its empty pane back
-        // before anything below can hand that pane some other session.
-        self.retire_refused_creates(cx);
+        // A create the server refused gives back what it queued before
+        // anything below can pair it with some other session: the binding
+        // here, the pane once workspace metadata has been applied.
+        self.retire_refused_bindings();
         // The server's persisted split tree is folded in first: on a fresh
         // (re)connect it rebuilds regions and splits that everything below —
         // the root-region adoption, the metadata drain, and the active-session
@@ -8784,6 +8836,8 @@ impl TerminalView {
         // answering `CreateWorkspace` therefore re-keys the split region before
         // its session is adopted below and moved into that server workspace.
         changed |= self.adopt_workspace_info(cx);
+        changed |= self.retire_refused_panes(cx);
+        self.report_session_launches();
         // A workspace split has one provisional pane waiting for its seed tab.
         // Bind that FIFO answer before normal tab synchronization can create a
         // tree in the source workspace it is about to leave.
@@ -8841,7 +8895,7 @@ impl TerminalView {
             // A split queued the pane that asked for this session; anything
             // else (a new tab, a reattach, a refocus after an exit) belongs in
             // the pane the user is looking at.
-            if let Some(pane) = self.shell.take_pending(cx) {
+            if let Some(pane) = self.shell.take_pending_for(session_id, cx) {
                 self.adopt_session(pane, session_id, cx);
                 self.follow_session_to_region(pane, session_id, cx);
                 changed = true;
@@ -8945,13 +8999,17 @@ impl TerminalView {
             return false;
         }
         let mut changed = false;
-        loop {
-            let assigned = self.shell.assigned_sessions();
-            let unshown = self.shared.tabs.lock().ok().and_then(|tabs| {
-                tabs.live_session_ids().into_iter().find(|id| !assigned.contains(id))
-            });
-            let Some(session_id) = unshown else { break };
-            let Some(pane) = self.shell.take_pending(cx) else { break };
+        let assigned = self.shell.assigned_sessions();
+        let unshown: Vec<SessionId> = self.shared.tabs.lock().map_or_else(
+            |_| Vec::new(),
+            |tabs| {
+                tabs.live_session_ids().into_iter().filter(|id| !assigned.contains(id)).collect()
+            },
+        );
+        for session_id in unshown {
+            // By launch id where the server reported one, in arrival order
+            // otherwise; a session no pane waits on is left for the strip.
+            let Some(pane) = self.shell.take_pending_for(session_id, cx) else { continue };
             self.adopt_session(pane, session_id, cx);
             self.follow_session_to_region(pane, session_id, cx);
             changed = true;
@@ -9021,6 +9079,10 @@ impl TerminalView {
         if let Some(displaced) = self.shell.assign_session(pane, session_id, cx) {
             tracing::debug!(%displaced, pane = pane.raw(), "pane switched session");
         }
+        // A restored tab whose own root was refused is taken over by the first
+        // session placed in it, which the strip has only as a pane so far.
+        let promoted = self.shell.take_promoted_tabs();
+        self.promote_pane_tabs(&promoted);
         if let Ok(mut attached) = self.shared.attached.lock() {
             attached.insert(session_id);
         }
@@ -23299,6 +23361,304 @@ mod tests {
         assert!(exchange.is_strip_tab(session_id), "the frame after the unknown one was dropped");
     }
 
+    /// A cold-restart snapshot of one region holding `tabs`, each a list of
+    /// the launch ids of its panes (the first is the tab's root, the rest are
+    /// splits beside it).
+    fn replay_snapshot(workspace_id: WorkspaceId, tabs: &[&[&str]]) -> WindowRestoreState {
+        use scribe_client::restore_state::{
+            LaunchRecord, PaneSnapshot, TabSnapshot, WorkspaceLayoutSnapshot, WorkspaceSnapshot,
+        };
+        let leaf = |launch_id: &&str| PaneSnapshot::Leaf { launch_id: (*launch_id).to_owned() };
+        let tab = |panes: &&[&str]| TabSnapshot {
+            focused_launch_id: panes.first().copied().unwrap_or_default().to_owned(),
+            pane_tree: panes
+                .iter()
+                .map(leaf)
+                .reduce(|first, second| PaneSnapshot::Split {
+                    direction: scribe_common::protocol::LayoutDirection::Horizontal,
+                    ratio: 0.5,
+                    first: Box::new(first),
+                    second: Box::new(second),
+                })
+                .unwrap(),
+        };
+        WindowRestoreState {
+            version: 1,
+            window_id: WindowId::new(),
+            focused_workspace_id: workspace_id,
+            root: WorkspaceLayoutSnapshot::Leaf { workspace_id },
+            workspaces: vec![WorkspaceSnapshot {
+                workspace_id,
+                name: None,
+                accent_color: [0.0; 4],
+                active_tab_index: 0,
+                tabs: tabs.iter().map(tab).collect(),
+            }],
+            launches: tabs
+                .iter()
+                .flat_map(|panes| panes.iter())
+                .map(|launch_id| LaunchRecord {
+                    launch_id: (*launch_id).to_owned(),
+                    cwd: None,
+                    kind: LaunchKind::Shell,
+                    prompts: scribe_common::protocol::SessionPromptState::default(),
+                })
+                .collect(),
+        }
+    }
+
+    /// A window replaying a cold-restart snapshot against a server that
+    /// names its answers and its refusals.
+    struct ReplayRig {
+        runtime: tokio::runtime::Runtime,
+        exchange: CreateExchange,
+        window: WindowHandle<SuspendRouterProbe>,
+    }
+
+    impl ReplayRig {
+        fn replaying(cx: &mut gpui::TestAppContext, tabs: &[&[&str]]) -> Self {
+            let runtime =
+                tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+            let mut exchange = CreateExchange::new();
+            let snapshot = replay_snapshot(exchange.workspace, tabs);
+            let window = suspend_test_window(cx, &exchange.backend);
+            exchange.ctx.shared.session_list_seen.store(true, Ordering::Release);
+            with_view(window, cx, |view, cx| start_replay(view, snapshot, cx));
+            let sent = drain_create_launch_ids(&mut exchange.backend);
+            let asked: Vec<&str> = tabs.iter().flat_map(|panes| panes.iter().copied()).collect();
+            assert_eq!(sent, asked, "the replay asks for every pane, in snapshot order");
+            Self { runtime, exchange, window }
+        }
+
+        fn answer(&mut self, launch_id: &str) -> SessionId {
+            self.runtime.block_on(self.exchange.answer(Some(launch_id)))
+        }
+
+        fn refuse(&mut self, launch_id: &str) {
+            self.runtime.block_on(self.exchange.refuse(Some(launch_id)));
+        }
+
+        /// Run reconcile passes until the layout settles, then read `view`.
+        fn settled<T>(
+            &mut self,
+            cx: &mut gpui::TestAppContext,
+            read: impl FnOnce(&mut TerminalView, &mut Context<TerminalView>) -> T,
+        ) -> T {
+            with_view(self.window, cx, |view, cx| {
+                reconcile_until_settled(view, cx);
+                read(view, cx)
+            })
+        }
+    }
+
+    /// Run `run` against the real view behind a test window.
+    fn with_view<T>(
+        window: WindowHandle<SuspendRouterProbe>,
+        cx: &mut gpui::TestAppContext,
+        run: impl FnOnce(&mut TerminalView, &mut Context<TerminalView>) -> T,
+    ) -> T {
+        window.update(cx, |probe, _, cx| probe.0.update(cx, run)).unwrap()
+    }
+
+    /// Start the cold-restart replay of `snapshot`, as the first `SessionList`
+    /// of an empty server lets a painted window do.
+    fn start_replay(
+        view: &mut TerminalView,
+        snapshot: WindowRestoreState,
+        cx: &mut Context<TerminalView>,
+    ) {
+        view.restore.claimed_window = Some(snapshot.window_id);
+        view.restore.window_id = Some(snapshot.window_id);
+        view.restore.pending = Some(snapshot);
+        view.grid_area.set(Some(Bounds::new(point(px(0.), px(0.)), size(px(800.), px(600.)))));
+        view.replay_cold_restart(cx);
+        assert!(view.restore.replaying);
+    }
+
+    /// A reconcile pass adopts, the next re-keys and fills; three is one more
+    /// than any of these layouts needs.
+    fn reconcile_until_settled(view: &mut TerminalView, cx: &mut Context<TerminalView>) {
+        for _ in 0..3 {
+            view.reconcile_panes(cx);
+        }
+    }
+
+    // @lat: [[test#GPUI IPC Bridge#A refused create retires what it queued]]
+    #[gpui::test]
+    fn a_replay_against_a_server_that_names_nothing_still_pairs_in_arrival_order(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let mut rig = ReplayRig::replaying(cx, &[&["a-root", "a-split"], &["b-root"]]);
+        let answers: Vec<SessionId> =
+            (0..3).map(|_| rig.runtime.block_on(rig.exchange.answer(None))).collect();
+        let [a_root, a_split, b_root] = answers.as_slice() else { panic!("three answers") };
+
+        let (tab_a, tab_b, replaying) = rig.settled(cx, |view, cx| {
+            (
+                view.shell.close_tab_sessions(*a_root, cx),
+                view.shell.close_tab_sessions(*b_root, cx),
+                view.restore.replaying,
+            )
+        });
+        assert_eq!(tab_a, vec![*a_root, *a_split]);
+        assert_eq!(tab_b, vec![*b_root]);
+        assert!(!replaying);
+    }
+
+    // @lat: [[test#GPUI IPC Bridge#A refused create retires what it queued]]
+    #[gpui::test]
+    fn a_refused_replay_split_leaves_every_other_pane_in_its_own_tab(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        // Tab A: a root and a split whose command is gone. Tab B: one root.
+        let mut rig = ReplayRig::replaying(cx, &[&["a-root", "a-split"], &["b-root"]]);
+        let a_root = rig.answer("a-root");
+        rig.refuse("a-split");
+        let b_root = rig.answer("b-root");
+
+        assert!(rig.exchange.is_strip_tab(a_root) && rig.exchange.is_strip_tab(b_root));
+        let (tab_a, tab_b, waiting, replaying) = rig.settled(cx, |view, cx| {
+            (
+                view.shell.close_tab_sessions(a_root, cx),
+                view.shell.close_tab_sessions(b_root, cx),
+                view.shell.has_pending(),
+                view.restore.replaying,
+            )
+        });
+        assert_eq!(tab_a, vec![a_root], "tab B's session was put in tab A's refused split");
+        assert_eq!(tab_b, vec![b_root], "tab B's own tree was left empty");
+        assert!(!waiting, "the refused split's pane is still waiting");
+        assert!(!replaying, "the replay never finished");
+    }
+
+    // @lat: [[test#GPUI IPC Bridge#A refused create retires what it queued]]
+    #[gpui::test]
+    fn a_refused_replay_root_hands_its_tab_to_the_surviving_split(cx: &mut gpui::TestAppContext) {
+        let mut rig = ReplayRig::replaying(cx, &[&["root", "split"], &["other"]]);
+        rig.refuse("root");
+        let split = rig.answer("split");
+        let other = rig.answer("other");
+
+        let (tab, other_tab, waiting, replaying) = rig.settled(cx, |view, cx| {
+            (
+                view.shell.close_tab_sessions(split, cx),
+                view.shell.close_tab_sessions(other, cx),
+                view.shell.has_pending(),
+                view.restore.replaying,
+            )
+        });
+        assert_eq!(tab, vec![split], "the surviving split owns the tab its root left");
+        assert!(rig.exchange.is_strip_tab(split), "the session is in a tree no strip tab reaches");
+        assert_eq!(other_tab, vec![other]);
+        assert!(!waiting && !replaying);
+    }
+
+    // @lat: [[test#GPUI IPC Bridge#A refused create retires what it queued]]
+    #[gpui::test]
+    fn a_restored_tab_refused_pane_by_pane_is_dropped_whole(cx: &mut gpui::TestAppContext) {
+        let mut rig = ReplayRig::replaying(cx, &[&["root", "split"], &["kept"]]);
+        rig.refuse("root");
+        rig.refuse("split");
+        let kept = rig.answer("kept");
+
+        let (tab, panes, waiting, replaying) = rig.settled(cx, |view, cx| {
+            (
+                view.shell.close_tab_sessions(kept, cx),
+                view.shell.pane_count(cx),
+                view.shell.has_pending(),
+                view.restore.replaying,
+            )
+        });
+        assert_eq!(tab, vec![kept]);
+        assert_eq!(panes, 1, "the refused tab left a pane behind");
+        assert!(!waiting && !replaying);
+    }
+
+    // @lat: [[test#GPUI IPC Bridge#A refused create retires what it queued]]
+    #[gpui::test]
+    fn a_refused_replay_tab_with_no_other_pane_is_dropped(cx: &mut gpui::TestAppContext) {
+        let mut rig = ReplayRig::replaying(cx, &[&["gone"], &["kept"]]);
+        rig.refuse("gone");
+        let kept = rig.answer("kept");
+
+        let (tab, panes, waiting, replaying) = rig.settled(cx, |view, cx| {
+            (
+                view.shell.close_tab_sessions(kept, cx),
+                view.shell.pane_count(cx),
+                view.shell.has_pending(),
+                view.restore.replaying,
+            )
+        });
+        assert_eq!(tab, vec![kept], "the answer took the refused tab's tree");
+        assert_eq!(panes, 1);
+        assert!(!waiting && !replaying);
+    }
+
+    // @lat: [[test#GPUI IPC Bridge#A refused create retires what it queued]]
+    #[gpui::test]
+    fn a_refused_workspace_seed_takes_its_region_and_spares_the_next_split(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        let mut exchange = CreateExchange::new();
+        let session = SessionId::new();
+        exchange.ctx.shared.tabs.lock().unwrap().insert_active(TabEntry::new(
+            session,
+            exchange.workspace,
+            "bash".into(),
+        ));
+        *exchange.ctx.shared.active_session.lock().unwrap() = Some(session);
+        let window = suspend_test_window(cx, &exchange.backend);
+        with_view(window, cx, |view, cx| {
+            view.sync_tabs(cx);
+            view.reconcile_panes(cx);
+            view.split_workspace(SplitDirection::Horizontal, cx);
+            assert_eq!(view.shell.region_count(cx), 2);
+        });
+        let ids = drain_create_launch_ids(&mut exchange.backend);
+        let [seed] = ids.as_slice() else { panic!("expected the seed's create, got {ids:?}") };
+
+        // The server answers the workspace first, then refuses the seed.
+        let minted = WorkspaceId::new();
+        runtime.block_on(exchange.dispatch(ServerMessage::WorkspaceInfo {
+            workspace_id: minted,
+            name: None,
+            accent_color: "#a78bfa".into(),
+            split_direction: None,
+            project_root: None,
+        }));
+        runtime.block_on(exchange.refuse(Some(seed)));
+        // The user then splits the pane they are in.
+        with_view(window, cx, |view, cx| {
+            view.reconcile_panes(cx);
+            assert_eq!(view.shell.region_count(cx), 1, "the unseeded region stayed");
+            assert!(view.split_pane(SplitDirection::Horizontal, None, cx));
+        });
+        let sent = drain_outbound(&mut exchange.backend);
+        let closed: Vec<WorkspaceId> = sent
+            .iter()
+            .filter_map(|message| match message {
+                ClientMessage::CloseWorkspace { workspace_id } => Some(*workspace_id),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(closed, vec![minted], "the server keeps a workspace nothing will ever use");
+        let split_launch = sent
+            .into_iter()
+            .find_map(|message| match message {
+                ClientMessage::CreateSession { env_envelope_id, .. } => env_envelope_id,
+                _ => None,
+            })
+            .expect("the split asked for its session");
+        let split = runtime.block_on(exchange.answer(Some(&split_launch)));
+        let (tab, waiting) = with_view(window, cx, |view, cx| {
+            view.reconcile_panes(cx);
+            (view.shell.close_tab_sessions(session, cx), view.shell.has_pending())
+        });
+        assert_eq!(tab, vec![session, split], "the split's session went to the dead region");
+        assert!(!waiting);
+    }
+
     /// The launch ids of the `CreateSession` frames queued so far, in order.
     fn drain_create_launch_ids(backend: &mut PreparedWindowBackend) -> Vec<String> {
         drain_outbound(backend)
@@ -23343,8 +23703,8 @@ mod tests {
         let session = runtime.block_on(exchange.answer(named.then_some(kept.as_str())));
         let binding = window
             .update(cx, |probe, _, cx| {
-                probe.0.update(cx, |view, cx| {
-                    view.retire_refused_creates(cx);
+                probe.0.update(cx, |view, _| {
+                    view.retire_refused_bindings();
                     view.sync_launch_bindings();
                     assert_eq!(view.restore.requested.len(), usize::from(!named));
                     view.restore.bindings.get(&session).cloned().unwrap()

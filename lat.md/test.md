@@ -4410,6 +4410,12 @@ In [[crates/scribe-client/src/main.rs]] the reader tests dispatch real frames. `
 
 The GPUI half runs the real view headlessly. `a_refused_create_does_not_hand_its_launch_binding_to_the_next_session` refuses a Pi tool tab and requires the next plain tab to keep its own shell binding, and `a_refused_split_closes_the_pane_that_was_waiting_for_it` requires the empty pane to go and focus to return to the surviving one. `a_session_with_no_reported_launch_id_takes_the_oldest_binding` and `a_refusal_naming_nothing_leaves_the_waiting_pane_alone` pin the same two paths against a server that names nothing. The wire and server halves are in [[protocol#Server Messages#Session Events#Create answers name their request]].
 
+### A refused create retires what it queued
+
+A create the server refuses by name gives back its pane, its restored tab and its region, so no later session is paired with what the refused one left behind.
+
+All four run the real view headlessly in [[crates/scribe-client/src/main.rs]]; the first three replay a cold-restart snapshot against a naming server. `a_refused_replay_split_leaves_every_other_pane_in_its_own_tab` refuses a restored split and requires the next tab's session to fill its own tab's tree rather than the refused split's pane, and the replay to finish. `a_refused_replay_root_hands_its_tab_to_the_surviving_split` refuses a restored tab's root and requires the surviving split's session to own the tab and become a strip tab. `a_refused_replay_tab_with_no_other_pane_is_dropped` requires the next answer not to take the refused tab's tree. `a_refused_workspace_seed_takes_its_region_and_spares_the_next_split` refuses a workspace split's seed and requires the region to go, the minted workspace to be closed on the server, and the next pane split's session to fill its own pane. `a_replay_against_a_server_that_names_nothing_still_pairs_in_arrival_order` pins the fallback: unnamed answers fill the restored tabs and panes in the order they arrive.
+
 ### Refused create leaves nothing to claim
 
 A `create_session` refused by a closed writer leaves no claim behind, so the next `SessionCreated` — which cannot be that request's answer, because the request never went out — still takes the attach path.
