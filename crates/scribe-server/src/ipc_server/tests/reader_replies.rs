@@ -490,9 +490,26 @@ fn clipboard_read_prompted(frame: &ServerMessage) -> Option<scribe_common::proto
     }
 }
 
+/// The next clipboard prompt or bridge read sent down `connection`.
+async fn next_clipboard_frame(
+    connection: &mut (impl tokio::io::AsyncRead + Unpin),
+) -> ServerMessage {
+    loop {
+        let frame: ServerMessage = read_message(connection).await.unwrap();
+        let clipboard = matches!(
+            frame,
+            ServerMessage::ClipboardPromptRequest { .. }
+                | ServerMessage::ClipboardBridgeReadRequest { .. }
+        );
+        if clipboard {
+            return frame;
+        }
+    }
+}
+
 /// The id of the next clipboard read prompt sent down `connection`.
 async fn next_clipboard_read_prompt(
-    connection: &mut tokio::io::ReadHalf<tokio::net::UnixStream>,
+    connection: &mut (impl tokio::io::AsyncRead + Unpin),
 ) -> scribe_common::protocol::PromptId {
     loop {
         let frame: ServerMessage = read_message(connection).await.unwrap();
@@ -751,4 +768,129 @@ async fn a_rehome_does_not_cancel_a_prompt_sent_to_the_window_it_moved_into() {
     };
     dispatch_message(deny, &mut controller).await;
     expect_empty_clipboard_replies(&mut program, 1).await;
+}
+
+/// A connection that takes `window` over and attaches `session`, with
+/// clipboard gating, and the client's end of it.
+async fn takes_over(
+    fixture: &TransferFixture,
+    controller: &ControllerIdentity,
+) -> (SharedWriter, tokio::net::UnixStream) {
+    let (writer, client) = ci_test_writer();
+    writer.queue().set_capability(Cap::ClipboardGating, true);
+    let claim = HelloClaim {
+        requested_window_id: Some(fixture.source_window),
+        intent: ClaimIntent::Takeover,
+        terminal_images: TerminalImageCapabilities::default(),
+        controller,
+    };
+    assert_eq!(handle_client_hello(claim, &fixture.server, &writer).await, fixture.source_window);
+    let sessions = fixture.server.live_sessions.read().await;
+    attach_sole_sink(&sessions[&fixture.left_session], &writer);
+    (writer, client)
+}
+
+/// [`prompting_for_reads`] with a burst window that cannot run out under a
+/// test, so a second read is always inside it.
+async fn prompting_for_reads_in_one_long_burst()
+-> (TransferFixture, scribe_pty::async_fd::AsyncPtyFd) {
+    let (fixture, program) = prompting_for_reads().await;
+    let sessions = fixture.server.live_sessions.read().await;
+    let policy = scribe_common::config::ClipboardPolicyConfig {
+        read_mode: scribe_common::config::ClipboardMode::Prompt,
+        burst_window_ms: 10_000,
+        ..scribe_common::config::ClipboardPolicyConfig::default()
+    };
+    let refresh = ClipboardCommand::RefreshPolicy { policy };
+    assert!(sessions[&fixture.left_session].clipboard_command_tx.send(refresh).is_ok());
+    drop(sessions);
+    (fixture, program)
+}
+
+/// Inside the burst window a decision spares the connection that made it a
+/// second prompt, and nobody else: a request that would go to a different
+/// connection prompts, whether or not the reader was told the first one had
+/// gone. Here the window's controller is replaced with no notice at all.
+// @lat: [[server#Sessions#Clipboard Gating#Only the addressee answers]]
+#[tokio::test]
+async fn a_clipboard_decision_is_reused_only_for_the_connection_that_made_it() {
+    use scribe_common::protocol::ClipboardDecision;
+
+    let (mut fixture, mut program) = prompting_for_reads_in_one_long_burst().await;
+    let (server, window_id, id) =
+        (fixture.server.clone(), fixture.source_window, fixture.left_session);
+    let host = Arc::clone(&fixture.writer);
+    let mut as_host =
+        ClientDispatchContext { server: &server, writer: &host, window_id, is_remote: false };
+
+    program.write_all(b"\x1b]52;c;?\x07").await.unwrap();
+    let request_id =
+        timeout(LIMIT, next_clipboard_read_prompt(&mut fixture.client_read)).await.unwrap();
+    let allow = ClientMessage::ClipboardPromptResponse {
+        request_id,
+        decision: ClipboardDecision::AllowOnce,
+    };
+    dispatch_message(allow, &mut as_host).await;
+    let read = timeout(LIMIT, next_clipboard_frame(&mut fixture.client_read)).await.unwrap();
+    assert!(matches!(read, ServerMessage::ClipboardBridgeReadRequest { .. }), "{read:?}");
+
+    // The same connection again: its own decision stands, no second prompt.
+    program.write_all(b"\x1b]52;c;?\x07").await.unwrap();
+    let again = timeout(LIMIT, next_clipboard_frame(&mut fixture.client_read)).await.unwrap();
+    assert!(matches!(again, ServerMessage::ClipboardBridgeReadRequest { .. }), "{again:?}");
+
+    // Another connection controls the window now, and the reader was not told.
+    let (other, mut other_client) = ci_test_writer();
+    other.queue().set_capability(Cap::ClipboardGating, true);
+    let share = WindowShare::new_single_controller(Participant::local(&other));
+    server.window_shares.write().await.insert(window_id, share);
+    attach_alongside(&server.live_sessions, id, &other).await;
+    program.write_all(b"\x1b]52;c;?\x07").await.unwrap();
+    let first = timeout(LIMIT, next_clipboard_frame(&mut other_client)).await.unwrap();
+    assert!(
+        matches!(first, ServerMessage::ClipboardPromptRequest { .. }),
+        "one connection's decision was used for another's clipboard: {first:?}"
+    );
+}
+
+/// The burst cache holds one user's answer, not a grant on the window. A
+/// remote controller allows a read; the owner takes the window back; a read
+/// inside the burst window used to reuse the peer's "allow" and go to the
+/// owner as a bridge read, so the owner's clipboard reached the program with
+/// nobody asked. The owner is prompted instead.
+// @lat: [[server#Sessions#Clipboard Gating#Only the addressee answers]]
+#[tokio::test]
+async fn a_peers_clipboard_decision_is_not_reused_after_the_owner_takes_the_window_back() {
+    use scribe_common::protocol::ClipboardDecision;
+
+    let (fixture, mut program) = prompting_for_reads_in_one_long_burst().await;
+    let (server, window_id) = (fixture.server.clone(), fixture.source_window);
+
+    let remote = ControllerIdentity::Remote { device_name: "peer".to_owned() };
+    let (peer, mut peer_client) = takes_over(&fixture, &remote).await;
+    let mut as_peer =
+        ClientDispatchContext { server: &server, writer: &peer, window_id, is_remote: true };
+    program.write_all(b"\x1b]52;c;?\x07").await.unwrap();
+    let request_id = timeout(LIMIT, next_clipboard_read_prompt(&mut peer_client)).await.unwrap();
+    let allow = ClientMessage::ClipboardPromptResponse {
+        request_id,
+        decision: ClipboardDecision::AllowOnce,
+    };
+    dispatch_message(allow, &mut as_peer).await;
+    let read = timeout(LIMIT, next_clipboard_frame(&mut peer_client)).await.unwrap();
+    let ServerMessage::ClipboardBridgeReadRequest { request_id: read_id, .. } = read else {
+        panic!("the peer's allow did not reach its own clipboard: {read:?}");
+    };
+    let reply =
+        ClientMessage::ClipboardBridgeReadReply { request_id: read_id, payload: Ok(String::new()) };
+    dispatch_message(reply, &mut as_peer).await;
+    expect_empty_clipboard_replies(&mut program, 1).await;
+
+    let (_owner, mut owner_client) = takes_over(&fixture, &ControllerIdentity::Local).await;
+    program.write_all(b"\x1b]52;c;?\x07").await.unwrap();
+    let first = timeout(LIMIT, next_clipboard_frame(&mut owner_client)).await.unwrap();
+    assert!(
+        matches!(first, ServerMessage::ClipboardPromptRequest { .. }),
+        "the owner's clipboard was read on the peer's say-so: {first:?}"
+    );
 }
