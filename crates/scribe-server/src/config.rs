@@ -187,6 +187,27 @@ fn read_config_file(path: &Path) -> Result<scribe_common::config::ScribeConfig, 
     scribe_common::config::load_config_from(path)
 }
 
+/// [`read_config_file`] for a reload of a running server.
+///
+/// It differs from the read at startup in one case. A file that is there and
+/// holds nothing parses as the defaults, which is right for a server starting
+/// on a fresh install. Under a running server it is almost always an editor
+/// that truncates in place and has not written yet, and the defaults are the
+/// permissive ones: applying them for that instant could switch remote access
+/// on and loosen the clipboard policy until the next reload. A reload
+/// therefore treats an empty file as one it could not read, so the config in
+/// force stays and the write that follows the truncation loads normally. The
+/// client's live reload applies the same rule to the same file.
+fn read_config_file_for_reload(
+    path: &Path,
+) -> Result<scribe_common::config::ScribeConfig, ScribeError> {
+    let empty = std::fs::metadata(path).is_ok_and(|file| file.is_file() && file.len() == 0);
+    if empty {
+        return Err(ScribeError::ConfigError { reason: format!("{} is empty", path.display()) });
+    }
+    read_config_file(path)
+}
+
 impl CurrentConfig {
     /// Own an already-built config. There is no file behind it, so
     /// [`Self::reload`] has nothing to re-read.
@@ -280,12 +301,14 @@ impl CurrentConfig {
     ///
     /// On failure the applied config does not change and the error is returned
     /// for the caller to log: the server keeps running on what it last
-    /// applied, which after a failed startup is still the fallback. `Ok(None)`
+    /// applied, which after a failed startup is still the fallback. A file
+    /// caught empty is such a failure ([`read_config_file_for_reload`]).
+    /// `Ok(None)`
     /// means there is no file to re-read, so nothing changed and there is
     /// nothing for the caller to apply.
     pub fn reload(&self) -> Result<Option<Arc<ScribeConfig>>, ScribeError> {
         let Some(path) = self.source.as_deref() else { return Ok(None) };
-        self.replace_with(read_config_file(path)).map(Some)
+        self.replace_with(read_config_file_for_reload(path)).map(Some)
     }
 
     /// [`Self::reload`] over an already-attempted load, so the keep-on-failure
@@ -655,6 +678,43 @@ enabled = true
         let none = CurrentConfig::load_from(None);
         assert!(none.fallback_error().is_none(), "no config directory means the defaults");
         assert!(matches!(none.reload(), Ok(None)), "and nothing to re-read");
+    }
+
+    /// An editor that saves by truncating in place leaves `config.toml` empty
+    /// for a moment, and an empty file parses as the defaults. A reload that
+    /// lands in that moment must not apply them: the server would switch to
+    /// the permissive defaults, remote access and clipboard policy included,
+    /// until the next reload. The config in force stays, no fallback is
+    /// entered, and the write that follows loads. At startup an empty file is
+    /// still the defaults.
+    #[test]
+    fn a_reload_that_catches_the_file_empty_keeps_the_config_in_force() {
+        let dir = ScratchDir::new();
+        let strict =
+            "[terminal]\nscrollback_lines = 4242\n\n[terminal.clipboard]\nwrite_mode = \"deny\"\n";
+        std::fs::write(dir.config_path(), strict).unwrap();
+        let current = CurrentConfig::load_from(Some(dir.config_path()));
+        let deny = scribe_common::config::ClipboardMode::Deny;
+        assert_eq!(current.get().clipboard_policy.write_mode, deny);
+
+        std::fs::write(dir.config_path(), "").unwrap();
+        let Err(refused) = current.reload() else { panic!("an empty file was applied") };
+        assert!(refused.to_string().contains("is empty"), "{refused}");
+        assert!(current.fallback_error().is_none(), "a refused reload is not the fallback");
+        assert_eq!(current.get().scrollback_lines, 4242);
+        assert_eq!(current.get().clipboard_policy.write_mode, deny);
+
+        std::fs::write(dir.config_path(), "[terminal]\nscrollback_lines = 77\n").unwrap();
+        assert!(matches!(current.reload(), Ok(Some(_))), "the write that follows loads");
+        assert_eq!(current.get().scrollback_lines, 77);
+
+        let fresh = CurrentConfig::load_from(Some(ScratchDir::new().config_path()));
+        assert!(fresh.fallback_error().is_none());
+        let empty_at_start = ScratchDir::new();
+        std::fs::write(empty_at_start.config_path(), "").unwrap();
+        let started = CurrentConfig::load_from(Some(empty_at_start.config_path()));
+        assert!(started.fallback_error().is_none(), "an empty file at startup is the defaults");
+        assert_eq!(started.get().scrollback_lines, ScribeConfig::default().scrollback_lines);
     }
 
     /// A symlink whose target is gone reads as "not found", which for a plain
