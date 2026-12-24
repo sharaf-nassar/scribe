@@ -796,6 +796,7 @@ e2e-all-visual: (_ensure-e2e-image "visual")
         'visual/settings-theme-picker.sh|e2e-visual-settings-theme-picker'
         'visual/settings-trust.sh|e2e-visual-settings-trust'
         'visual/share-control.sh|e2e-visual-share'
+        'visual/split-answer-focus.sh|e2e-visual'
         'visual/tab-drag-cross-region.sh|e2e-visual-tab-drag-cross-region'
         'visual/tab-drag-cross-window.sh|e2e-visual-tab-drag-cross-window'
         'visual/tab-drag-reorder.sh|e2e-visual-tab-drag-reorder'

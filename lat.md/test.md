@@ -4016,6 +4016,14 @@ The client is then killed and relaunched so the fresh window rebuilds both regio
 
 Phase 11 covers the one input shape a plain `xdotool click` can never produce: a jittered real-mouse click whose pointer travels a few px between press and release. That travel crosses GPUI's ~2 px native drag threshold (`DRAG_THRESHOLD` in gpui's `div.rs`), which engages the tab's `on_drag` and cancels the element-level click — the mechanism that swallowed every real-mouse tab click while the suite's zero-jitter clicks stayed green. The phase presses on a non-selected tab, moves the pointer 3 px in two steps while held, releases, and requires the resulting `AttachSessions` plus `KeyInput` routing, proving [[crates/scribe-client/src/titlebar.rs#TitlebarView#end_drag]] treats an engaged drag that never reordered as the click it was.
 
+#### A split answered after its tab was left does not take the keyboard
+
+`tests/e2e/visual/split-answer-focus.sh` asks for a split in one tab, leaves for another before the server's answer arrives, and requires what is typed next to go to the tab on screen.
+
+The gap between a split's request and its answer is milliseconds locally, so the script widens it with the wire tap's `SCRIBE_SHARE_TAP_SESSION_CREATED_DELAY_MS` seam: the server answers at once and the frame is recorded at once, but the client receives it three seconds later. The split chord is pressed in tab 1 and the next-tab chord after it. The record proves the order from the client's side: `CreateSession`, then `AttachSessions` for tab 2, and only then the first client frame naming the split's session, which the client cannot send before the held answer has told it the id.
+
+A marker is then typed through XTEST. Every byte must leave the client as `KeyInput` for tab 2's session, which the last `ReportWorkspaceTree` must also name as the active tab, and none may go to the session the split created. Before the fix the whole marker went to the split's session, a shell in a tab that is not on screen. It runs through the generic `just e2e-visual`.
+
 ### Pane and workspace layout is live
 
 `tests/e2e/visual/pane-workspace-layout.sh` is the scripted oracle for the fourteen pane and workspace parity rows, whose models () passed their headless suites for the whole rebuild while the running binary never instantiated them.
