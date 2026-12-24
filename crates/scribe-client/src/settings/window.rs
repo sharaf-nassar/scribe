@@ -30,8 +30,10 @@
 //! and `Remote` renders the feature-014 LAN
 //! trust surface (`GetLanEnv`, `ListTrustedNetworks`, `ListTrustedDevices`) with
 //! `AddCurrentNetworkTrusted` / `RemoveTrustedNetwork` / `RevokeTrustedDevice`
-//! mutations, plus the feature-013 tailnet summary (`GetRemoteEnv`). Every one
-//! of those calls is reached from [`SettingsWindow::run_action`].
+//! mutations, plus the feature-013 tailnet summary (`GetRemoteEnv`). Each of
+//! those calls is a blocking socket exchange, so none runs on the GPUI thread:
+//! [`SettingsWindow::run_server_action`] hands it to a worker and applies the
+//! result when it comes back, one action of a kind at a time.
 //!
 //! THESIS: Settings reads like impeccably typeset technical documentation —
 //! the man-page tradition of the audience's own world — refusing the boxed
@@ -64,9 +66,7 @@ use gpui::{
     canvas, div, fill, point, prelude::*, px, rgb, rgba, size,
 };
 use scribe_common::config::{ScribeConfig, SmartSelectionActionKind, load_config};
-use scribe_common::protocol::{
-    PreflightError, TrustedDeviceInfo, TrustedNetworkInfo, UpdateCheckResultState,
-};
+use scribe_common::protocol::{PreflightError, UpdateCheckResultState};
 use scribe_common::settings_window::{SettingsWindowAnchor, centered_settings_position};
 use scribe_common::theme::{Theme, all_preset_names, resolve_preset};
 use serde_json::{Value, json};
@@ -91,7 +91,7 @@ use crate::settings::release_notes::{
     ReleaseNoteBlockKind, ReleasePanelItem, ReleasePanelState, adjacent_release_index,
     release_date, release_title,
 };
-use crate::settings::server_action::{self, EnvPreflightOutcome, LanEnvOutcome, RemoteEnvOutcome};
+use crate::settings::server_action::{self, EnvPreflightOutcome};
 use crate::settings::smart_selection_editor::{
     ACTION_KIND_OPTIONS, ACTIVATION_OPTIONS, PARAMETER_MODE_OPTIONS, PRECISION_OPTIONS,
     PREVIEW_CURSOR_KEY, PREVIEW_KEY, SmartActionTarget, action_kind_key, action_kind_label,
@@ -106,17 +106,21 @@ use crate::settings::smart_selection_editor::{
 use crate::settings::values::{current_value, keybinding_combos};
 use crate::tab_bar::srgba;
 
-/// One-shot server-action timeout. Short so a click never hangs if the server is down.
-const SERVER_ACTION_TIMEOUT: Duration = Duration::from_secs(3);
+mod server_actions;
+
+use server_actions::{
+    ActionsInFlight, CHECK_FOR_UPDATES_ACTION, SERVER_ACTION_TIMEOUT, ServerAction, TrustMutation,
+    TrustState, UPDATE_CHECK_TIMEOUT, fetch_trust, mutate_trust,
+};
 
 /// Fixed viewport for the nested release document; the page itself remains scrollable.
 const RELEASE_NOTES_HEIGHT: Pixels = px(360.0);
 const RELEASE_SCROLLBAR_INSET: f32 = 8.0;
 const RELEASE_SCROLLBAR_MIN_HEIGHT: f32 = 32.0;
 
-/// How long [`SettingsWindow::after_paint`] yields before starting a blocking
-/// server action — two frames at 60 Hz, enough for the pending status line to
-/// be drawn and presented.
+/// How long [`SettingsWindow::after_paint`] yields before running its closure:
+/// two frames at 60 Hz, enough for the frame the caller just asked for to be
+/// drawn and presented.
 const PENDING_PAINT_DELAY: Duration = Duration::from_millis(34);
 
 /// Idle window that folds repeated closed theme-preset steps into one write.
@@ -169,30 +173,6 @@ const SECTION_TRAIL: f32 = 4.0;
 /// user is configuring.
 const UI_FONT: &str = "IBM Plex Sans";
 const DATA_FONT: &str = "JetBrains Mono";
-
-/// The feature-014 LAN trust state the Remote page renders, refreshed from the
-/// local server by [`SettingsWindow::refresh_trust`].
-///
-/// `loaded` distinguishes "never queried" from "queried and genuinely empty" so
-/// the page can say which; every field otherwise carries the fail-closed default
-/// the transport helpers produce when the server is unreachable.
-#[derive(Default)]
-struct TrustState {
-    /// Whether a refresh has completed at least once in this window.
-    loaded: bool,
-    /// This machine's own LAN identity plus whether the current network is
-    /// addable, from `GetLanEnv`.
-    lan: LanEnvOutcome,
-    /// Whether Tailscale was
-    /// detected at all, from `GetRemoteEnv` (feature 013, UX-003 / FR-015).
-    remote: RemoteEnvOutcome,
-    /// Trusted networks from `ListTrustedNetworks`.
-    networks: Vec<TrustedNetworkInfo>,
-    /// Whether the network this machine is on right now is trusted (UX-004).
-    current_trusted: bool,
-    /// Approved LAN devices from `ListTrustedDevices`.
-    devices: Vec<TrustedDeviceInfo>,
-}
 
 /// One mutable trusted-network / approved-device row, bundled so the renderer
 /// keeps a small signature.
@@ -367,6 +347,10 @@ pub struct SettingsWindow {
     smart_rule_scroll: ScrollHandle,
     /// LAN trust state rendered by the Remote page.
     trust: TrustState,
+    /// The server round trips running on a worker right now, by kind. A click
+    /// that would start a second one of a kind is refused until the first has
+    /// delivered its result.
+    actions: ActionsInFlight,
     focus_handle: FocusHandle,
     search_handle: FocusHandle,
     search_query: String,
@@ -1014,6 +998,7 @@ impl SettingsWindow {
             smart_sample_cursor: 10,
             smart_rule_scroll: ScrollHandle::new(),
             trust: TrustState::default(),
+            actions: ActionsInFlight::default(),
             focus_handle: cx.focus_handle(),
             search_handle: cx.focus_handle().tab_index(0),
             search_query: String::new(),
@@ -2711,15 +2696,14 @@ impl SettingsWindow {
         }
     }
 
-    /// Run `work` after the pending status line the caller just set has been
-    /// drawn and presented.
+    /// Run `work` once the frame the caller just asked for has been drawn and
+    /// presented.
     ///
-    /// Every server action here is a blocking round trip on the UI thread, so
-    /// running it inline paints the pending state and the result in the same
-    /// frame: the user sees a freeze and then a result, never a working-on-it
-    /// state. `Window::on_next_frame` is not enough — its callbacks run at the
-    /// top of the frame, ahead of the draw — so this yields to the event loop
-    /// for long enough that the pending frame reaches the screen first.
+    /// `Window::on_next_frame` is not enough for that: its callbacks run at the
+    /// top of the frame, ahead of the draw. This yields to the event loop for
+    /// long enough that the frame reaches the screen first. Nothing that blocks
+    /// belongs in `work`; server round trips go through
+    /// [`Self::spawn_server_work`].
     fn after_paint(
         cx: &mut Context<Self>,
         work: impl FnOnce(&mut Self, &mut Context<Self>) + 'static,
@@ -2729,6 +2713,64 @@ impl SettingsWindow {
             settings.update(app, work).ok();
         })
         .detach();
+    }
+
+    /// Run a blocking server round trip on its own thread and hand the result
+    /// back to the window.
+    ///
+    /// The transport in [`server_action`] is synchronous `std` socket I/O, and
+    /// the GPUI thread paints every window of this process, so `work` never
+    /// runs there. It takes no window state; `done` runs on the GPUI thread
+    /// with what `work` returned, or `None` if the worker died first. A window
+    /// closed in the meantime simply drops the result.
+    fn spawn_server_work<T: Send + 'static>(
+        cx: &mut Context<Self>,
+        work: impl FnOnce() -> T + Send + 'static,
+        done: impl FnOnce(&mut Self, Option<T>, &mut Context<Self>) + 'static,
+    ) {
+        let (send, receive) = tokio::sync::oneshot::channel();
+        drop(std::thread::spawn(move || drop(send.send(work()))));
+        cx.spawn(async move |settings, app| {
+            let result = receive.await.ok();
+            settings.update(app, |this, ctx| done(this, result, ctx)).ok();
+        })
+        .detach();
+    }
+
+    /// Start a server-backed action on a worker, unless one of its kind is
+    /// still in flight.
+    ///
+    /// The pending line is painted at once and stays until `done` replaces it.
+    /// A refused start re-asserts the line of the action already running, so a
+    /// second click says what it is waiting for instead of doing nothing
+    /// visible. `done` runs on the GPUI thread after the kind has been
+    /// released, so it may start a follow-up action.
+    fn run_server_action<T: Send + 'static>(
+        &mut self,
+        action: ServerAction,
+        cx: &mut Context<Self>,
+        work: impl FnOnce() -> T + Send + 'static,
+        done: impl FnOnce(&mut Self, T, &mut Context<Self>) + 'static,
+    ) {
+        if let Err(running) = self.actions.begin(&action) {
+            self.status = Some(running);
+            cx.notify();
+            return;
+        }
+        let kind = action.kind;
+        self.status = Some(action.pending);
+        cx.notify();
+        Self::spawn_server_work(cx, work, move |this, result, ctx| {
+            this.actions.finish(kind);
+            match result {
+                Some(result) => done(this, result, ctx),
+                None => {
+                    this.status =
+                        Some("The request to Scribe did not complete. Try again.".to_owned());
+                }
+            }
+            ctx.notify();
+        });
     }
 
     fn ensure_releases_loaded(&mut self, cx: &mut Context<Self>) {
@@ -2745,20 +2787,22 @@ impl SettingsWindow {
         }
         self.releases = ReleasePanelState::Loading;
         cx.notify();
-        let (send, receive) = tokio::sync::oneshot::channel();
-        drop(std::thread::spawn(move || {
-            let state = server_action::request_release_list(SERVER_ACTION_TIMEOUT);
-            drop(send.send(ReleasePanelState::from_wire(state)));
-        }));
-        cx.spawn(async move |settings, app| {
-            let state = receive.await.unwrap_or_else(|_| {
-                ReleasePanelState::Failed(
-                    "release worker stopped before returning a result".to_owned(),
-                )
-            });
-            settings.update(app, |settings, ctx| settings.finish_release_load(state, ctx)).ok();
-        })
-        .detach();
+        Self::spawn_server_work(
+            cx,
+            || {
+                ReleasePanelState::from_wire(server_action::request_release_list(
+                    SERVER_ACTION_TIMEOUT,
+                ))
+            },
+            |settings, state, ctx| {
+                let state = state.unwrap_or_else(|| {
+                    ReleasePanelState::Failed(
+                        "release worker stopped before returning a result".to_owned(),
+                    )
+                });
+                settings.finish_release_load(state, ctx);
+            },
+        );
     }
 
     fn finish_release_load(&mut self, state: ReleasePanelState, cx: &mut Context<Self>) {
@@ -2794,28 +2838,40 @@ impl SettingsWindow {
     /// The gated ON transition of [`ENV_PERSISTENCE_KEY`]: probe the server's OS
     /// keystore first and commit only if it answers `ok`. A failing probe leaves
     /// the config untouched and reports the actionable reason.
+    ///
+    /// The probe runs on a worker. Flipping the toggle again while it is in
+    /// flight is refused by the in-flight guard rather than starting a second
+    /// probe whose answer would race the first.
     fn enable_env_persistence(&mut self, key: &str, cx: &mut Context<Self>) {
-        self.status = Some(KEYSTORE_PENDING.to_owned());
-        cx.notify();
         let key = key.to_owned();
-        Self::after_paint(cx, move |this, ctx| {
-            let outcome = server_action::request_env_preflight(SERVER_ACTION_TIMEOUT);
-            this.finish_env_preflight(&key, outcome, ctx);
-        });
+        self.run_server_action(
+            ServerAction::keystore_probe(),
+            cx,
+            || server_action::request_env_preflight(SERVER_ACTION_TIMEOUT),
+            move |this, outcome, ctx| this.finish_env_preflight(&key, outcome, ctx),
+        );
     }
 
     /// Apply the gated toggle's probe result: commit and confirm on success,
     /// leave the config untouched and say why on failure.
+    ///
+    /// This runs some time after the click, so the click's precondition is
+    /// checked again: the edit is written only if the toggle is still off. The
+    /// window may have left the page meanwhile; the commit and its status line
+    /// are the same either way.
     fn finish_env_preflight(
         &mut self,
         key: &str,
         outcome: EnvPreflightOutcome,
         cx: &mut Context<Self>,
     ) {
+        const PASSED: &str = "Keystore preflight passed; environment persistence is on.";
         match outcome {
+            EnvPreflightOutcome::Ok if self.control_value(key).as_bool() == Some(true) => {
+                self.status = Some(PASSED.to_owned());
+            }
             EnvPreflightOutcome::Ok if self.commit(key, Value::Bool(true), cx) => {
-                self.status =
-                    Some("Keystore preflight passed; environment persistence is on.".to_owned());
+                self.status = Some(PASSED.to_owned());
             }
             EnvPreflightOutcome::Ok => {}
             EnvPreflightOutcome::Err(error) => {
@@ -2972,121 +3028,82 @@ impl SettingsWindow {
         }
     }
 
-    /// Re-read the whole Remote page's runtime surface from the local server:
-    /// the feature-014 LAN identity/addability (`GetLanEnv`), the trusted
-    /// networks plus current-network trust flag (`ListTrustedNetworks`), the
-    /// approved devices (`ListTrustedDevices`), and the feature-013 tailnet
-    /// environment (`GetRemoteEnv`). Every helper folds its own failures into a
-    /// fail-closed default. The two replies that govern the current network's
-    /// trust action remain fallible here so a refresh cannot turn a transport
-    /// failure into a false "not trusted" result.
-    fn refresh_trust(&mut self) -> Result<(), ()> {
-        let lan = server_action::try_request_lan_env(SERVER_ACTION_TIMEOUT);
-        let networks = server_action::try_request_trusted_networks(SERVER_ACTION_TIMEOUT);
-        let devices = server_action::request_trusted_devices(SERVER_ACTION_TIMEOUT);
-        let remote = server_action::request_remote_env(SERVER_ACTION_TIMEOUT);
-        let (lan, networks) = match (lan, networks) {
-            (Ok(lan), Ok(networks)) => (lan, networks),
-            (lan, networks) => {
-                if let Err(reason) = lan {
-                    tracing::warn!("LAN trust refresh failed: {reason}");
-                }
-                if let Err(reason) = networks {
-                    tracing::warn!("trusted-network refresh failed: {reason}");
-                }
-                // Stale addability must never leave an active Trust control.
-                self.trust.loaded = false;
-                return Err(());
-            }
-        };
-        self.trust = TrustState {
-            loaded: true,
-            lan,
-            remote,
-            networks: networks.networks,
-            current_trusted: networks.current_trusted,
-            devices,
-        };
-        Ok(())
+    /// Install the result of a trust read. A failed read clears `loaded`:
+    /// stale addability must never leave an active Trust control.
+    fn apply_trust(&mut self, fetched: Option<TrustState>) -> bool {
+        if let Some(trust) = fetched {
+            self.trust = trust;
+            return true;
+        }
+        self.trust.loaded = false;
+        false
     }
 
     /// Whether fresh server state permits adding the current network.
     fn current_network_can_be_trusted(&self) -> bool {
-        self.trust.loaded && self.trust.lan.current_network_addable && !self.trust.current_trusted
+        self.trust.current_network_can_be_trusted()
     }
 
-    /// One-line summary of the trust state for the status footer.
-    fn trust_summary(&self) -> String {
-        format!(
-            "Trust state: {} trusted network(s), {} approved device(s); this network is {}.",
-            self.trust.networks.len(),
-            self.trust.devices.len(),
-            if self.trust.current_trusted { "trusted" } else { "not trusted" }
-        )
-    }
-
-    fn refresh_trust_status(&mut self) -> String {
-        if self.refresh_trust().is_ok() {
-            return self.trust_summary();
+    fn refresh_trust_status(&mut self, fetched: Option<TrustState>) -> String {
+        if self.apply_trust(fetched) {
+            return self.trust.summary();
         }
         "Could not refresh trust state. Check that Scribe is running, then try Refresh again."
             .to_owned()
     }
 
-    fn remove_trusted_network_status(&mut self, id: &str) -> String {
-        if let Err(reason) =
-            server_action::request_remove_trusted_network(id.to_owned(), SERVER_ACTION_TIMEOUT)
-        {
-            tracing::warn!("remove trusted network failed: {reason}");
-            return "Could not remove the trusted network. Check that Scribe is running, then try \
-                    again."
-                .to_owned();
+    fn remove_trusted_network_status(&mut self, id: &str, mutation: TrustMutation) -> String {
+        match mutation {
+            TrustMutation::NotSent => {
+                "Could not remove the trusted network. Check that Scribe is running, then try again."
+                    .to_owned()
+            }
+            TrustMutation::Unconfirmed => {
+                self.apply_trust(None);
+                "Remove request sent, but Scribe could not refresh trust state. Use Refresh to confirm the change."
+                    .to_owned()
+            }
+            TrustMutation::Refreshed(trust) => {
+                self.trust = trust;
+                format!("Removed trusted network {id}. {}", self.trust.summary())
+            }
         }
-        if self.refresh_trust().is_err() {
-            return "Remove request sent, but Scribe could not refresh trust state. Use Refresh to \
-                    confirm the change."
-                .to_owned();
-        }
-        format!("Removed trusted network {id}. {}", self.trust_summary())
     }
 
-    fn revoke_trusted_device_status(&mut self, device_id: &str) -> String {
-        if let Err(reason) = server_action::request_revoke_trusted_device(
-            device_id.to_owned(),
-            SERVER_ACTION_TIMEOUT,
-        ) {
-            tracing::warn!("revoke trusted device failed: {reason}");
-            return "Could not revoke the approved device. Check that Scribe is running, then try \
-                    again."
-                .to_owned();
+    fn revoke_trusted_device_status(&mut self, device_id: &str, mutation: TrustMutation) -> String {
+        match mutation {
+            TrustMutation::NotSent => {
+                "Could not revoke the approved device. Check that Scribe is running, then try again."
+                    .to_owned()
+            }
+            TrustMutation::Unconfirmed => {
+                self.apply_trust(None);
+                "Revoke request sent, but Scribe could not refresh trust state. Use Refresh to confirm the change."
+                    .to_owned()
+            }
+            TrustMutation::Refreshed(trust) => {
+                self.trust = trust;
+                format!("Revoked device {device_id}. {}", self.trust.summary())
+            }
         }
-        if self.refresh_trust().is_err() {
-            return "Revoke request sent, but Scribe could not refresh trust state. Use Refresh to \
-                    confirm the change."
-                .to_owned();
-        }
-        format!("Revoked device {device_id}. {}", self.trust_summary())
     }
 
-    fn trust_current_network_status(&mut self) -> String {
-        if !self.current_network_can_be_trusted() {
-            return "This network cannot be trusted from the current state. Use Refresh, then try \
-                    again when Trust it is available."
-                .to_owned();
-        }
-        if let Err(reason) = server_action::request_add_current_network(SERVER_ACTION_TIMEOUT) {
-            tracing::warn!("trust current network failed: {reason}");
-            return "Could not trust the current network. Check that Scribe is running, then try \
-                    again."
-                .to_owned();
-        }
-        if self.refresh_trust().is_err() {
-            return "Trust request sent, but Scribe could not confirm it. Use Refresh before trying \
-                    again."
-                .to_owned();
-        }
+    fn trust_current_network_status(&mut self, mutation: TrustMutation) -> String {
+        let trust = match mutation {
+            TrustMutation::NotSent => {
+                return "Could not trust the current network. Check that Scribe is running, then try again."
+                    .to_owned();
+            }
+            TrustMutation::Unconfirmed => {
+                self.apply_trust(None);
+                return "Trust request sent, but Scribe could not confirm it. Use Refresh before trying again."
+                    .to_owned();
+            }
+            TrustMutation::Refreshed(trust) => trust,
+        };
+        self.trust = trust;
         if self.trust.current_trusted {
-            return format!("Trusted the current network. {}", self.trust_summary());
+            return format!("Trusted the current network. {}", self.trust.summary());
         }
         if self.trust.lan.current_network_addable {
             return "Scribe did not confirm this network as trusted. Use Refresh, then try again."
@@ -3105,22 +3122,20 @@ impl SettingsWindow {
 
     /// Dispatch an action button.
     ///
-    /// Anything that talks to the local server paints a pending line first and
-    /// runs on the next frame; purely local actions run inline. Resetting badge
-    /// colors stays here because it also repairs the native input focus.
+    /// Anything that talks to the local server goes to a worker through
+    /// [`Self::run_server_action`], which paints the pending line and refuses a
+    /// second action of the same kind; purely local actions run inline.
+    /// Resetting badge colors stays here because it also repairs the native
+    /// input focus.
     fn run_action(&mut self, key: &str, window: &mut Window, cx: &mut Context<Self>) {
         if key == "workspaces.reset_badge_colors" {
             self.reset_badge_colors(key, window, cx);
             return;
         }
-        let Some(pending) = action_pending_message(key) else {
-            self.perform_action(key, cx);
-            return;
-        };
-        self.status = Some(pending);
-        cx.notify();
-        let key = key.to_owned();
-        Self::after_paint(cx, move |this, ctx| this.perform_action(&key, ctx));
+        match ServerAction::for_key(key) {
+            Some(action) => self.start_server_action(key, action, cx),
+            None => self.perform_local_action(key, cx),
+        }
     }
 
     fn reset_badge_colors(&mut self, key: &str, window: &mut Window, cx: &mut Context<Self>) {
@@ -3141,48 +3156,123 @@ impl SettingsWindow {
         }
     }
 
-    fn perform_action(&mut self, key: &str, cx: &mut Context<Self>) {
-        // Per-row trust mutations carry their record key in the action id, so they
-        // are matched by prefix before the fixed action table.
+    /// Start the worker behind a server-backed action key.
+    ///
+    /// Each arm is one blocking exchange handed to the worker and one status
+    /// line built from its result on the GPUI thread. Per-row trust mutations
+    /// carry their record key in the action id, so they are matched by prefix
+    /// before the fixed keys.
+    fn start_server_action(&mut self, key: &str, action: ServerAction, cx: &mut Context<Self>) {
         if let Some(id) = key.strip_prefix(REMOVE_TRUSTED_NETWORK_PREFIX) {
-            self.status = Some(self.remove_trusted_network_status(id));
-            cx.notify();
+            self.start_trust_removal(id.to_owned(), action, cx);
             return;
         }
         if let Some(device_id) = key.strip_prefix(REVOKE_TRUSTED_DEVICE_PREFIX) {
-            self.status = Some(self.revoke_trusted_device_status(device_id));
-            cx.notify();
+            self.start_device_revocation(device_id.to_owned(), action, cx);
             return;
         }
         match key {
             REFRESH_TRUST_ACTION => {
-                self.status = Some(self.refresh_trust_status());
+                self.run_server_action(action, cx, fetch_trust, |this, fetched, _| {
+                    this.status = Some(this.refresh_trust_status(fetched));
+                });
             }
-            ADD_CURRENT_NETWORK_ACTION => {
-                self.status = Some(self.trust_current_network_status());
+            ADD_CURRENT_NETWORK_ACTION => self.start_trusting_current_network(action, cx),
+            ENV_PREFLIGHT_ACTION => self.run_server_action(
+                action,
+                cx,
+                || server_action::request_env_preflight(SERVER_ACTION_TIMEOUT),
+                |this, outcome, _| this.status = Some(env_preflight_summary(&outcome)),
+            ),
+            CHECK_FOR_UPDATES_ACTION => self.run_server_action(
+                action,
+                cx,
+                || server_action::request_update_check(UPDATE_CHECK_TIMEOUT),
+                |this, state, _| this.status = Some(update_check_summary(&state)),
+            ),
+            // Unreachable: `ServerAction::for_key` names exactly the keys
+            // handled above. Kept loud rather than silent.
+            _ => {
+                self.status = Some(format!("Settings bug: no handler is wired to {key}."));
+                cx.notify();
             }
-            ENV_PREFLIGHT_ACTION => {
-                self.status =
-                    Some(match server_action::request_env_preflight(SERVER_ACTION_TIMEOUT) {
-                        EnvPreflightOutcome::Ok => {
-                            "Keystore preflight passed; environment persistence can be enabled."
-                                .to_owned()
-                        }
-                        EnvPreflightOutcome::Err(error) => {
-                            format!("Keystore preflight failed — {}", preflight_reason(&error))
-                        }
-                    });
-            }
-            "action.check_for_updates" => {
-                let state = server_action::request_update_check(SERVER_ACTION_TIMEOUT);
-                self.status = Some(update_check_summary(&state));
-            }
+        }
+    }
+
+    fn start_trust_removal(&mut self, id: String, action: ServerAction, cx: &mut Context<Self>) {
+        let request_id = id.clone();
+        self.run_server_action(
+            action,
+            cx,
+            move || {
+                mutate_trust("remove trusted network", || {
+                    server_action::request_remove_trusted_network(request_id, SERVER_ACTION_TIMEOUT)
+                })
+            },
+            move |this, mutation, _| {
+                this.status = Some(this.remove_trusted_network_status(&id, mutation));
+            },
+        );
+    }
+
+    fn start_device_revocation(
+        &mut self,
+        device_id: String,
+        action: ServerAction,
+        cx: &mut Context<Self>,
+    ) {
+        let request_id = device_id.clone();
+        self.run_server_action(
+            action,
+            cx,
+            move || {
+                mutate_trust("revoke trusted device", || {
+                    server_action::request_revoke_trusted_device(request_id, SERVER_ACTION_TIMEOUT)
+                })
+            },
+            move |this, mutation, _| {
+                this.status = Some(this.revoke_trusted_device_status(&device_id, mutation));
+            },
+        );
+    }
+
+    /// "Trust it": refused up front unless fresh server state says the current
+    /// network is addable and not yet trusted.
+    ///
+    /// The check and the worker's request are not separated by anything that
+    /// could change that state: every write to `self.trust` is the completion
+    /// of a trust action, and the in-flight guard admits one at a time.
+    fn start_trusting_current_network(&mut self, action: ServerAction, cx: &mut Context<Self>) {
+        if !self.current_network_can_be_trusted() {
+            self.status = Some(
+                "This network cannot be trusted from the current state. Use Refresh, then try \
+                 again when Trust it is available."
+                    .to_owned(),
+            );
+            cx.notify();
+            return;
+        }
+        self.run_server_action(
+            action,
+            cx,
+            || {
+                mutate_trust("trust current network", || {
+                    server_action::request_add_current_network(SERVER_ACTION_TIMEOUT)
+                })
+            },
+            |this, mutation, _| this.status = Some(this.trust_current_network_status(mutation)),
+        );
+    }
+
+    /// An action that completes without the server.
+    fn perform_local_action(&mut self, key: &str, cx: &mut Context<Self>) {
+        match key {
             COPY_ANDROID_LINK_ACTION => {
                 cx.write_to_clipboard(ClipboardItem::new_string(ANDROID_APK_URL.to_owned()));
                 self.status = Some("Download link copied.".to_owned());
             }
-            // Unreachable from the UI: every action key the model renders has an
-            // arm above. Kept loud rather than silent so a future control wired
+            // Unreachable from the UI: every action key the model renders has a
+            // handler. Kept loud rather than silent so a future control wired
             // to a missing key reports itself instead of looking inert.
             _ => self.status = Some(format!("Settings bug: no handler is wired to {key}.")),
         }
@@ -3190,21 +3280,15 @@ impl SettingsWindow {
     }
 }
 
-/// The line shown while a server-backed action is in flight, or `None` for an
-/// action that completes locally and needs no pending state.
-fn action_pending_message(key: &str) -> Option<String> {
-    if key.starts_with(REMOVE_TRUSTED_NETWORK_PREFIX) {
-        return Some("Removing the trusted network…".to_owned());
-    }
-    if key.starts_with(REVOKE_TRUSTED_DEVICE_PREFIX) {
-        return Some("Revoking the approved device…".to_owned());
-    }
-    match key {
-        REFRESH_TRUST_ACTION => Some("Reading trust state from the server…".to_owned()),
-        ADD_CURRENT_NETWORK_ACTION => Some("Trusting the current network…".to_owned()),
-        ENV_PREFLIGHT_ACTION => Some(KEYSTORE_PENDING.to_owned()),
-        "action.check_for_updates" => Some("Checking for updates…".to_owned()),
-        _ => None,
+/// Plain-language rendering of the manual keystore probe's result.
+fn env_preflight_summary(outcome: &EnvPreflightOutcome) -> String {
+    match outcome {
+        EnvPreflightOutcome::Ok => {
+            "Keystore preflight passed; environment persistence can be enabled.".to_owned()
+        }
+        EnvPreflightOutcome::Err(error) => {
+            format!("Keystore preflight failed — {}", preflight_reason(error))
+        }
     }
 }
 
@@ -7738,10 +7822,6 @@ const COLOR_HUE_STEPS: u16 = 12;
 fn color_menu_left_offset() -> f32 {
     CHOICE_WIDTH - COLOR_PICKER_WIDTH
 }
-
-/// Shared pending line for both keystore probes (the manual action and the
-/// toggle's gated ON transition), so the two surfaces say the same thing.
-const KEYSTORE_PENDING: &str = "Probing the OS keystore…";
 
 fn choice_scroll_offset(index: usize) -> Pixels {
     let rows = f32::from(u16::try_from(index).unwrap_or(u16::MAX));
