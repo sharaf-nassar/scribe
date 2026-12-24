@@ -259,6 +259,24 @@ async fn a_reader_given_up_on_during_its_settle_stops_writing_at_once() {
     expect_device_attributes(&mut program).await;
 }
 
+/// The cell size the left session's grid observer holds.
+async fn observed_cells(fixture: &TransferFixture) -> (u16, u16) {
+    let sessions = fixture.server.live_sessions.read().await;
+    let observed = sessions[&fixture.left_session].handles.grid_observer.observation();
+    (observed.cell_width_pixels, observed.cell_height_pixels)
+}
+
+/// Ask for the text area in pixels from the program's side and read the reply.
+async fn text_area_pixels(
+    program: &mut scribe_pty::async_fd::AsyncPtyFd,
+    expected: &[u8],
+) -> String {
+    program.write_all(b"\x1b[14t").await.unwrap();
+    let mut answer = vec![0u8; expected.len()];
+    timeout(LIMIT, program.read_exact(&mut answer)).await.unwrap().unwrap();
+    String::from_utf8_lossy(&answer).into_owned()
+}
+
 /// A program that asks for the text area in pixels (`CSI 14 t`) is answered at
 /// the cell size of the grid it is on now. The reader used to answer from the
 /// cell size the session started with, so after a zoom, a font change or a
@@ -269,6 +287,11 @@ async fn a_text_area_size_query_is_answered_at_the_resized_cell_size() {
     let fixture = transfer_fixture([None, None]).await;
     let (_writer, mut program) = program(&fixture).await;
     let size = TerminalSize { cols: 100, rows: 30, cell_width: 9, cell_height: 18 };
+    assert_ne!(
+        observed_cells(&fixture).await,
+        (9, 18),
+        "the session must not start at these cells"
+    );
     apply_session_resize(fixture.left_session, size, &fixture.server.live_sessions).await;
 
     program.write_all(b"\x1b[14t").await.unwrap();
@@ -281,6 +304,36 @@ async fn a_text_area_size_query_is_answered_at_the_resized_cell_size() {
         String::from_utf8_lossy(expected),
         "rows x cell height, then columns x cell width, at the resized cells"
     );
+    let reported = rustix::termios::tcgetwinsize(fixture.slaves.first().unwrap()).unwrap();
+    assert_eq!((reported.ws_ypixel, reported.ws_xpixel), (540, 900), "the same as TIOCGWINSZ");
+}
+
+/// An attach whose size names cells but no grid resizes nothing, so it must
+/// not change the cells a text-area size query is answered at either. It used
+/// to set them on its way in, before deciding whether to resize, and the
+/// answer then disagreed with `TIOCGWINSZ` until the next real resize.
+#[tokio::test]
+async fn an_attach_that_resizes_nothing_does_not_change_the_cells_a_query_is_answered_at() {
+    let fixture = transfer_fixture([None, None]).await;
+    let (_writer, mut program) = program(&fixture).await;
+    let (id, live_sessions) = (fixture.left_session, &fixture.server.live_sessions);
+    let applied = TerminalSize { cols: 100, rows: 30, cell_width: 9, cell_height: 18 };
+    apply_session_resize(id, applied, live_sessions).await;
+
+    let cells_only = TerminalSize { cols: 0, rows: 0, cell_width: 11, cell_height: 23 };
+    let authority = AttachAuthority::sole_controller(&fixture.writer);
+    let client = crate::attach_flow::AttachClientContext {
+        writer: &fixture.writer,
+        additive: false,
+        authority: &authority,
+    };
+    let attached =
+        crate::attach_flow::attach_sessions(&[id], &[cells_only], live_sessions, client).await;
+    assert!(attached.contains(&id));
+
+    let expected = b"\x1b[4;540;900t";
+    let answer = text_area_pixels(&mut program, expected).await;
+    assert_eq!(answer, String::from_utf8_lossy(expected), "still the applied cells");
     let reported = rustix::termios::tcgetwinsize(fixture.slaves.first().unwrap()).unwrap();
     assert_eq!((reported.ws_ypixel, reported.ws_xpixel), (540, 900), "the same as TIOCGWINSZ");
 }

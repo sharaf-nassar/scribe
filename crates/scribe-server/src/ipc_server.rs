@@ -1265,10 +1265,13 @@ impl LiveSession {
         session_id: SessionId,
         target_dims: Option<TerminalSize>,
     ) -> AttachSessionData {
+        // Recorded as the latest report only. The grid observer's cell size,
+        // which the reader answers a text-area size query from, is set by
+        // `resize_term` in the step that also sets the PTY's winsize, and an
+        // attach whose size has no grid applies neither.
         if let Some(size) = target_dims.filter(|size| size.has_pixels()) {
             self.meta.cell_width = size.cell_width;
             self.meta.cell_height = size.cell_height;
-            self.handles.grid_observer.set_cell_size(size.cell_width, size.cell_height);
         }
 
         AttachSessionData {
@@ -14152,8 +14155,9 @@ fn theme_color_to_rgb(color: [f32; 4]) -> alacritty_terminal::vte::ansi::Rgb {
 /// The grid and cell size a text-area size query (`CSI 14 t`) is answered
 /// from.
 ///
-/// The cell size is the grid observer's, which every applied resize and every
-/// attach sets, so the answer matches the pixel size `TIOCGWINSZ` reports. A
+/// The cell size is the grid observer's, which only an applied resize sets
+/// ([`resize_term`], an attach's included), in the step that also sets the
+/// PTY's winsize, so the answer matches the pixel size `TIOCGWINSZ` reports. A
 /// copy the reader kept from session start went stale at the first zoom, font
 /// change or reattach from a client with different cells.
 async fn current_window_size(state: &PtyReaderState) -> alacritty_terminal::event::WindowSize {

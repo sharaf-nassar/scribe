@@ -36,7 +36,7 @@ pub struct SessionHandles {
     pub(super) terminal_images: SessionImageState,
     /// Payload-free observation of the grid, taken out of `terminal_images`
     /// once so neither half locks the seam to reach it. It also carries the
-    /// session's cell size in pixels as of the last applied resize or attach,
+    /// session's cell size in pixels as of the last applied resize,
     /// which is what the reader answers a text-area size query from.
     pub(super) grid_observer: TerminalGridObserverHandle,
     /// Server-owned image capability and master-switch state, latched
