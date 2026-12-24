@@ -6164,8 +6164,10 @@ impl TerminalView {
     /// The reply is not optional: the server parked the PTY-side program's
     /// request and holds it until this `request_id` resolves, so a Deny —
     /// including the Esc / backdrop default — is sent just as deliberately as
-    /// an Allow. An `Always*` choice also persists the matching policy axis, so
-    /// the answer outlives this session exactly as it does in the winit client.
+    /// an Allow. An `Always*` choice in a local window also persists the
+    /// matching policy axis, so the answer outlives this session exactly as it
+    /// does in the winit client. In a remote window it is the host that keeps
+    /// it, for this device, and this machine's config is left alone.
     fn answer_clipboard_prompt(&mut self, prompt: &ClipboardPrompt, action: ClipboardDialogAction) {
         let decision = action.decision();
         tracing::info!(
@@ -6174,7 +6176,12 @@ impl TerminalView {
             ?decision,
             "answering the OSC 52 confirmation prompt",
         );
-        clipboard::persist_policy_axis(prompt.op, decision);
+        let answered_in = if self.shared.remote_target.is_some() {
+            clipboard::AnsweredIn::RemoteWindow
+        } else {
+            clipboard::AnsweredIn::LocalWindow
+        };
+        clipboard::persist_policy_axis(prompt.op, decision, answered_in);
         let response = clipboard::prompt_response(prompt.request_id, decision);
         if let Err(error) = self.sink.clipboard_answer(response) {
             tracing::warn!(%error, "clipboard prompt response dropped: IPC writer closed");
