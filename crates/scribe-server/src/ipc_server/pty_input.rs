@@ -20,6 +20,31 @@
 //!    writer is released between chunks so terminal replies keep flowing.
 //! 5. **Session exit cancels.** Waiting or writing, the transaction ends
 //!    when the session's exit gate is cancelled.
+//!
+//! # Writers that are not here
+//!
+//! Mobile input (`mobile_control`) and the agent API's `WriteInput` take the
+//! same two locks in the same order and then follow protocols of their own.
+//! Only that first step is common, and putting them on [`write`] would
+//! change what they report:
+//!
+//! * **Authority.** A phone holding the lease writes exactly when desktop
+//!   input is refused, so the authority check in step 3 would refuse every
+//!   leased input.
+//! * **Admission.** Admitting a mobile input consumes its sequence number.
+//!   That has to happen once, under both locks, after the bytes are known to
+//!   be valid, and its refusals are typed. The permit here is asked again on
+//!   every attempt to start the write and answers yes or no.
+//! * **Deadline.** A mobile write that has not finished in two seconds is
+//!   abandoned, both locks are released and the phone is told the outcome
+//!   is uncertain. Step 4 does the opposite: a started write is finished by
+//!   its own task with the barrier held. A phone typing at a program that
+//!   is not reading would then hold the barrier until the program read, and
+//!   its next input would be refused as busy where today it is admitted.
+//! * **Agent API.** `WriteInput` takes its activity lease between the
+//!   authority check and the write, and reports a refusal and a failed
+//!   write as two different errors. Step 5 ends a cancelled transaction
+//!   without an error, which it would have to report as written.
 
 use super::{Arc, Cow, FOCUS_GAINED, FOCUS_LOST, MAX_KEY_INPUT_BYTES, Mutex, WriteHalf};
 use crate::session_exit::SessionExitGate;
