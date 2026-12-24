@@ -330,6 +330,10 @@ class Connection extends ChangeNotifier with WidgetsBindingObserver {
       if (_disposed || generation != _generation) return;
       if (!demo) await saved.remember(target);
       if (_disposed || generation != _generation) return;
+      // The dial has made its link. Holding it no longer is what tells a
+      // dial still being made from one that is done.
+      dial.dispose();
+      _dial = null;
       _set(() {
         sessions = rows;
         windows = layout ?? [];
@@ -548,6 +552,10 @@ class Connection extends ChangeNotifier with WidgetsBindingObserver {
         status = 'Disconnected';
       });
       _retry(failure.code);
+    } catch (fault, stack) {
+      // Left to escape, this would leave the link busy for good: nothing
+      // could be opened and the list would stop being read.
+      _faulted(fault, stack, current: !_disposed && generation == _generation);
     }
   }
 
@@ -1034,8 +1042,17 @@ class Connection extends ChangeNotifier with WidgetsBindingObserver {
     // back would be refused, and a refusal here replaces the link.
     final held = !ended && (control?.yours == true || control?.pending == true);
     _timer?.cancel();
+    // A dial that has its link but has not yet said so is given up with the
+    // view it was for, and made again for the list: its own end would find
+    // the view gone, and leave the link busy and unwatched.
+    final dialling = _dial != null;
     final generation = ++_generation;
     _polling = false;
+    // An open or a send still crossing the link was the view's being left.
+    // Its answer is ignored from here on, so it can never say it is done:
+    // that is said for it, or the link would stay busy for good.
+    busy = false;
+    _sendingInput = false;
     _strokes.clear();
     _mods = 0;
     _locked = 0;
@@ -1051,7 +1068,7 @@ class Connection extends ChangeNotifier with WidgetsBindingObserver {
       error = ended ? _sessionEnded : null;
       status = remote == null ? 'Disconnected' : 'Connected';
     });
-    if (remote == null) {
+    if (remote == null || dialling) {
       if (target != null) await connect(target);
       return;
     }
