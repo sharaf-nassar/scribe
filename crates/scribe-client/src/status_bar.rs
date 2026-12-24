@@ -211,6 +211,9 @@ pub struct StatusBarData<'a> {
     pub last_command_status: Option<CommandStatus>,
     /// Env-capture runtime state for the focused pane (feature 006).
     pub env_status: Option<&'a EnvStatusState>,
+    /// Why this machine's server is running on its fail-closed config
+    /// fallback, as its `Welcome` said it; `None` while `config.toml` applies.
+    pub config_fallback: Option<&'a str>,
     /// Total number of active sessions in this window.
     pub session_count: usize,
     /// Feature 013 (T022): owning-machine remote-control status.
@@ -420,6 +423,9 @@ fn accessibility_label(data: &StatusBarData<'_>) -> String {
     if matches!(data.env_status, Some(EnvStatusState::Degraded { .. })) {
         states.push("Environment capture degraded".to_owned());
     }
+    if data.config_fallback.is_some() {
+        states.push("config.toml not applied; restricted settings in effect".to_owned());
+    }
     if let Some(uri) = data.hover_uri {
         states.push(format!("Link target {uri}"));
     }
@@ -461,6 +467,7 @@ fn build_left(data: &StatusBarData<'_>, colors: &StatusBarColors) -> Vec<Span> {
 
     push_command_status(&mut spans, colors, data.last_command_status);
     push_env_status_warning(&mut spans, colors, data.env_status);
+    push_config_fallback_warning(&mut spans, colors, data.config_fallback);
     push_remote_status(&mut spans, colors, data);
 
     if let Some(name) = data.workspace_name {
@@ -515,6 +522,21 @@ fn push_env_status_warning(
             "Environment capture degraded — retry from Settings → Terminal → General",
         ),
     );
+    spans.push(Span::new(" ", colors.text));
+}
+
+/// Config-fallback warning glyph: the server could not apply `config.toml`
+/// and is running on its restricted defaults. The tooltip carries the server's
+/// one sanitized line of the load error.
+fn push_config_fallback_warning(
+    spans: &mut Vec<Span>,
+    colors: &StatusBarColors,
+    config_fallback: Option<&str>,
+) {
+    let Some(reason) = config_fallback else { return };
+    spans.push(Span::new("\u{26A0}", colors.warning).with_tooltip(format!(
+        "config.toml was not applied ({reason}) — restricted settings are in effect until it loads"
+    )));
     spans.push(Span::new(" ", colors.text));
 }
 
@@ -1604,6 +1626,7 @@ mod tests {
             git_branch: None,
             last_command_status: None,
             env_status: None,
+            config_fallback: None,
             session_count: 0,
             remote: RemoteStatusData { enabled: false, controllers: &[] },
             share_presence: None,
@@ -1756,6 +1779,26 @@ mod tests {
         push_env_status_warning(&mut warned, &colors, Some(&degraded));
         assert_eq!(warned[0].text, "\u{26A0}");
         crate::assert_rgba_eq(warned[0].color, colors.warning);
+    }
+
+    #[test]
+    fn config_fallback_warning_shows_only_while_the_server_is_on_it() {
+        let colors = colors();
+        let applied = build_model(&data(), &colors);
+        assert!(!joined(&applied.left).contains('\u{26A0}'));
+        assert!(!applied.accessibility_label.contains("config.toml"));
+
+        let reason = "TOML parse error at line 3, column 1";
+        let on_fallback =
+            build_model(&StatusBarData { config_fallback: Some(reason), ..data() }, &colors);
+        let glyph = on_fallback
+            .left
+            .iter()
+            .find(|span| span.text == "\u{26A0}")
+            .expect("the fallback is marked in the left group");
+        crate::assert_rgba_eq(glyph.color, colors.warning);
+        assert!(glyph.tooltip.as_deref().is_some_and(|tip| tip.contains(reason)));
+        assert!(on_fallback.accessibility_label.contains("config.toml not applied"));
     }
 
     // @lat: [[test#GPUI Status Bar#Sparkline maps percentage to bar level]]

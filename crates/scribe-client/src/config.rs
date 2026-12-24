@@ -114,6 +114,9 @@ impl ConfigReloadPlan {
     const OPACITY_CHANGED: u8 = 1 << 2;
     /// A tab-row or status-band height input changed.
     const CHROME_GEOMETRY_CHANGED: u8 = 1 << 3;
+    /// The file could not be read, so the config in force was kept. Not a
+    /// change: it says the other bits compare the old config with itself.
+    const FILE_REJECTED: u8 = 1 << 4;
 
     fn analyze(old: &ScribeConfig, new: &ScribeConfig) -> Self {
         let mut bits = 0;
@@ -163,10 +166,25 @@ impl ConfigReloadPlan {
         self.bits & Self::CHROME_GEOMETRY_CHANGED != 0
     }
 
+    /// This plan, marked as the outcome of a reload that could not read
+    /// `config.toml`.
+    #[must_use]
+    pub const fn rejected(self) -> Self {
+        Self { bits: self.bits | Self::FILE_REJECTED }
+    }
+
+    /// `true` when the reload could not read `config.toml` and kept the
+    /// config already in force, as [`ClientConfig::reload_from_disk`] does for
+    /// a file caught half-written or left broken.
+    #[must_use]
+    pub const fn file_rejected(self) -> bool {
+        self.bits & Self::FILE_REJECTED != 0
+    }
+
     /// `true` when any live surface changed and a repaint is warranted.
     #[must_use]
     pub const fn any_changed(self) -> bool {
-        self.bits != 0
+        self.bits & !Self::FILE_REJECTED != 0
     }
 }
 
@@ -345,7 +363,7 @@ impl ClientConfig {
                 let load_failure = self.load_failure.take();
                 let plan = self.reload(self.config.clone());
                 self.load_failure = load_failure;
-                plan
+                plan.rejected()
             }
         }
     }

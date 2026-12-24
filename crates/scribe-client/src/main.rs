@@ -900,6 +900,13 @@ struct ConnectionScoped {
     /// order. Until then, and on every connection to a server that names
     /// nothing, arrival order is all there is.
     names_answers: bool,
+    /// Why this machine's server is on its fail-closed config fallback: the
+    /// one sanitized line its `Welcome` carried, shown as the status bar's
+    /// config warning. There is no frame for "the fallback ended". A
+    /// `Welcome` without the line says so on the next connection, and
+    /// [`TerminalView::apply_config_reload`] drops it once this window has
+    /// read the same file successfully and told the server to do likewise.
+    config_fallback: Option<String>,
 }
 
 /// Shared handles for the IPC thread and foreground GPUI view.
@@ -1078,6 +1085,23 @@ impl Shared {
     fn note_named_answer(&self) {
         if let Ok(mut connection) = self.connection.lock() {
             connection.names_answers = true;
+        }
+    }
+
+    /// [`ConnectionScoped::config_fallback`], copied out so the connection
+    /// lock is never held across a status-bar build.
+    fn config_fallback(&self) -> Option<String> {
+        self.connection.lock().ok().and_then(|connection| connection.config_fallback.clone())
+    }
+
+    /// Drop [`ConnectionScoped::config_fallback`], repainting if it was set.
+    fn clear_config_fallback(&self) {
+        let cleared = self
+            .connection
+            .lock()
+            .is_ok_and(|mut connection| connection.config_fallback.take().is_some());
+        if cleared {
+            self.generation.bump();
         }
     }
 }
@@ -4057,6 +4081,11 @@ impl TerminalView {
         }
 
         announce_config_reload(&self.shared, &self.sink);
+        // The file this window just read is the one the server could not, and
+        // the announcement above makes the server read it again.
+        if !plan.file_rejected() {
+            self.shared.clear_config_fallback();
+        }
 
         tracing::info!(
             theme = plan.theme_changed(),
@@ -14828,6 +14857,7 @@ impl TerminalView {
         let remote_enabled = target.is_none() && self.config.config().config.remote.enabled;
         let lifecycle = self.shared.lifecycle.lock().ok();
         let controllers = lifecycle.as_ref().map_or(&[][..], |state| state.controllers());
+        let config_fallback = self.shared.config_fallback();
         status_bar::build_model(
             &StatusBarData {
                 connected,
@@ -14836,6 +14866,7 @@ impl TerminalView {
                 git_branch: session.and_then(|chrome| chrome.git_branch.as_deref()),
                 last_command_status: None,
                 env_status: session.and_then(|chrome| chrome.env_status.as_ref()),
+                config_fallback: config_fallback.as_deref(),
                 session_count,
                 remote: RemoteStatusData { enabled: remote_enabled, controllers },
                 share_presence: self.shared.share.lock().ok().and_then(|share| share.presence()),
@@ -21906,6 +21937,7 @@ fn on_welcome(
         workspace_transfer,
         workspace_move,
         tab_transfer,
+        config_fallback,
         ..
     } = welcome
     else {
@@ -21925,6 +21957,9 @@ fn on_welcome(
             .with(Cap::WorkspaceTransfer, workspace_transfer)
             .with(Cap::WorkspaceMove, workspace_move)
             .with(Cap::TabTransfer, tab_transfer);
+        // Replaced, not merged: a `Welcome` without the line is the only way
+        // a reconnecting window learns the fallback ended.
+        connection.config_fallback = config_fallback;
     }
     update_lifecycle(ctx, |lifecycle| lifecycle.adopt_window(window_id));
     if ctx.fan_out_other_windows && !other_windows.is_empty() {
@@ -24214,6 +24249,75 @@ mod tests {
             shared.remote.lock().unwrap().take_action().is_none(),
             "an action the host already reported as failed outlived its link"
         );
+    }
+
+    /// A `Welcome` that negotiates nothing and says the server is on its
+    /// config fallback because of `reason`.
+    fn test_welcome_on_fallback(window_id: WindowId, reason: &str) -> ServerMessage {
+        let mut welcome = test_welcome(window_id);
+        if let ServerMessage::Welcome { config_fallback, .. } = &mut welcome {
+            *config_fallback = Some(reason.to_owned());
+        }
+        welcome
+    }
+
+    /// The config-fallback line is whatever the connection's own `Welcome`
+    /// said: a redial forgets it before its `Hello`, and a `Welcome` without
+    /// it is how a window that stays up learns the fallback ended.
+    #[test]
+    fn the_config_fallback_line_lasts_until_a_welcome_arrives_without_it() {
+        let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        let mut backend = suspend_test_backend();
+        let shared = backend.shared.clone();
+        let window = backend.ipc.window_claim().unwrap();
+        let reason = "TOML parse error at line 3, column 1";
+        let read = |ipc: &IpcThread, welcome: ServerMessage| {
+            runtime.block_on(async {
+                let bytes = framed(&[welcome]).await;
+                let watch = remote_connection::LinkWatch::default();
+                run_reader(bytes.as_slice(), reader_ctx(ipc, false), &watch, None).await
+            })
+        };
+
+        assert!(shared.config_fallback().is_none());
+        assert!(read(&backend.ipc, test_welcome_on_fallback(window, reason)).is_err());
+        assert_eq!(shared.config_fallback().as_deref(), Some(reason));
+
+        // The redial, up to its `Hello`: the old server's word is gone.
+        runtime.block_on(handshake_of(&mut backend.ipc));
+        assert!(shared.config_fallback().is_none());
+
+        // Still on the fallback when it answers, then off it on the next.
+        assert!(read(&backend.ipc, test_welcome_on_fallback(window, reason)).is_err());
+        assert_eq!(shared.config_fallback().as_deref(), Some(reason));
+        assert!(read(&backend.ipc, test_welcome(window)).is_err());
+        assert!(shared.config_fallback().is_none());
+    }
+
+    /// A window that reads `config.toml` successfully drops the line, because
+    /// the same reload tells the server to read it again. A reload that could
+    /// not read the file proves nothing and keeps it.
+    #[gpui::test]
+    fn a_config_reload_that_read_the_file_clears_the_fallback_line(cx: &mut gpui::TestAppContext) {
+        let backend = suspend_test_backend();
+        let shared = backend.shared.clone();
+        let window = suspend_test_window(cx, &backend);
+        let park = || {
+            shared.connection.lock().unwrap().config_fallback = Some("unreadable".into());
+        };
+
+        park();
+        with_view(window, cx, |view, cx| {
+            view.apply_config_reload(ConfigReloadPlan::default().rejected(), cx);
+            assert!(view.build_status_model(None, 0).accessibility_label.contains("config.toml"));
+        });
+        assert_eq!(shared.config_fallback().as_deref(), Some("unreadable"));
+
+        with_view(window, cx, |view, cx| {
+            view.apply_config_reload(ConfigReloadPlan::default(), cx);
+            assert!(!view.build_status_model(None, 0).accessibility_label.contains("config.toml"));
+        });
+        assert!(shared.config_fallback().is_none());
     }
 
     #[test]

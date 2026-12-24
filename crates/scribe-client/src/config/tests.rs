@@ -10,7 +10,10 @@ use std::path::Path;
 
 use scribe_common::config::ScribeConfig;
 
-use super::{ClientConfig, ConfigChangeSignal, ConfigRuntime, is_relevant_config_event_path};
+use super::{
+    ClientConfig, ConfigChangeSignal, ConfigReloadPlan, ConfigRuntime,
+    is_relevant_config_event_path,
+};
 
 fn parse(toml_src: &str) -> ScribeConfig {
     toml::from_str(toml_src).expect("config TOML parses")
@@ -157,6 +160,16 @@ fn reload_with_no_changes_reports_nothing(_cx: &mut gpui::TestAppContext) {
     let mut client = ClientConfig::from_config(cfg.clone());
     let plan = client.reload(cfg);
     assert!(!plan.any_changed());
+}
+
+#[test]
+fn a_rejected_file_is_reported_without_counting_as_a_change() {
+    let applied = ConfigReloadPlan::default();
+    assert!(!applied.file_rejected());
+
+    let rejected = applied.rejected();
+    assert!(rejected.file_rejected());
+    assert!(!rejected.any_changed(), "keeping the old config changes no surface");
 }
 
 #[test]
