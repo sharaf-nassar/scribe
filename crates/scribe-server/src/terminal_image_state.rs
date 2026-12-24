@@ -11,6 +11,7 @@ use std::sync::Arc;
 use std::sync::Barrier;
 use std::sync::Mutex;
 use std::sync::OnceLock;
+use std::sync::Weak;
 use std::time::{Duration, Instant};
 
 use crate::kitty_decode::{
@@ -875,7 +876,7 @@ enum StagedStorage {
 
 enum StagedDecodeStorage {
     Unchanged,
-    Replace(Arc<DecodeBuffer>),
+    Replace(Weak<DecodeBuffer>),
 }
 
 /// One committed definition, its exact canonical length, and the output
@@ -932,15 +933,18 @@ impl StagedStorage {
 }
 
 impl StagedDecodeStorage {
-    /// Decoded pixels land behind an `Arc` so the canonical retention map can
-    /// hold the same bytes the slot does. One buffer, one lease, several
-    /// owners: retaining a committed image costs nothing the decode already
-    /// paid, and the lease is released when the last owner drops it.
+    /// Point a per-protocol slot at the newest decode without owning it.
+    ///
+    /// Decoded pixels sit behind an `Arc` owned by the read that decoded them
+    /// and then by the canonical retention map: one buffer, one lease, and
+    /// the lease is released when the last of those drops it. The slot only
+    /// watches, so it reports the decode for exactly as long as one of them
+    /// keeps it and can never be what keeps freed pixels charged.
     // @lat: [[terminal-images#Terminal Images#Retained Canonical Pixels]]
-    fn apply(self, slot: &mut Option<Arc<DecodeBuffer>>) {
+    fn apply(self, slot: &mut Weak<DecodeBuffer>) {
         match self {
             Self::Unchanged => {}
-            Self::Replace(storage) => *slot = Some(storage),
+            Self::Replace(storage) => *slot = storage,
         }
     }
 }
@@ -1396,23 +1400,23 @@ pub struct SessionTerminal {
     framing_work: SessionTerminalFramingWork,
     grid_observer: TerminalGridObserverHandle,
     storage_budget: Arc<DecodeStorage>,
-    /// The newest Sixel body and the newest decode of each protocol, between
-    /// the read that produced them and the commit of that read.
+    /// The newest Sixel body and the newest decode of each protocol.
     ///
     /// Nothing in production reads these: they exist so the accounting probes
     /// can inspect what one framed read left behind before any mutation
-    /// commit runs. The pixels a committed definition needs live in
-    /// [`Self::canonical_rgba`], so the commit lets go of whatever only these
-    /// slots still own — see [`Self::release_committed_slots`].
+    /// commit runs. The Sixel body is a copy this slot owns until the commit
+    /// of its read. The two decode slots own nothing: the pixels belong to
+    /// [`Self::read_decoded`] and then [`Self::canonical_rgba`], and a slot
+    /// reports its decode only while one of those still holds it.
     sixel_body_storage: Option<OwnedImageStorage>,
-    kitty_decoded_storage: Option<Arc<DecodeBuffer>>,
-    sixel_decoded_storage: Option<Arc<DecodeBuffer>>,
+    kitty_decoded_storage: Weak<DecodeBuffer>,
+    sixel_decoded_storage: Weak<DecodeBuffer>,
     pending_kitty_decode: Option<PendingKittyDecode>,
     /// Canonical RGBA for every committed definition, keyed by image id.
     ///
-    /// The decode buffer a transfer produced is single-slot and gone by the
-    /// next image, so without this the server could state what it has but
-    /// never re-send it. Retention is what lets a late attacher, a shed sink,
+    /// The pixels a read decoded are released when that read is committed,
+    /// so without this the server could state what it has but never re-send
+    /// it. Retention is what lets a late attacher, a shed sink,
     /// and an upgrade successor be given a scene rather than a promise. The
     /// buffer is *moved* here rather than copied: the bytes keep the lease
     /// they were already charged under, so retention costs the session
@@ -1475,8 +1479,8 @@ impl SessionTerminal {
             grid_observer: TerminalGridObserverHandle::new(Arc::clone(&storage_budget)),
             storage_budget,
             sixel_body_storage: None,
-            kitty_decoded_storage: None,
-            sixel_decoded_storage: None,
+            kitty_decoded_storage: Weak::new(),
+            sixel_decoded_storage: Weak::new(),
             pending_kitty_decode: None,
             canonical_rgba: BTreeMap::new(),
             read_decoded: BTreeMap::new(),
@@ -1843,8 +1847,6 @@ impl SessionTerminal {
     pub fn release_retained_storage(&mut self) {
         self.pending_kitty_decode = None;
         self.sixel_body_storage = None;
-        self.kitty_decoded_storage = None;
-        self.sixel_decoded_storage = None;
         self.canonical_rgba.clear();
         self.read_decoded.clear();
     }
@@ -1899,14 +1901,15 @@ impl SessionTerminal {
             || self.pending_transfer.is_some()
             || self.pending_kitty_decode.is_some()
             || self.sixel_body_storage.is_some()
-            || self.kitty_decoded_storage.is_some()
-            || self.sixel_decoded_storage.is_some()
+            || !self.read_decoded.is_empty()
             || !self.canonical_rgba.is_empty()
     }
 
     /// Payload-free requested/observed ownership by allocation path.
     #[must_use]
     pub fn storage_ownership(&self) -> ImageStorageOwnership {
+        let kitty_decoded = self.kitty_decoded_storage.upgrade();
+        let sixel_decoded = self.sixel_decoded_storage.upgrade();
         ImageStorageOwnership {
             pending_kitty_requested: self
                 .pending_kitty_decode
@@ -1918,10 +1921,10 @@ impl SessionTerminal {
                 .map_or(0, |pending| pending.transfer.retained_observed_bytes()),
             sixel_body_requested: requested(self.sixel_body_storage.as_ref()),
             sixel_body_observed: observed(self.sixel_body_storage.as_ref()),
-            kitty_decoded_requested: decoded_requested(self.kitty_decoded_storage.as_deref()),
-            kitty_decoded_observed: decoded_observed(self.kitty_decoded_storage.as_deref()),
-            sixel_decoded_requested: decoded_requested(self.sixel_decoded_storage.as_deref()),
-            sixel_decoded_observed: decoded_observed(self.sixel_decoded_storage.as_deref()),
+            kitty_decoded_requested: decoded_requested(kitty_decoded.as_deref()),
+            kitty_decoded_observed: decoded_observed(kitty_decoded.as_deref()),
+            sixel_decoded_requested: decoded_requested(sixel_decoded.as_deref()),
+            sixel_decoded_observed: decoded_observed(sixel_decoded.as_deref()),
         }
     }
 
@@ -1935,8 +1938,8 @@ impl SessionTerminal {
                 .as_ref()
                 .map_or(0, |pending| pending.transfer.validation_digest()),
             sixel_body: storage_digest(self.sixel_body_storage.as_ref()),
-            kitty_decoded: decoded_storage_digest(self.kitty_decoded_storage.as_deref()),
-            sixel_decoded: decoded_storage_digest(self.sixel_decoded_storage.as_deref()),
+            kitty_decoded: decoded_storage_digest(self.kitty_decoded_storage.upgrade().as_deref()),
+            sixel_decoded: decoded_storage_digest(self.sixel_decoded_storage.upgrade().as_deref()),
         }
     }
 
@@ -2579,7 +2582,7 @@ impl SessionTerminal {
                     has_alpha: decoded.has_alpha,
                 };
                 let rgba = Arc::new(decoded.rgba);
-                staged.kitty_decoded = StagedDecodeStorage::Replace(Arc::clone(&rgba));
+                staged.kitty_decoded = StagedDecodeStorage::Replace(Arc::downgrade(&rgba));
                 pixels = Some(rgba);
                 Some(canonical)
             }
@@ -2767,7 +2770,7 @@ impl SessionTerminal {
                     has_alpha: false,
                 };
                 let rgba = Arc::new(decoded.rgba);
-                staged.sixel_decoded = StagedDecodeStorage::Replace(Arc::clone(&rgba));
+                staged.sixel_decoded = StagedDecodeStorage::Replace(Arc::downgrade(&rgba));
                 (canonical, rgba)
             }
             Err(DecodeBoundaryError::Storage(error)) => {
@@ -2819,26 +2822,9 @@ impl SessionTerminal {
         self.read_decoded.clear();
         let live = self.canonical.definition_ids();
         self.canonical_rgba.retain(|id, _| live.contains(id));
-        self.release_committed_slots();
-    }
-
-    /// Let go of the per-protocol slots once the read behind them has been
-    /// committed.
-    ///
-    /// A decode slot shares its buffer with [`Self::canonical_rgba`] while the
-    /// image it decoded is still defined. Once it is the buffer's only owner
-    /// — the image was deleted, evicted, scrolled away or reset, or the
-    /// decode never defined anything — keeping it would leave up to one
-    /// maximum-size image per protocol charged to a session that shows
-    /// nothing. The Sixel body has no reader after its decode at all.
-    // @lat: [[terminal-images#Terminal Images#Retained Canonical Pixels]]
-    fn release_committed_slots(&mut self) {
+        // The Sixel body copy has no reader after its decode, so it does not
+        // outlive the commit of the read it came with.
         self.sixel_body_storage = None;
-        for slot in [&mut self.kitty_decoded_storage, &mut self.sixel_decoded_storage] {
-            if slot.as_ref().is_some_and(|decoded| Arc::strong_count(decoded) == 1) {
-                *slot = None;
-            }
-        }
     }
 
     /// Canonical RGBA for one definition, or `None` when the session cannot
@@ -4389,6 +4375,29 @@ mod unreachable_definition_tests {
         drop(pane.read(b"\x1b_Ga=q,f=24,s=1,v=1,i=31;AQID\x1b\\").expect("query commits"));
         assert_eq!(session_bytes(&pane), baseline);
         assert!(!pane.images.holds_image_resources());
+    }
+
+    /// The per-protocol decode slots watch the newest decode and do not own
+    /// it. A read that is framed and never committed gives its pixels up when
+    /// the next read replaces it, and the slot stops reporting them then.
+    #[test]
+    fn an_uncommitted_reads_decode_is_not_kept_by_the_slot_that_watched_it() {
+        let mut images = PtyTerminalImageState::new(
+            TerminalImageProcessPolicy::with_storage_limits_for_validation(u64::MAX, u64::MAX),
+        );
+        let charged = |state: &PtyTerminalImageState| {
+            state.storage_counters().expect("ledger is healthy").0.requested_current
+        };
+        let baseline = charged(&images);
+
+        drop(images.process_bytes(NAMED_KITTY).expect("framing accepted the transmit"));
+        assert_ne!(images.storage_ownership().kitty_decoded_requested, 0);
+        assert!(images.holds_image_resources());
+
+        drop(images.process_bytes(b"plain text\r\n").expect("framing accepted the text"));
+        assert_eq!(images.storage_ownership().kitty_decoded_requested, 0);
+        assert!(!images.holds_image_resources());
+        assert_eq!(charged(&images), baseline);
     }
 
     #[test]
