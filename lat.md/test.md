@@ -4128,7 +4128,7 @@ It runs through the recording wire tap ( with `SCRIBE_SHARE_TAP=1`, described un
 
 The OSC 52 phases drive the escape from inside the real pane (`printf '\033]52;c;<base64>\a'` typed through XTEST), because only a PTY-side emission reaches the server's policy engine. Each asserts three things: the client raised a modal, the answer left as a `ClipboardPromptResponse` frame on the wire, and the effect landed — the allowed write shows up in `xclip -o -selection clipboard`, and the allowed read comes back as a `ClipboardBridgeReadReply` whose `Ok` payload carries what was on the host clipboard.
 
-The copy phase drags a real mouse selection across the pane and first requires release to place the selected needle on the X11 clipboard. It then reseeds the clipboard, presses the `copy` chord, and requires the needle again, distinguishing copy-on-select from chord wiring. The paste phase seeds the clipboard, presses the `paste` chord, and asserts the pasted bytes appear inside a `KeyInput` frame on the wire and that the shell's echo repaints the grid.
+The copy phase drags a real mouse selection across the pane and first requires release to place the selected needle on the X11 clipboard. It then reseeds the clipboard, presses the `copy` chord, and requires the needle again, distinguishing copy-on-select from chord wiring. The paste phase seeds the clipboard, presses the `paste` chord, and asserts the pasted text leaves as one `PasteInput` frame on the wire and that the shell's echo repaints the grid.
 
 ### Terminal viewport navigation
 
