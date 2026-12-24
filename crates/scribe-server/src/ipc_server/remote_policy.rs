@@ -115,7 +115,6 @@ pub(super) mod tests {
         AutomationAction, BeadsIssueWrite, BeadsIssueWriteGuards, ClipboardDecision, PromptId,
         TerminalSize, WorkspaceMoveOperation, WorkspaceTreeNode,
     };
-    use scribe_common::terminal_images::TerminalImageCapabilities;
     use std::collections::BTreeSet;
     use std::path::PathBuf;
 
@@ -283,22 +282,7 @@ pub(super) mod tests {
     }
 
     fn hello_sample() -> ClientMessage {
-        ClientMessage::Hello {
-            window_id: None,
-            clipboard_gating: false,
-            takeover: false,
-            join_window: false,
-            terminal_images: TerminalImageCapabilities::default(),
-            ci_run_bar: false,
-            pi_provider: false,
-            agent_api: false,
-            workspace_transfer: false,
-            workspace_move: false,
-            tab_transfer: false,
-            ai_background_wait: false,
-            lan_approval_dismiss: false,
-            binary_output: false,
-        }
+        ClientMessage::bare_hello(None)
     }
 
     fn window_samples() -> Vec<ClientMessage> {

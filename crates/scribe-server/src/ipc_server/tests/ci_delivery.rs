@@ -1,22 +1,11 @@
 use super::*;
 
 fn hello(window_id: WindowId) -> ClientMessage {
-    ClientMessage::Hello {
-        window_id: Some(window_id),
-        clipboard_gating: false,
-        takeover: false,
-        join_window: false,
-        terminal_images: TerminalImageCapabilities::default(),
-        ci_run_bar: true,
-        pi_provider: false,
-        agent_api: false,
-        workspace_transfer: false,
-        workspace_move: false,
-        tab_transfer: false,
-        ai_background_wait: false,
-        lan_approval_dismiss: false,
-        binary_output: false,
+    let mut hello = ClientMessage::bare_hello(Some(window_id));
+    if let ClientMessage::Hello { ci_run_bar, .. } = &mut hello {
+        *ci_run_bar = true;
     }
+    hello
 }
 
 fn server_for_root(window: WindowId, root: &Path) -> IpcServerState {

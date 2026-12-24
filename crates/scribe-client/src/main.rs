@@ -23175,23 +23175,23 @@ mod tests {
     /// A `Welcome` that answers `granted` for each of the four capabilities
     /// that gate what this client sends, and negotiates nothing else.
     fn test_welcome_granting(window_id: WindowId, granted: bool) -> ServerMessage {
-        ServerMessage::Welcome {
-            window_id,
-            other_windows: vec![],
-            participant_id: None,
-            clipboard_gating: true,
-            terminal_images: scribe_common::terminal_images::TerminalImageCapabilities::default(),
-            session_controls: false,
-            beads_detail: false,
-            beads_write: false,
-            beads_flow: false,
-            pi_provider: granted,
-            agent_api: false,
-            workspace_transfer: granted,
-            workspace_move: granted,
-            tab_transfer: granted,
-            config_fallback: None,
+        let mut welcome = ServerMessage::bare_welcome(window_id);
+        if let ServerMessage::Welcome {
+            clipboard_gating,
+            pi_provider,
+            workspace_transfer,
+            workspace_move,
+            tab_transfer,
+            ..
+        } = &mut welcome
+        {
+            *clipboard_gating = true;
+            *pi_provider = granted;
+            *workspace_transfer = granted;
+            *workspace_move = granted;
+            *tab_transfer = granted;
         }
+        welcome
     }
 
     fn from_the_future() -> NewerServer {
@@ -24092,23 +24092,11 @@ mod tests {
                     let Some((session_id, sessions)) = acknowledgement else { return };
                     // A real server answers Hello before any list; without
                     // Welcome the sink keeps input pending for this connection.
-                    write_message(&mut server, &ServerMessage::Welcome {
-                        session_controls: false,
-                        window_id: WindowId::new(),
-                        other_windows: vec![],
-                        clipboard_gating: true,
-                        participant_id: None,
-                        terminal_images: scribe_common::terminal_images::TerminalImageCapabilities::default(),
-                        beads_detail: false,
-                        beads_write: false,
-                        beads_flow: false,
-                        pi_provider: false,
-                        agent_api: false,
-                        workspace_transfer: false,
-                        workspace_move: false,
-                        tab_transfer: false,
-                        config_fallback: None,
-                    }).await.unwrap();
+                    let mut welcome = ServerMessage::bare_welcome(WindowId::new());
+                    if let ServerMessage::Welcome { clipboard_gating, .. } = &mut welcome {
+                        *clipboard_gating = true;
+                    }
+                    write_message(&mut server, &welcome).await.unwrap();
                     write_message(&mut server, &ServerMessage::SessionList {
                         sessions, workspaces: vec![], workspace_tree: None,
                     }).await.unwrap();

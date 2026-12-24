@@ -334,22 +334,12 @@ fn server_on(config: crate::config::CurrentConfig, shares: WindowShares) -> IpcS
 }
 
 fn hello(window_id: WindowId) -> ClientMessage {
-    ClientMessage::Hello {
-        window_id: Some(window_id),
-        clipboard_gating: true,
-        takeover: false,
-        join_window: false,
-        terminal_images: TerminalImageCapabilities::V1,
-        ci_run_bar: false,
-        pi_provider: false,
-        agent_api: false,
-        workspace_transfer: false,
-        workspace_move: false,
-        tab_transfer: false,
-        ai_background_wait: false,
-        lan_approval_dismiss: false,
-        binary_output: false,
+    let mut hello = ClientMessage::bare_hello(Some(window_id));
+    if let ClientMessage::Hello { clipboard_gating, terminal_images, .. } = &mut hello {
+        *clipboard_gating = true;
+        *terminal_images = TerminalImageCapabilities::V1;
     }
+    hello
 }
 
 /// Say `Hello` as `controller` on a fresh connection and return what the
