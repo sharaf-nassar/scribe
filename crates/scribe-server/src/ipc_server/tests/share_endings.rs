@@ -240,3 +240,43 @@ async fn a_remote_put_out_of_the_window_loses_its_tab_mirror() {
 
     assert!(fixture.server.mirror_streams.lock().await.is_empty(), "the feed outlived it");
 }
+
+/// Who started a share says who it outlives, not whose window it is: the
+/// owning machine still dismisses its own CI runs in a window a remote desktop
+/// created and is still in.
+// @lat: [[protocol#Server Messages#CI Run State#Synchronized dismissal]]
+#[tokio::test]
+async fn the_owning_machine_dismisses_ci_in_a_window_a_remote_started() {
+    let base = Path::new("/work");
+    let repo = base.join("scribe");
+    let window_id = WindowId::new();
+    let mut manager = WorkspaceManager::new(vec![base.to_path_buf()]);
+    add_ci_workspace(&mut manager, window_id, &repo.join("src"));
+    let manager = Arc::new(RwLock::new(manager));
+    let (host, _host_client) = ci_test_writer();
+    let (guest, _guest_client) = ci_test_writer();
+    let mut share = WindowShare::new(
+        remote_peer(&guest),
+        scribe_config::SharingMode::FreeForAll,
+        scribe_config::ControlAcquisition::FreeClaim,
+        None,
+    );
+    share.add_participant(ci_share(&host, true).participants.into_values().next().unwrap());
+    assert!(share.outlives_owner() && share.is_owner_connection(&host));
+    let shares = new_window_shares();
+    shares.write().await.insert(window_id, share);
+    let views = SharedCiViews::default();
+    publish_ci_run_delta(&manager, &shares, &views, &repo, CiRunDelta::Set(ci_state("head-a")))
+        .await;
+
+    let dismissal = CiDismissRequest {
+        window_id,
+        writer: &host,
+        is_remote: false,
+        repo_root: repo.clone(),
+        head_sha: "head-a".into(),
+    };
+    apply_ci_dismissal(&manager, &shares, &views, dismissal).await;
+
+    assert_eq!(views.read().await.dismissed.get(&repo), Some(&vec!["head-a".to_owned()]));
+}

@@ -726,16 +726,22 @@ impl WindowShare {
             && self.remote_participant_count() > 0
     }
 
-    /// Whether `writer`'s departure ends the whole share: the `LegacyExclusive`
-    /// writer in `SingleController`, or the local owner in a shared window it
-    /// does not go on without ([`WindowShare::outlives_owner`]). A remote
-    /// participant leaving only removes itself (feature 015 T019).
+    /// Whether `writer`'s departure ends the whole share: it is the owner's,
+    /// and the share does not go on without it
+    /// ([`WindowShare::outlives_owner`]). A remote participant leaving only
+    /// removes itself (feature 015 T019).
+    fn ends_with(&self, writer: &SharedWriter) -> bool {
+        self.is_owner_connection(writer) && !self.outlives_owner()
+    }
+
+    /// Whether `writer` is the window's owner: the `LegacyExclusive` writer in
+    /// `SingleController`, or the local owner in a shared window, whoever
+    /// started the share.
     fn is_owner_connection(&self, writer: &SharedWriter) -> bool {
         match &self.control {
             ControlState::LegacyExclusive { writer: w } => Arc::ptr_eq(w, writer),
             ControlState::FreeForAll => {
-                !self.outlives_owner()
-                    && self.local_participant().is_some_and(|p| Arc::ptr_eq(&p.writer, writer))
+                self.local_participant().is_some_and(|p| Arc::ptr_eq(&p.writer, writer))
             }
         }
     }
@@ -3569,7 +3575,8 @@ async fn claim_window(
     }
 }
 
-/// Release a window's share only if `writer` is still its OWNER connection. The
+/// Release a window's share only if `writer` is still its OWNER connection and
+/// the share ends with it ([`WindowShare::ends_with`]). The
 /// `SharedWriter` Arc is the connection's identity token: a stale disconnect from a
 /// client already superseded by a newer owner must not evict it — doing so makes
 /// the window look unconnected and triggers a duplicate respawn. In `SingleController`
@@ -3582,7 +3589,7 @@ fn release_window_if_owned(
     window_id: WindowId,
     writer: &SharedWriter,
 ) -> bool {
-    if shares.get(&window_id).is_some_and(|share| share.is_owner_connection(writer)) {
+    if shares.get(&window_id).is_some_and(|share| share.ends_with(writer)) {
         shares.remove(&window_id);
     }
     shares.is_empty()
@@ -3923,8 +3930,7 @@ fn resolve_window_detach(
         .get(&window_id)
         .and_then(|share| share.participant_for_writer(writer))
         .map(|p| p.identity.clone());
-    let is_owner = shares.get(&window_id).is_some_and(|share| share.is_owner_connection(writer));
-    if is_owner {
+    if shares.get(&window_id).is_some_and(|share| share.ends_with(writer)) {
         let released_controller =
             shares.get(&window_id).and_then(|s| s.controller_identity().cloned());
         // Remote participants only, for the reason given where a mode change
