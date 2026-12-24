@@ -9,7 +9,7 @@
 //! paint path (a solid-quad overlay) consumes these rects; the logic here
 //! stays renderer-independent so it can be exercised by `#[gpui::test]`.
 
-use crate::layout::{LayoutNode, PaneId, Rect, SplitDirection};
+use crate::layout::{LayoutNode, PaneId, Rect, SplitDirection, clamp_ratio, first_leaf};
 
 /// Divider line thickness in pixels.
 pub const DIVIDER_THICKNESS: f32 = 1.0;
@@ -17,12 +17,6 @@ pub const DIVIDER_THICKNESS: f32 = 1.0;
 /// Hit-test tolerance: a mouse within this many pixels of a divider counts as
 /// "on the divider" for drag purposes.
 pub const HIT_TOLERANCE: f32 = 4.0;
-
-/// Minimum split ratio a drag may produce (mirrors the layout tree clamp).
-const MIN_DRAG_RATIO: f32 = 0.1;
-
-/// Maximum split ratio a drag may produce (mirrors the layout tree clamp).
-const MAX_DRAG_RATIO: f32 = 0.9;
 
 /// A divider between two pane groups, positioned in pixel coordinates.
 #[derive(Debug, Clone, Copy)]
@@ -70,10 +64,7 @@ pub fn hit_test_divider(dividers: &[Divider], mouse_x: f32, mouse_y: f32) -> Opt
 
 /// Create a [`DividerDrag`] from a divider and its parent viewport.
 pub fn start_drag(divider: &Divider, _viewport: Rect) -> DividerDrag {
-    let (parent_extent, parent_origin) = match divider.direction {
-        SplitDirection::Horizontal => (divider.parent_rect.width, divider.parent_rect.x),
-        SplitDirection::Vertical => (divider.parent_rect.height, divider.parent_rect.y),
-    };
+    let (parent_extent, parent_origin) = divider.parent_rect.along(divider.direction);
 
     DividerDrag {
         first_pane: divider.first_pane,
@@ -89,78 +80,52 @@ pub fn start_drag(divider: &Divider, _viewport: Rect) -> DividerDrag {
 /// `mouse_pos` is the x or y coordinate depending on direction. The result is
 /// clamped to `[0.1, 0.9]` so a drag can never collapse a pane to zero.
 pub fn drag_ratio(drag: &DividerDrag, mouse_pos: f32) -> f32 {
-    if drag.parent_extent <= 0.0 {
+    ratio_at(drag.parent_extent, drag.parent_origin, mouse_pos)
+}
+
+/// The split ratio a drag to `mouse_pos` asks for, in a parent that runs
+/// `parent_extent` from `parent_origin` along the split's axis.
+///
+/// Shared by pane and workspace divider drags. The result is clamped by
+/// [`clamp_ratio`]; a parent with no extent has no meaningful position, so it
+/// answers an even split.
+#[must_use]
+pub fn ratio_at(parent_extent: f32, parent_origin: f32, mouse_pos: f32) -> f32 {
+    if parent_extent <= 0.0 {
         return 0.5;
     }
-    let relative = mouse_pos - drag.parent_origin;
-    (relative / drag.parent_extent).clamp(MIN_DRAG_RATIO, MAX_DRAG_RATIO)
+    let relative = mouse_pos - parent_origin;
+    clamp_ratio(relative / parent_extent)
 }
 
-// ---------------------------------------------------------------------------
-// Internals
-// ---------------------------------------------------------------------------
-
-/// Recursively collect dividers from the layout tree.
-fn collect_dividers_inner(node: &LayoutNode, rect: Rect, out: &mut Vec<Divider>) {
-    let LayoutNode::Split { direction, ratio, first, second } = node else {
-        return;
-    };
-
-    let (r1, r2) = split_rects(rect, *direction, *ratio);
-
-    // The divider sits between the two sub-rects.
-    let divider_rect = divider_rect_between(&r1, *direction);
-    out.push(Divider {
-        rect: divider_rect,
-        direction: *direction,
-        parent_rect: rect,
-        first_pane: first_leaf_of(first),
-        second_pane: first_leaf_of(second),
-    });
-
-    // Recurse into children.
-    collect_dividers_inner(first, r1, out);
-    collect_dividers_inner(second, r2, out);
-}
-
-/// Compute the first leaf pane ID in a subtree (depth-first).
-fn first_leaf_of(node: &LayoutNode) -> PaneId {
-    match node {
-        LayoutNode::Leaf(id) => *id,
-        LayoutNode::Split { first, .. } => first_leaf_of(first),
+/// The pointer target around a divider line: the line grown by
+/// [`HIT_TOLERANCE`] on every side.
+#[must_use]
+pub fn hit_rect(line: &Rect) -> Rect {
+    Rect {
+        x: line.x - HIT_TOLERANCE,
+        y: line.y - HIT_TOLERANCE,
+        width: line.width + HIT_TOLERANCE * 2.0,
+        height: line.height + HIT_TOLERANCE * 2.0,
     }
 }
 
-/// Divide a rect into two sub-rects along the given direction.
-fn split_rects(rect: Rect, direction: SplitDirection, ratio: f32) -> (Rect, Rect) {
-    match direction {
-        SplitDirection::Horizontal => {
-            let left_w = rect.width * ratio;
-            let first = Rect { x: rect.x, y: rect.y, width: left_w, height: rect.height };
-            let second = Rect {
-                x: rect.x + left_w,
-                y: rect.y,
-                width: rect.width - left_w,
-                height: rect.height,
-            };
-            (first, second)
-        }
-        SplitDirection::Vertical => {
-            let top_h = rect.height * ratio;
-            let first = Rect { x: rect.x, y: rect.y, width: rect.width, height: top_h };
-            let second = Rect {
-                x: rect.x,
-                y: rect.y + top_h,
-                width: rect.width,
-                height: rect.height - top_h,
-            };
-            (first, second)
-        }
-    }
+/// Whether the pointer is on a divider `line`: inside [`hit_rect`], far
+/// edges included.
+#[must_use]
+pub fn hits(line: &Rect, mouse_x: f32, mouse_y: f32) -> bool {
+    let expanded = hit_rect(line);
+    mouse_x >= expanded.x
+        && mouse_x <= expanded.x + expanded.width
+        && mouse_y >= expanded.y
+        && mouse_y <= expanded.y + expanded.height
 }
 
-/// Compute the pixel rect of a divider on the boundary of `r1`.
-fn divider_rect_between(r1: &Rect, direction: SplitDirection) -> Rect {
+/// The pixel rect of the divider line of a split, given its first child's
+/// rect `r1`: a [`DIVIDER_THICKNESS`] line centred on the seam, for pane and
+/// workspace splits alike.
+#[must_use]
+pub fn divider_rect_between(r1: &Rect, direction: SplitDirection) -> Rect {
     let half = DIVIDER_THICKNESS / 2.0;
     match direction {
         SplitDirection::Horizontal => {
@@ -176,19 +141,36 @@ fn divider_rect_between(r1: &Rect, direction: SplitDirection) -> Rect {
     }
 }
 
+// ---------------------------------------------------------------------------
+// Internals
+// ---------------------------------------------------------------------------
+
+/// Recursively collect dividers from the layout tree.
+fn collect_dividers_inner(node: &LayoutNode, rect: Rect, out: &mut Vec<Divider>) {
+    let LayoutNode::Split { direction, ratio, first, second } = node else {
+        return;
+    };
+
+    let (r1, r2) = rect.split(*direction, *ratio);
+
+    // The divider sits between the two sub-rects.
+    let divider_rect = divider_rect_between(&r1, *direction);
+    out.push(Divider {
+        rect: divider_rect,
+        direction: *direction,
+        parent_rect: rect,
+        first_pane: first_leaf(&**first),
+        second_pane: first_leaf(&**second),
+    });
+
+    // Recurse into children.
+    collect_dividers_inner(first, r1, out);
+    collect_dividers_inner(second, r2, out);
+}
+
 /// Check if a mouse position is within hit-test tolerance of a divider.
 fn is_within_divider(divider: &Divider, mouse_x: f32, mouse_y: f32) -> bool {
-    let r = &divider.rect;
-    let expanded = Rect {
-        x: r.x - HIT_TOLERANCE,
-        y: r.y - HIT_TOLERANCE,
-        width: r.width + HIT_TOLERANCE * 2.0,
-        height: r.height + HIT_TOLERANCE * 2.0,
-    };
-    mouse_x >= expanded.x
-        && mouse_x <= expanded.x + expanded.width
-        && mouse_y >= expanded.y
-        && mouse_y <= expanded.y + expanded.height
+    hits(&divider.rect, mouse_x, mouse_y)
 }
 
 #[cfg(test)]
