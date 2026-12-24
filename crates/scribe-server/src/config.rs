@@ -377,7 +377,8 @@ impl CurrentConfig {
     /// clipboard policy the file tightens, and put every other setting back
     /// to its default until the next reload. The caller looks again shortly
     /// through [`Self::settle`]. The client's live reload treats the same
-    /// file the same way.
+    /// file the same way. Where no config of the user's is in force there is
+    /// nothing to wait for ([`Self::waits_for_a_second_look`]).
     pub fn reload(&self) -> Result<Reload, ScribeError> {
         use std::sync::atomic::Ordering;
 
@@ -389,15 +390,37 @@ impl CurrentConfig {
                 self.file_seen.store(true, Ordering::SeqCst);
                 scribe_common::config::parse_config(&text, path)
             }
-            Ok(ConfigText::Blank) => return Ok(Reload::Unsettled(attempt)),
-            Ok(ConfigText::Absent) if self.file_seen.load(Ordering::SeqCst) => {
-                return Ok(Reload::Unsettled(attempt));
+            Ok(found @ (ConfigText::Blank | ConfigText::Absent)) => {
+                let gone = matches!(found, ConfigText::Absent);
+                if self.waits_for_a_second_look(gone) {
+                    return Ok(Reload::Unsettled(attempt));
+                }
+                self.file_seen.store(!gone, Ordering::SeqCst);
+                Ok(scribe_common::config::ScribeConfig::default())
             }
-            // Never was a file: still the defaults, as at startup.
-            Ok(ConfigText::Absent) => Ok(scribe_common::config::ScribeConfig::default()),
             Err(error) => Err(error),
         };
         self.replace_with(loaded).map(Reload::Applied)
+    }
+
+    /// Whether a reload that found the file empty, or `gone`, leaves the
+    /// config in force and looks again, or takes it as the defaults now.
+    ///
+    /// It waits when there is a config of the user's in force to protect
+    /// from a save caught half way. There is none in two cases, and those
+    /// are the defaults at once, as at startup: a server that never had a
+    /// file and still finds none, and a server on the fail-closed fallback.
+    /// On the fallback the user's way out of a file that would not parse may
+    /// well be to empty or delete it, and the connection that makes the
+    /// server look again is waiting for its answer: told to wait, it would
+    /// be welcomed with the fallback's notice and capabilities, and the
+    /// defaults would follow a moment later with the old reason still
+    /// stored.
+    fn waits_for_a_second_look(&self, gone: bool) -> bool {
+        if self.fallback_error().is_some() {
+            return false;
+        }
+        !gone || self.file_seen.load(std::sync::atomic::Ordering::SeqCst)
     }
 
     /// Wait for the right to apply the config to the running server.
@@ -890,6 +913,29 @@ enabled = true
             reload.join().unwrap();
         });
         assert_eq!(current.get().scrollback_lines, 77);
+    }
+
+    /// On the fail-closed fallback an emptied or deleted file is the defaults
+    /// at once, with no second look: there is no config of the user's in
+    /// force to protect, and whoever made the server look again is waiting
+    /// to be told what it runs on.
+    #[test]
+    fn on_the_fallback_an_emptied_or_deleted_file_is_the_defaults_at_once() {
+        for emptied in [true, false] {
+            let dir = ScratchDir::new();
+            std::fs::write(dir.config_path(), "[terminal\nscrollback_lines = \n").unwrap();
+            let current = CurrentConfig::load_from(Some(dir.config_path()));
+            assert!(current.fallback_error().is_some(), "a broken file is the fallback");
+
+            if emptied {
+                std::fs::write(dir.config_path(), "").unwrap();
+            } else {
+                std::fs::remove_file(dir.config_path()).unwrap();
+            }
+            assert!(matches!(current.reload(), Ok(Reload::Applied(_))), "emptied={emptied}");
+            assert!(current.fallback_error().is_none(), "emptied={emptied}");
+            assert_eq!(current.get().scrollback_lines, ScribeConfig::default().scrollback_lines);
+        }
     }
 
     /// The emptiness that matters is of the text that would be parsed, so a
