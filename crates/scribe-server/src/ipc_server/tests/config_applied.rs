@@ -654,3 +654,24 @@ async fn a_reload_that_meets_the_second_look_is_applied_after_it_and_wins() {
         assert_eq!(server.config.get().scrollback_lines, 77);
     }
 }
+
+/// A user whose `config.toml` would not parse empties it and reconnects. The
+/// `Hello` makes the server look at the file again, and an empty file on the
+/// fallback is the defaults there and then: the `Welcome` carries no fallback
+/// notice and the server is off the fallback before it answers. The look
+/// used to be put off for a moment, as it is for a server running a real
+/// config, so the client was welcomed onto the fallback it had just fixed.
+// @lat: [[server#Configuration#Startup fallback]]
+#[tokio::test]
+async fn a_hello_after_the_broken_file_was_emptied_is_welcomed_off_the_fallback() {
+    let _switch = crate::github_ci::SWITCH_TEST_LOCK.lock().await;
+    let file = ConfigFile::new(BROKEN);
+    let server = server_on(file.loaded(), new_window_shares());
+    assert!(server.config.fallback_error().is_some(), "started on the fallback");
+
+    file.write("");
+    assert_eq!(welcome_notice_for(&server, &ControllerIdentity::Local).await, None);
+    assert!(server.config.fallback_error().is_none());
+    let default_depth = crate::config::ScribeConfig::default().scrollback_lines;
+    assert_eq!(server.config.get().scrollback_lines, default_depth);
+}
