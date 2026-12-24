@@ -695,7 +695,19 @@ The tracker receives both live transitions and takes a fresh single-consumer eve
 
 #### Waiting on Git never holds the running check
 
-With the repository map held, as a rescan inside a slow `git` holds it, a queued registration, a queued sweep and a queued stop each leave `is_running` and the receiver hand-off answering at once.
+With the repository map held by someone slow to let go, a queued registration, a queued sweep and a queued stop each leave `is_running` and the receiver hand-off answering at once.
+
+#### Git runs outside the repository map
+
+A push made after a repository is entered and before its baseline is in is reported once the baseline is installed.
+
+The first test registers a repository in two steps, checks the map is free in between, pushes, sees nothing reported for four debounce periods, installs the baseline and receives the push as a same-OID generation. The second pins the registration number: a baseline taken for a registration that was released and made again is not installed into the new one, and a baseline that cannot be taken removes the entry it was for.
+
+#### Git has a deadline
+
+A command returns its status and both streams however much it prints, and one past its deadline is killed with everything it started.
+
+The second test runs a shell that starts a 60 s `sleep` holding both pipes and waits on it, with a 500 ms deadline: the call returns without output inside ten seconds and the `sleep` is gone, which a kill of the shell alone would not achieve. Linux only, because it reads `/proc`.
 
 #### Loose refs emit pushed head
 
