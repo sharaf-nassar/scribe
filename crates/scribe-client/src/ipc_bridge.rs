@@ -1859,6 +1859,25 @@ impl IpcSink {
         self.pending_creates.lock().unwrap_or_else(PoisonError::into_inner).origin_uncertain = true;
     }
 
+    /// A new connection is about to say Hello: trust arrival order again,
+    /// provided no create from an earlier stream is still unanswered.
+    ///
+    /// [`Self::invalidate_pending_create_origin`] latches every time a stream
+    /// ends, and nothing used to clear it, so after its first reconnect (a
+    /// server upgrade is one) a local window never again believed the origin
+    /// of an answer that names no request. What made the order unprovable is
+    /// a request still queued whose answer may have been lost with the old
+    /// stream: it would be claimed by the next answer, which belongs to a
+    /// later request. With nothing queued there is no such request, and the
+    /// first create of the new connection starts a queue whose order holds.
+    /// While one is still queued the latch stays.
+    pub fn renew_create_origin(&self) {
+        let mut pending = self.pending_creates.lock().unwrap_or_else(PoisonError::into_inner);
+        if pending.requests.is_empty() {
+            pending.origin_uncertain = false;
+        }
+    }
+
     /// Attaches `session_ids` at `dimensions`, switching which sessions stream
     /// `PtyOutput`. Used when a tab shortcut changes the focused tab.
     ///
@@ -3249,6 +3268,34 @@ mod tests {
             Some((PendingCreate::Tab(None), Some(true)))
         ));
         assert!(sink.claim_pending_create().is_none());
+    }
+
+    // @lat: [[test#GPUI IPC Bridge#Named create answers take their own request]]
+    #[test]
+    fn a_new_connection_trusts_arrival_order_again_once_nothing_is_unanswered() {
+        let (out_tx, _out_rx) = outbound_channel();
+        let sink = IpcSink::new(out_tx);
+        // A create was written and its stream ended before the answer came.
+        sink.create_session(named_launch("lost", true)).unwrap();
+        sink.invalidate_pending_create_origin();
+
+        // The redial cannot tell which answer the old stream lost. The
+        // leftover is claimed by the next answer that names nothing, which
+        // belongs to a later request, so no origin is taken on trust yet.
+        sink.renew_create_origin();
+        sink.create_session(named_launch("after", false)).unwrap();
+        assert!(matches!(sink.claim_pending_create(), Some((PendingCreate::Tab(None), None))));
+        assert!(matches!(sink.claim_pending_create(), Some((PendingCreate::Tab(None), None))));
+
+        // This stream ends with nothing unanswered, so its successor starts
+        // with a queue whose order holds. The latch used to stay for good.
+        sink.invalidate_pending_create_origin();
+        sink.renew_create_origin();
+        sink.create_session(named_launch("fresh", true)).unwrap();
+        assert!(matches!(
+            sink.claim_pending_create(),
+            Some((PendingCreate::Tab(None), Some(true)))
+        ));
     }
 
     // @lat: [[test#GPUI IPC Bridge#Named create answers take their own request]]

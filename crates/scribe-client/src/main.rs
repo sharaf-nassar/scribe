@@ -18316,7 +18316,9 @@ where
 ///
 /// - [`ConnectionScoped`] is replaced whole: the negotiated capabilities and
 ///   the agent-activity set.
-/// - The sink waits for this connection's `Welcome` before it lets input out.
+/// - The sink waits for this connection's `Welcome` before it lets input out,
+///   and trusts create answers by arrival order again unless a create from
+///   the old stream is still unanswered.
 /// - The lost-control banner and the sever reason are retired. Both were
 ///   delivered on the old stream, and the server says so again, right after
 ///   `Welcome`, on every connection that lands on a window someone else
@@ -18332,6 +18334,7 @@ fn begin_connection(ctx: &IpcThread) {
     *ctx.shared.connection.lock().unwrap_or_else(std::sync::PoisonError::into_inner) =
         ConnectionScoped::default();
     ctx.sink.reset_session_controls();
+    ctx.sink.renew_create_origin();
     if let Ok(mut remote) = ctx.shared.remote.lock() {
         remote.retire_link();
     }
