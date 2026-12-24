@@ -58,6 +58,22 @@ fn reopen_env_keeps_only_a_remote_windows_dial_variables() {
 
 // @lat: [[test#GPUI Client Headless Suites#Remote windows reopen after an update]]
 #[test]
+fn a_postinst_record_reopens_the_window_it_names() {
+    // The same file tests/install/postinst-regressions.sh requires `postinst`
+    // to write for a process launched with these variables.
+    let record = include_str!("../../../../tests/install/fixtures/remote-reopen-record");
+    assert_eq!(
+        super::reopen_env(record.lines()),
+        Some(vec![
+            ("SCRIBE_LAN_DIAL".to_owned(), "peer:46062".to_owned()),
+            ("SCRIBE_REMOTE_NAME".to_owned(), "desk".to_owned()),
+            ("SCRIBE_REMOTE_WINDOW".to_owned(), "00000000-0000-0000-0000-000000000001".to_owned()),
+        ])
+    );
+}
+
+// @lat: [[test#GPUI Client Headless Suites#Remote windows reopen after an update]]
+#[test]
 fn reopen_records_are_claimed_once() {
     let dir = std::env::temp_dir().join(format!("scribe-remote-reopen-{}", std::process::id()));
     let windows = vec![
