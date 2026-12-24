@@ -7370,7 +7370,7 @@ fn commit_transferred_sessions(
     let mut rehomed = Vec::with_capacity(moved.len());
     for &session_id in &moved {
         if let Some(session) = sessions.get_mut(&session_id) {
-            rehome_session(session, (target_window, target_workspace), &viewers);
+            rehome_session(session, (target_window, target_workspace), (&viewers, &[]));
             rehomed.push(session_id);
         }
     }
@@ -7974,17 +7974,20 @@ fn commit_cross_window_move(
 ) -> WorkspaceMoveCommit {
     let mut rehomed =
         Vec::with_capacity(committed.source_sessions.len() + committed.target_sessions.len());
-    for (&session_id, destination) in committed
+    // Each moved session with the window it goes to, and the participants
+    // of the window it leaves and of the one it joins, in that order.
+    let outbound = (target_window_id, (&source_viewers, &target_viewers));
+    let inbound = (source_window, (&target_viewers, &source_viewers));
+    for (&session_id, (destination, (left, joined))) in committed
         .source_sessions
         .iter()
-        .map(|session_id| (session_id, target_window_id))
-        .chain(committed.target_sessions.iter().map(|session_id| (session_id, source_window)))
+        .map(|session_id| (session_id, outbound))
+        .chain(committed.target_sessions.iter().map(|session_id| (session_id, inbound)))
     {
         if let Some(session) = sessions.get_mut(&session_id) {
             // A cross-window tab move re-files its sessions afterwards, in
             // `commit_workspace_move`; every other move keeps the workspace.
-            let viewers = source_viewers.iter().chain(&target_viewers);
-            rehome_session(session, (destination, None), viewers);
+            rehome_session(session, (destination, None), (left, joined));
             rehomed.push(session_id);
         }
     }
@@ -8005,21 +8008,28 @@ fn commit_cross_window_move(
 
 /// Sever every route a moved session had into the window it just left.
 ///
-/// Both windows' participants are passed for every moved session so a swap is
-/// symmetric without tracking direction: the leaving side's sinks go, and a
-/// participant the session was never attached to is a no-op. The resize
+/// `left` are the participants of the window the session left and `joined`
+/// those of the window it is in now. Sinks are taken from both: the leaving
+/// side's go, and a participant the session was never attached to is a no-op.
+/// Only the window it left is told that it can no longer answer the
+/// session's clipboard requests. The session's reader resolves the window to
+/// ask per request, so by the time it reads that notice it may already have
+/// sent a prompt to the new window's controller; a notice naming that
+/// controller would deny the prompt it had just been shown. The resize
 /// pacer's pending size is dropped unconditionally — unlike a detach, which
 /// keeps it while other sinks remain — because it belongs to a report from the
 /// window the session just left, and maturing it would resize the session out
 /// from under its new window's authoritative grid.
-fn sever_moved_session_routes<'a>(
+fn sever_moved_session_routes(
     session: &LiveSession,
-    viewers: impl IntoIterator<Item = &'a TransferViewer>,
+    (left, joined): (&[TransferViewer], &[TransferViewer]),
 ) {
     {
         let mut sinks = lock_sinks(&session.handles.client_writer);
-        for (writer, _) in viewers {
+        for (writer, _) in left.iter().chain(joined) {
             sinks.detach(writer);
+        }
+        for (writer, _) in left {
             // The session answers to another window's controller now.
             tell_clipboard_addressee_gone(session, writer);
         }
@@ -8041,17 +8051,17 @@ fn sever_moved_session_routes<'a>(
 /// under `workspace` when the move minted or changed one, revokes any mobile
 /// input lease (and petition) raised against the old ownership, and severs
 /// the routes into the window it left ([`sever_moved_session_routes`]).
-/// `viewers` are the participants of every window the session may have been
-/// attached through.
+/// `viewers` are the participants of the window it left and of the window it
+/// joined, in that order.
 ///
 /// Runs under the caller's `live_sessions` write guard, strictly after the
 /// workspace-manager commit point; it takes only the session's own
 /// synchronous locks and cannot refuse. A same-window tab move is not a
 /// re-home and must not call this: its routes and lease stay.
-fn rehome_session<'a>(
+fn rehome_session(
     session: &mut LiveSession,
     (window, workspace): (WindowId, Option<WorkspaceId>),
-    viewers: impl IntoIterator<Item = &'a TransferViewer>,
+    viewers: (&[TransferViewer], &[TransferViewer]),
 ) {
     session.env_window_id = window;
     if let Some(workspace) = workspace {
@@ -21245,7 +21255,7 @@ mod tests {
         target_window: WindowId,
         workspaces: [WorkspaceId; 4],
         sessions: [SessionId; 4],
-        _slaves: Vec<std::os::fd::OwnedFd>,
+        slaves: Vec<std::os::fd::OwnedFd>,
     }
 
     fn fixture_tree(items: &[(WorkspaceId, SessionId)]) -> WorkspaceTreeNode {
@@ -21359,7 +21369,7 @@ mod tests {
             target_window,
             workspaces,
             sessions,
-            _slaves: handoff.slaves,
+            slaves: handoff.slaves,
         }
     }
 

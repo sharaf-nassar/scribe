@@ -490,6 +490,18 @@ fn clipboard_read_prompted(frame: &ServerMessage) -> Option<scribe_common::proto
     }
 }
 
+/// The id of the next clipboard read prompt sent down `connection`.
+async fn next_clipboard_read_prompt(
+    connection: &mut tokio::io::ReadHalf<tokio::net::UnixStream>,
+) -> scribe_common::protocol::PromptId {
+    loop {
+        let frame: ServerMessage = read_message(connection).await.unwrap();
+        if let Some(prompt) = clipboard_read_prompted(&frame) {
+            return prompt;
+        }
+    }
+}
+
 /// Read the program's side until it holds `wanted` OSC 52 replies, and
 /// require every one of them to be empty.
 async fn expect_empty_clipboard_replies(
@@ -679,4 +691,64 @@ async fn a_handoff_carries_the_applied_cell_size_not_an_unapplied_report() {
         (session.cell_width, session.cell_height),
         "the cells handed off are not the PTY's"
     );
+}
+
+/// A re-home tells the window a session LEFT that it can no longer answer the
+/// session's clipboard requests, and only that window. It used to tell both.
+/// The reader resolves whom to ask per request, so a read raised around the
+/// move was sent to the new window's controller and then denied by the notice
+/// naming that same controller: the program got an empty reply and the user
+/// a dialog that did nothing. Here the reader holds the read, parked on the
+/// `Term`, until the move has committed and the new window has attached.
+// @lat: [[server#Sessions#Clipboard Gating#Only the addressee answers]]
+#[tokio::test]
+async fn a_rehome_does_not_cancel_a_prompt_sent_to_the_window_it_moved_into() {
+    let mut fixture = move_fixture(2, [None; 4]).await;
+    let id = fixture.sessions[0];
+    fixture.target_writer.queue().set_capability(Cap::ClipboardGating, true);
+    let fd = fixture.slaves.first().unwrap().try_clone().unwrap();
+    let mut attributes = rustix::termios::tcgetattr(&fd).unwrap();
+    attributes.make_raw();
+    rustix::termios::tcsetattr(&fd, rustix::termios::OptionalActions::Now, &attributes).unwrap();
+    let mut program = scribe_pty::async_fd::AsyncPtyFd::new(fd).unwrap();
+    let term = {
+        let sessions = fixture.server.live_sessions.read().await;
+        let policy = scribe_common::config::ClipboardPolicyConfig {
+            read_mode: scribe_common::config::ClipboardMode::Prompt,
+            ..scribe_common::config::ClipboardPolicyConfig::default()
+        };
+        let refresh = ClipboardCommand::RefreshPolicy { policy };
+        assert!(sessions[&id].clipboard_command_tx.send(refresh).is_ok());
+        Arc::clone(&sessions[&id].handles.term)
+    };
+
+    // The reader takes the read off the PTY and waits for the Term to parse it.
+    let busy_term = term.lock().await;
+    program.write_all(b"\x1b]52;c;?\x07").await.unwrap();
+    tokio::time::sleep(Duration::from_millis(150)).await;
+
+    // The session swaps into the other window, whose client attaches it.
+    let moved = fixture.run(301, 2, WorkspaceMoveOperation::Swap).await;
+    assert_eq!(moved.result, WorkspaceMoveResult::Moved);
+    attach_sole_sink(&fixture.server.live_sessions.read().await[&id], &fixture.target_writer);
+    drop(busy_term);
+
+    let prompt = timeout(LIMIT, next_clipboard_read_prompt(&mut fixture.target_read))
+        .await
+        .expect("the new window's controller was not asked");
+    assert!(program_hears_nothing(&mut program).await, "the prompt was answered for its user");
+
+    // And it is still theirs to answer.
+    let mut controller = ClientDispatchContext {
+        server: &fixture.server,
+        writer: &fixture.target_writer,
+        window_id: fixture.target_window,
+        is_remote: false,
+    };
+    let deny = ClientMessage::ClipboardPromptResponse {
+        request_id: prompt,
+        decision: scribe_common::protocol::ClipboardDecision::DenyOnce,
+    };
+    dispatch_message(deny, &mut controller).await;
+    expect_empty_clipboard_replies(&mut program, 1).await;
 }
