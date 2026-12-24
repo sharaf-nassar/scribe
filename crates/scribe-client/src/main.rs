@@ -3393,14 +3393,8 @@ impl TerminalView {
         if self.shared.remote_target.is_some() {
             return;
         }
-        let (board_pins, lane_pins, board_heights, board_text_scale) = self
-            .shared
-            .beads_boards
-            .lock()
-            .map(|boards| {
-                (boards.pinned(), boards.lane_pinned(), boards.heights(), boards.text_scale_steps())
-            })
-            .unwrap_or_default();
+        let board_furniture =
+            self.shared.beads_boards.lock().map(|boards| boards.furniture()).unwrap_or_default();
         let geometry = geometry_from_bounds(
             monitor::window_origin_is_exposed(window).then_some(bounds.origin),
             bounds.size,
@@ -3417,15 +3411,11 @@ impl TerminalView {
         // brings the new level through the same equality check that arms the
         // debounce for a move or a resize, and there is no second write path.
         .at_zoom(self.zoom.level())
-        // Pinned boards ride the same capture as the zoom level: a pin is
-        // per-window state the user chose, and the record is the only place it
-        // survives a quit.
-        .with_pinned_boards(board_pins)
-        // Pinned lanes, non-default heights, and text scale ride the same
-        // capture: all are board furniture restored with this window.
-        .with_pinned_lanes(lane_pins)
-        .with_board_heights(board_heights)
-        .at_board_text_scale(board_text_scale);
+        // Board furniture (pins, pinned lanes, non-default heights, text
+        // scale) rides the same capture as the zoom level: it is per-window
+        // state the user chose, and the record is the only place it survives
+        // a quit.
+        .with_boards(board_furniture);
         if !geometry_size_is_sane(&geometry) || self.restore.geometry.as_ref() == Some(&geometry) {
             return;
         }
@@ -7228,10 +7218,7 @@ impl TerminalView {
         tracing::info!(%window_id, "adopting the assigned window's saved geometry");
         let level = geometry.zoom;
         if let Ok(mut boards) = self.shared.beads_boards.lock() {
-            boards.restore_pins(geometry.beads_pinned.iter().copied());
-            boards.restore_lane_pins(geometry.beads_lane_pinned.iter().copied());
-            boards.restore_heights(geometry.beads_heights.iter().copied());
-            boards.restore_text_scale_steps(geometry.beads_text_scale_steps);
+            boards.restore(&geometry.boards());
         }
         self.restore.adopt_geometry_record(geometry);
         // This process built its font before it knew which window it was
@@ -17694,10 +17681,7 @@ fn open_window(
     if let Some(geometry) = cold_start.geometry.as_ref()
         && let Ok(mut boards) = shared.beads_boards.lock()
     {
-        boards.restore_pins(geometry.beads_pinned.iter().copied());
-        boards.restore_lane_pins(geometry.beads_lane_pinned.iter().copied());
-        boards.restore_heights(geometry.beads_heights.iter().copied());
-        boards.restore_text_scale_steps(geometry.beads_text_scale_steps);
+        boards.restore(&geometry.boards());
     }
     // Restored geometry wins over the grid-derived startup size. Non-X11
     // platforms receive its bounds and state in GPUI's creation options; X11
