@@ -2388,7 +2388,7 @@ shell syntax, an oversized number and another process of the same user gets
 only the real client signalled (with `kill` wrapped so the case sees every
 signal and forwards none that would be dangerous), that the list is read as
 numbers from a regular file only, the order of `cold_restart_server`'s
-steps against stubbed `systemctl`, `pkill` and `pgrep`, and the Vulkan-less upgrade guard: a failed probe
+steps against stubbed `systemctl`, `pkill` and `pgrep`, and the Vulkan-less upgrade guard, which must ignore a client copy left in the user's state directory or reached through a symlink and restore only from the root-owned stash: a failed probe
 restores the preinst stash, leaves a running session alive, emits a warning,
 and disables relaunch. A stubborn predecessor fixture records the real PID,
 start time, and executable hash, then requires the bounded retirement helper to
