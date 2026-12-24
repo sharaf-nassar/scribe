@@ -28,6 +28,9 @@ pub mod state;
 pub mod values;
 pub mod window;
 
+#[cfg(test)]
+mod write_pin_tests;
+
 pub use window::{
     SettingsWindow, open_settings_window, recenter_settings_window, serve_settings_singleton,
 };
