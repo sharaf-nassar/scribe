@@ -199,7 +199,9 @@ __scribe_json_escape() {
 			$'\r') out+='\r' ;;
 			$'\t') out+='\t' ;;
 			*)
-				hex=$(printf '%d' "'$c")
+				# `#c` is the character's code. A `$(printf '%d' "'$c")`
+				# here forked once per ordinary character of every value.
+				(( hex = #c ))
 				if (( hex < 0x20 )); then
 					out+=$(printf '\\u%04x' "$hex")
 				else

@@ -572,6 +572,84 @@ mod tests {
         );
     }
 
+    /// JSON forbids raw C0 controls, and the fish escaper used to pass
+    /// every one without a short escape straight through. The helper then
+    /// rejected the whole document, so a single exported value carrying
+    /// ESC — a `LESS_TERMCAP_*` colour, a prompt fragment — cost the
+    /// session its baseline and with it every later delta, silently.
+    #[test]
+    fn fish_env_payload_escapes_every_control_character() {
+        let body = format!(
+            "set -gx SCRIBE_PROBE_CONTROLS (printf 'a\\x1b[1mb\\x01c\\x1fd\\x7fe')\n\
+             source '{}'\n",
+            fish_script().display(),
+        );
+        let Some(calls) = record_fish_emits(&body) else {
+            return;
+        };
+
+        let baseline: Vec<_> = calls
+            .iter()
+            .filter(|call| call.argv.iter().any(|arg| arg == "--baseline-ready"))
+            .collect();
+        assert_eq!(baseline.len(), 1, "expected one baseline emit, got {calls:?}");
+        assert_eq!(
+            payload(baseline[0]).added.get("SCRIBE_PROBE_CONTROLS").map(String::as_str),
+            Some("a\u{1b}[1mb\u{1}c\u{1f}d\u{7f}e"),
+            "the value must survive the document it travels in"
+        );
+    }
+
+    /// The shipped zsh integration, read out of `dist/` for the same reason
+    /// as [`fish_script`].
+    fn zsh_script() -> PathBuf {
+        PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../dist/shell-integration/zsh/scribe.zsh")
+    }
+
+    /// The text of one top-level `name() { … }` function in a shell script.
+    fn shell_function<'a>(script: &'a str, name: &str) -> &'a str {
+        let start = script.find(&format!("{name}() {{")).expect("function is defined");
+        let end = script[start..].find("\n}\n").expect("function is closed") + start;
+        &script[start..end + 3]
+    }
+
+    /// The zsh escaper spelled every ordinary character's code through
+    /// `$(printf '%d' …)`, one fork per character of every exported value:
+    /// tens of seconds for a large environment at each shell start. It
+    /// has to stay a pure-builtin loop, and what it produces has to decode
+    /// back to the value, controls and multi-byte characters included.
+    #[test]
+    fn zsh_json_escape_round_trips_without_a_fork_per_character() {
+        let script = std::fs::read_to_string(zsh_script()).expect("read zsh integration");
+        let function = shell_function(&script, "__scribe_json_escape");
+        let forks_per_character = function
+            .lines()
+            .filter(|line| !line.trim_start().starts_with('#'))
+            .any(|line| line.contains("$(printf '%d'"));
+        assert!(!forks_per_character, "the escaper forks once per character again: {function}");
+
+        if !shell_available("zsh") {
+            return;
+        }
+        let value = "a\u{1b}[1mb\u{1}c\u{1f} \"q\" back\\slash\ttab\nline é日";
+        let mut command = Command::new("zsh");
+        command
+            .arg("-f")
+            .arg("-c")
+            .arg(format!("{function}\n__scribe_json_escape \"$SCRIBE_PROBE_VALUE\""))
+            .env("SCRIBE_PROBE_VALUE", value)
+            .stderr(std::process::Stdio::null());
+        seal_child(&mut command);
+        let output = command.output().expect("run zsh");
+        assert!(output.status.success(), "zsh exited with {}", output.status);
+
+        let escaped = String::from_utf8(output.stdout).expect("escaped value is UTF-8");
+        let decoded: String = serde_json::from_str(&format!("\"{escaped}\""))
+            .unwrap_or_else(|e| panic!("escaped value is not a JSON string ({e}): {escaped:?}"));
+        assert_eq!(decoded, value);
+    }
+
     /// Even a well-formed payload is lost if the interpolation is
     /// unquoted: fish drops an argument entirely when the variable is a
     /// zero-element list, which is silent rather than a parse error. The

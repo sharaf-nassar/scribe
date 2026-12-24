@@ -206,12 +206,9 @@ end
 set -g __scribe_env_last_names
 
 # JSON-escape a single string for embedding in a JSON object/array
-# literal. Echoes the escaped form (no surrounding quotes). Only
-# handles the canonical escapes \\, \", \b, \f, \n, \r, \t plus the
-# common controls (whitespace family). Rare 0x00–0x1F codepoints in
-# env values are extremely uncommon; if one slips through and the
-# resulting JSON fails to parse server-side, the helper exits 0
-# silently (FR-009 fail-open).
+# literal. Echoes the escaped form (no surrounding quotes): the
+# canonical escapes \\, \", \b, \f, \n, \r, \t, and `\u00XX` for every
+# other C0 control.
 #
 # Every stage funnels through `string collect` because fish command
 # substitution otherwise yields ZERO elements for an empty string and
@@ -235,6 +232,17 @@ function __scribe_json_escape
     set s (string replace -a \n '\\n' -- "$s" | string collect)
     set s (string replace -a \r '\\r' -- "$s" | string collect)
     set s (string replace -a \t '\\t' -- "$s" | string collect)
+    # JSON forbids raw C0 controls, and the ones without a short escape
+    # do occur in exported values: LESS_TERMCAP_* and prompt fragments
+    # carry ESC. A single one made the helper reject the whole document,
+    # which lost the baseline and with it every later delta for the
+    # session. Guarded, because almost no value has one and the sweep is
+    # one pass per remaining control.
+    if string match -rq '[\x01-\x1f]' -- "$s"
+        for code in 01 02 03 04 05 06 07 0b 0e 0f 10 11 12 13 14 15 16 17 18 19 1a 1b 1c 1d 1e 1f
+            set s (string replace -a (printf "\\x$code") "\\u00$code" -- "$s" | string collect)
+        end
+    end
     printf '%s' (string sub -s 1 -e -1 -- "$s") | string collect --allow-empty
 end
 
