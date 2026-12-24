@@ -731,7 +731,9 @@ With the repository map held by someone slow to let go, a queued registration, a
 
 A push made after a repository is entered and before its baseline is in is reported once the baseline is installed.
 
-The first test registers a repository in two steps, checks the map is free in between, pushes, sees nothing reported for four debounce periods, installs the baseline and receives the push as a same-OID generation. The second pins the registration number: a baseline taken for a registration that was released and made again is not installed into the new one, and a baseline that cannot be taken removes the entry it was for.
+The first test registers a repository in two steps, checks the map is free in between, pushes, sees nothing reported for four debounce periods, installs the baseline and receives the push as a same-OID generation. The second pins the registration number: a baseline taken for a registration that was released and made again is not installed into the new one, so the new registration still waits for its own.
+
+`a_baseline_that_failed_is_taken_by_the_worker_for_everyone_registered` enters a repository, registers it a second time, fails the first registration's baseline, and checks the repository stays entered, the worker takes the baseline, and a push is then reported. `a_baseline_that_keeps_failing_is_retried_with_longer_waits_and_then_given_up` pins the waits (1, 5, 30 s) and, with no worker running, that the repository is released only after the last retry, and never over one failed rescan of a repository that has a baseline.
 
 `the_sweep_resolves_paths_before_it_takes_the_repository_map` hands a symlink to the checkout to the whole sweep, which keeps the repository, and to the half that runs under the map, which does not follow it and releases the repository.
 
