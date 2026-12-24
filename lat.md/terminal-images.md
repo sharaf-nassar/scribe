@@ -931,6 +931,16 @@ advertising, PTY replies, and fan-out at once, including for a session nobody is
 watching. Re-enabling restores nothing: a capable viewer must latch again, so an
 application is never told images came back without a renderer behind them.
 
+A connection keeps what its renderer advertised in `Hello`, and the switch is
+applied each time that capability is read
+([[crates/scribe-server/src/ipc_server.rs#record_image_capabilities]]). So a
+client that connected while the switch was off, as every client does while the
+server is on its config fallback, is told an empty subset in `Welcome` but
+latches on its next attach or create once the switch is on. Recording the
+emptied subset at `Hello` instead left images off in every open window until
+the client reconnected. A session attached throughout still waits for its next
+attach, as the paragraph above says.
+
 Retained bytes belong to each session's PTY reader, which owns the image seam
 alone. [[crates/scribe-server/src/ipc_server.rs#release_images_if_disabled]]
 runs on the reader when the reload broadcast wakes it and calls
