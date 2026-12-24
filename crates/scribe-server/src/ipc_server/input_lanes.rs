@@ -12,6 +12,11 @@
 //! Every job races its session's exit gate, so closing a session discards
 //! what was queued for it.
 //!
+//! A local window's interrupt key clears its session's lane of the typing
+//! that has not started (see [`Sender::Local`]). It still waits behind the
+//! write that has: nothing here reorders bytes within a write, so a Ctrl+C
+//! at a paste the program is not reading follows that paste.
+//!
 //! The connection owns all unstarted writes, so dropping the lanes cancels
 //! them synchronously. A started write finishes on its own (see
 //! [`pty_input::write`]). What happens when a lane fills, a write fails or
@@ -27,7 +32,7 @@ use futures_util::{StreamExt as _, future::BoxFuture, stream::FuturesUnordered};
 use std::io;
 use std::task::{Context, Poll, ready};
 use std::time::Duration;
-use tracing::warn;
+use tracing::{debug, warn};
 
 // Match the desktop outbound queue; count active heads as well as waiting frames.
 const MAX_FRAMES: usize = 1024;
@@ -62,6 +67,13 @@ pub(super) enum Sender {
     /// * **Failed write.** Logged; the lane moves on to its next input.
     /// * **Disconnect.** Admitted input gets [`LOCAL_DRAIN_GRACE`] to reach
     ///   its PTY, then what is still queued is discarded.
+    /// * **Interrupt.** A key that is exactly one of the line discipline's
+    ///   default interrupt, quit, suspend or kill bytes discards the keys and
+    ///   pastes waiting in its lane and takes their place, behind the write
+    ///   that is already running. A user who presses Ctrl+C at a pane that is
+    ///   not responding wants what they typed since thrown away, not run
+    ///   later. It is admitted even by a lane that is refusing input, and
+    ///   ends the refusal.
     Local,
     /// A desktop on another machine.
     ///
@@ -74,10 +86,19 @@ pub(super) enum Sender {
 
 type Write<'a> = BoxFuture<'a, (SessionId, usize, io::Result<()>)>;
 
+/// One job waiting behind its lane's head. Never polled, so it holds nothing.
+struct Queued<'a> {
+    write: Write<'a>,
+    paste_bytes: usize,
+    /// A key or a paste, which an interrupt discards. A focus report is not
+    /// something the user typed and stays.
+    typed: bool,
+}
+
 /// One session's queue behind its running head.
 #[derive(Default)]
 struct Lane<'a> {
-    waiting: VecDeque<Write<'a>>,
+    waiting: VecDeque<Queued<'a>>,
     /// Admitted jobs not yet finished, the running head included.
     frames: usize,
     paste_bytes: usize,
@@ -105,6 +126,20 @@ enum Full {
 /// Whether a connection queues `msg` here instead of dispatching it.
 pub(super) fn is_input(msg: &ClientMessage) -> bool {
     guard(msg).is_ordered_input()
+}
+
+/// Whether `msg` is a key press of one of the bytes a terminal's line
+/// discipline acts on at once by default: interrupt (Ctrl+C), quit (Ctrl+\),
+/// suspend (Ctrl+Z) or kill (Ctrl+U).
+///
+/// Only a frame that is exactly that byte counts. The same byte inside a
+/// longer frame is part of something else: a paste sent as keys, or a mouse
+/// report.
+fn is_interrupt(msg: &ClientMessage) -> bool {
+    matches!(
+        msg,
+        ClientMessage::KeyInput { data, .. } if matches!(data.as_slice(), [0x03 | 0x1c | 0x1a | 0x15])
+    )
 }
 
 impl<'a> Pending<'a> {
@@ -202,6 +237,10 @@ impl<'a> Pending<'a> {
 
     fn push(&mut self, job: Job<'a>, paste_bytes: usize) -> Result<(), Full> {
         let id = job.id;
+        let typed = !matches!(job.msg, ClientMessage::FocusChanged { .. });
+        if self.sender == Sender::Local && is_interrupt(&job.msg) {
+            self.discard_unstarted_typing(id);
+        }
         match self.sender {
             Sender::Remote => {
                 if self.frames >= MAX_FRAMES || self.paste_bytes + paste_bytes > MAX_PASTE_BYTES {
@@ -227,11 +266,35 @@ impl<'a> Pending<'a> {
         lane.frames += 1;
         lane.paste_bytes += paste_bytes;
         if running {
-            lane.waiting.push_back(write);
+            lane.waiting.push_back(Queued { write, paste_bytes, typed });
         } else {
             self.active.push(write);
         }
         Ok(())
+    }
+
+    /// Throw away the keys and pastes waiting in `id`'s lane, for an
+    /// interrupt that is about to join it. The running head is not touched,
+    /// focus reports keep their order, and a lane that was refusing input
+    /// takes it again.
+    fn discard_unstarted_typing(&mut self, id: SessionId) {
+        let Some(lane) = self.lanes.get_mut(&id) else { return };
+        let (mut frames, mut paste_bytes) = (0usize, 0usize);
+        lane.waiting.retain(|queued| {
+            if queued.typed {
+                frames += 1;
+                paste_bytes += queued.paste_bytes;
+            }
+            !queued.typed
+        });
+        lane.frames -= frames;
+        lane.paste_bytes -= paste_bytes;
+        lane.refusing = false;
+        self.frames -= frames;
+        self.paste_bytes -= paste_bytes;
+        if frames > 0 {
+            debug!(%id, frames, "interrupt key discarded the input queued behind a blocked write");
+        }
     }
 
     /// Account for a finished head and start the next job in its lane.
@@ -242,7 +305,7 @@ impl<'a> Pending<'a> {
         lane.frames -= 1;
         lane.paste_bytes -= paste_bytes;
         if let Some(next) = lane.waiting.pop_front() {
-            self.active.push(next);
+            self.active.push(next.write);
         } else {
             self.lanes.remove(&id);
         }
