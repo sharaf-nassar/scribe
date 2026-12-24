@@ -29,6 +29,20 @@ const KILL_GRACE: Duration = Duration::from_millis(500);
 /// once; one inside `git` ends when that call does.
 const WORKER_STOP_GRACE: Duration = Duration::from_secs(2);
 
+/// How long the worker waits before it takes a repository's baseline again,
+/// given how many attempts have failed so far; `None` once it gives up and
+/// the repository is released. The first failure is usually a registration
+/// that ran out of time on a cold cache, which the next attempt does not.
+fn baseline_retry_delay(failures: u32) -> Option<Duration> {
+    match failures {
+        0 => Some(Duration::ZERO),
+        1 => Some(Duration::from_secs(1)),
+        2 => Some(Duration::from_secs(5)),
+        3 => Some(Duration::from_secs(30)),
+        _ => None,
+    }
+}
+
 /// The configured remote whose tracking ref moved to a local branch tip.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct RemoteRepository {
@@ -347,8 +361,19 @@ fn watch_paths(repository: &Repository, native: bool) -> Vec<(PathBuf, Recursive
 }
 
 enum WorkerEvent {
-    Changed { repository: PathBuf, paths: Vec<PathBuf> },
-    Fallback { repository: PathBuf, reason: String },
+    Changed {
+        repository: PathBuf,
+        paths: Vec<PathBuf>,
+    },
+    /// A registration could not take this repository's baseline; the worker
+    /// is to take it.
+    Baseline {
+        repository: PathBuf,
+    },
+    Fallback {
+        repository: PathBuf,
+        reason: String,
+    },
     Stop,
 }
 
@@ -483,6 +508,10 @@ struct WatchedRepository {
     /// The refs as of the last look. `None` from registration until the
     /// baseline, which is taken with the repository map released, is in.
     snapshot: Option<LogicalSnapshot>,
+    /// How many times the baseline could not be taken. Zero with no snapshot
+    /// means the registration that entered the repository is still taking
+    /// it; above zero, the worker is retrying it.
+    baseline_failures: u32,
     backend: WatchBackend,
     /// Tells this registration from an earlier one of the same repository, so
     /// a snapshot taken for one is never installed into the other.
@@ -511,7 +540,7 @@ impl WatchedRepository {
                 WatchBackend::poll(&repository, worker)?
             }
         };
-        Ok(Self { repository, snapshot: None, backend, registration })
+        Ok(Self { repository, snapshot: None, baseline_failures: 0, backend, registration })
     }
 
     fn retain_roots(&mut self, roots: &BTreeSet<PathBuf>) -> bool {
@@ -565,13 +594,15 @@ impl WatchedRepository {
     }
 
     /// First half of a rescan, under the repository map: make sure every path
-    /// is watched and say what to snapshot. `None` while the baseline is
-    /// still being taken; the change is looked at again once it is in.
+    /// is watched and say what to snapshot. `None` while a registration is
+    /// still taking the baseline; the change is looked at again once it is in.
+    /// A baseline that registration failed to take is the worker's to retry,
+    /// and is planned like any rescan.
     fn begin_rescan(
         &mut self,
         worker: &std::sync::mpsc::Sender<WorkerEvent>,
     ) -> Result<Option<RescanPlan>, GitRefWatchError> {
-        if self.snapshot.is_none() {
+        if self.snapshot.is_none() && self.baseline_failures == 0 {
             return Ok(None);
         }
         self.ensure_paths(worker)?;
@@ -582,18 +613,43 @@ impl WatchedRepository {
     }
 
     /// Second half, under the repository map again: report what moved between
-    /// the last look and `next`, and keep `next` as the last look.
+    /// the last look and `next`, and keep `next` as the last look. When `next`
+    /// is the baseline, taken late by the worker, it is compared with itself:
+    /// the refs touched since the watches went in are what it reports, as for
+    /// a change made while a registration was taking the baseline.
     fn finish_rescan(
         &mut self,
         next: LogicalSnapshot,
         changed_paths: Option<&BTreeSet<PathBuf>>,
     ) -> Vec<PushDetected> {
-        let events = self.snapshot.as_ref().map_or_else(Vec::new, |before| {
-            detect_pushes(&self.repository, before, &next, changed_paths)
-        });
+        let before = self.snapshot.as_ref().unwrap_or(&next);
+        let events = detect_pushes(&self.repository, before, &next, changed_paths);
         self.snapshot = Some(next);
+        self.baseline_failures = 0;
         events
     }
+
+    /// A snapshot could not be taken. For a repository that has a baseline
+    /// that is the end of this rescan. For one that does not, the failure is
+    /// counted and the answer is when to try again, or to give up.
+    fn snapshot_failed(&mut self) -> FailedSnapshot {
+        if self.snapshot.is_some() {
+            return FailedSnapshot::OfAWatchedRepository;
+        }
+        self.baseline_failures = self.baseline_failures.saturating_add(1);
+        baseline_retry_delay(self.baseline_failures)
+            .map_or(FailedSnapshot::LastBaselineAttempt, FailedSnapshot::RetryBaseline)
+    }
+}
+
+/// What a snapshot that could not be taken means for its repository.
+enum FailedSnapshot {
+    /// The repository has a baseline; one rescan is lost.
+    OfAWatchedRepository,
+    /// It has none yet: try again after this long.
+    RetryBaseline(Duration),
+    /// It has none and never got one.
+    LastBaselineAttempt,
 }
 
 /// What one due rescan came to.
@@ -602,6 +658,9 @@ enum Rescan {
     /// Not answerable yet: the repository's baseline is still being taken, or
     /// it was registered afresh while Git ran. Looked at again shortly.
     Later,
+    /// The repository has no baseline yet and taking it failed again. Tried
+    /// once more after this long.
+    RetryBaseline(Duration),
     Unregistered,
 }
 
@@ -621,16 +680,34 @@ fn rescan(
     let Some(plan) = plan else {
         return Ok(Rescan::Later);
     };
-    let next = logical_snapshot(&plan.repository)?;
-    Ok(match lock_repositories(repositories).get_mut(key) {
-        Some(watched) if watched.registration == plan.registration => {
-            Rescan::Events(watched.finish_rescan(next, changed_paths))
+    let snapshot = logical_snapshot(&plan.repository);
+    let mut repositories = lock_repositories(repositories);
+    let entered = repositories.contains_key(key);
+    let Some(watched) =
+        repositories.get_mut(key).filter(|entry| entry.registration == plan.registration)
+    else {
+        // Released, or released and registered again, while Git ran. A new
+        // registration has its own baseline, which this snapshot may predate.
+        return match snapshot {
+            Err(error) => Err(error),
+            Ok(_) if entered => Ok(Rescan::Later),
+            Ok(_) => Ok(Rescan::Unregistered),
+        };
+    };
+    let error = match snapshot {
+        Ok(next) => return Ok(Rescan::Events(watched.finish_rescan(next, changed_paths))),
+        Err(error) => error,
+    };
+    match watched.snapshot_failed() {
+        FailedSnapshot::RetryBaseline(delay) => Ok(Rescan::RetryBaseline(delay)),
+        // No baseline after every retry: release it, as a registration that
+        // fails outright does. The next session there registers anew.
+        FailedSnapshot::LastBaselineAttempt => {
+            repositories.remove(key);
+            Err(error)
         }
-        // Released and registered again while Git ran. That registration has
-        // its own baseline, which this snapshot may predate.
-        Some(_) => Rescan::Later,
-        None => Rescan::Unregistered,
-    })
+        FailedSnapshot::OfAWatchedRepository => Err(error),
+    }
 }
 
 type RepositoryMap = Arc<Mutex<HashMap<PathBuf, WatchedRepository>>>;
@@ -867,9 +944,15 @@ impl GitRefWatcher {
     }
 
     /// With the repository map released: take the baseline of a repository
-    /// [`register`](Self::register) just entered, then install it. A baseline
-    /// that cannot be taken removes the entry again, as a failed registration
-    /// always has.
+    /// [`register`](Self::register) just entered, then install it.
+    ///
+    /// A baseline that cannot be taken does not remove the entry. Other
+    /// sessions in the same repository may have registered against it while
+    /// Git ran and been told it is watched; removing it left the repository
+    /// unwatched until one of them changed directory. The entry is handed to
+    /// the worker, which takes the baseline itself after a pause, a few times
+    /// before giving up ([`baseline_retry_delay`]). This caller is still told
+    /// of the failure.
     fn install_baseline(&self, pending: &PendingBaseline) -> Result<(), GitRefWatchError> {
         let baseline = logical_snapshot(&pending.repository);
         let key = &pending.repository.common_dir;
@@ -887,7 +970,9 @@ impl GitRefWatcher {
                 Ok(())
             }
             Err(error) => {
-                repositories.remove(key);
+                watched.baseline_failures = 1;
+                drop(repositories);
+                drop(self.worker_tx.send(WorkerEvent::Baseline { repository: key.clone() }));
                 Err(error)
             }
         }
@@ -970,6 +1055,13 @@ fn worker_loop(
                     changed_paths.extend(paths);
                 }
             }
+            Some(WorkerEvent::Baseline { repository }) => {
+                let retry = Instant::now() + baseline_retry_delay(1).unwrap_or(DEBOUNCE);
+                // Paths already gathered for it are kept: they are what the
+                // late baseline reports.
+                pending.entry(repository).or_insert_with(|| (retry, Some(BTreeSet::new()))).0 =
+                    retry;
+            }
             Some(WorkerEvent::Fallback { repository, reason }) => {
                 let mut repositories = lock_repositories(repositories);
                 let Some(watched) =
@@ -1002,6 +1094,10 @@ fn worker_loop(
                 }
                 Ok(Rescan::Later) => {
                     pending.insert(repository, (Instant::now() + DEBOUNCE, changed_paths));
+                }
+                Ok(Rescan::RetryBaseline(delay)) => {
+                    debug!(repository = %repository.display(), ?delay, "git ref baseline failed again; retrying");
+                    pending.insert(repository, (Instant::now() + delay, changed_paths));
                 }
                 Err(error) => {
                     warn!(repository = %repository.display(), %error, "git ref rescan failed");
@@ -1252,7 +1348,8 @@ mod tests {
 
     use super::{
         DEBOUNCE, GIT_DEADLINE, GitRefWatcher, GitRefWatcherControl, Overdue, Registered,
-        Repository, WorkerEvent, WorkerStop, detect_pushes, end_overdue, git_command, join_within,
+        Repository, RepositoryMap, Rescan, WatchedRepository, WorkerEvent, WorkerStop,
+        baseline_retry_delay, detect_pushes, end_overdue, git_command, join_within,
         lock_repositories, logical_snapshot, notify_handler, output_within, watch_paths,
     };
 
@@ -1630,8 +1727,8 @@ mod tests {
         assert!(event.same_oid_generation, "the baseline already holds the pushed ref");
     }
 
-    /// A baseline that cannot be taken leaves no half-registered repository
-    /// behind, and one that outlived its registration is not installed.
+    /// A baseline that outlived its registration is not installed into the
+    /// one that replaced it.
     // @lat: [[test#GitHub CI Tracking#Git ref-state detection#Git runs outside the repository map]]
     #[test]
     fn a_baseline_is_installed_only_into_the_registration_it_was_taken_for() {
@@ -1657,15 +1754,95 @@ mod tests {
         assert_eq!(baseline_outstanding(), Some(true), "a stale baseline was installed");
         watcher.install_baseline(&second).expect("baseline");
         assert_eq!(baseline_outstanding(), Some(false));
+    }
 
-        // A repository whose checkout is gone cannot be snapshotted.
-        lock_repositories(&watcher.repositories).clear();
-        let Registered::New(mut broken) = watcher.register(discover()).expect("register") else {
-            panic!("the repository was still watched");
+    /// Several tabs in one repository are restored at once. The first
+    /// registration enters it and the rest are told it is watched; then the
+    /// first one's baseline fails, as it does when Git runs out of time on a
+    /// cold cache. The repository stays entered, the worker takes the
+    /// baseline, and a push is seen.
+    // @lat: [[test#GitHub CI Tracking#Git ref-state detection#Git runs outside the repository map]]
+    #[tokio::test]
+    async fn a_baseline_that_failed_is_taken_by_the_worker_for_everyone_registered() {
+        let fixture = Fixture::new();
+        let (watcher, mut events) = GitRefWatcher::start(true).expect("start").expect("enabled");
+        let discover =
+            || Repository::discover(&fixture.work).expect("discover").expect("repository");
+        let key = fixture.work.join(".git");
+        let Registered::New(mut first) = watcher.register(discover()).expect("register") else {
+            panic!("the repository was already watched");
         };
-        broken.repository.worktrees.clear();
-        assert!(watcher.install_baseline(&broken).is_err());
-        assert_eq!(baseline_outstanding(), None, "a failed registration stayed in the map");
+        assert!(matches!(
+            watcher.register(discover()).expect("register again"),
+            Registered::Known { grew: false }
+        ));
+
+        // What the first registration snapshots is gone: its baseline fails.
+        first.repository.worktrees.clear();
+        assert!(watcher.install_baseline(&first).is_err());
+        let failures = || {
+            let repositories = lock_repositories(&watcher.repositories);
+            repositories.get(&key).map(|entry| (entry.snapshot.is_some(), entry.baseline_failures))
+        };
+        assert_eq!(failures(), Some((false, 1)), "the repository the others rely on was released");
+
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        while failures() != Some((true, 0)) && std::time::Instant::now() < deadline {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        assert_eq!(failures(), Some((true, 0)), "the worker never took the baseline");
+
+        let head = fixture.commit("two\n");
+        fixture.push();
+        let event = tokio::time::timeout(Duration::from_secs(5), events.recv())
+            .await
+            .expect("the repository is not watched")
+            .expect("watcher event channel closed");
+        assert_eq!(event.head_sha, head);
+    }
+
+    /// The worker does not retry for ever. Each failure waits longer, and
+    /// after the last the repository is released for a later session to
+    /// register afresh. A repository that already has a baseline is not
+    /// released over one failed rescan.
+    // @lat: [[test#GitHub CI Tracking#Git ref-state detection#Git runs outside the repository map]]
+    #[test]
+    fn a_baseline_that_keeps_failing_is_retried_with_longer_waits_and_then_given_up() {
+        let waits: Vec<_> = (1..=4).map(baseline_retry_delay).collect();
+        let secs = |secs| Some(Duration::from_secs(secs));
+        assert_eq!(waits, [secs(1), secs(5), secs(30), None]);
+
+        // No worker here: the rescans below are the only ones, so the count
+        // of failures is exactly what this test makes it.
+        let fixture = Fixture::new();
+        let repository =
+            Repository::discover(&fixture.work).expect("discover").expect("repository");
+        let key = fixture.work.join(".git");
+        let (events, _unread) = std::sync::mpsc::channel();
+        let mut watched =
+            WatchedRepository::register(repository.clone(), &events, 0).expect("install watches");
+        watched.snapshot = Some(logical_snapshot(&repository).expect("baseline"));
+        let repositories = RepositoryMap::default();
+        lock_repositories(&repositories).insert(key.clone(), watched);
+        // The checkout loses its `.git`: every snapshot from here on fails
+        // at once, before Git is run.
+        fs::rename(&key, fixture.work.join(".git-away")).expect("move the git dir away");
+        let rescan = || super::rescan(&repositories, &events, &key, None);
+        let entered = || lock_repositories(&repositories).contains_key(&key);
+
+        assert!(rescan().is_err(), "a failed rescan of a watched repository is an error");
+        assert!(entered(), "one failed rescan released a repository that has a baseline");
+
+        // The same repository as a registration left it: no baseline, one failure.
+        if let Some(entry) = lock_repositories(&repositories).get_mut(&key) {
+            entry.snapshot = None;
+            entry.baseline_failures = 1;
+        }
+        assert!(matches!(rescan(), Ok(Rescan::RetryBaseline(wait)) if wait.as_secs() == 5));
+        assert!(matches!(rescan(), Ok(Rescan::RetryBaseline(wait)) if wait.as_secs() == 30));
+        assert!(entered());
+        assert!(rescan().is_err());
+        assert!(!entered(), "a repository whose baseline never came stayed entered");
     }
 
     /// A command that does not end when it is killed: still running whenever
