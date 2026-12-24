@@ -23682,6 +23682,32 @@ mod tests {
     #[gpui::test]
     fn tab_bar_hit_tests_agree_on_every_band_of_a_stacked_window(cx: &mut gpui::TestAppContext) {
         let (_exchange, window) = two_region_window(SplitDirection::Vertical, cx);
+        // The drop slot is read from what a frame painted, and no frame has
+        // been drawn here, so one landing box per bar is painted by hand:
+        // the bar's first tab where it has one, its empty-bar gap where not.
+        let (painted, band_tabs) = with_view(window, cx, |view, cx| {
+            let band_tabs: Vec<_> = view
+                .window_tab_bands(cx)
+                .iter()
+                .map(|band| (band.workspace_id, view.bar_sessions(band.workspace_id)))
+                .collect();
+            (view.painted_tabs.clone(), band_tabs)
+        });
+        let mut visual = gpui::VisualTestContext::from_window(window.into(), cx);
+        let mut seeded = Vec::new();
+        for (order, (workspace_id, tabs)) in (0_u8..).zip(&band_tabs) {
+            let left = 40.0 + 200.0 * f32::from(order);
+            let probe = tabs.first().map_or_else(
+                || painted.gap_probe(GapSlot::Empty(*workspace_id)),
+                |tab| painted.tab_probe(*tab),
+            );
+            visual.draw(
+                point(px(left), px(0.0)),
+                size(gpui::AvailableSpace::MinContent, gpui::AvailableSpace::MinContent),
+                |_, _| div().relative().w(px(120.0)).h(px(24.0)).child(probe),
+            );
+            seeded.push((*workspace_id, tabs.clone(), left));
+        }
         with_view(window, cx, |view, cx| {
             let bands = view.window_tab_bands(cx);
             let [top, lower] = bands.as_slice() else { panic!("expected two bands: {bands:?}") };
@@ -23709,8 +23735,23 @@ mod tests {
                     ));
                 }
                 assert_eq!(view.workspace_tab_bar_rect(band.workspace_id, cx), Some(rect));
-                let slot = view.workspace_tab_bar_rect(band.workspace_id, cx).unwrap();
-                assert!((slot.y - rect.y).abs() < f32::EPSILON);
+                // A tab dropped at the head of this bar lands in this band:
+                // the slot takes its height and vertical position from the
+                // band, and its left edge from where the bar painted.
+                let (_, tabs, left) = seeded
+                    .iter()
+                    .find(|(workspace_id, ..)| *workspace_id == band.workspace_id)
+                    .expect("a landing box was painted for every band");
+                let target = TabSubtreeDropTarget {
+                    workspace_id: band.workspace_id,
+                    index: 0,
+                    gap: GapSlot::at(band.workspace_id, tabs, 0),
+                };
+                let slot = view.tab_drop_slot_rect(target, cx).expect("a slot in a painted bar");
+                assert!((slot.y - rect.y).abs() < f32::EPSILON, "{slot:?} in {rect:?}");
+                assert!((slot.height - rect.height).abs() < f32::EPSILON, "{slot:?} in {rect:?}");
+                assert!((slot.x - left).abs() < f32::EPSILON, "{slot:?} painted at {left}");
+                assert!(slot.width > 0.0);
             }
 
             // Between the titlebar and the lower bar there is no tab bar.
