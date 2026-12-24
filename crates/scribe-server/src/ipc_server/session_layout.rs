@@ -70,7 +70,7 @@ async fn windows(server: &IpcServerState) -> Vec<Window> {
     let sessions = server.live_sessions.read().await;
     let pane = |id: SessionId| {
         sessions.get(&id).map(|live| {
-            let seen = live.terminal_grid_observer.observation();
+            let seen = live.handles.grid_observer.observation();
             let size = match seen.active_screen {
                 TerminalScreenKind::Primary => seen.primary.size,
                 TerminalScreenKind::Alternate => seen.alternate.size,

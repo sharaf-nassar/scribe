@@ -1006,9 +1006,6 @@ struct PtyReaderState {
     lf_crlf_filter: LfCrlfFilter,
     /// Last AI provider seen for this session, if any.
     ai_provider: Option<AiProvider>,
-    /// Latest known terminal cell size in pixels for winsize replies.
-    cell_width: u16,
-    cell_height: u16,
     /// `FOCUS_IN_OUT` as of the previous chunk, so the reader can deliver the
     /// current focus state exactly once per DECSET 1004 enable.
     focus_mode_was_active: bool,
@@ -1155,9 +1152,6 @@ fn lock_resize_pacer(
 pub struct LiveSession {
     /// The handles this entry shares with the session's PTY reader task.
     pub(crate) handles: SessionHandles,
-    /// Payload-free Alacritty observation shared with the PTY reader and every
-    /// production resize call for this session.
-    terminal_grid_observer: TerminalGridObserverHandle,
     child_pid: u32,
     /// Per-boot identity token for `child_pid` (spec 017 US7-2). Checked
     /// before [`signal_if_handoff_session`] hangs the child up, and forwarded
@@ -1285,7 +1279,7 @@ impl LiveSession {
         if let Some(size) = target_dims.filter(|size| size.has_pixels()) {
             self.meta.cell_width = size.cell_width;
             self.meta.cell_height = size.cell_height;
-            self.terminal_grid_observer.set_cell_size(size.cell_width, size.cell_height);
+            self.handles.grid_observer.set_cell_size(size.cell_width, size.cell_height);
         }
 
         AttachSessionData {
@@ -8362,17 +8356,18 @@ async fn start_session(
         osc_parser, event_rx, workspace_id: _, pty, meta, env_window_id, env_envelope_id,
         image_state, defaults, defaults_epoch,
     } = session;
-    let (cell_width, cell_height) = (meta.cell_width, meta.cell_height);
     let (pty_read, pty_write) = tokio::io::split(pty_fd);
-    let (terminal_images, terminal_grid_observer) =
-        new_session_image_seam(session_id, cell_width, cell_height, image_state.as_deref());
-    let handles =
-        SessionHandles::new(pty_write, resize_fd, term, terminal_images, initial_attachment)
-            .seeded_from(&defaults);
+    let image_seam = new_session_image_seam(
+        session_id,
+        meta.cell_width,
+        meta.cell_height,
+        image_state.as_deref(),
+    );
+    let handles = SessionHandles::new(pty_write, resize_fd, term, image_seam, initial_attachment)
+        .seeded_from(&defaults);
     let (clipboard_command_tx, clipboard_command_rx) = new_clipboard_command_channel();
     let live = LiveSession {
         handles: handles.clone(),
-        terminal_grid_observer,
         child_pid,
         child_identity,
         workspace_id,
@@ -8396,8 +8391,6 @@ async fn start_session(
             ids,
             child_pid,
             ai_provider,
-            cell_width,
-            cell_height,
             pty_read,
             handles,
             ansi_processor,
@@ -8474,8 +8467,6 @@ struct PtyReaderInputs {
     ids: StartSessionIds,
     child_pid: u32,
     ai_provider: Option<AiProvider>,
-    cell_width: u16,
-    cell_height: u16,
     pty_read: ReadHalf<scribe_pty::async_fd::AsyncPtyFd>,
     handles: SessionHandles,
     ansi_processor: AnsiProcessor,
@@ -8578,8 +8569,6 @@ fn spawn_pty_reader(inputs: PtyReaderInputs, runtime: SessionRuntimeContext<'_>)
         claude_picker_filter: ClaudePickerTruncationFilter::new(),
         lf_crlf_filter: LfCrlfFilter::new(),
         ai_provider: inputs.ai_provider,
-        cell_width: inputs.cell_width,
-        cell_height: inputs.cell_height,
         focus_mode_was_active: false,
         preserved_ai_scrollback: PreservedAiScrollback::default(),
         pending_ai_scrollback_baseline: false,
@@ -14134,15 +14123,23 @@ fn theme_color_to_rgb(color: [f32; 4]) -> alacritty_terminal::vte::ansi::Rgb {
     }
 }
 
+/// The grid and cell size a text-area size query (`CSI 14 t`) is answered
+/// from.
+///
+/// The cell size is the grid observer's, which every applied resize and every
+/// attach sets, so the answer matches the pixel size `TIOCGWINSZ` reports. A
+/// copy the reader kept from session start went stale at the first zoom, font
+/// change or reattach from a client with different cells.
 async fn current_window_size(state: &PtyReaderState) -> alacritty_terminal::event::WindowSize {
+    let observed = state.handles.grid_observer.observation();
     let term_guard = state.handles.term.lock().await;
     let rows = term_guard.grid().screen_lines();
     let cols = term_guard.grid().columns();
     alacritty_terminal::event::WindowSize {
         num_lines: u16::try_from(rows).unwrap_or(u16::MAX),
         num_cols: u16::try_from(cols).unwrap_or(u16::MAX),
-        cell_width: state.cell_width.max(1),
-        cell_height: state.cell_height.max(1),
+        cell_width: observed.cell_width_pixels.max(1),
+        cell_height: observed.cell_height_pixels.max(1),
     }
 }
 

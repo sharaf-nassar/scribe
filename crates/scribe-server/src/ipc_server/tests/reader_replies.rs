@@ -258,3 +258,29 @@ async fn a_reader_given_up_on_during_its_settle_stops_writing_at_once() {
     drop(pause);
     expect_device_attributes(&mut program).await;
 }
+
+/// A program that asks for the text area in pixels (`CSI 14 t`) is answered at
+/// the cell size of the grid it is on now. The reader used to answer from the
+/// cell size the session started with, so after a zoom, a font change or a
+/// reattach from a client with different cells the answer disagreed with the
+/// pixel size `TIOCGWINSZ` reports for the same grid.
+#[tokio::test]
+async fn a_text_area_size_query_is_answered_at_the_resized_cell_size() {
+    let fixture = transfer_fixture([None, None]).await;
+    let (_writer, mut program) = program(&fixture).await;
+    let size = TerminalSize { cols: 100, rows: 30, cell_width: 9, cell_height: 18 };
+    apply_session_resize(fixture.left_session, size, &fixture.server.live_sessions).await;
+
+    program.write_all(b"\x1b[14t").await.unwrap();
+
+    let expected = b"\x1b[4;540;900t";
+    let mut answer = vec![0u8; expected.len()];
+    timeout(LIMIT, program.read_exact(&mut answer)).await.unwrap().unwrap();
+    assert_eq!(
+        String::from_utf8_lossy(&answer),
+        String::from_utf8_lossy(expected),
+        "rows x cell height, then columns x cell width, at the resized cells"
+    );
+    let reported = rustix::termios::tcgetwinsize(fixture.slaves.first().unwrap()).unwrap();
+    assert_eq!((reported.ws_ypixel, reported.ws_xpixel), (540, 900), "the same as TIOCGWINSZ");
+}
