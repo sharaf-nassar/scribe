@@ -27,22 +27,22 @@
 //!   callback so the window can say so, and keeps reading for the terminal
 //!   [`LanApprovalResult`](ServerMessage::LanApprovalResult).
 //!
-//! The security-critical verifier is NOT duplicated here: this reuses the
-//! server-owned `scribe_server::lan::{identity, tls}` exactly as the winit
-//! client does, so the SPKI pinning and the delegated handshake-signature check
-//! live in one place.
+//! The security-critical verifier is NOT duplicated here: this uses
+//! `scribe_remote_core::{identity, tls}`, the same code the server accepts
+//! with, so the SPKI pinning and the delegated handshake-signature check live
+//! in one place.
 
 use std::sync::Arc;
 use std::time::Duration;
 
 use scribe_common::framing::{read_message, write_message};
 use scribe_common::protocol::{ClientMessage, REMOTE_PROTOCOL_VERSION, ServerMessage};
-use scribe_server::lan::identity::DeviceIdentity;
-use scribe_server::lan::tls::{DevicePins, LanTls};
+use scribe_remote_core::identity::DeviceIdentity;
+use scribe_remote_core::tls::{DevicePins, LanTls};
 use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::net::TcpStream;
 
-pub use scribe_server::lan::tls::DeviceId;
+pub use scribe_remote_core::tls::DeviceId;
 
 use crate::remote::LanConnectOutcome;
 

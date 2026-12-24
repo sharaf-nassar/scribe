@@ -556,8 +556,8 @@ fn read_peer_process(stream: &UnixStream) -> Result<PeerProcess, PeerRejection> 
     let pid = nix::sys::socket::getsockopt(stream, nix::sys::socket::sockopt::LocalPeerPid)
         .map_err(|_| PeerRejection::Pid)?;
     let executable =
-        scribe_server::macos_proc::macos_proc_exe_path(pid).ok_or(PeerRejection::Process)?;
-    let args = scribe_server::macos_proc::macos_proc_args(pid).ok_or(PeerRejection::Process)?;
+        scribe_common::macos_proc::macos_proc_exe_path(pid).ok_or(PeerRejection::Process)?;
+    let args = scribe_common::macos_proc::macos_proc_args(pid).ok_or(PeerRejection::Process)?;
     Ok(PeerProcess { uid: uid.as_raw(), pid, executable, args })
 }
 

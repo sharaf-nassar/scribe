@@ -26,14 +26,18 @@
 //! [`DeviceIdentity::signing_key`] are the handles a `rustls` config builder
 //! consumes (`with_single_cert` / `with_client_auth_cert`).
 
-use std::fmt;
 use std::path::{Path, PathBuf};
 
-use rcgen::{CertificateParams, KeyPair, PKCS_ED25519, PublicKeyData as _};
-use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
-use sha2::{Digest as _, Sha256};
+use rcgen::{CertificateParams, KeyPair, PKCS_ED25519};
+use rustls::pki_types::{CertificateDer, PrivatePkcs8KeyDer};
 
 use scribe_common::app::current_state_dir;
+use scribe_remote_core::identity::{IdentityKeyError, derive_device_id};
+
+/// The identity type itself is pure key and certificate handling, shared with
+/// the connecting client through `scribe-remote-core`. What stays here is where
+/// the key is kept and when one is minted.
+pub use scribe_remote_core::identity::{DEVICE_ID_LEN, DeviceIdentity};
 
 use crate::env_store::keystore::{self, KeystoreError};
 
@@ -52,11 +56,6 @@ const DEVICE_CERT_FILE: &str = "lan_device_cert.der";
 /// is the pinned key, not the name (research D3 connects by IP with a fixed
 /// placeholder `ServerName` of "scribe"); this only keeps the cert well-formed.
 const CERT_PLACEHOLDER_SAN: &str = "scribe";
-
-/// Device-ID width in bytes: the `SHA-256` output length. Public so the
-/// trusted-device store ([`crate::lan::trust`]) can name the same `[u8; 32]`
-/// Device-ID shape without re-deriving the width.
-pub const DEVICE_ID_LEN: usize = 32;
 
 /// Errors loading or generating the device identity. The owning-side LAN
 /// surface fails closed on any of these.
@@ -92,107 +91,9 @@ pub enum IdentityError {
     LocalIdentityUnavailable(String),
 }
 
-/// A loaded per-install device identity: the pinned Device ID, the public
-/// certificate presented on the LAN, the sealed signing key held in memory for
-/// building `rustls` configs, and the display fingerprint words.
-pub struct DeviceIdentity {
-    device_id: [u8; DEVICE_ID_LEN],
-    cert_der: CertificateDer<'static>,
-    key_der: PrivatePkcs8KeyDer<'static>,
-    fingerprint_words: String,
-}
-
-impl fmt::Debug for DeviceIdentity {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        // Deliberately never render the private key; show the public identity.
-        f.debug_struct("DeviceIdentity")
-            .field("device_id", &render_hex(&self.device_id))
-            .field("fingerprint_words", &self.fingerprint_words)
-            .field("cert_len", &self.cert_der.as_ref().len())
-            .finish_non_exhaustive()
-    }
-}
-
-impl DeviceIdentity {
-    /// Assemble an identity from a keypair plus its sealed key and public cert,
-    /// deriving the Device ID and fingerprint from the keypair's SPKI.
-    fn assemble(
-        key_pair: &KeyPair,
-        key_der: PrivatePkcs8KeyDer<'static>,
-        cert_der: CertificateDer<'static>,
-    ) -> Self {
-        let device_id = derive_device_id(key_pair);
-        let fingerprint_words = fingerprint_words_for(&device_id);
-        Self { device_id, cert_der, key_der, fingerprint_words }
-    }
-
-    /// Reconstruct an identity from its public certificate DER and sealed `PKCS#8`
-    /// private-key DER WITHOUT touching the OS keyring — the shape a co-located
-    /// connecting `scribe-client` rebuilds after fetching this machine's OWN
-    /// identity from its local server over `GetLanDialIdentity` (the client binary
-    /// cannot read the keyring itself; see the module docs and
-    /// [`IdentityError::LocalIdentityUnavailable`]). The Device ID and fingerprint
-    /// are re-derived from the keypair's SPKI, so the reconstructed identity pins to
-    /// the exact same `device_id` the keyring-backed [`load_or_generate`] yields.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`IdentityError::Crypto`] if the key bytes are not a valid `Ed25519`
-    /// `PKCS#8` keypair.
-    pub fn from_der(cert_der: Vec<u8>, key_pkcs8_der: Vec<u8>) -> Result<Self, IdentityError> {
-        let key_der = PrivatePkcs8KeyDer::from(key_pkcs8_der);
-        let key_pair = KeyPair::from_pkcs8_der_and_sign_algo(&key_der, &PKCS_ED25519)?;
-        let cert_der = CertificateDer::from(cert_der);
-        Ok(Self::assemble(&key_pair, key_der, cert_der))
-    }
-
-    /// The 32-byte pinned Device ID (`SHA-256`(`SubjectPublicKeyInfo`)) — the
-    /// LAN trust anchor and `mDNS` TXT `id`.
-    #[must_use]
-    pub fn device_id(&self) -> [u8; DEVICE_ID_LEN] {
-        self.device_id
-    }
-
-    /// The Device ID as lowercase hex, e.g. for the `mDNS` TXT `id` value and
-    /// exact copy/compare display.
-    #[must_use]
-    pub fn device_id_hex(&self) -> String {
-        render_hex(&self.device_id)
-    }
-
-    /// The self-signed certificate presented on the LAN link (public material).
-    #[must_use]
-    pub fn cert_der(&self) -> &CertificateDer<'static> {
-        &self.cert_der
-    }
-
-    /// A fresh single-element certificate chain for a `rustls` config builder.
-    #[must_use]
-    pub fn cert_chain(&self) -> Vec<CertificateDer<'static>> {
-        vec![self.cert_der.clone()]
-    }
-
-    /// The `rustls` signing handle: a `'static` clone of the private key, ready
-    /// for `with_single_cert` / `with_client_auth_cert`.
-    #[must_use]
-    pub fn signing_key(&self) -> PrivateKeyDer<'static> {
-        PrivateKeyDer::from(self.key_der.clone_key())
-    }
-
-    /// The sealed signing key as raw `PKCS#8` DER bytes, for handing this machine's
-    /// OWN identity to a co-located connecting `scribe-client` over the local socket
-    /// (`GetLanDialIdentity`), which reconstructs it with [`DeviceIdentity::from_der`].
-    /// PRIVATE material — never logged and never sent over a remote transport.
-    #[must_use]
-    pub fn private_key_pkcs8_der(&self) -> Vec<u8> {
-        self.key_der.secret_pkcs8_der().to_vec()
-    }
-
-    /// The read-aloud fingerprint words shown on the approval prompt and in the
-    /// trusted-devices list (research D8).
-    #[must_use]
-    pub fn fingerprint_words(&self) -> &str {
-        &self.fingerprint_words
+impl From<IdentityKeyError> for IdentityError {
+    fn from(error: IdentityKeyError) -> Self {
+        Self::Crypto(error.0)
     }
 }
 
@@ -275,7 +176,7 @@ async fn generate_and_seal(cert_path: &Path) -> Result<DeviceIdentity, IdentityE
     let identity = DeviceIdentity::assemble(&key_pair, key_der, cert_der);
     tracing::info!(
         device_id = %identity.device_id_hex(),
-        fingerprint = %identity.fingerprint_words,
+        fingerprint = %identity.fingerprint_words(),
         "generated new LAN device identity"
     );
     Ok(identity)
@@ -316,12 +217,6 @@ async fn write_cert(
     }
     tokio::fs::write(cert_path, cert_der.as_ref()).await?;
     Ok(())
-}
-
-/// Device ID = `SHA-256` of the keypair's `SubjectPublicKeyInfo` DER. Derived
-/// from the key (not the cert), so it is stable across certificate re-mints.
-fn derive_device_id(key_pair: &KeyPair) -> [u8; DEVICE_ID_LEN] {
-    Sha256::digest(key_pair.subject_public_key_info()).into()
 }
 
 /// Fetch the sealed private key from the OS keyring. A missing entry is

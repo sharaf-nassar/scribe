@@ -284,7 +284,7 @@ harness = false
 
 [dependencies]
 scribe-common.workspace = true
-scribe-remote-core = { workspace = true, features = ["tls"] }
+scribe-remote-core = { workspace = true, features = ["tls", "identity"] }
 scribe-image-decode.workspace = true
 scribe-png-decoder.workspace = true
 icy-sixel-decoder = { path = "../../third_party/icy-sixel-decoder" }
