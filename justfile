@@ -760,6 +760,7 @@ e2e-all-visual: (_ensure-e2e-image "visual")
         'visual/codex-targeted-resume.sh|e2e-visual-codex-targeted-resume'
         'visual/cold-restart.sh|e2e-visual-cold-restart'
         'visual/color-emoji.sh|e2e-visual-shared'
+        'visual/config-fail-closed.sh|e2e-visual'
         'visual/config-reload.sh|e2e-visual'
         'visual/dialogs.sh|e2e-visual'
         'visual/drag-drop.sh|e2e-visual-drag-drop'

@@ -127,6 +127,11 @@ const RELEASE_SCROLLBAR_MIN_HEIGHT: f32 = 32.0;
 /// drawn and presented.
 const PENDING_PAINT_DELAY: Duration = Duration::from_millis(34);
 
+/// The status line a window opens with when `config.toml` exists but cannot be
+/// read or parsed.
+const UNREADABLE_CONFIG_STATUS: &str = "config.toml could not be read, so safe settings are in \
+     use and shown here. Edits cannot be saved until the file is fixed.";
+
 /// Idle window that folds repeated closed theme-preset steps into one write.
 const THEME_PRESET_DEBOUNCE: Duration = Duration::from_millis(250);
 
@@ -965,9 +970,16 @@ fn revert_inline_input(
 }
 
 impl SettingsWindow {
-    /// Build the view, loading the current config (or defaults on failure).
+    /// Build the view, loading the current config.
+    ///
+    /// A `config.toml` that is there but cannot be read does not show the
+    /// defaults as if they were the user's: the window shows the fail-closed
+    /// settings the client is actually running on, and says so in the status
+    /// line, since no edit can be saved until the file loads.
     pub fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
-        let config = load_config().unwrap_or_default();
+        let loaded = load_config();
+        let status = loaded.is_err().then(|| UNREADABLE_CONFIG_STATUS.to_owned());
+        let config = loaded.unwrap_or_else(|_| crate::config::fail_closed_config());
         let theme = scribe_common::config::resolve_theme(&config);
         let theme_presets = build_theme_preset_cache();
         let colors = SettingsColors::resolve(&config);
@@ -986,7 +998,7 @@ impl SettingsWindow {
             pending_position: None,
             colors,
             page: SettingsPage::Appearance,
-            status: None,
+            status,
             releases: ReleasePanelState::default(),
             release_index: 0,
             release_scroll: ScrollHandle::new(),

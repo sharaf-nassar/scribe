@@ -4964,6 +4964,16 @@ A file watcher in  monitors the active install flavor's config root.
 
 Stable installs watch `$XDG_CONFIG_HOME/scribe/` on Linux and `~/Library/Application Support/Scribe/` on macOS; `scribe-dev` uses the corresponding flavor-specific directory. The watcher forwards `ConfigChanged` through the event loop proxy for `config.toml`, theme changes, and on macOS the watched root directory itself, because the `notify` FSEvents backend may report only the directory that must be rescanned after a save. On reload the client reapplies the renderer theme when the preset name changes, when the inline `[theme]` values change under `custom`, and while an external theme file is selected so file edits repaint immediately.
 
+### Startup fallback
+
+A `config.toml` that is present but cannot be read or parsed never stops the client, and never starts it on the defaults either. [[crates/scribe-client/src/config.rs#ClientConfig#from_load]] starts it on [[crates/scribe-client/src/config.rs#fail_closed_config]] and keeps the reason.
+
+The defaults are permissive in places and the unreadable file may have tightened exactly those, so each setting the client itself guards a trust boundary with takes its most restrictive value, written out: a risky paste always asks first (`terminal.paste_confirmation`, default off); an OSC 52 write from a pane is dropped while the window is unfocused (`terminal.clipboard.focus_gate_writes`, default off) and both clipboard modes read `deny`; Smart Selection still selects but offers no action, because the default rules open files, URLs and mail links and the user's own rules are unknown; the remote surfaces stay off. Link opening has no setting to tighten. Appearance, keybindings and everything else keep their defaults. The server makes the matching choice for the settings it enforces ([[server#Configuration#Startup fallback]]).
+
+A missing file is not a failure and still means the defaults. A reload that fails while the window runs keeps whatever is in force, the user's last good config or the fallback, and the first load that succeeds replaces the fallback entirely.
+
+The window tells the user through its toasts: [[crates/scribe-client/src/config.rs#ConfigRuntime#take_notice]] yields one notice when the window starts on the fallback, naming the first line of the error only (a TOML error quotes the file), and one when a reload brings the user's settings back. A settings window opened meanwhile shows the fallback values, not the defaults, and says in its status line that edits cannot be saved until the file is fixed.
+
 ### GPUI Config Port
 
 The GPUI rebuild reproduces the config watcher and runtime-reload semantics against the frozen `scribe-common` config surface, keeping TOML format, flavor config dirs, inline `[theme]`, and removed-key tolerance identical to the winit client.
