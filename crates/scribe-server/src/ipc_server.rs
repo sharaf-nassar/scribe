@@ -9085,6 +9085,9 @@ async fn handle_close_window(window_id: WindowId, context: &ClientDispatchContex
     for &sid in &session_ids {
         context.server.env_store.forget_session(sid).await;
     }
+    // And the sessions of this window that ended on their own a moment ago:
+    // one may still be writing an envelope the sweep below deletes.
+    context.server.env_store.forget_window(window_id).await;
     // Step 2 — released. For handoff-restored sessions (`pty: None`) we signal
     // explicitly; fresh sessions keep their `PtyGuard`, torn down below. Exit
     // handles are cloned out for the post-reply teardown, since neither signal
@@ -10087,6 +10090,55 @@ pub fn spawn_ci_view_sweeper(
                 let watcher = Arc::clone(&watcher);
                 tokio::task::spawn_blocking(move || watcher.retain_cwds(&cwds));
             }
+        }
+    });
+}
+
+/// Retire the env-store state of every session that is no longer live.
+///
+/// An explicit close forgets its session there and then. A session that ends
+/// on its own (its shell exits, its PTY reaches EOF) does not pass through a
+/// close, and its envelope is kept, so it is retired here instead: what is
+/// still inside its persist debounce is written, then the baseline (a copy of
+/// the shell's whole exported environment), delta, status and persist task
+/// go. Until this ran they stayed for the life of the server.
+///
+/// The env store is asked first and the live registry second. Hook ingress
+/// records a session in the env store only once it has found it live, and a
+/// session never returns to the registry, so one that is recorded and then
+/// not live has ended; asked the other way round, a session created between
+/// the two reads would be retired while it runs.
+async fn retire_ended_env_sessions(
+    env_store: &crate::env_store::EnvStoreState,
+    live_sessions: &LiveSessionRegistry,
+) {
+    let tracked = env_store.tracked_sessions().await;
+    if tracked.is_empty() {
+        return;
+    }
+    let ended: Vec<SessionId> = {
+        let live = live_sessions.read().await;
+        tracked.into_iter().filter(|session| !live.contains_key(session)).collect()
+    };
+    for session in ended {
+        env_store.retire_session(session).await;
+    }
+}
+
+/// Look every half minute for ended sessions whose env-store state is still
+/// held ([`retire_ended_env_sessions`]). A sweep rather than a call from the
+/// exit funnel, so that no way a session can end, present or future, has to
+/// remember it, and so that state recorded by a hook event that raced the
+/// exit is found as well.
+pub fn spawn_env_store_sweeper(
+    env_store: Arc<crate::env_store::EnvStoreState>,
+    live_sessions: LiveSessionRegistry,
+) {
+    tokio::spawn(async move {
+        let mut tick = tokio::time::interval(std::time::Duration::from_secs(30));
+        loop {
+            tick.tick().await;
+            retire_ended_env_sessions(&env_store, &live_sessions).await;
         }
     });
 }
@@ -16107,6 +16159,36 @@ mod tests {
         for session_id in live {
             dispatch_message(ClientMessage::CloseSession { session_id }, &mut ctx).await;
         }
+    }
+
+    /// A session that ended on its own leaves the live registry without a
+    /// close. The sweep retires its env-store state, and leaves alone a
+    /// session that is still running.
+    // @lat: [[test#Test Harness#Env Store Session Lifecycle]]
+    #[tokio::test]
+    async fn the_sweep_retires_env_state_of_sessions_that_are_no_longer_live() {
+        let fixture = transfer_fixture([None, None]).await;
+        let env_store = &fixture.server.env_store;
+        let (ended, running) = (fixture.left_session, fixture.right_session);
+        // Baselines only: no persist is scheduled, so nothing here reaches
+        // the keystore or the state directory.
+        for session_id in [ended, running] {
+            let baseline = crate::env_store::StartupBaseline {
+                vars: BTreeMap::from([("HOME".to_owned(), "/home/me".to_owned())]),
+                captured_at: std::time::Instant::now(),
+            };
+            env_store.record_baseline(session_id, baseline).await;
+        }
+
+        retire_ended_env_sessions(env_store, &fixture.server.live_sessions).await;
+        assert!(env_store.has_baseline(ended).await && env_store.has_baseline(running).await);
+
+        // What the exit funnel does to the registry when a shell exits.
+        drop(fixture.server.live_sessions.write().await.remove(&ended));
+        retire_ended_env_sessions(env_store, &fixture.server.live_sessions).await;
+        assert!(!env_store.has_baseline(ended).await, "an ended session kept its environment");
+        assert!(env_store.has_baseline(running).await, "a running session lost its baseline");
+        assert_eq!(env_store.tracked_sessions().await, [running]);
     }
 
     /// An explicit close takes the session's env-store state with it. The

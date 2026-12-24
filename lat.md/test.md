@@ -253,6 +253,16 @@ The tests in `crates/scribe-server/src/ipc_server/remote_reconcile.rs` pin the s
 
 The supervisor loop itself and a LAN listener coming up (which starts real mDNS) are not covered here.
 
+## Env Store Session Lifecycle
+
+A session's env-capture state leaves memory when the session ends, a kept envelope gets its last pending write, and a deleted one does not come back.
+
+The `tests_lifecycle` module of `crates/scribe-server/src/env_store/mod.rs` drives the persist task against an in-memory envelope store whose writes wait for a permit, so a write can be held in flight under a paused clock. A retired session's armed change is written and then everything is forgotten; a session with nothing pending is forgotten without a write. A write held across forget-then-delete (what `CloseSession` does) is deleted again when it lands and leaves no status behind; the same write for a session that is still there stands and reports `Active`. A write that outlives a move is removed from the window the session left and the next persist lands at the new one; a write that outlives an off-and-on leaves the replacement's envelope alone and the newest value saved; `forget_window` forgets only the sessions writing into that window.
+
+`the_sweep_retires_env_state_of_sessions_that_are_no_longer_live` in `crates/scribe-server/src/ipc_server.rs` removes one of two fixture sessions from the live registry, as the exit funnel does, and checks that the sweep forgets that one alone.
+
+Not covered: the real state directory and keystore under these races, and the 30 s timer itself.
+
 ## Mobile Connection Trust
 
 The portable client must verify a saved host key before sending session data, on either route, and invalidate failed streams without retrying requests.

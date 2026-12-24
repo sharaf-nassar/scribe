@@ -16,7 +16,9 @@ pub mod gc;
 pub mod keystore;
 pub mod store;
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
+use std::future::Future;
+use std::pin::Pin;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
@@ -26,6 +28,7 @@ use tokio::sync::{Mutex, broadcast, mpsc};
 use scribe_common::ids::{SessionId, WindowId};
 
 pub use self::delta::{EnvChangeEvent, StartupBaseline, TerminalEnvDelta, is_excluded};
+use self::store::StoreError;
 
 /// Per-session persist debounce window. Coalesces rapid bulk-export blocks
 /// (e.g. `source ./envrc`, `direnv` hooks) into a single disk write —
@@ -85,6 +88,45 @@ pub struct EnvStoreState {
     inner: Mutex<EnvStoreInner>,
     status_tx: broadcast::Sender<(SessionId, EnvStatusState)>,
     last_enabled: AtomicBool,
+    /// Where the persist tasks keep sealed envelopes: the state directory
+    /// and the OS keystore, or memory in a test.
+    envelopes: Arc<dyn EnvelopeStore>,
+}
+
+type StoreFuture<'a> = Pin<Box<dyn Future<Output = Result<(), StoreError>> + Send + 'a>>;
+
+/// Where a persist task writes a session's sealed delta, and removes it again
+/// when the write turns out to have outlived the session. The server's is
+/// [`DiskEnvelopes`]; tests supply one that needs neither a state directory
+/// nor a keyring.
+trait EnvelopeStore: std::fmt::Debug + Send + Sync {
+    fn write<'a>(
+        &'a self,
+        window_id: WindowId,
+        launch_id: &'a str,
+        delta: &'a TerminalEnvDelta,
+    ) -> StoreFuture<'a>;
+
+    fn delete<'a>(&'a self, window_id: WindowId, launch_id: &'a str) -> StoreFuture<'a>;
+}
+
+/// [`store`]: sealed files under the state directory, keys in the OS keystore.
+#[derive(Debug)]
+struct DiskEnvelopes;
+
+impl EnvelopeStore for DiskEnvelopes {
+    fn write<'a>(
+        &'a self,
+        window_id: WindowId,
+        launch_id: &'a str,
+        delta: &'a TerminalEnvDelta,
+    ) -> StoreFuture<'a> {
+        Box::pin(store::write_envelope(window_id, launch_id, delta))
+    }
+
+    fn delete<'a>(&'a self, window_id: WindowId, launch_id: &'a str) -> StoreFuture<'a> {
+        Box::pin(store::delete_envelope(window_id, launch_id))
+    }
 }
 
 /// Capacity for the status-transition broadcast channel. Sized well above
@@ -95,9 +137,31 @@ const STATUS_BROADCAST_CAP: usize = 64;
 
 impl Default for EnvStoreState {
     fn default() -> Self {
-        let (status_tx, _) = broadcast::channel(STATUS_BROADCAST_CAP);
-        Self { inner: Mutex::default(), status_tx, last_enabled: AtomicBool::new(false) }
+        Self::with_envelopes(Arc::new(DiskEnvelopes))
     }
+}
+
+/// What a persist task is told through its scheduler channel.
+#[derive(Debug, Clone, Copy)]
+enum Tick {
+    /// The working delta changed: (re)arm the debounce.
+    Changed,
+    /// The session ended on its own. Write what is pending now, then forget
+    /// the session; its envelope stays for a cold restart.
+    Retire,
+}
+
+/// One session's persist scheduler: the sending half of its task's channel,
+/// and what tells this task from an earlier or later one of the same session.
+#[derive(Debug)]
+struct Scheduler {
+    /// Unique per spawned task. A write runs outside the registry lock, so a
+    /// task that comes back from one asks by this number whether it is still
+    /// the session's scheduler.
+    id: u64,
+    /// The window whose envelope directory this task writes into.
+    window_id: WindowId,
+    tx: mpsc::UnboundedSender<Tick>,
 }
 
 #[derive(Debug, Default)]
@@ -105,17 +169,63 @@ struct EnvStoreInner {
     baselines: HashMap<SessionId, StartupBaseline>,
     deltas: HashMap<SessionId, TerminalEnvDelta>,
     statuses: HashMap<SessionId, EnvStatusState>,
-    /// One sender per live session, owned by the long-running per-session
+    /// One scheduler per live session, owned by the long-running per-session
     /// [`persist_task`] spawned on first [`EnvStoreState::schedule_persist`]
-    /// call. Each tick on this channel resets that task's debounce timer.
+    /// call. Each tick on its channel resets that task's debounce timer.
     /// Removing the entry drops the sender, the receiver observes
     /// channel-closed, and the task exits cleanly — that is how
     /// [`EnvStoreState::forget_session`] and
     /// [`EnvStoreState::drop_scheduler`] terminate the task.
-    schedulers: HashMap<SessionId, mpsc::UnboundedSender<()>>,
+    schedulers: HashMap<SessionId, Scheduler>,
+    next_scheduler: u64,
+}
+
+impl EnvStoreInner {
+    /// Record `status` and say whether it differs from what was there, a
+    /// missing entry counting as [`EnvStatusState::Active`].
+    fn set_status(&mut self, session: SessionId, status: &EnvStatusState) -> bool {
+        let previous = self.statuses.insert(session, status.clone());
+        previous.as_ref().unwrap_or(&EnvStatusState::Active) != status
+    }
+
+    fn forget(&mut self, session: SessionId) {
+        let had_baseline = self.baselines.remove(&session).is_some();
+        let had_delta = self.deltas.remove(&session).is_some();
+        let had_status = self.statuses.remove(&session).is_some();
+        let had_scheduler = self.schedulers.remove(&session).is_some();
+        tracing::debug!(
+            target: "scribe_server::env_store",
+            session_id = ?session,
+            had_baseline,
+            had_delta,
+            had_status,
+            had_scheduler,
+            "forgot session env-store state"
+        );
+    }
+}
+
+/// What a persist task finds when it comes back from a write.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum AfterWrite {
+    /// Still the session's scheduler: the envelope stands.
+    Current,
+    /// Dropped, and nothing took its place at these coordinates. Whoever
+    /// dropped it deleted the envelope, or is about to, so a write that
+    /// finished afterwards has put it back and must take it away again.
+    Dropped,
+    /// Dropped and replaced by a scheduler writing the same envelope (the
+    /// feature switched off and on again). That one has been asked to write
+    /// again, so the newest delta is what ends up on disk.
+    Replaced,
 }
 
 impl EnvStoreState {
+    fn with_envelopes(envelopes: Arc<dyn EnvelopeStore>) -> Self {
+        let (status_tx, _) = broadcast::channel(STATUS_BROADCAST_CAP);
+        Self { inner: Mutex::default(), status_tx, last_enabled: AtomicBool::new(false), envelopes }
+    }
+
     /// Record the post-rc baseline for `session`. Also clears any prior
     /// `TerminalEnvDelta` for the session, since a baseline-ready event
     /// resets per-session delta state per
@@ -191,26 +301,65 @@ impl EnvStoreState {
     /// [`persist_task`] to observe channel-closed on its next `recv` and
     /// exit cleanly, so a debounce that was armed but had not fired never
     /// writes; removing the delta makes a debounce that had already fired
-    /// skip its write. A write already in progress is not interrupted.
+    /// skip its write. A write already in progress is not interrupted: it
+    /// finishes, finds its scheduler gone, and deletes what it wrote
+    /// ([`AfterWrite::Dropped`]).
     ///
-    /// A session that ends on its own (PTY EOF) is not forgotten: its
-    /// envelope is kept for cold-restart restore and a pending persist must
-    /// still flush, so its state stays until the server exits.
+    /// A session that ends on its own is not forgotten here but retired:
+    /// see [`Self::retire_session`].
     pub async fn forget_session(&self, session: SessionId) {
+        self.inner.lock().await.forget(session);
+    }
+
+    /// Forget every session whose persist task writes into `window_id`'s
+    /// envelope directory. `CloseWindow` forgets the sessions it closes by
+    /// id; this covers the ones that ended on their own shortly before and
+    /// may still be writing, whose envelopes the window sweep deletes too.
+    pub async fn forget_window(&self, window_id: WindowId) {
         let mut guard = self.inner.lock().await;
-        let had_baseline = guard.baselines.remove(&session).is_some();
-        let had_delta = guard.deltas.remove(&session).is_some();
-        let had_status = guard.statuses.remove(&session).is_some();
-        let had_scheduler = guard.schedulers.remove(&session).is_some();
-        tracing::debug!(
-            target: "scribe_server::env_store",
-            session_id = ?session,
-            had_baseline,
-            had_delta,
-            had_status,
-            had_scheduler,
-            "forgot session env-store state"
-        );
+        let sessions: Vec<SessionId> = guard
+            .schedulers
+            .iter()
+            .filter(|(_, scheduler)| scheduler.window_id == window_id)
+            .map(|(session, _)| *session)
+            .collect();
+        for session in sessions {
+            guard.forget(session);
+        }
+    }
+
+    /// Every session this registry holds anything for. The sweep that
+    /// retires ended sessions starts from this list and only then asks the
+    /// live registry: a session is recorded here only once it is live, so one
+    /// that is listed and no longer live has ended.
+    pub async fn tracked_sessions(&self) -> Vec<SessionId> {
+        let guard = self.inner.lock().await;
+        let sessions: HashSet<SessionId> = guard
+            .baselines
+            .keys()
+            .chain(guard.deltas.keys())
+            .chain(guard.statuses.keys())
+            .chain(guard.schedulers.keys())
+            .copied()
+            .collect();
+        sessions.into_iter().collect()
+    }
+
+    /// Flush, then forget, a session that ended on its own (its shell exited
+    /// or its PTY reached EOF). Its envelope is kept for a cold restart, so
+    /// a persist that is armed must still be written: the session's persist
+    /// task is told to write what is pending now and to forget the session
+    /// itself once that is done. A session with no persist task has nothing
+    /// pending and is forgotten at once.
+    pub async fn retire_session(&self, session: SessionId) {
+        let mut guard = self.inner.lock().await;
+        let handed_over = guard
+            .schedulers
+            .get(&session)
+            .is_some_and(|scheduler| scheduler.tx.send(Tick::Retire).is_ok());
+        if !handed_over {
+            guard.forget(session);
+        }
     }
 
     /// Set the per-session [`EnvStatusState`]. T015 / T036 are the only
@@ -224,11 +373,7 @@ impl EnvStoreState {
     /// implicit default returned by [`Self::get_status`]) to keep the
     /// transition semantics consistent with what observers see.
     pub async fn set_status(&self, session: SessionId, status: EnvStatusState) {
-        let changed = {
-            let mut guard = self.inner.lock().await;
-            let prev = guard.statuses.insert(session, status.clone());
-            prev.as_ref().unwrap_or(&EnvStatusState::Active) != &status
-        };
+        let changed = self.inner.lock().await.set_status(session, &status);
         if changed {
             // `broadcast::send` returns `Err` only when there are zero
             // subscribers — that is a no-op condition (the IPC layer just
@@ -276,9 +421,10 @@ impl EnvStoreState {
     /// be stable for the lifetime of the session — that matches the
     /// session lifecycle: a session is bound to one `(window_id, launch_id)`
     /// pair on attach and the binding does not change until a window
-    /// transfer rebinds it (via [`Self::drop_scheduler`]) or the session is
+    /// transfer rebinds it (via [`Self::drop_scheduler`]), the session is
     /// explicitly closed, at which point [`Self::forget_session`] tears down
-    /// the task.
+    /// the task, or it ends on its own and [`Self::retire_session`] has the
+    /// task finish and stop.
     ///
     /// # Concurrency
     ///
@@ -298,7 +444,7 @@ impl EnvStoreState {
         // that would mean the task already exited (e.g. forget_session
         // removed our entry concurrently). In that case the next call
         // will re-spawn lazily — drop the tick.
-        _ = tx.send(());
+        _ = tx.send(Tick::Changed);
     }
 
     /// Tear down the persist scheduler for `session` (drops its sender so
@@ -346,22 +492,150 @@ impl EnvStoreState {
         session: SessionId,
         window_id: WindowId,
         launch_id: String,
-    ) -> mpsc::UnboundedSender<()> {
+    ) -> mpsc::UnboundedSender<Tick> {
         let mut guard = self.inner.lock().await;
-        if let Some(existing) = guard.schedulers.get(&session).cloned() {
-            return existing;
+        if let Some(existing) = guard.schedulers.get(&session) {
+            return existing.tx.clone();
         }
-        let (tx, rx) = mpsc::unbounded_channel::<()>();
-        guard.schedulers.insert(session, tx.clone());
+        let (tx, rx) = mpsc::unbounded_channel::<Tick>();
+        let scheduler = guard.next_scheduler;
+        guard.next_scheduler = scheduler.wrapping_add(1);
+        guard.schedulers.insert(session, Scheduler { id: scheduler, window_id, tx: tx.clone() });
         // Drop the guard before spawning so the spawned task cannot
         // deadlock against us if it races to acquire the lock during early
         // ticks.
         drop(guard);
 
         let state = Arc::clone(self);
-        tokio::spawn(persist_task(state, session, window_id, launch_id, rx));
+        let target = PersistTarget { session, scheduler, window_id, launch_id };
+        tokio::spawn(persist_task(state, target, rx));
         tx
     }
+
+    /// Seal the session's current delta into its envelope. A keystore or
+    /// encryption failure degrades the session's [`EnvStatusState`] and
+    /// leaves any earlier envelope untouched — per FR-007 / FR-016 there is
+    /// no plaintext fallback, and the file may still be the last good state.
+    /// Success sets the status back to [`EnvStatusState::Active`].
+    ///
+    /// The write runs outside the registry lock, so the session can be
+    /// closed, moved or retired while it is in flight. Returns whether
+    /// `target`'s task is still the session's scheduler afterwards; when it
+    /// is not, the status is left alone and the task must stop.
+    async fn persist(&self, target: &PersistTarget) -> bool {
+        // If the delta vanished between tick and fire (baseline re-recorded,
+        // session forgotten), there is nothing to write.
+        let Some(delta) = self.current_delta(target.session).await else {
+            tracing::debug!(
+                target: "scribe_server::env_store",
+                session_id = ?target.session,
+                launch_id = %target.launch_id,
+                "persist tick fired but no delta present; skipping write"
+            );
+            return true;
+        };
+        let written = self.envelopes.write(target.window_id, &target.launch_id, &delta).await;
+        let status = match &written {
+            Ok(()) => EnvStatusState::Active,
+            Err(error) => EnvStatusState::Degraded { reason: error.to_string() },
+        };
+        match self.after_write(target, status).await {
+            AfterWrite::Current => {
+                log_persist_outcome(target, &delta, written.as_ref().err());
+                true
+            }
+            AfterWrite::Replaced => false,
+            AfterWrite::Dropped => {
+                if written.is_ok() {
+                    self.withdraw(target).await;
+                }
+                false
+            }
+        }
+    }
+
+    /// Under one lock-hold: if `target`'s task is still the session's
+    /// scheduler, record `status` (and say so to subscribers when it changed).
+    /// If it is not, record nothing — a finished write must not give a status
+    /// back to a session that was forgotten while it ran.
+    async fn after_write(&self, target: &PersistTarget, status: EnvStatusState) -> AfterWrite {
+        let mut guard = self.inner.lock().await;
+        match guard.schedulers.get(&target.session) {
+            Some(scheduler) if scheduler.id == target.scheduler => {}
+            Some(scheduler) if scheduler.window_id == target.window_id => {
+                // The write just finished may have landed on top of this
+                // scheduler's; have it write the current delta again.
+                _ = scheduler.tx.send(Tick::Changed);
+                return AfterWrite::Replaced;
+            }
+            Some(_) | None => return AfterWrite::Dropped,
+        }
+        let changed = guard.set_status(target.session, &status);
+        drop(guard);
+        if changed {
+            _ = self.status_tx.send((target.session, status));
+        }
+        AfterWrite::Current
+    }
+
+    /// Take back an envelope whose write finished after its scheduler was
+    /// dropped.
+    async fn withdraw(&self, target: &PersistTarget) {
+        match self.envelopes.delete(target.window_id, &target.launch_id).await {
+            Ok(()) => tracing::debug!(
+                target: "scribe_server::env_store",
+                session_id = ?target.session,
+                window_id = ?target.window_id,
+                launch_id = %target.launch_id,
+                "removed an envelope written after its session was closed or moved"
+            ),
+            Err(error) => tracing::warn!(
+                target: "scribe_server::env_store",
+                ?error,
+                session_id = ?target.session,
+                window_id = ?target.window_id,
+                launch_id = %target.launch_id,
+                "could not remove an envelope written after its session was closed or moved"
+            ),
+        }
+    }
+}
+
+/// What one persist task writes, and which task it is.
+#[derive(Debug)]
+struct PersistTarget {
+    session: SessionId,
+    /// This task's [`Scheduler::id`].
+    scheduler: u64,
+    window_id: WindowId,
+    launch_id: String,
+}
+
+fn log_persist_outcome(
+    target: &PersistTarget,
+    delta: &TerminalEnvDelta,
+    error: Option<&StoreError>,
+) {
+    let Some(error) = error else {
+        tracing::debug!(
+            target: "scribe_server::env_store",
+            session_id = ?target.session,
+            window_id = ?target.window_id,
+            launch_id = %target.launch_id,
+            added_count = delta.added.len(),
+            removed_count = delta.removed.len(),
+            "persisted env envelope"
+        );
+        return;
+    };
+    tracing::warn!(
+        target: "scribe_server::env_store",
+        ?error,
+        session_id = ?target.session,
+        window_id = ?target.window_id,
+        launch_id = %target.launch_id,
+        "env persist failed; degrading session (no plaintext fallback)"
+    );
 }
 
 /// Per-session debounced persist task. Spawned by
@@ -369,109 +643,59 @@ impl EnvStoreState {
 /// when its [`mpsc::UnboundedReceiver`] returns `None`, which happens
 /// after the matching entry is removed from `EnvStoreInner::schedulers`
 /// (typically via [`EnvStoreState::forget_session`] or
-/// [`EnvStoreState::drop_scheduler`]).
+/// [`EnvStoreState::drop_scheduler`]), when a write comes back to find that
+/// entry gone, or after a [`Tick::Retire`].
 ///
-/// On each tick the task resets its debounce deadline. When the deadline
-/// fires, it snapshots the current [`TerminalEnvDelta`] (so the write
-/// runs outside the registry lock) and calls
-/// [`store::write_envelope`] to seal it. A keystore / encryption failure
-/// transitions the session's [`EnvStatusState`] to `Degraded { reason }`
-/// and leaves any pre-existing envelope file untouched — per FR-007 /
-/// FR-016 there is no plaintext fallback. Success transitions the
-/// status back to [`EnvStatusState::Active`].
+/// On each [`Tick::Changed`] the task resets its debounce deadline. When the
+/// deadline fires it calls [`EnvStoreState::persist`]. On [`Tick::Retire`] it
+/// writes at once whatever is still armed, then forgets the session: that is
+/// the flush-then-forget of a session that ended on its own.
 async fn persist_task(
     state: Arc<EnvStoreState>,
-    session: SessionId,
-    window_id: WindowId,
-    launch_id: String,
-    mut rx: mpsc::UnboundedReceiver<()>,
+    target: PersistTarget,
+    mut rx: mpsc::UnboundedReceiver<Tick>,
 ) {
     use tokio::time::{Instant, sleep_until};
 
     let mut deadline: Option<Instant> = None;
-
     loop {
-        tokio::select! {
+        let tick = tokio::select! {
             biased;
-            ticket = rx.recv() => {
-                if let Some(()) = ticket {
-                    // (Re)arm the debounce window. Subsequent ticks
-                    // before the deadline simply push it out again,
-                    // coalescing bursts into one write.
-                    deadline = Some(Instant::now() + PERSIST_DEBOUNCE);
-                } else {
-                    // All senders dropped; session forgotten. Exit.
-                    tracing::debug!(
-                        target: "scribe_server::env_store",
-                        session_id = ?session,
-                        window_id = ?window_id,
-                        launch_id = %launch_id,
-                        "persist task exiting; scheduler channel closed"
-                    );
-                    return;
-                }
-            }
+            tick = rx.recv() => tick,
             () = async {
                 match deadline {
                     Some(d) => sleep_until(d).await,
                     None => std::future::pending::<()>().await,
                 }
             }, if deadline.is_some() => {
-                // Debounce fired. Clear the deadline so we don't re-fire
-                // immediately on the next loop iteration if no fresh tick
-                // arrives — the next `schedule_persist` will arm a new one.
+                // Debounce fired. Clear the deadline so it does not fire
+                // again until the next tick arms a new one.
                 deadline = None;
-
-                // Snapshot the current delta outside the lock-and-write
-                // path. If the delta vanished between tick and fire (e.g.
-                // baseline re-recorded, session forgotten), skip the write.
-                let Some(delta) = state.current_delta(session).await else {
-                    tracing::debug!(
-                        target: "scribe_server::env_store",
-                        session_id = ?session,
-                        window_id = ?window_id,
-                        launch_id = %launch_id,
-                        "persist tick fired but no delta present; skipping write"
-                    );
+                if state.persist(&target).await {
                     continue;
-                };
-
-                match store::write_envelope(window_id, &launch_id, &delta).await {
-                    Ok(()) => {
-                        state.set_status(session, EnvStatusState::Active).await;
-                        tracing::debug!(
-                            target: "scribe_server::env_store",
-                            session_id = ?session,
-                            window_id = ?window_id,
-                            launch_id = %launch_id,
-                            added_count = delta.added.len(),
-                            removed_count = delta.removed.len(),
-                            "persisted env envelope"
-                        );
-                    }
-                    Err(e) => {
-                        let reason = format!("{e}");
-                        state
-                            .set_status(
-                                session,
-                                EnvStatusState::Degraded { reason: reason.clone() },
-                            )
-                            .await;
-                        tracing::warn!(
-                            target: "scribe_server::env_store",
-                            error = ?e,
-                            session_id = ?session,
-                            window_id = ?window_id,
-                            launch_id = %launch_id,
-                            "env persist failed; degrading session (no plaintext fallback)"
-                        );
-                        // Do NOT delete the existing envelope file: it may
-                        // still be the most-recent good state from a prior
-                        // successful tick. T034 / T036 will translate this
-                        // EnvStatusState into the wire-level EnvStatus
-                        // ServerMessage when the client surface lands.
-                    }
                 }
+                return;
+            }
+        };
+        match tick {
+            // (Re)arm the debounce window. Ticks before the deadline push it
+            // out again, coalescing a burst into one write.
+            Some(Tick::Changed) => deadline = Some(Instant::now() + PERSIST_DEBOUNCE),
+            Some(Tick::Retire) => {
+                if deadline.is_none() || state.persist(&target).await {
+                    state.forget_session(target.session).await;
+                }
+                return;
+            }
+            None => {
+                tracing::debug!(
+                    target: "scribe_server::env_store",
+                    session_id = ?target.session,
+                    window_id = ?target.window_id,
+                    launch_id = %target.launch_id,
+                    "persist task exiting; scheduler channel closed"
+                );
+                return;
             }
         }
     }
@@ -658,5 +882,278 @@ mod tests_persist {
         assert!(guard.deltas.is_empty(), "delta must be dropped");
         assert!(guard.statuses.is_empty(), "status must be dropped");
         assert!(guard.schedulers.is_empty(), "scheduler must be dropped");
+    }
+}
+
+/// The two residual ways a session's env state could outlive it, or its
+/// envelope come back after a close, driven against an in-memory store so
+/// the debounce can fire without a state directory or a keyring.
+#[cfg(test)]
+mod tests_lifecycle {
+    use super::*;
+    use std::collections::BTreeMap;
+    use std::sync::Mutex as SyncMutex;
+    use tokio::sync::Semaphore;
+
+    /// Envelopes kept in memory. A write waits for a permit, so a test can
+    /// hold one "in flight" for as long as it likes.
+    #[derive(Debug)]
+    struct MemoryEnvelopes {
+        kept: SyncMutex<HashMap<(WindowId, String), TerminalEnvDelta>>,
+        writes_allowed: Semaphore,
+        writes_started: SyncMutex<u32>,
+        deletes: SyncMutex<u32>,
+    }
+
+    impl MemoryEnvelopes {
+        fn new(writes_allowed: usize) -> Arc<Self> {
+            Arc::new(Self {
+                kept: SyncMutex::default(),
+                writes_allowed: Semaphore::new(writes_allowed),
+                writes_started: SyncMutex::default(),
+                deletes: SyncMutex::default(),
+            })
+        }
+
+        fn envelope(&self, window_id: WindowId, launch_id: &str) -> Option<TerminalEnvDelta> {
+            self.kept.lock().unwrap().get(&(window_id, launch_id.to_owned())).cloned()
+        }
+
+        fn writes_started(&self) -> u32 {
+            *self.writes_started.lock().unwrap()
+        }
+    }
+
+    impl EnvelopeStore for MemoryEnvelopes {
+        fn write<'a>(
+            &'a self,
+            window_id: WindowId,
+            launch_id: &'a str,
+            delta: &'a TerminalEnvDelta,
+        ) -> StoreFuture<'a> {
+            Box::pin(async move {
+                *self.writes_started.lock().unwrap() += 1;
+                self.writes_allowed.acquire().await.expect("semaphore open").forget();
+                self.kept.lock().unwrap().insert((window_id, launch_id.to_owned()), delta.clone());
+                Ok(())
+            })
+        }
+
+        fn delete<'a>(&'a self, window_id: WindowId, launch_id: &'a str) -> StoreFuture<'a> {
+            Box::pin(async move {
+                *self.deletes.lock().unwrap() += 1;
+                self.kept.lock().unwrap().remove(&(window_id, launch_id.to_owned()));
+                Ok(())
+            })
+        }
+    }
+
+    const LAUNCH: &str = "launch-1";
+
+    struct Rig {
+        state: Arc<EnvStoreState>,
+        envelopes: Arc<MemoryEnvelopes>,
+        session: SessionId,
+        window: WindowId,
+    }
+
+    impl Rig {
+        /// A session with a baseline, over a store that lets `writes_allowed`
+        /// writes through before the next one waits.
+        async fn new(writes_allowed: usize) -> Self {
+            let envelopes = MemoryEnvelopes::new(writes_allowed);
+            let store: Arc<dyn EnvelopeStore> = Arc::clone(&envelopes) as Arc<dyn EnvelopeStore>;
+            let state = Arc::new(EnvStoreState::with_envelopes(store));
+            let session = SessionId::new();
+            let baseline =
+                StartupBaseline { vars: BTreeMap::new(), captured_at: std::time::Instant::now() };
+            state.record_baseline(session, baseline).await;
+            Self { state, envelopes, session, window: WindowId::new() }
+        }
+
+        /// One exported variable changes and its persist is scheduled.
+        async fn export(&self, name: &str, value: &str) {
+            let change =
+                EnvChangeEvent { added: vec![(name.into(), value.into())], removed: vec![] };
+            assert!(self.state.fold_event(self.session, change).await);
+            self.state.schedule_persist(self.session, self.window, LAUNCH.to_owned()).await;
+        }
+
+        fn saved(&self, name: &str) -> Option<String> {
+            self.envelopes.envelope(self.window, LAUNCH)?.added.get(name).cloned()
+        }
+
+        /// Whether the session's persist task has ended: it holds the only
+        /// other reference to the registry.
+        fn task_ended(&self) -> bool {
+            Arc::strong_count(&self.state) == 1
+        }
+
+        async fn nothing_left_in_memory(&self) -> bool {
+            self.state.tracked_sessions().await.is_empty()
+        }
+    }
+
+    /// Let spawned tasks run until they are all waiting, without moving the
+    /// paused clock.
+    async fn settle() {
+        for _ in 0..16 {
+            tokio::task::yield_now().await;
+        }
+    }
+
+    /// A session that ended on its own keeps its envelope, so the change that
+    /// was still inside its debounce must be written before the session is
+    /// forgotten, not dropped with it.
+    // @lat: [[test#Test Harness#Env Store Session Lifecycle]]
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
+    async fn a_session_that_ended_is_written_out_and_then_forgotten() {
+        let rig = Rig::new(8).await;
+        rig.export("PROJECT_ROOT", "/home/me").await;
+        settle().await;
+        assert_eq!(rig.saved("PROJECT_ROOT"), None, "the debounce has not fired yet");
+
+        rig.state.retire_session(rig.session).await;
+        settle().await;
+
+        assert_eq!(rig.saved("PROJECT_ROOT").as_deref(), Some("/home/me"));
+        assert!(rig.task_ended() && rig.nothing_left_in_memory().await);
+        assert_eq!(*rig.envelopes.deletes.lock().unwrap(), 0, "the envelope is kept");
+    }
+
+    /// Retiring is also what stops the leak for the common case: a session
+    /// that has nothing pending, or never changed its environment at all.
+    // @lat: [[test#Test Harness#Env Store Session Lifecycle]]
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
+    async fn a_session_with_nothing_pending_is_forgotten_without_a_write() {
+        let quiet = Rig::new(8).await;
+        quiet.state.retire_session(quiet.session).await;
+        assert!(quiet.nothing_left_in_memory().await);
+        assert_eq!(quiet.envelopes.writes_started(), 0);
+
+        let saved = Rig::new(8).await;
+        saved.export("EDITOR", "vi").await;
+        tokio::time::sleep(PERSIST_DEBOUNCE * 2).await;
+        assert_eq!(saved.envelopes.writes_started(), 1);
+        saved.state.retire_session(saved.session).await;
+        settle().await;
+        assert_eq!(
+            saved.envelopes.writes_started(),
+            1,
+            "nothing was armed, so nothing is rewritten"
+        );
+        assert_eq!(saved.saved("EDITOR").as_deref(), Some("vi"));
+        assert!(saved.task_ended() && saved.nothing_left_in_memory().await);
+    }
+
+    /// The close path forgets the session and then deletes its envelope. A
+    /// write that was already in flight finishes after that delete and puts
+    /// the envelope back; the task has to notice and take it away again, and
+    /// must not hand the forgotten session a status.
+    // @lat: [[test#Test Harness#Env Store Session Lifecycle]]
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
+    async fn a_write_that_outlives_a_close_does_not_bring_the_envelope_back() {
+        let rig = Rig::new(0).await;
+        rig.export("TOKEN", "secret").await;
+        tokio::time::sleep(PERSIST_DEBOUNCE * 2).await;
+        assert_eq!(rig.envelopes.writes_started(), 1, "the write is in flight");
+
+        // CloseSession: forget, then delete.
+        rig.state.forget_session(rig.session).await;
+        rig.envelopes.delete(rig.window, LAUNCH).await.expect("close deletes the envelope");
+        assert!(rig.nothing_left_in_memory().await);
+
+        rig.envelopes.writes_allowed.add_permits(1);
+        settle().await;
+
+        assert_eq!(rig.saved("TOKEN"), None, "a closed session's envelope came back");
+        assert_eq!(*rig.envelopes.deletes.lock().unwrap(), 2);
+        assert!(rig.task_ended());
+        assert!(rig.nothing_left_in_memory().await, "the late write gave the session a status");
+    }
+
+    /// The same late write when the session was not closed: the envelope
+    /// stands and the session's status is recorded.
+    // @lat: [[test#Test Harness#Env Store Session Lifecycle]]
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
+    async fn a_write_for_a_session_that_is_still_there_stands() {
+        let rig = Rig::new(0).await;
+        let mut statuses = rig.state.subscribe_status();
+        rig.state
+            .set_status(rig.session, EnvStatusState::Degraded { reason: "locked".into() })
+            .await;
+        rig.export("TOKEN", "secret").await;
+        tokio::time::sleep(PERSIST_DEBOUNCE * 2).await;
+        rig.envelopes.writes_allowed.add_permits(1);
+        settle().await;
+
+        assert_eq!(rig.saved("TOKEN").as_deref(), Some("secret"));
+        assert_eq!(rig.state.get_status(rig.session).await, EnvStatusState::Active);
+        assert!(matches!(statuses.recv().await, Ok((_, EnvStatusState::Degraded { .. }))));
+        assert!(matches!(statuses.recv().await, Ok((_, EnvStatusState::Active))));
+        assert!(!rig.task_ended(), "the task waits for the next change");
+    }
+
+    /// A workspace transfer drops the scheduler and deletes the envelope at
+    /// the window the session left; a late write there is taken away too. The
+    /// session's state is kept, and its next change is written at the new
+    /// window.
+    // @lat: [[test#Test Harness#Env Store Session Lifecycle]]
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
+    async fn a_write_that_outlives_a_move_is_removed_from_the_window_it_left() {
+        let rig = Rig::new(0).await;
+        rig.export("TOKEN", "secret").await;
+        tokio::time::sleep(PERSIST_DEBOUNCE * 2).await;
+
+        rig.state.drop_scheduler(rig.session).await;
+        let moved_to = WindowId::new();
+        rig.envelopes.writes_allowed.add_permits(8);
+        settle().await;
+        assert_eq!(rig.saved("TOKEN"), None, "the window the session left kept an envelope");
+
+        rig.state.schedule_persist(rig.session, moved_to, LAUNCH.to_owned()).await;
+        tokio::time::sleep(PERSIST_DEBOUNCE * 2).await;
+        let at_new_window = rig.envelopes.envelope(moved_to, LAUNCH).expect("written again");
+        assert_eq!(at_new_window.added.get("TOKEN").map(String::as_str), Some("secret"));
+    }
+
+    /// Persistence switched off and on again while a write was in flight:
+    /// the scheduler that replaced the old one writes the same envelope. The
+    /// old write must not delete it, and the newest delta must end up saved.
+    // @lat: [[test#Test Harness#Env Store Session Lifecycle]]
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
+    async fn a_late_write_does_not_delete_the_envelope_of_the_scheduler_that_replaced_it() {
+        let rig = Rig::new(0).await;
+        rig.export("STAGE", "old").await;
+        tokio::time::sleep(PERSIST_DEBOUNCE * 2).await;
+        assert_eq!(rig.envelopes.writes_started(), 1);
+
+        rig.state.drop_scheduler(rig.session).await;
+        rig.export("STAGE", "new").await;
+        rig.envelopes.writes_allowed.add_permits(8);
+        tokio::time::sleep(PERSIST_DEBOUNCE * 4).await;
+
+        assert_eq!(rig.saved("STAGE").as_deref(), Some("new"));
+        assert_eq!(*rig.envelopes.deletes.lock().unwrap(), 0);
+    }
+
+    /// `CloseWindow` sweeps the window's whole envelope directory, including
+    /// the envelopes of sessions that ended on their own a moment earlier.
+    // @lat: [[test#Test Harness#Env Store Session Lifecycle]]
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
+    async fn closing_a_window_forgets_the_sessions_still_writing_into_it() {
+        let rig = Rig::new(0).await;
+        let elsewhere = SessionId::new();
+        let other_window = WindowId::new();
+        rig.export("TOKEN", "secret").await;
+        rig.state.schedule_persist(elsewhere, other_window, "launch-2".to_owned()).await;
+        tokio::time::sleep(PERSIST_DEBOUNCE * 2).await;
+
+        rig.state.forget_window(rig.window).await;
+        assert_eq!(rig.state.tracked_sessions().await, [elsewhere]);
+
+        rig.envelopes.writes_allowed.add_permits(8);
+        settle().await;
+        assert_eq!(rig.saved("TOKEN"), None);
     }
 }
