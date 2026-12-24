@@ -27,12 +27,10 @@ async fn a_reader_that_panics_ends_its_session_through_the_exit_funnel() {
     let live_sessions = new_live_session_registry();
     let shares = new_window_shares();
     let (writer, mut client) = ci_test_writer();
-    let attached_ids = AttachedSessionIds::default();
-    attached_ids.lock().await.insert(session_id);
     Box::pin(start_session(
         StartSessionIds { session: session_id, workspace, window },
         session,
-        InitialAttachment { writer: Some(&writer), attached_ids: Some(&attached_ids) },
+        Some(&writer),
         SessionRuntimeContext {
             workspace_manager: &workspace_manager,
             live_sessions: &live_sessions,
@@ -42,7 +40,14 @@ async fn a_reader_that_panics_ends_its_session_through_the_exit_funnel() {
         },
     ))
     .await;
-    let gate = Arc::clone(&live_sessions.read().await[&session_id].handles.exit_gate);
+    // As create does once the session is registered.
+    admit_attached_sessions(&live_sessions, [session_id], &writer).await;
+    let (gate, sinks) = {
+        let sessions = live_sessions.read().await;
+        let handles = &sessions[&session_id].handles;
+        (Arc::clone(&handles.exit_gate), Arc::clone(&handles.client_writer))
+    };
+    assert!(lock_sinks(&sinks).is_attached(&writer));
 
     let faulty = Arc::new(|_| -> String { panic!("injected reader fault") });
     assert!(events.send(SessionEvent::ColorRequest(0, faulty)).is_ok());
@@ -65,7 +70,7 @@ async fn a_reader_that_panics_ends_its_session_through_the_exit_funnel() {
     assert!(matches!(joined, ReaderJoin::Joined), "{joined:?}");
     assert!(gate.is_finalized() && gate.is_cancelled());
     assert!(!live_sessions.read().await.contains_key(&session_id), "the entry was left behind");
-    assert!(!attached_ids.lock().await.contains(&session_id));
+    assert!(!lock_sinks(&sinks).is_attached(&writer), "the window is still attached");
     assert_eq!(workspace_manager.read().await.window_for_session(session_id), None);
 }
 

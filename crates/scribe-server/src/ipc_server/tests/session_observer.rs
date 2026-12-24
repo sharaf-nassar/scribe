@@ -375,7 +375,6 @@ async fn desktop_session_control_opt_in_and_reclaim_are_window_scoped() {
     let mut context = ClientDispatchContext {
         server: &fixture.server,
         writer: &fixture.writer,
-        attached_ids: &fixture.attached_ids,
         window_id: fixture.source_window,
         is_remote: false,
     };
@@ -438,19 +437,13 @@ async fn desktop_paste_holds_handoff_barrier_through_the_closing_marker() {
     let held = writer.lock().await;
     let server = fixture.server.clone();
     let origin = Arc::clone(&fixture.writer);
-    let attached = Arc::clone(&fixture.attached_ids);
     let window_id = fixture.source_window;
     let session_id = fixture.left_session;
     let text = "é".repeat(3000);
     let expected = format!("\x1b[200~{text}\x1b[201~").into_bytes();
     let paste = tokio::spawn(async move {
-        let mut context = ClientDispatchContext {
-            server: &server,
-            writer: &origin,
-            attached_ids: &attached,
-            window_id,
-            is_remote: false,
-        };
+        let mut context =
+            ClientDispatchContext { server: &server, writer: &origin, window_id, is_remote: false };
         dispatch_message(
             ClientMessage::PasteInput { session_id, text, generation: None },
             &mut context,
@@ -772,7 +765,7 @@ async fn session_observer_is_read_only_and_never_claims_a_window() {
     let fixture = transfer_fixture([Some("not-for-mobile"), None]).await;
     let server = fixture.server.clone();
     let before_windows = server.window_shares.read().await.len();
-    let before_attached = fixture.attached_ids.lock().await.clone();
+    let before_attached = attached_sessions(&server.live_sessions, &fixture.writer).await;
     let (mut phone, host) = tokio::io::duplex(64 * 1024);
     let (read, write) = tokio::io::split(host);
     let (revoke_handle, severed) = tokio::sync::oneshot::channel();
@@ -841,7 +834,7 @@ async fn session_observer_is_read_only_and_never_claims_a_window() {
     drop(revoke_handle);
     assert_eq!(server.live_sessions.read().await.len(), 2);
     assert_eq!(server.window_shares.read().await.len(), before_windows);
-    assert_eq!(*fixture.attached_ids.lock().await, before_attached);
+    assert_eq!(attached_sessions(&server.live_sessions, &fixture.writer).await, before_attached);
     let term = {
         let live = server.live_sessions.read().await;
         Arc::clone(&live.get(&fixture.left_session).unwrap().handles.term)

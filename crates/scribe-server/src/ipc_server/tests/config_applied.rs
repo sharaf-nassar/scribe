@@ -271,7 +271,6 @@ async fn a_connection_made_with_images_off_latches_once_they_are_on() {
     let ctx = ClientDispatchContext {
         server: &fixture.server,
         writer: &fixture.writer,
-        attached_ids: &fixture.attached_ids,
         window_id: fixture.source_window,
         is_remote: false,
     };
@@ -360,8 +359,7 @@ async fn welcome_notice_for(
     controller: &ControllerIdentity,
 ) -> Option<String> {
     let (writer, mut client) = ci_test_writer();
-    let attached_ids = Arc::default();
-    let conn = ConnState { server, writer: &writer, attached_ids: &attached_ids };
+    let conn = ConnState { server, writer: &writer };
     let window = WindowId::new();
     assert_eq!(claim_hello_window(hello(window), conn, controller, None).await, Some(window));
     match next_frame(&mut client, "welcome").await {
@@ -441,7 +439,6 @@ async fn a_local_hello_is_told_about_the_fallback_and_retries_it() {
 struct CreatingClient {
     server: IpcServerState,
     writer: SharedWriter,
-    attached_ids: AttachedSessionIds,
     window_id: WindowId,
     reader: tokio::net::UnixStream,
 }
@@ -453,7 +450,6 @@ impl CreatingClient {
         let (sink, _drain) = spawn_output_queue(socket, Arc::clone(&live_sessions));
         let writer: SharedWriter = Arc::new(ClientSink::new(sink));
         let participant = Participant::local(&writer);
-        let attached_ids = Arc::clone(&participant.attached_ids);
         let window_id = WindowId::new();
         let shares: WindowShares = Arc::new(RwLock::new(HashMap::from([(
             window_id,
@@ -467,7 +463,7 @@ impl CreatingClient {
                 shares,
             )
         };
-        Self { server, writer, attached_ids, window_id, reader }
+        Self { server, writer, window_id, reader }
     }
 
     /// Create one `/bin/cat` session and return its id once acknowledged.
@@ -475,7 +471,6 @@ impl CreatingClient {
         let mut ctx = ClientDispatchContext {
             server: &self.server,
             writer: &self.writer,
-            attached_ids: &self.attached_ids,
             window_id: self.window_id,
             is_remote: false,
         };
@@ -539,12 +534,9 @@ async fn a_first_frame_config_reload_re_reads_the_file_and_registers_no_window()
     let shares = new_window_shares();
     let server = server_on(file.loaded(), Arc::clone(&shares));
     let (writer, _client) = ci_test_writer();
-    let attached_ids = AttachedSessionIds::default();
 
     file.write(REPAIRED);
-    let window =
-        establish_local_first_frame(ClientMessage::ConfigReloaded, &server, &writer, &attached_ids)
-            .await;
+    let window = establish_local_first_frame(ClientMessage::ConfigReloaded, &server, &writer).await;
 
     assert_eq!(server.config.get().scrollback_lines, 4242, "the file was re-read");
     assert_eq!(window, None, "a reload request is not a window claim");

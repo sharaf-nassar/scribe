@@ -1,10 +1,9 @@
 //! The handles a session's registry entry and its PTY reader task share.
 
 use super::{
-    Arc, AtomicBool, AtomicUsize, ClientWriter, InitialAttachment, Mutex, Ordering, OwnedFd,
-    SessionAttachment, SessionCommit, SessionExitGate, SessionImageState, SessionSearchCache,
-    SharedImageSharing, TerminalGridObserverHandle, WriteHalf, initial_client_writer,
-    new_session_image_sharing,
+    Arc, AtomicBool, AtomicUsize, ClientWriter, Mutex, Ordering, OwnedFd, SessionCommit,
+    SessionExitGate, SessionImageState, SessionSearchCache, SharedImageSharing, SharedWriter,
+    TerminalGridObserverHandle, WriteHalf, initial_client_writer, new_session_image_sharing,
 };
 use crate::session_manager::SessionDefaults;
 
@@ -49,10 +48,10 @@ pub struct SessionHandles {
     /// every feed the reader performs.
     pub(super) search_cache: SessionSearchCache,
     /// The session's attached sinks, set and cleared as clients attach and
-    /// detach. `pub(crate)` so `hook_ingress` can clone the writer when
-    /// routing inbound `HookEvent`s through `send_metadata_event`.
+    /// detach, and the one record of which connections are attached to it.
+    /// `pub(crate)` so `hook_ingress` can clone the writer when routing
+    /// inbound `HookEvent`s through `send_metadata_event`.
     pub(crate) client_writer: ClientWriter,
-    pub(super) attachment: SessionAttachment,
     /// Shared exit funnel (spec 017 US1-3): the reader's cancellation signal,
     /// its retained `JoinHandle`, and the CAS that elects the one path allowed
     /// to publish `SessionExited` and unwire this session. The reader
@@ -82,12 +81,12 @@ impl SessionHandles {
         resize_fd: OwnedFd,
         term: Arc<Mutex<alacritty_terminal::Term<scribe_pty::event_listener::ScribeEventListener>>>,
         (terminal_images, grid_observer): (SessionImageState, TerminalGridObserverHandle),
-        initial_attachment: InitialAttachment<'_>,
+        initial_writer: Option<&SharedWriter>,
     ) -> Self {
         // Seed the session's attached-sink set with the initial client (if any) so
         // the reader task keeps running detached when empty. A single sink here is
         // byte-identical to the pre-015 `Some(writer)` slot.
-        let client_writer = initial_client_writer(initial_attachment.writer);
+        let client_writer = initial_client_writer(initial_writer);
         Self {
             pty_write: Arc::new(Mutex::new(pty_write)),
             input_authority: Arc::default(),
@@ -100,7 +99,6 @@ impl SessionHandles {
             image_sharing: new_session_image_sharing(),
             search_cache: Arc::default(),
             client_writer,
-            attachment: Arc::new(Mutex::new(initial_attachment.attached_ids.map(Arc::clone))),
             exit_gate: Arc::new(SessionExitGate::new()),
             has_focus: Arc::new(AtomicBool::new(false)),
             preserve_ai_scrollback: Arc::default(),

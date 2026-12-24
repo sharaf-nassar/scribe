@@ -73,18 +73,12 @@ fn spawn_worker(context: &ClientDispatchContext<'_>) -> mpsc::Sender<ClientMessa
     let (queue, mut requests) = mpsc::channel(CAPACITY);
     let server = context.server.clone();
     let writer = Arc::clone(context.writer);
-    let attached_ids = Arc::clone(context.attached_ids);
     let window_id = context.window_id;
     let is_remote = context.is_remote;
     tokio::spawn(async move {
         while let Some(msg) = requests.recv().await {
-            let mut owned = ClientDispatchContext {
-                server: &server,
-                writer: &writer,
-                attached_ids: &attached_ids,
-                window_id,
-                is_remote,
-            };
+            let mut owned =
+                ClientDispatchContext { server: &server, writer: &writer, window_id, is_remote };
             // `Box::pin` the large dispatch future so it lives on the heap
             // rather than bloating this spawned task's stack frame.
             Box::pin(dispatch_message(msg, &mut owned)).await;

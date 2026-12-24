@@ -38,7 +38,8 @@
 //! exit finalizer, so joining under either one would stall for the whole
 //! bound. It is also the last step of a close, so that stall can only ever
 //! delay the exit notification — the session is already unwired from the
-//! registry, the workspace, and the client's attached set by the time it runs.
+//! registry and the workspace by the time it runs, and a session that has
+//! left the registry is one no connection is attached to.
 //!
 //! That guard pair is the server-wide lock order too — `live_sessions` before
 //! `workspace_manager`, never the reverse, and neither held across an

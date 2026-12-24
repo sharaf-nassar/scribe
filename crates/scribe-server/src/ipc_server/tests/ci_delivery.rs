@@ -57,8 +57,7 @@ async fn ci_replay_between_welcome_and_session_list_restores_the_exact_stack() {
     }
     for _ in 0..2 {
         let (writer, mut client) = ci_test_writer();
-        let attached_ids = Arc::default();
-        let conn = ConnState { server: &server, writer: &writer, attached_ids: &attached_ids };
+        let conn = ConnState { server: &server, writer: &writer };
         assert_eq!(
             claim_hello_window(hello(window), conn, &ControllerIdentity::Local, None).await,
             Some(window)
@@ -166,11 +165,9 @@ async fn tab_selection_replaces_the_region_project_and_replays_its_ci() {
     server.window_shares.write().await.insert(window, ci_share(&writer, false));
     server.ci_views.write().await.shown.insert(other.to_owned(), vec![ci_state("new")]);
     ci_replay::attach(&server, window, &writer).await;
-    let attached_ids = Arc::default();
     let context = ClientDispatchContext {
         server: &server,
         writer: &writer,
-        attached_ids: &attached_ids,
         window_id: window,
         is_remote: false,
     };

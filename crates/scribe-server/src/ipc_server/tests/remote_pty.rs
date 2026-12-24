@@ -12,10 +12,9 @@ fn remote_loop(
     let (disconnect, signal) = tokio::sync::oneshot::channel();
     let server = fixture.server.clone();
     let writer = Arc::clone(&fixture.writer);
-    let attached_ids = Arc::clone(&fixture.attached_ids);
     let window = fixture.source_window;
     let task = tokio::spawn(async move {
-        let conn = ConnState { server: &server, writer: &writer, attached_ids: &attached_ids };
+        let conn = ConnState { server: &server, writer: &writer };
         Box::pin(run_client_message_loop(&mut reader, window, conn, Some(signal))).await
     });
     (client, disconnect, task)
@@ -213,11 +212,7 @@ async fn sever_during_dispatch_drops_uncommitted_input_before_finishing_the_requ
     let held = writer.lock().await;
     let (mut client, mut reader) = tokio::io::duplex(4096);
     let (sever, signal) = tokio::sync::oneshot::channel();
-    let conn = ConnState {
-        server: &fixture.server,
-        writer: &fixture.writer,
-        attached_ids: &fixture.attached_ids,
-    };
+    let conn = ConnState { server: &fixture.server, writer: &fixture.writer };
     let task = run_client_message_loop(&mut reader, fixture.source_window, conn, Some(signal));
     tokio::pin!(task);
     write_message(&mut client, &key(id, b"cancel")).await.unwrap();
