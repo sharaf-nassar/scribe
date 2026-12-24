@@ -2373,8 +2373,12 @@ lands on the clipboard is what another tool would be given, and a shortened ID
 is not one anything else accepts. A
 board is built by a free function with no reach into the window's clipboard
 handle, so the click parks the text on the same shared state that already
-carries hover and pin intent, and the view lifts it on the next frame through
-the copy surface every other copy in the client goes through. Blockers are not listed: the lane the row sits in
+carries hover and pin intent, and the view lifts it through
+[[crates/scribe-client/src/main.rs#TerminalView#flush_beads_outbox]], the one
+drain for queued copies, detail and graph requests and tracker writes. It runs
+on the next frame, after the strip layout, and on the 200ms window-lifecycle
+tick, and the copy goes through the surface every other copy in the client
+uses. Blockers are not listed: the lane the row sits in
 already says the issue is blocked, and the line cost more than it carried. The
 board has no
 header of its own, so a stale or failed refresh no longer shows a status line
