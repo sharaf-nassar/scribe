@@ -269,6 +269,12 @@ A window that asks for its session list is told which of its sessions an agent i
 
 `a_session_list_is_followed_by_the_agent_activity_already_under_way` in `crates/scribe-server/src/ipc_server.rs` takes a lease on one of two sessions, reads its first edge, dispatches `ListSessions` as a reconnecting client does, and reads the list followed by the same active edge again and nothing for the idle session.
 
+## A Peer Without Its Window
+
+A remote desktop that no longer belongs to its window is not told about the window and cannot add to it.
+
+`a_peer_that_lost_its_window_is_told_nothing_about_it` in `crates/scribe-server/src/ipc_server.rs` dispatches `ListSessions`, `Subscribe`, `RequestBeadsBoard` and `CreateWorkspace` as a remote connection that holds the window id and a stale attached set but is not in the share, and reads no frame back; the same four from the connection the share names produce the session list, the board and a new workspace. The guard table's pinned name lists in `message_policy.rs` carry the same four in the membership class.
+
 ## Mobile Connection Trust
 
 The portable client must verify a saved host key before sending session data, on either route, and invalidate failed streams without retrying requests.

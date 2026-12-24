@@ -183,6 +183,10 @@ pub(super) fn guard(msg: &ClientMessage) -> Guard {
         }
         // The window's workspaces and layout, a tab mirror of one of its
         // sessions, and the answer to a clipboard prompt one of them raised.
+        // Then what describes the window to whoever asks: its session list,
+        // a subscription to its sessions' metadata, a workspace's Beads
+        // board, and a new workspace for it. A desktop that lost its window
+        // drops every reply to these unread, so it loses nothing.
         ClientMessage::CloseWorkspace { .. }
         | ClientMessage::MoveSession { .. }
         | ClientMessage::ReportWorkspaceTree { .. }
@@ -190,7 +194,11 @@ pub(super) fn guard(msg: &ClientMessage) -> Guard {
         | ClientMessage::MirrorClose { .. }
         | ClientMessage::MirrorScroll { .. }
         | ClientMessage::ClipboardPromptResponse { .. }
-        | ClientMessage::ClipboardBridgeReadReply { .. } => Guard::PeerMember,
+        | ClientMessage::ClipboardBridgeReadReply { .. }
+        | ClientMessage::ListSessions
+        | ClientMessage::Subscribe { .. }
+        | ClientMessage::RequestBeadsBoard { .. }
+        | ClientMessage::CreateWorkspace => Guard::PeerMember,
         // `AttachSessions` denies per session, with a reply, in
         // `filter_attachable_sessions`.
         ClientMessage::AttachSessions { .. }
@@ -200,11 +208,7 @@ pub(super) fn guard(msg: &ClientMessage) -> Guard {
         | ClientMessage::SessionControlDecision { .. }
         | ClientMessage::MirrorStreamAttach { .. }
         | ClientMessage::MirrorFrame { .. }
-        | ClientMessage::Subscribe { .. }
         | ClientMessage::RequestSnapshot { .. }
-        | ClientMessage::CreateWorkspace
-        | ClientMessage::ListSessions
-        | ClientMessage::RequestBeadsBoard { .. }
         | ClientMessage::RequestBeadsIssueDetail { .. }
         | ClientMessage::RequestBeadsEpicGraph { .. }
         | ClientMessage::BeadsIssueWrite { .. }
@@ -434,7 +438,7 @@ mod tests {
     ];
 
     /// The frames dispatch checks nothing of: their handlers authorize them.
-    const HANDLER: [&str; 45] = [
+    const HANDLER: [&str; 41] = [
         "ActionCompleted",
         "AddCurrentNetworkTrusted",
         "AgentPromptResponse",
@@ -443,7 +447,6 @@ mod tests {
         "BeadsIssueWrite",
         "CheckForUpdates",
         "ConfigReloaded",
-        "CreateWorkspace",
         "DismissCiRun",
         "DismissUpdate",
         "DispatchAction",
@@ -458,7 +461,6 @@ mod tests {
         "ListLanPeers",
         "ListReleases",
         "ListRemotePeers",
-        "ListSessions",
         "ListTrustedDevices",
         "ListTrustedNetworks",
         "ListWindows",
@@ -468,7 +470,6 @@ mod tests {
         "QuitAll",
         "ReclaimSession",
         "RemoveTrustedNetwork",
-        "RequestBeadsBoard",
         "RequestBeadsEpicGraph",
         "RequestBeadsIssueDetail",
         "RequestSnapshot",
@@ -476,22 +477,25 @@ mod tests {
         "SessionControlDecision",
         "SessionControlsReady",
         "SetCiRunDetailsInterest",
-        "Subscribe",
         "TransferTab",
         "TransferWorkspace",
         "TriggerUpdate",
     ];
 
     /// The frames a peer may send only while it still belongs to its window.
-    const PEER_MEMBER: [&str; 8] = [
+    const PEER_MEMBER: [&str; 12] = [
         "ClipboardBridgeReadReply",
         "ClipboardPromptResponse",
         "CloseWorkspace",
+        "CreateWorkspace",
+        "ListSessions",
         "MirrorClose",
         "MirrorScroll",
         "MirrorViewport",
         "MoveSession",
         "ReportWorkspaceTree",
+        "RequestBeadsBoard",
+        "Subscribe",
     ];
 
     /// The predicates the connection code asks, over every variant. They kept
