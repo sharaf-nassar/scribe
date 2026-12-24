@@ -243,6 +243,16 @@ withdrawals at a registered local window: the one sent before the window
 advertised `Hello.lan_approval_dismiss` never arrives, so the first frame it
 reads is the one sent after.
 
+## Remote Listener Retry
+
+A remote transport that is wanted and down is retried by itself, without ever re-asking the keyring or disturbing a listener that is up.
+
+The tests in `crates/scribe-server/src/ipc_server/remote_reconcile.rs` pin the schedule under a paused clock: only a wanted transport without a listener is retried, at 1, 2, 4 … 60 s; a missing identity waits for a reload while the other transport keeps retrying; a reload is served at once and starts the backoff over; and the LAN transport is looked at every 15 s without the Tailscale one being reconciled.
+
+`crates/scribe-server/src/ipc_server/tests/remote_reconcile.rs` pins what a pass reports, given what tailscaled or the network read found and a runtime whose identity is already decided, so nothing asks the daemon, the interfaces or the keyring. A port still held by another listener fails every bind and the pass after it is released binds; later passes keep the same accept task; a listener short of one address is rebound only after a reload; and a LAN pass whose binds all fail leaves nothing advertised.
+
+The supervisor loop itself and a LAN listener coming up (which starts real mDNS) are not covered here.
+
 ## Mobile Connection Trust
 
 The portable client must verify a saved host key before sending session data, on either route, and invalidate failed streams without retrying requests.

@@ -5,7 +5,7 @@
 //! depth — its job is to stop accidental exposure on café Wi-Fi, not to
 //! authenticate peers (real security is the device-approval + pinned-TLS layer).
 //!
-//! This module provides three things:
+//! This module provides two things:
 //!
 //! 1. **Network fingerprinting** ([`current_network_fingerprint`]) — reads the
 //!    default-gateway `MAC` address (primary anchor) plus the local subnet/CIDR
@@ -19,11 +19,11 @@
 //!    under the server's per-user state directory, plus the pure match rule
 //!    (equal non-zero gateway `MAC` **and** subnet) and
 //!    [`TrustedNetworksStore::is_current_network_trusted`].
-//! 3. **A network-change watcher** ([`spawn_network_watcher`]) — a background
-//!    task that periodically re-evaluates trust and pokes a supplied callback
-//!    when the trust status flips, so the `RemoteControl` supervisor can go
-//!    dormant/active on a roam without waiting for a config reload (analysis
-//!    C5).
+//!
+//! Following a roam is the `RemoteControl` supervisor's job: while LAN access
+//! is on it takes [`lan_activation_snapshot`] every
+//! [`DEFAULT_NETWORK_POLL_INTERVAL`] and goes dormant or active on what it
+//! finds, without waiting for a config reload (analysis C5).
 //!
 //! `SSID` is display-only and best-effort; this module never calls `SSID` APIs
 //! (only `netdev` gateway/interface reads), so it cannot trip the macOS
@@ -57,9 +57,9 @@ const PRIVATE_DIR_MODE: u32 = 0o700;
 #[cfg(unix)]
 const PRIVATE_FILE_MODE: u32 = 0o600;
 
-/// Default interval between network-fingerprint re-evaluations in the watcher.
-/// Low frequency keeps enabled-but-idle cost negligible while still detecting a
-/// roam to an untrusted network promptly (SC-007).
+/// Interval between the supervisor's looks at the network while LAN access is
+/// on. Low frequency keeps enabled-but-idle cost negligible while still
+/// detecting a roam to an untrusted network promptly (SC-007).
 pub const DEFAULT_NETWORK_POLL_INTERVAL: Duration = Duration::from_secs(15);
 
 /// The fingerprint of the physical LAN this machine is currently attached to.
@@ -327,7 +327,7 @@ pub struct TrustedNetworksStore {
 }
 
 /// A [`TrustedNetworksStore`] shared between the request handlers and the
-/// background [`spawn_network_watcher`] task.
+/// remote-control supervisor's activation gate.
 pub type SharedTrustedNetworks = Arc<Mutex<TrustedNetworksStore>>;
 
 impl TrustedNetworksStore {
@@ -453,51 +453,6 @@ impl TrustedNetworksStore {
         write_toml_atomic(path, &next)?;
         self.data = next;
         Ok(())
-    }
-}
-
-/// Spawn a background task that re-evaluates network trust every
-/// `poll_interval` and invokes `on_change` with the new trust status whenever
-/// it flips relative to `initial_trusted` (the baseline the supervisor already
-/// applied). Lets the supervisor go dormant/active on a roam without a config
-/// reload (analysis C5, FR-018). Returns the task handle so the caller can
-/// abort it on shutdown or LAN-disable.
-pub fn spawn_network_watcher<F>(
-    networks: SharedTrustedNetworks,
-    poll_interval: Duration,
-    initial_trusted: bool,
-    on_change: F,
-) -> tokio::task::JoinHandle<()>
-where
-    F: Fn(bool) + Send + 'static,
-{
-    tokio::spawn(async move {
-        let mut last_trusted = initial_trusted;
-        let mut ticker = tokio::time::interval(poll_interval);
-        ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-        loop {
-            ticker.tick().await;
-            let trusted_now = evaluate_current_trust(&networks).await;
-            if trusted_now != last_trusted {
-                last_trusted = trusted_now;
-                on_change(trusted_now);
-            }
-        }
-    })
-}
-
-/// Compute the current trust status. The blocking `netdev` read runs on the
-/// blocking pool; the store lock is held only for the synchronous match, never
-/// across an await.
-async fn evaluate_current_trust(networks: &SharedTrustedNetworks) -> bool {
-    let fingerprint = match tokio::task::spawn_blocking(current_network_fingerprint).await {
-        Ok(Ok(fingerprint)) => fingerprint,
-        Ok(Err(_unidentifiable)) => return false,
-        Err(_join_error) => return false,
-    };
-    match networks.lock() {
-        Ok(store) => store.matches_any(&fingerprint).is_some(),
-        Err(_poisoned) => false,
     }
 }
 
