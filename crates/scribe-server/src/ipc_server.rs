@@ -10858,10 +10858,6 @@ async fn filter_attachable_sessions(
 
 /// Handle `ConfigReloaded` — reload the config file and apply live changes.
 async fn handle_config_reloaded(server: &IpcServerState) {
-    let workspace_manager = &server.workspace_manager;
-    let live_sessions = &server.live_sessions;
-    let env_store = &server.env_store;
-
     // Drop the cached config + theme snapshot first so every reader below —
     // and the dynamic color-query path — resolves against the new file.
     scribe_config::invalidate_config_snapshot();
@@ -10869,20 +10865,61 @@ async fn handle_config_reloaded(server: &IpcServerState) {
     // The owner keeps the last applied config when the file does not parse,
     // so returning here leaves every setting, and what a new session starts
     // from, exactly as the previous reload left it.
-    let cfg = match server.config.reload() {
-        Ok(Some(cfg)) => {
+    match server.config.reload() {
+        Ok(crate::config::Reload::Applied(cfg)) => {
             info!("config reloaded successfully via client request");
-            cfg
+            apply_reloaded_config(server, &cfg).await;
         }
-        Ok(None) => {
+        Ok(crate::config::Reload::NoFile) => {
             debug!("config reload requested, but this server has no config file to re-read");
-            return;
         }
-        Err(e) => {
-            warn!("config reload failed: {e}");
-            return;
+        Ok(crate::config::Reload::Unsettled(attempt)) => {
+            info!("config.toml was found empty; keeping the config in force and looking again");
+            settle_config_reload_later(server.clone(), attempt);
         }
-    };
+        Err(e) => warn!("config reload failed: {e}"),
+    }
+}
+
+/// How long an empty `config.toml` is given to be written before it is taken
+/// to mean what it says. An editor that saves by truncating in place writes
+/// within milliseconds; someone who emptied the file on purpose does not
+/// notice the wait.
+const EMPTY_CONFIG_SETTLE: std::time::Duration = std::time::Duration::from_millis(1500);
+
+/// Look at `config.toml` once more after [`EMPTY_CONFIG_SETTLE`] and apply
+/// what it holds then, the defaults if it is still empty.
+///
+/// A reload that finds the file empty cannot tell a save caught between its
+/// truncation and its write from a file emptied on purpose. Applying it at
+/// once would run the server on the defaults for the instant of every such
+/// save; never applying it would leave the old settings in force, remote
+/// access included, after the user had removed them. Any reload in the
+/// meantime takes the file over ([`crate::config::CurrentConfig::settle`]
+/// then does nothing), so of several of these only the last acts.
+fn settle_config_reload_later(server: IpcServerState, attempt: crate::config::ReloadAttempt) {
+    tokio::spawn(async move {
+        tokio::time::sleep(EMPTY_CONFIG_SETTLE).await;
+        scribe_config::invalidate_config_snapshot();
+        match server.config.settle(attempt) {
+            Ok(Some(cfg)) => {
+                info!("config.toml is still empty; applying it as the defaults");
+                Box::pin(apply_reloaded_config(&server, &cfg)).await;
+            }
+            Ok(None) => {}
+            Err(e) => warn!("config reload failed: {e}"),
+        }
+    });
+}
+
+/// Apply a config that [`crate::config::CurrentConfig`] has just made the
+/// applied one to everything running: the remote listener, the agent policy,
+/// the updater, workspace roots, the image switch, CI tracking and every live
+/// session.
+async fn apply_reloaded_config(server: &IpcServerState, cfg: &crate::config::ScribeConfig) {
+    let workspace_manager = &server.workspace_manager;
+    let live_sessions = &server.live_sessions;
+    let env_store = &server.env_store;
 
     // Feature 013 (T007): poke the remote-control supervisor so it picks up the
     // reloaded `[remote]` config and starts, stops, or rebinds the listener live.
@@ -10929,7 +10966,7 @@ async fn handle_config_reloaded(server: &IpcServerState) {
     drop(sessions);
     let github_ci_changed =
         switch_git_ref_watching(&server.git_ref_watcher, cfg.github_ci.enabled).await;
-    apply_reload_to_sessions(&server.session_manager, live_sessions, &cfg).await;
+    apply_reload_to_sessions(&server.session_manager, live_sessions, cfg).await;
 
     if github_ci_changed {
         for cwd in github_ci_cwds {
