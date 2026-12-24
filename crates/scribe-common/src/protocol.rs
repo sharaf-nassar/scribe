@@ -42,8 +42,12 @@ pub use tree::{
 /// local network and over Tailscale alike, and gated by an exact-match check
 /// reported as [`LanRefusal::IncompatibleVersion`] inside
 /// [`ServerMessage::LanApprovalResult`]; bump on ANY change to
-/// remote-visible message semantics. Never used on the local Unix socket, where
-/// client and server always ship together.
+/// remote-visible message semantics. Never used on the local Unix socket. A
+/// local client and server are installed together, but a window is a process
+/// that can outlive a server upgrade, so that pair may be two different builds.
+/// It is kept working by the serde-default capability fields of
+/// [`ClientMessage::Hello`] and [`ServerMessage::Welcome`] and by the shims
+/// listed under "Local Compatibility Shims" in `lat.md/protocol.md`.
 ///
 /// Bumped to `2` for feature 014: the LAN device-approval and discovery/trust
 /// messages are additive under the same exact-match policy, so a 013-only peer
