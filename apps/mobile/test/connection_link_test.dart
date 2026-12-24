@@ -15,6 +15,13 @@ const _lost = Failure(
   message: 'The connection to that computer was lost.',
 );
 
+/// What the computer answers about a session that is gone, on a link that
+/// is not.
+const _ended = Failure(
+  code: FailureCode.sessionEnded,
+  message: 'That session has ended.',
+);
+
 const _tick = Duration(milliseconds: 50);
 
 DisplayFrame _screen(
@@ -175,6 +182,91 @@ void main() {
     expect(link.frame, isNull);
     expect(link.error, 'That session has ended. Choose another one.');
     expect(second.asked, isNot(contains('attach')));
+    link.dispose();
+  });
+
+  testWidgets('a session that ends on the computer returns to its list on the '
+      'same link', (tester) async {
+    final remote = FakeRemote(
+      rows: sampleSessions,
+      screen: _screen('ready', control: controllingState),
+    );
+    final host = FakeHost()..answers.add(remote);
+    final link = await _opened(host);
+    final ended = link.selected!;
+    expect(link.controlling, isTrue);
+
+    remote.rows = sampleSessions.sublist(1);
+    remote.failing['frame'] = _ended;
+    await tester.pump(_tick);
+    expect(link.online, isTrue);
+    expect(link.status, 'Connected');
+    expect(link.selected, isNull);
+    expect(link.frame, isNull);
+    expect(link.control, isNull);
+    expect(link.error, 'That session has ended. Choose another one.');
+    expect(
+      link.sessions.map((session) => session.id),
+      isNot(contains(ended.id)),
+    );
+    // Nothing was redialled, and only the view was given up: the control
+    // went with the session, and asking to release it would be refused.
+    expect(link.retrying, isFalse);
+    expect(host.dials, 1);
+    expect(remote.asked, contains('detach'));
+    expect(remote.asked, isNot(contains('releaseControl')));
+    expect(remote.asked, isNot(contains('close')));
+
+    // The link is still good for the sessions that remain.
+    remote
+      ..failing.clear()
+      ..screen = _screen('another');
+    await link.open(link.sessions.first);
+    expect(link.error, isNull);
+    expect(transcriptOf(link.frame!), contains('another'));
+    expect(host.dials, 1);
+    link.dispose();
+  });
+
+  testWidgets('opening a session that has just ended leaves the link up', (
+    tester,
+  ) async {
+    final remote = FakeRemote(rows: sampleSessions);
+    final host = FakeHost()..answers.add(remote);
+    final link = Connection(dial: host.dial);
+    await link.connect(demoHost);
+
+    remote.failing['attach'] = _ended;
+    await link.open(link.sessions.first);
+    expect(link.online, isTrue);
+    expect(link.busy, isFalse);
+    expect(link.selected, isNull);
+    expect(link.error, 'That session has ended. Choose another one.');
+    expect(host.dials, 1);
+    link.dispose();
+  });
+
+  testWidgets('a session reported ended over a link that is itself gone gets '
+      'a new link, not a dead one', (tester) async {
+    final first = FakeRemote(rows: sampleSessions, screen: _screen('ready'));
+    final second = FakeRemote(rows: sampleSessions.sublist(1));
+    final host = FakeHost()..answers.addAll([first, second]);
+    final link = await _opened(host);
+
+    // A computer that ends the connection says why in place of its answer,
+    // and every request after that finds the link closed.
+    first.failing['frame'] = _ended;
+    first.failing['detach'] = const Failure(
+      code: FailureCode.closed,
+      message: 'The connection to that computer is closed.',
+    );
+    await tester.pump(_tick);
+    expect(first.asked, contains('close'));
+    expect(host.dials, 2);
+    expect(link.online, isTrue);
+    expect(link.selected, isNull);
+    expect(link.sessions, hasLength(sampleSessions.length - 1));
+    expect(link.error, 'That session has ended. Choose another one.');
     link.dispose();
   });
 
