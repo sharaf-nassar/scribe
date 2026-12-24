@@ -130,6 +130,14 @@ A single `prev_was_cr: bool` tracks whether the most recently emitted byte was `
 
 A fast path skips allocation when the input contains no `\n` byte; the only state update in that case is recording whether the input ended on `\r`. On a bare LF the filter pushes `\r` then `\n`; on an already-CRLF LF it pushes `\n` only. Five unit tests cover bare-LF upgrade, CRLF passthrough, mixed streams, consecutive LFs, CR-split-across-chunks, LF-split-across-chunks, and start-of-stream LF.
 
+## Sequence Boundary
+
+[[crates/scribe-pty/src/sequence_boundary.rs#SequenceBoundary]] follows a PTY byte stream and says whether it has stopped between two sequences: no escape sequence, control string or multi-byte character is open.
+
+A terminal parser's partial state lives only in the parser, so a reader that stops for good inside a sequence leaves the next reader its tail to draw as text. The server's PTY reader asks this before it parks for a handoff ([[server#Server#Handoff#Reader Pause]]). The tracker mirrors the `vte` parser's state table one state for one, keeps nothing but the state and up to four bytes of an unfinished character, and allocates nothing. The parser does not expose its state, and the graphics framer and the OSC interceptor each follow only part of the grammar, which is why it is separate.
+
+Its tests pin it to the real parser instead of to a reading of the standard: for every sequence of up to four of the 24 bytes that can change the parser's state, however split into reads, the tracker says "between sequences" exactly when the parser, given one more letter, prints that letter and does nothing else.
+
 ## Event Listener
 
 The  bridges alacritty_terminal events into a  channel for the server. It forwards metadata, clipboard operations, terminal query callbacks, bell notifications, and PTY write-back requests.

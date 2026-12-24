@@ -6,4 +6,5 @@ pub mod graphics_framing;
 pub mod lf_crlf_filter;
 pub mod metadata;
 pub mod osc_interceptor;
+pub mod sequence_boundary;
 pub mod sync_update_filter;

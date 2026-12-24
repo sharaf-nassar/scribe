@@ -950,6 +950,11 @@ struct PtyReaderState {
     /// Where this reader is in the settle that precedes a park. See
     /// [`settle_then_park`].
     pause_settle: PauseSettle,
+    /// Whether the bytes read so far end between two sequences, followed
+    /// over the same bytes the parsers and filters are given. A reader may
+    /// only stop for good where a fresh parser would read on as its own
+    /// would.
+    boundary: scribe_pty::sequence_boundary::SequenceBoundary,
     ansi_processor: AnsiProcessor,
     osc_parser: VteParser,
     event_rx: tokio::sync::mpsc::UnboundedReceiver<SessionEvent>,
@@ -8484,6 +8489,7 @@ fn spawn_pty_reader(inputs: PtyReaderInputs, runtime: SessionRuntimeContext<'_>)
         pause: exit_gate.subscribe_pause(),
         replies: PtyReplies::new(inputs.ids.session, Arc::clone(&inputs.handles.pty_write)),
         pause_settle: PauseSettle::Idle,
+        boundary: scribe_pty::sequence_boundary::SequenceBoundary::new(),
         handles: inputs.handles,
         ansi_processor: inputs.ansi_processor,
         osc_parser: inputs.osc_parser,
@@ -11849,6 +11855,9 @@ enum PauseSettle {
     /// sound if the reader then parks again without reading, so having parked
     /// spends the settle, and leaving the park does not give it back.
     Spent,
+    /// The settle is over and the reader has made its one attempt to finish
+    /// a sequence the settle ended inside. Nothing more is read.
+    Aligned,
 }
 
 impl PauseSettle {
@@ -11861,10 +11870,25 @@ impl PauseSettle {
                 PAUSE_SETTLE_MAX
             }
             Self::Until(end) => end.saturating_duration_since(now),
-            Self::Spent => std::time::Duration::ZERO,
+            Self::Spent | Self::Aligned => std::time::Duration::ZERO,
         }
     }
+
+    /// Whether the reader is at the end of a settle it actually ran, and has
+    /// not yet tried to finish a sequence left open by it. A reader that
+    /// skipped the settle skips this as well.
+    const fn may_align(self) -> bool {
+        matches!(self, Self::Until(_))
+    }
 }
+
+/// The most a reader takes off the PTY, past its settle, to finish a sequence
+/// the settle ended inside.
+const PAUSE_ALIGN_MAX_BYTES: usize = 4096;
+
+/// The longest a reader waits for those bytes. With [`PAUSE_SETTLE_MAX`] this
+/// stays far inside [`READER_PAUSE_TIMEOUT`].
+const PAUSE_ALIGN_MAX: std::time::Duration = std::time::Duration::from_millis(50);
 
 /// Bring this reader to rest for a handoff pause: take the output that is
 /// already arriving, apply what a synchronized update is holding back, then
@@ -11882,9 +11906,11 @@ impl PauseSettle {
 ///   sequence. The first part then sits in the text parser, or in a PTY
 ///   filter's partial match (`Ed3Filter`, `ClaudePickerTruncationFilter`),
 ///   and none of that state crosses a handoff. The reader therefore keeps
-///   reading while output is still arriving and parks at the first gap of
+///   reading while output is still arriving and stops at the first gap of
 ///   [`PAUSE_SETTLE_QUIET_GAP`]: a program writes a sequence whole, so a gap
-///   between its writes is a boundary between sequences.
+///   between its writes is nearly always a boundary between sequences. When
+///   output never pauses the settle runs out of time instead, wherever the
+///   last read happened to end; see "Ending between sequences" below.
 /// * **A synchronized update (DEC 2026).** The ANSI processor buffers a whole
 ///   frame, up to megabytes, until its end marker or a 150 ms timeout. A
 ///   parked reader never reaches that timeout, so the buffer is flushed here
@@ -11893,14 +11919,33 @@ impl PauseSettle {
 /// * **A filter's held prefix that never completed.** Deliberately left held.
 ///   Flushing it would feed the Term and every client the first half of an
 ///   escape sequence, and on a failed handoff it would let through the very
-///   sequence the filter exists to drop once the rest arrived. It can only
-///   remain when output never paused for the whole of [`PAUSE_SETTLE_MAX`],
-///   or the program itself stopped mid-sequence; those bytes are lost to the
-///   successor together with the parser's own partial state.
+///   sequence the filter exists to drop once the rest arrived. It only
+///   remains when the reader could not reach the end of the sequence within
+///   its bounds; those bytes are then lost to the successor together with
+///   the parser's own partial state.
 ///
 /// Settling runs one read at a time through the ordinary loop: a chunk goes
 /// back to `pty_reader_task` to be processed like any other and the reader
 /// returns here, so the acknowledgement always follows the last byte applied.
+///
+/// # Ending between sequences
+///
+/// The parser's partial state does not cross a handoff, so a reader that
+/// parks inside a sequence hands its successor the tail of that sequence,
+/// which a fresh parser draws as text: the last bytes of an `ESC[?2026l`
+/// appearing in a pane as `026l`. The reader follows what it reads with a
+/// [`SequenceBoundary`](scribe_pty::sequence_boundary::SequenceBoundary),
+/// and when the settle ends with a sequence or a multi-byte character open
+/// it reads on to the end of it and no further
+/// ([`read_to_sequence_boundary`]). That is tried once per pause, within
+/// its own small bounds, and only at the end of a settle the reader ran: a
+/// reader that already acknowledged, or that the handoff stopped waiting
+/// for, reads nothing.
+///
+/// Being between sequences is about the byte stream, not about what the
+/// program is drawing. A reader between sequences but inside an open
+/// synchronized update is where it should be: the update's buffered bytes
+/// are flushed below, and its end marker reaches the successor whole.
 ///
 /// # Parked
 ///
@@ -11966,6 +12011,15 @@ async fn settle_then_park(state: &mut PtyReaderState, buf: &mut [u8]) -> PtyRead
         }
     }
 
+    // The settle is over: the stream went quiet or the settle ran out of
+    // time. Either can leave a sequence open, and the second usually does.
+    if state.pause_settle.may_align() && !state.boundary.at_boundary() {
+        state.pause_settle = PauseSettle::Aligned;
+        if let Some(action) = read_to_sequence_boundary(state, buf).await {
+            return action;
+        }
+    }
+
     if state.ansi_processor.sync_timeout().sync_timeout().is_some() {
         flush_pending_sync_update(state).await;
     }
@@ -11982,6 +12036,71 @@ async fn settle_then_park(state: &mut PtyReaderState, buf: &mut [u8]) -> PtyRead
     };
     state.handles.exit_gate.set_reader_parked(false);
     action
+}
+
+/// Finish the sequence a settle ended inside, by reading up to the end of it
+/// and not one byte further.
+///
+/// The bytes are taken one at a time, because a read cannot be taken back and
+/// everything after the sequence belongs to whoever reads next. A copy of the
+/// boundary tracker follows them as they are taken. They are then handed back
+/// as one chunk for the ordinary loop to process, exactly as if a single read
+/// had happened to end there, and the reader returns to park.
+///
+/// A program in the middle of a write has the rest of its sequence in the
+/// kernel already, so this normally costs a few bytes and no waiting. It is
+/// bounded by [`PAUSE_ALIGN_MAX_BYTES`] and [`PAUSE_ALIGN_MAX`]: inside a
+/// large image payload, or a string its program never terminates, the reader
+/// gives up and parks inside the sequence, which is what every such park did
+/// before. The answers owed to the program are stood down first, so nothing
+/// of this reader's holds the PTY writer meanwhile.
+///
+/// Returns the action to take, or `None` to go on and park.
+async fn read_to_sequence_boundary(
+    state: &mut PtyReaderState,
+    buf: &mut [u8],
+) -> Option<PtyReadAction> {
+    state.replies.hold();
+    let opened = state.boundary.open();
+    let mut ahead = state.boundary;
+    let budget = buf.len().min(PAUSE_ALIGN_MAX_BYTES);
+    let out_of_time = tokio::time::sleep(PAUSE_ALIGN_MAX);
+    tokio::pin!(out_of_time);
+    let mut taken = 0usize;
+    while !ahead.at_boundary() && taken < budget {
+        let Some(byte) = buf.get_mut(taken..=taken) else { break };
+        let read = tokio::select! {
+            biased;
+            () = state.cancel.cancelled() => break,
+            () = state.pause.resumed() => break,
+            () = state.handles.exit_gate.pause_wait_abandoned() => break,
+            () = &mut out_of_time => break,
+            read = read_pty_bytes(&mut state.pty_read, byte) => read,
+        };
+        match read {
+            ReadResult::Data(_) => {
+                ahead.advance(byte);
+                taken += 1;
+            }
+            // The stream ended. What was taken is processed first; with
+            // nothing taken the end is reported as any other read reports it.
+            ended if taken == 0 => return Some(read_action(state, ended)),
+            _ended => break,
+        }
+    }
+    if !ahead.at_boundary() {
+        debug!(
+            session_id = %state.session_id,
+            ?opened,
+            still_open = ?ahead.open(),
+            taken,
+            "pausing inside a sequence: its end did not arrive within the align bound"
+        );
+    }
+    if taken > 0 {
+        return Some(PtyReadAction::Data(taken));
+    }
+    state.handles.exit_gate.is_cancelled().then_some(PtyReadAction::End(ReaderStop::Cancelled))
 }
 
 /// Give the answers still owed to the program until `settle_end` to reach the
@@ -12185,6 +12304,10 @@ fn handle_clipboard_policy_refresh(
 }
 
 async fn process_pty_chunk(state: &mut PtyReaderState, bytes: &[u8]) {
+    // The raw bytes, ahead of the filters: a filter holds back the start of
+    // a sequence it may drop, and the stream is only between sequences once
+    // that is resolved too.
+    state.boundary.advance(bytes);
     capture_osc_metadata_events(state, bytes);
     prepare_preserved_ai_scrollback_epoch(state);
     let effective = apply_pty_filters(state, bytes);
