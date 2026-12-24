@@ -256,13 +256,6 @@ fn chunk_len(bytes: &[u8]) -> u64 {
 /// (the sole writer) and read by the attach path under the `Term` lock.
 pub type SessionCommit = Arc<TermCommit>;
 
-/// Session IDs currently attached to a specific client connection.
-pub type AttachedSessionIds = Arc<Mutex<HashSet<SessionId>>>;
-
-/// Shared pointer from a live session to the current attached-session set for
-/// its active client, if any.
-pub type SessionAttachment = Arc<Mutex<Option<AttachedSessionIds>>>;
-
 /// Server-wide registry of all running sessions. Shared across client
 /// handlers and the handoff listener — sessions survive client disconnects.
 ///
@@ -454,10 +447,6 @@ pub struct Participant {
     cwd_queue: Option<OutputSink>,
     /// Installed after Welcome only for a client advertising `ci_run_bar`.
     ci: Option<ci_replay::CiSubscription>,
-    /// This connection's attached-session set. Kept on the participant so a
-    /// workspace transfer can revoke the moved sessions from every remaining
-    /// source viewer, not only from the requester.
-    attached_ids: AttachedSessionIds,
 }
 
 impl Participant {
@@ -476,7 +465,6 @@ impl Participant {
             cwd_queue: None,
             ci: None,
             session_controls: SessionControlSupport::Unsupported,
-            attached_ids: Arc::new(Mutex::new(HashSet::new())),
         }
     }
 
@@ -492,9 +480,7 @@ impl Participant {
             ControllerIdentity::Local => ParticipantTransport::Local,
             ControllerIdentity::Remote { .. } => ParticipantTransport::Remote,
         };
-        let mut participant = Self::new(writer, claim.controller.clone(), transport);
-        participant.attached_ids = Arc::clone(claim.attached_ids);
-        participant
+        Self::new(writer, claim.controller.clone(), transport)
     }
 
     /// What this participant's connection advertised in its `Hello`. The bits
@@ -855,7 +841,6 @@ pub struct IpcServerState {
 struct ClientDispatchContext<'a> {
     server: &'a IpcServerState,
     writer: &'a SharedWriter,
-    attached_ids: &'a AttachedSessionIds,
     window_id: WindowId,
     /// Whether this connection arrived over a remote transport (tailnet or LAN)
     /// rather than the local Unix socket. Gates local-only messages — e.g. the
@@ -871,7 +856,6 @@ struct ClientDispatchContext<'a> {
 struct ConnState<'a> {
     server: &'a IpcServerState,
     writer: &'a SharedWriter,
-    attached_ids: &'a AttachedSessionIds,
 }
 
 struct CreateSessionRequest {
@@ -904,12 +888,6 @@ pub struct MetadataRuntime<'a> {
     pub live_sessions: &'a LiveSessionRegistry,
     pub window_shares: &'a WindowShares,
     pub git_ref_watcher: &'a Arc<GitRefWatcherControl>,
-}
-
-#[derive(Clone, Copy)]
-struct InitialAttachment<'a> {
-    writer: Option<&'a SharedWriter>,
-    attached_ids: Option<&'a AttachedSessionIds>,
 }
 
 /// Bundle of session/window identifiers passed to [`start_session`]. Grouped
@@ -1225,7 +1203,6 @@ pub struct LiveSession {
 struct SessionExitHandles {
     exit_gate: Arc<SessionExitGate>,
     client_writer: ClientWriter,
-    attachment: SessionAttachment,
 }
 
 /// Per-session data carried through the attach pipeline in
@@ -1243,7 +1220,6 @@ pub struct AttachSessionData {
     pub shell_name: String,
     pub ai_launch_origin: Option<bool>,
     pub client_writer: ClientWriter,
-    pub attachment: SessionAttachment,
     pub term: Arc<Mutex<alacritty_terminal::Term<scribe_pty::event_listener::ScribeEventListener>>>,
     pub term_commit: SessionCommit,
     /// The session's canonical image seam and its capability latch, so a fresh
@@ -1302,7 +1278,6 @@ impl LiveSession {
             shell_name: self.meta.shell_name.clone(),
             ai_launch_origin: self.meta.ai_launch_origin,
             client_writer: Arc::clone(&self.handles.client_writer),
-            attachment: Arc::clone(&self.handles.attachment),
             term: Arc::clone(&self.handles.term),
             term_commit: Arc::clone(&self.handles.term_commit),
             terminal_images: Arc::clone(&self.handles.terminal_images),
@@ -1326,7 +1301,6 @@ impl LiveSession {
         SessionExitHandles {
             exit_gate: Arc::clone(&self.handles.exit_gate),
             client_writer: Arc::clone(&self.handles.client_writer),
-            attachment: Arc::clone(&self.handles.attachment),
         }
     }
 }
@@ -1429,21 +1403,6 @@ async fn session_attached(
     sessions.get(&session_id).is_some_and(|session| session.is_attached(writer))
 }
 
-async fn attached_insert(attached_ids: &AttachedSessionIds, session_id: SessionId) {
-    attached_ids.lock().await.insert(session_id);
-}
-
-async fn attached_extend(
-    attached_ids: &AttachedSessionIds,
-    ids: impl IntoIterator<Item = SessionId>,
-) {
-    attached_ids.lock().await.extend(ids);
-}
-
-async fn attached_remove(attached_ids: &AttachedSessionIds, session_id: SessionId) {
-    attached_ids.lock().await.remove(&session_id);
-}
-
 /// Mark `writer`'s connection attached to each of `session_ids`, the last step
 /// of a completed attach or create ([`AttachedSinks::admit`]). A session that
 /// has left the registry, or whose sink another connection's attach replaced
@@ -1458,17 +1417,6 @@ async fn admit_attached_sessions(
         if let Some(session) = sessions.get(&session_id) {
             lock_sinks(&session.handles.client_writer).admit(writer);
         }
-    }
-}
-
-async fn clear_session_attachment(attachment: &SessionAttachment) {
-    *attachment.lock().await = None;
-}
-
-async fn remove_from_session_attachment(attachment: &SessionAttachment, session_id: SessionId) {
-    let attached_ids = attachment.lock().await.clone();
-    if let Some(attached_ids) = attached_ids {
-        attached_remove(&attached_ids, session_id).await;
     }
 }
 
@@ -3840,9 +3788,6 @@ async fn serve_connection<R>(
 ) where
     R: tokio::io::AsyncRead + Unpin,
 {
-    // Track which sessions this client has attached to, for detach on disconnect.
-    let attached_ids: AttachedSessionIds = Arc::new(Mutex::new(HashSet::new()));
-
     // Feature 013: split the remote context into the display identity (kept for
     // the accepted/disconnect audit lines) and the sever signal (moved into the
     // read paths so a disable can drop this connection out of its loop). Local
@@ -3862,7 +3807,7 @@ async fn serve_connection<R>(
         ControllerIdentity::Remote { device_name: id.node_name.clone() }
     });
 
-    let conn = ConnState { server: &server, writer: &writer, attached_ids: &attached_ids };
+    let conn = ConnState { server: &server, writer: &writer };
 
     // Heap-allocated rather than inlined: the establish path carries the whole
     // pre-`Hello` first-frame dispatch, and this call sits inside the long
@@ -3992,7 +3937,6 @@ async fn claim_hello_window(
         },
         controller,
         terminal_images: record_image_capabilities(conn.writer, terminal_images),
-        attached_ids: conn.attached_ids,
     };
     // A concurrent workspace move also emits SessionList. Keep it behind
     // the initial CI replay, the same as this connection's own ListSessions.
@@ -4103,13 +4047,7 @@ where
                 if !claim_local_slot(local.as_deref_mut(), kind) {
                     return None;
                 }
-                return Box::pin(establish_local_first_frame(
-                    msg,
-                    conn.server,
-                    conn.writer,
-                    conn.attached_ids,
-                ))
-                .await;
+                return Box::pin(establish_local_first_frame(msg, conn.server, conn.writer)).await;
             }
             Err(ScribeError::Io { .. }) => {
                 debug!("client disconnected before Hello");
@@ -4198,7 +4136,6 @@ async fn establish_local_first_frame(
     msg: ClientMessage,
     server: &IpcServerState,
     writer: &SharedWriter,
-    attached_ids: &AttachedSessionIds,
 ) -> Option<WindowId> {
     match msg {
         ClientMessage::ListWindows => {
@@ -4283,7 +4220,7 @@ async fn establish_local_first_frame(
         // no-`Hello` claim) are dispatched in a sibling to keep each function under
         // the cognitive-complexity budget; they remain local-socket only by the
         // same `establish_client_window` construction.
-        other => establish_local_lan_first_frame(other, server, writer, attached_ids).await,
+        other => establish_local_lan_first_frame(other, server, writer).await,
     }
 }
 
@@ -4300,7 +4237,6 @@ async fn establish_local_lan_first_frame(
     msg: ClientMessage,
     server: &IpcServerState,
     writer: &SharedWriter,
-    attached_ids: &AttachedSessionIds,
 ) -> Option<WindowId> {
     match msg {
         ClientMessage::ListLanPeers => {
@@ -4401,9 +4337,7 @@ async fn establish_local_lan_first_frame(
             None
         }
         other => match first_frame(&other) {
-            FirstFrame::LegacyClaim => {
-                Some(handle_legacy_client(other, server, writer, attached_ids).await)
-            }
+            FirstFrame::LegacyClaim => Some(handle_legacy_client(other, server, writer).await),
             // `establish_client_window` serves or refuses the first three, and
             // every transient frame has an arm here or in the caller. None of
             // them registers a window by falling through.
@@ -4682,9 +4616,6 @@ struct HelloClaim<'a> {
     /// Spec 020: the image subset this connection may actually render, already
     /// intersected with Scribe's v1 support and the master switch.
     terminal_images: TerminalImageCapabilities,
-    /// This connection's attached-session set, retained on the registered
-    /// participant for transfer-time viewer revocation.
-    attached_ids: &'a AttachedSessionIds,
     /// This connection's controller identity (local vs remote peer).
     controller: &'a ControllerIdentity,
 }
@@ -4855,7 +4786,6 @@ async fn handle_legacy_client(
     msg: ClientMessage,
     server: &IpcServerState,
     writer: &SharedWriter,
-    attached_ids: &AttachedSessionIds,
 ) -> WindowId {
     let window_id = WindowId::new();
     // A fresh `WindowId::new()` cannot collide, so a direct insert is safe here.
@@ -4866,7 +4796,6 @@ async fn handle_legacy_client(
     // pre-015 `connected_clients` + `window_controllers` inserts.
     let mut participant = Participant::local(writer);
     participant.cwd_queue = Some(writer.queue());
-    participant.attached_ids = Arc::clone(attached_ids);
     server
         .window_shares
         .write()
@@ -4874,8 +4803,7 @@ async fn handle_legacy_client(
         .insert(window_id, WindowShare::new_single_controller(participant));
     info!(%window_id, "legacy client (no Hello), assigned window");
 
-    let mut context =
-        ClientDispatchContext { server, writer, attached_ids, window_id, is_remote: false };
+    let mut context = ClientDispatchContext { server, writer, window_id, is_remote: false };
     dispatch_message(msg, &mut context).await;
     window_id
 }
@@ -5220,13 +5148,11 @@ async fn claim_window(
     writer: &SharedWriter,
 ) -> (WindowId, Vec<WindowId>) {
     let local = ControllerIdentity::Local;
-    let attached_ids: AttachedSessionIds = Arc::new(Mutex::new(HashSet::new()));
     let claim = HelloClaim {
         requested_window_id,
         intent: ClaimIntent::Plain,
         controller: &local,
         terminal_images: TerminalImageCapabilities::default(),
-        attached_ids: &attached_ids,
     };
     match resolve_and_register_claim(
         window_shares,
@@ -5467,7 +5393,6 @@ where
         let mut context = ClientDispatchContext {
             server: conn.server,
             writer: conn.writer,
-            attached_ids: conn.attached_ids,
             window_id,
             is_remote,
         };
@@ -5780,27 +5705,18 @@ async fn clear_focused_issues_for_disconnect(
 /// is the record of what the connection is attached to, and a sink installed
 /// by an attach that had not finished when the connection ended is found too.
 async fn detach_sessions(live_sessions: &LiveSessionRegistry, writer: &SharedWriter) {
-    // The sink and pacer work is sync and runs under the registry guard; the
-    // attachment clear awaits a tokio mutex, so it runs after the guard drops
-    // (the registry must never be held across an `.await`, see
-    // [`LiveSessionRegistry`]).
-    let to_clear: Vec<SessionAttachment> = {
-        let sessions = live_sessions.read().await;
-        sessions
-            .iter()
-            .filter_map(|(id, session)| detach_one_session(session, *id, writer))
-            .collect()
-    };
-    for attachment in to_clear {
-        clear_session_attachment(&attachment).await;
+    // The sink and pacer work is sync, so the whole walk runs under the
+    // registry guard and awaits nothing (see [`LiveSessionRegistry`]).
+    let sessions = live_sessions.read().await;
+    for (id, session) in sessions.iter() {
+        detach_one_session(session, *id, writer);
     }
 }
 
 /// Detach a single session's sink for `writer` (feature 015 T007). Removes only
 /// this connection's sink (`Arc::ptr_eq`): a session already re-pointed by a
-/// takeover keeps the new controller's sink. When the set empties (the sole legacy
-/// sink left), clear the session attachment — byte-identical to the pre-015
-/// single-slot clear.
+/// takeover keeps the new controller's sink. Removing the sink is what ends
+/// the connection's attachment to the session.
 ///
 /// Emptying the set also drops whatever size the resize pacer is holding.
 /// Nothing else cancels a timer armed mid-drag, and a session that comes back
@@ -5808,27 +5724,18 @@ async fn detach_sessions(live_sessions: &LiveSessionRegistry, writer: &SharedWri
 /// pre-detach report mature would overwrite that grid up to an interval later.
 /// A detach that leaves other sinks attached keeps the pending size, since the
 /// drag it belongs to is still someone's.
-///
-/// Returns the attachment to clear when the set emptied; the caller clears it
-/// once the registry guard is released.
-fn detach_one_session(
-    session: &LiveSession,
-    id: SessionId,
-    writer: &SharedWriter,
-) -> Option<SessionAttachment> {
+fn detach_one_session(session: &LiveSession, id: SessionId, writer: &SharedWriter) {
     let now_empty = {
         let mut client_writer = lock_sinks(&session.handles.client_writer);
         if !client_writer.detach(writer) {
-            return None;
+            return;
         }
         client_writer.is_empty()
     };
     info!(%id, "session detached (client disconnected)");
     if now_empty {
         lock_resize_pacer(&session.resize_pacer).discard_pending();
-        return Some(Arc::clone(&session.handles.attachment));
     }
-    None
 }
 
 /// Close the singleton settings window once the client registry stays empty
@@ -6200,8 +6107,7 @@ async fn dispatch_session_message(msg: ClientMessage, context: &mut ClientDispat
             .await;
         }
         ClientMessage::CloseSession { session_id } => {
-            let conn = (context.writer, context.attached_ids);
-            handle_close_session(session_id, context.server, conn).await;
+            handle_close_session(session_id, context.server, context.writer).await;
             context.server.workspace_manager.write().await.remove_session_from_window(session_id);
         }
         ClientMessage::Resize { session_id, size } => {
@@ -7022,12 +6928,15 @@ async fn run_workspace_transfer(
     result
 }
 
-type TransferViewer = (SharedWriter, bool, AttachedSessionIds);
+/// A participant of a window a session is leaving or arriving in: its
+/// connection, and whether it is a remote one.
+type TransferViewer = (SharedWriter, bool);
 
 struct TransferCommit {
     moved: Vec<SessionId>,
     viewers: Vec<TransferViewer>,
-    attachments: Vec<(SessionId, SessionAttachment)>,
+    /// The moved sessions that were live at the commit and so were re-homed.
+    rehomed: Vec<SessionId>,
 }
 
 /// Refusal validation, staged env re-bind, and the in-gate commit. Any
@@ -7205,14 +7114,14 @@ fn commit_transferred_sessions(
     (target_window, target_workspace): (WindowId, Option<WorkspaceId>),
 ) -> TransferCommit {
     let viewers = transfer_viewers(source_share);
-    let mut attachments = Vec::with_capacity(moved.len());
+    let mut rehomed = Vec::with_capacity(moved.len());
     for &session_id in &moved {
         if let Some(session) = sessions.get_mut(&session_id) {
-            let attachment = rehome_session(session, (target_window, target_workspace), &viewers);
-            attachments.push((session_id, attachment));
+            rehome_session(session, (target_window, target_workspace), &viewers);
+            rehomed.push(session_id);
         }
     }
-    TransferCommit { moved, viewers, attachments }
+    TransferCommit { moved, viewers, rehomed }
 }
 
 /// Discard target-coordinate env staging and build the typed refusal. Called
@@ -7225,8 +7134,8 @@ async fn refuse_after_staging(
     WorkspaceTransferResult::Refused { reason }
 }
 
-/// Post-commit bookkeeping, still under the transfer gate: attached-set
-/// severance, old-coordinate env cleanup, viewer session-list refresh, and
+/// Post-commit bookkeeping, still under the transfer gate: env-store
+/// re-binding, old-coordinate env cleanup, viewer session-list refresh, and
 /// activity-lease re-broadcast. All steps are infallible or best-effort — the
 /// atomic registry move is already committed.
 async fn finalize_workspace_transfer(
@@ -7237,15 +7146,15 @@ async fn finalize_workspace_transfer(
 ) {
     let server = context.server;
     let source_window = context.window_id;
-    let TransferCommit { moved, viewers, attachments } = commit;
+    let TransferCommit { moved, viewers, rehomed } = commit;
 
-    cleanup_rehomed_routes(server, attachments, viewers.iter(), env_rebinds).await;
+    cleanup_rehomed_routes(server, &rehomed, env_rebinds).await;
 
     ci_replay::refresh_window(server, source_window).await;
     // Refresh every remaining source connection over existing frames so
     // mixed-version viewers degrade gracefully: the moved sessions leave
     // their session list and the collapsed source tree replaces the old one.
-    for (writer, is_remote, _) in &viewers {
+    for (writer, is_remote) in &viewers {
         handle_list_sessions(
             &server.live_sessions,
             &server.workspace_manager,
@@ -7691,7 +7600,8 @@ struct WorkspaceMoveCommit {
     moved: Vec<SessionId>,
     source_viewers: Vec<TransferViewer>,
     target_viewers: Vec<TransferViewer>,
-    attachments: Vec<(SessionId, SessionAttachment)>,
+    /// The moved sessions that were live at the commit and so were re-homed.
+    rehomed: Vec<SessionId>,
     same_window: bool,
     source_closed: bool,
 }
@@ -7704,7 +7614,6 @@ fn transfer_viewers(share: &WindowShare) -> Vec<TransferViewer> {
             (
                 Arc::clone(&participant.writer),
                 matches!(participant.transport, ParticipantTransport::Remote),
-                Arc::clone(&participant.attached_ids),
             )
         })
         .collect()
@@ -7790,7 +7699,7 @@ fn commit_tab_subtree_move(
         moved: Vec::new(),
         source_viewers,
         target_viewers: Vec::new(),
-        attachments: Vec::new(),
+        rehomed: Vec::new(),
         same_window: true,
         source_closed: false,
     }
@@ -7810,7 +7719,7 @@ fn commit_cross_window_move(
     (source_window, target_window_id): (WindowId, WindowId),
     (source_viewers, target_viewers): (Vec<TransferViewer>, Vec<TransferViewer>),
 ) -> WorkspaceMoveCommit {
-    let mut attachments =
+    let mut rehomed =
         Vec::with_capacity(committed.source_sessions.len() + committed.target_sessions.len());
     for (&session_id, destination) in committed
         .source_sessions
@@ -7822,8 +7731,8 @@ fn commit_cross_window_move(
             // A cross-window tab move re-files its sessions afterwards, in
             // `commit_workspace_move`; every other move keeps the workspace.
             let viewers = source_viewers.iter().chain(&target_viewers);
-            let attachment = rehome_session(session, (destination, None), viewers);
-            attachments.push((session_id, attachment));
+            rehome_session(session, (destination, None), viewers);
+            rehomed.push(session_id);
         }
     }
     if committed.source_closed {
@@ -7835,7 +7744,7 @@ fn commit_cross_window_move(
         moved,
         source_viewers,
         target_viewers,
-        attachments,
+        rehomed,
         same_window: false,
         source_closed: committed.source_closed,
     }
@@ -7856,7 +7765,7 @@ fn sever_moved_session_routes<'a>(
 ) {
     {
         let mut sinks = lock_sinks(&session.handles.client_writer);
-        for (writer, _, _) in viewers {
+        for (writer, _) in viewers {
             sinks.detach(writer);
         }
         // A sink that is left belongs to no participant of either window: a
@@ -7878,7 +7787,7 @@ fn sever_moved_session_routes<'a>(
 /// input lease (and petition) raised against the old ownership, and severs
 /// the routes into the window it left ([`sever_moved_session_routes`]).
 /// `viewers` are the participants of every window the session may have been
-/// attached through. Returns the attachment handle the finalizer sweeps.
+/// attached through.
 ///
 /// Runs under the caller's `live_sessions` write guard, strictly after the
 /// workspace-manager commit point; it takes only the session's own
@@ -7888,7 +7797,7 @@ fn rehome_session<'a>(
     session: &mut LiveSession,
     (window, workspace): (WindowId, Option<WorkspaceId>),
     viewers: impl IntoIterator<Item = &'a TransferViewer>,
-) -> SessionAttachment {
+) {
     session.env_window_id = window;
     if let Some(workspace) = workspace {
         session.workspace_id = workspace;
@@ -7900,7 +7809,6 @@ fn rehome_session<'a>(
         .unwrap_or_else(std::sync::PoisonError::into_inner)
         .revoke();
     sever_moved_session_routes(session, viewers);
-    Arc::clone(&session.handles.attachment)
 }
 
 async fn finalize_workspace_move(
@@ -7915,21 +7823,15 @@ async fn finalize_workspace_move(
         moved,
         source_viewers,
         target_viewers,
-        attachments,
+        rehomed,
         same_window,
         source_closed,
     } = commit;
 
-    cleanup_rehomed_routes(
-        server,
-        attachments,
-        source_viewers.iter().chain(&target_viewers),
-        env_rebinds,
-    )
-    .await;
+    cleanup_rehomed_routes(server, &rehomed, env_rebinds).await;
 
     if source_closed {
-        for (writer, _, _) in &source_viewers {
+        for (writer, _) in &source_viewers {
             if !Arc::ptr_eq(writer, context.writer) {
                 send_message(writer, &ServerMessage::WindowClosed { window_id: source_window })
                     .await;
@@ -7937,7 +7839,7 @@ async fn finalize_workspace_move(
         }
     } else {
         ci_replay::refresh_window(server, source_window).await;
-        for (writer, is_remote, _) in &source_viewers {
+        for (writer, is_remote) in &source_viewers {
             handle_list_sessions(
                 &server.live_sessions,
                 &server.workspace_manager,
@@ -7950,7 +7852,7 @@ async fn finalize_workspace_move(
     }
     if !same_window {
         ci_replay::refresh_window(server, target_window_id).await;
-        for (writer, is_remote, _) in &target_viewers {
+        for (writer, is_remote) in &target_viewers {
             handle_list_sessions(
                 &server.live_sessions,
                 &server.workspace_manager,
@@ -7984,25 +7886,19 @@ async fn finalize_workspace_move(
 }
 
 /// Route cleanup for a committed transfer or workspace move, in commit order:
-/// sweep the moved sessions' attachment rosters, then delete the superseded
-/// env envelopes. Runs under the transfer gate with no registry guard held,
+/// tell the env store where each re-homed session went, then delete the
+/// superseded env envelopes. The commit itself ended the moved sessions'
+/// attachments ([`sever_moved_session_routes`]), so there is no roster left to
+/// sweep here. Runs under the transfer gate with no registry guard held,
 /// before [`finalize_workspace_transfer`] or [`finalize_workspace_move`] emits
 /// its refreshes, so the post-commit refresh ordering stays explicit there,
 /// beside this cleanup.
-async fn cleanup_rehomed_routes<'a>(
+async fn cleanup_rehomed_routes(
     server: &IpcServerState,
-    attachments: Vec<(SessionId, SessionAttachment)>,
-    viewers: impl Iterator<Item = &'a TransferViewer> + Clone,
+    rehomed: &[SessionId],
     env_rebinds: &[EnvRebind],
 ) {
-    // Every passed roster is swept for every moved session, so no window
-    // keeps an attached id addressing a session it no longer owns.
-    for (session_id, attachment) in attachments {
-        remove_from_session_attachment(&attachment, session_id).await;
-        clear_session_attachment(&attachment).await;
-        for (_, _, viewer_attached) in viewers.clone() {
-            attached_remove(viewer_attached, session_id).await;
-        }
+    for &session_id in rehomed {
         // The per-session persist scheduler captured the old window
         // coordinates at spawn; dropping it re-binds the next delta to the
         // committed coordinates (baseline + working delta are kept). The env
@@ -8169,10 +8065,7 @@ async fn handle_create_session(
             window: context.window_id,
         },
         session,
-        InitialAttachment {
-            writer: Some(context.writer),
-            attached_ids: Some(context.attached_ids),
-        },
+        Some(context.writer),
         SessionRuntimeContext {
             workspace_manager: &context.server.workspace_manager,
             live_sessions: &context.server.live_sessions,
@@ -8182,12 +8075,11 @@ async fn handle_create_session(
         },
     ))
     .await;
-    // A created session is attached by `InitialAttachment`, never by
+    // A created session is attached by its initial sink, never by
     // `AttachSessions`, so this is the only place its creator can claim the
     // image capability. Without it a client's own bootstrapped shell stays
     // text-only forever and no application running in it is ever answered.
     let _ = admit_image_capable_sessions(vec![session_id], Vec::new(), context).await;
-    attached_insert(context.attached_ids, session_id).await;
     admit_attached_sessions(&context.server.live_sessions, [session_id], context.writer).await;
     if seeded_recovery || seeded_notice {
         // A fresh session streams from byte zero, so the seeded content needs
@@ -8385,7 +8277,7 @@ fn new_session_image_sharing() -> SharedImageSharing {
 async fn start_session(
     ids: StartSessionIds,
     session: ManagedSession,
-    initial_attachment: InitialAttachment<'_>,
+    initial_writer: Option<&SharedWriter>,
     runtime: SessionRuntimeContext<'_>,
 ) {
     let StartSessionIds { session: session_id, workspace: workspace_id, window: window_id } = ids;
@@ -8405,7 +8297,7 @@ async fn start_session(
         meta.cell_height,
         image_state.as_deref(),
     );
-    let handles = SessionHandles::new(pty_write, resize_fd, term, image_seam, initial_attachment)
+    let handles = SessionHandles::new(pty_write, resize_fd, term, image_seam, initial_writer)
         .seeded_from(&defaults);
     let (clipboard_command_tx, clipboard_command_rx) = new_clipboard_command_channel();
     let live = LiveSession {
@@ -8706,7 +8598,6 @@ fn spawn_child_exit_watcher(
             SessionExitContext {
                 session_id,
                 client_writer: &handles.client_writer,
-                attachment: &handles.attachment,
                 live_sessions: &live_sessions,
                 window_shares: &window_shares,
                 workspace_manager: &workspace_manager,
@@ -9043,7 +8934,7 @@ fn signal_if_handoff_session(session_id: SessionId, session: &LiveSession) {
 async fn handle_close_session(
     session_id: SessionId,
     server: &IpcServerState,
-    (writer, attached_ids): (&SharedWriter, &AttachedSessionIds),
+    writer: &SharedWriter,
 ) {
     let IpcServerState { workspace_manager, live_sessions, window_shares, .. } = server;
     if !session_attached(live_sessions, session_id, writer).await {
@@ -9106,7 +8997,6 @@ async fn handle_close_session(
         }
         ci_replay::refresh(workspace_manager, window_shares, window).await;
     }
-    attached_remove(attached_ids, session_id).await;
     if let Some(handles) = &exit_handles {
         join_reader_bounded(session_id, &handles.exit_gate, join_deadline()).await;
     }
@@ -9143,7 +9033,6 @@ async fn handle_close_session(
             SessionExitContext {
                 session_id,
                 client_writer: &handles.client_writer,
-                attachment: &handles.attachment,
                 live_sessions,
                 window_shares,
                 workspace_manager,
@@ -9224,7 +9113,12 @@ async fn handle_close_window(window_id: WindowId, context: &ClientDispatchContex
         signal_if_handoff_session(sid, &session);
         ptys.extend(session.take_pty());
     }
-    end_closed_window_attachments(context, &session_ids, &exit_handles).await;
+    // End this connection's attachment to each before any is cancelled, so
+    // input it still has queued for one is dropped rather than written to a
+    // session on its way out. The sinks stay: each is owed its `SessionExited`.
+    for (_, handles) in &exit_handles {
+        lock_sinks(&handles.client_writer).revoke(context.writer);
+    }
     // Only now do we hand the children to the blocking pool, so a
     // SIGHUP-ignoring child can neither hold the global `live_sessions` write
     // lock nor park a Tokio worker.
@@ -9277,7 +9171,6 @@ async fn handle_close_window(window_id: WindowId, context: &ClientDispatchContex
             SessionExitContext {
                 session_id: sid,
                 client_writer: &handles.client_writer,
-                attachment: &handles.attachment,
                 live_sessions: &context.server.live_sessions,
                 window_shares: &context.server.window_shares,
                 workspace_manager: &context.server.workspace_manager,
@@ -9285,25 +9178,6 @@ async fn handle_close_window(window_id: WindowId, context: &ClientDispatchContex
             ChildExit::UNKNOWN,
         )
         .await;
-    }
-}
-
-/// End the closing connection's attachment to the sessions of the window it
-/// is closing, before any of them is cancelled, so input it still has queued
-/// for one of them is dropped rather than written to a session on its way out.
-async fn end_closed_window_attachments(
-    context: &ClientDispatchContext<'_>,
-    session_ids: &[SessionId],
-    closing: &[(SessionId, SessionExitHandles)],
-) {
-    // Every id the window claimed, not just the ones still live, so a session
-    // that raced out of the registry still leaves the client's attached set.
-    for &sid in session_ids {
-        attached_remove(context.attached_ids, sid).await;
-    }
-    // The sinks stay: each still has to be sent its `SessionExited`.
-    for (_, handles) in closing {
-        lock_sinks(&handles.client_writer).revoke(context.writer);
     }
 }
 
@@ -10579,11 +10453,7 @@ async fn handle_attach_sessions(
         &session_ids,
         &dimensions,
         &context.server.live_sessions,
-        crate::attach_flow::AttachClientContext {
-            writer: context.writer,
-            attached_ids: context.attached_ids,
-            additive,
-        },
+        crate::attach_flow::AttachClientContext { writer: context.writer, additive },
     )
     .await;
     if additive {
@@ -10600,13 +10470,7 @@ async fn handle_attach_sessions(
             }
         }
     }
-    admit_attached_sessions(
-        &context.server.live_sessions,
-        attached.iter().copied(),
-        context.writer,
-    )
-    .await;
-    attached_extend(context.attached_ids, attached).await;
+    admit_attached_sessions(&context.server.live_sessions, attached, context.writer).await;
     ci_replay::refresh_window(context.server, context.window_id).await;
     session_access::notify_desktop_window(context.server, context.window_id).await;
 }
@@ -13097,7 +12961,6 @@ async fn finalize_pty_reader(state: PtyReaderState, stop: ReaderStop) {
         SessionExitContext {
             session_id: state.session_id,
             client_writer: &state.handles.client_writer,
-            attachment: &state.handles.attachment,
             live_sessions: &state.live_sessions,
             window_shares: &state.window_shares,
             workspace_manager: &state.workspace_manager,
@@ -13114,7 +12977,6 @@ async fn finalize_pty_reader(state: PtyReaderState, stop: ReaderStop) {
 struct SessionExitContext<'a> {
     session_id: SessionId,
     client_writer: &'a ClientWriter,
-    attachment: &'a SessionAttachment,
     live_sessions: &'a LiveSessionRegistry,
     window_shares: &'a WindowShares,
     workspace_manager: &'a Arc<RwLock<WorkspaceManager>>,
@@ -13168,7 +13030,6 @@ async fn finalize_session_exit(
     // while the sinks stay for a `SessionExited` one of them is still
     // buffering behind its attach replay.
     lock_sinks(ctx.client_writer).revoke_all();
-    remove_from_session_attachment(ctx.attachment, ctx.session_id).await;
     // Bind the removed session: dropping it inline would run `Pty::Drop`
     // (SIGHUP + blocking `waitpid`) while the registry write guard is still
     // held. Teardown happens after the guard is gone, on the blocking pool.
@@ -15160,7 +15021,7 @@ pub async fn activate_pending_sessions(
             Box::pin(start_session(
                 StartSessionIds { session: session_id, workspace: workspace_id, window: window_id },
                 session,
-                InitialAttachment { writer: None, attached_ids: None },
+                None,
                 SessionRuntimeContext {
                     workspace_manager,
                     live_sessions,
@@ -15635,7 +15496,6 @@ mod tests {
     async fn a_peer_cannot_answer_the_hosts_approval_prompt() {
         let (socket, _reader) = unix_stream_pair();
         let writer = test_shared_writer(socket);
-        let attached_ids = Arc::new(Mutex::new(HashSet::new()));
         let server = transfer_server_state(
             Arc::new(RwLock::new(WorkspaceManager::new(Vec::new()))),
             new_live_session_registry(),
@@ -15646,7 +15506,6 @@ mod tests {
         let mut context = ClientDispatchContext {
             server: &server,
             writer: &writer,
-            attached_ids: &attached_ids,
             window_id: WindowId::new(),
             is_remote: true,
         };
@@ -15687,15 +15546,9 @@ mod tests {
             Arc::clone(&shares),
         );
         let (writer, mut client) = ci_test_writer();
-        let attached_ids = AttachedSessionIds::default();
 
-        let window = establish_local_first_frame(
-            ClientMessage::EnvPreflight,
-            &server,
-            &writer,
-            &attached_ids,
-        )
-        .await;
+        let window =
+            establish_local_first_frame(ClientMessage::EnvPreflight, &server, &writer).await;
         ENV_PREFLIGHT_PROBE_STUBBED.with(|stubbed| stubbed.set(false));
 
         assert_eq!(window, None, "the probe is a one-shot action, not a window claim");
@@ -15747,11 +15600,9 @@ mod tests {
             .insert(peer_window, WindowShare::new_single_controller(remote_peer(&writer)));
         let server =
             transfer_server_state(Arc::clone(&workspaces), new_live_session_registry(), shares);
-        let attached_ids = AttachedSessionIds::default();
         let mut context = ClientDispatchContext {
             server: &server,
             writer: &writer,
-            attached_ids: &attached_ids,
             window_id: peer_window,
             is_remote: true,
         };
@@ -15781,16 +15632,10 @@ mod tests {
             .insert(window_id, WindowShare::new_single_controller(Participant::local(&host)));
         let server =
             transfer_server_state(Arc::clone(&workspaces), new_live_session_registry(), shares);
-        let attached_ids = AttachedSessionIds::default();
 
         for writer in [&displaced, &unregistered] {
-            let mut context = ClientDispatchContext {
-                server: &server,
-                writer,
-                attached_ids: &attached_ids,
-                window_id,
-                is_remote: true,
-            };
+            let mut context =
+                ClientDispatchContext { server: &server, writer, window_id, is_remote: true };
             let close = ClientMessage::CloseWorkspace { workspace_id: regions[0] };
             dispatch_message(close, &mut context).await;
         }
@@ -15823,11 +15668,14 @@ mod tests {
         };
 
         // Displaced, or welcomed to a window someone else holds: not in its
-        // share either way. Its attached set still names the sessions.
+        // share either way. It is still attached to the window's sessions,
+        // so nothing but its place in the share stands in its way.
+        for id in [session, fixture.right_session] {
+            attach_alongside(&fixture.server.live_sessions, id, &lost).await;
+        }
         let mut stranger = ClientDispatchContext {
             server: &fixture.server,
             writer: &lost,
-            attached_ids: &fixture.attached_ids,
             window_id: fixture.source_window,
             is_remote: true,
         };
@@ -15845,7 +15693,6 @@ mod tests {
         let mut member = ClientDispatchContext {
             server: &fixture.server,
             writer: &fixture.writer,
-            attached_ids: &fixture.attached_ids,
             window_id: fixture.source_window,
             is_remote: true,
         };
@@ -15886,14 +15733,8 @@ mod tests {
             new_live_session_registry(),
             Arc::clone(&shares),
         );
-        let attached_ids = AttachedSessionIds::default();
-        let mut context = ClientDispatchContext {
-            server: &server,
-            writer: &peer,
-            attached_ids: &attached_ids,
-            window_id,
-            is_remote: true,
-        };
+        let mut context =
+            ClientDispatchContext { server: &server, writer: &peer, window_id, is_remote: true };
         let reported = WorkspaceTreeNode::Leaf {
             workspace_id: WorkspaceId::new(),
             session_ids: Vec::new(),
@@ -15929,14 +15770,8 @@ mod tests {
             new_live_session_registry(),
             Arc::clone(&shares),
         );
-        let attached_ids = AttachedSessionIds::default();
-        let mut context = ClientDispatchContext {
-            server: &server,
-            writer: &peer,
-            attached_ids: &attached_ids,
-            window_id,
-            is_remote: true,
-        };
+        let mut context =
+            ClientDispatchContext { server: &server, writer: &peer, window_id, is_remote: true };
         let session_id = SessionId::new();
         let viewport = ClientMessage::MirrorViewport { session_id, size: TerminalSize::default() };
 
@@ -15981,12 +15816,9 @@ mod tests {
         let (peer, _peer_client) = ci_test_writer();
         attach_alongside(&fixture.server.live_sessions, fixture.left_session, &peer).await;
         assert!(session_attached(&fixture.server.live_sessions, fixture.left_session, &peer).await);
-        let stale_attached: AttachedSessionIds =
-            Arc::new(Mutex::new(HashSet::from([fixture.left_session])));
         let mut lost = ClientDispatchContext {
             server: &fixture.server,
             writer: &peer,
-            attached_ids: &stale_attached,
             window_id: fixture.source_window,
             is_remote: true,
         };
@@ -15996,7 +15828,6 @@ mod tests {
         let mut controller = ClientDispatchContext {
             server: &fixture.server,
             writer: &fixture.writer,
-            attached_ids: &fixture.attached_ids,
             window_id: fixture.source_window,
             is_remote: false,
         };
@@ -16054,11 +15885,9 @@ mod tests {
             new_window_shares(),
         );
         let (writer, _client) = ci_test_writer();
-        let attached_ids = AttachedSessionIds::default();
         let mut context = ClientDispatchContext {
             server: &server,
             writer: &writer,
-            attached_ids: &attached_ids,
             window_id: WindowId::new(),
             is_remote: true,
         };
@@ -16080,11 +15909,9 @@ mod tests {
             new_window_shares(),
         );
         let (writer, mut client) = ci_test_writer();
-        let attached_ids = AttachedSessionIds::default();
         let mut context = ClientDispatchContext {
             server: &server,
             writer: &writer,
-            attached_ids: &attached_ids,
             window_id: WindowId::new(),
             is_remote: true,
         };
@@ -16491,7 +16318,6 @@ mod tests {
             ControllerIdentity::Remote { device_name: "laptop".into() },
             ParticipantTransport::Remote,
         );
-        let attached_ids = Arc::clone(&participant.attached_ids);
         let shares = new_window_shares();
         shares.write().await.insert(
             window_id,
@@ -16507,13 +16333,8 @@ mod tests {
             new_live_session_registry(),
             shares,
         );
-        let mut ctx = ClientDispatchContext {
-            server: &server,
-            writer: &writer,
-            attached_ids: &attached_ids,
-            window_id,
-            is_remote: true,
-        };
+        let mut ctx =
+            ClientDispatchContext { server: &server, writer: &writer, window_id, is_remote: true };
         for index in 1..=3 {
             // Tabs and splits use the same wire request, including a client launch ID.
             dispatch_message(
@@ -16530,7 +16351,7 @@ mod tests {
                 &mut ctx,
             )
             .await;
-            assert_eq!(attached_ids.lock().await.len(), index);
+            assert_eq!(attached_sessions(&server.live_sessions, &writer).await.len(), index);
         }
         let ids = server.workspace_manager.read().await.sessions_for_window(window_id);
         assert_eq!(ids.len(), 3);
@@ -16538,7 +16359,7 @@ mod tests {
             assert!(server.live_sessions.read().await[&session_id].env_envelope_id.is_none());
             dispatch_message(ClientMessage::CloseSession { session_id }, &mut ctx).await;
         }
-        assert!(attached_ids.lock().await.is_empty());
+        assert!(attached_sessions(&server.live_sessions, &writer).await.is_empty());
     }
 
     /// Read frames until `wanted` picks one out, bounded so a missing reply
@@ -16589,7 +16410,6 @@ mod tests {
         let writer = test_shared_writer(socket);
         let window_id = WindowId::new();
         let participant = Participant::local(&writer);
-        let attached_ids = Arc::clone(&participant.attached_ids);
         let shares = new_window_shares();
         shares.write().await.insert(
             window_id,
@@ -16605,13 +16425,8 @@ mod tests {
             new_live_session_registry(),
             shares,
         );
-        let mut ctx = ClientDispatchContext {
-            server: &server,
-            writer: &writer,
-            attached_ids: &attached_ids,
-            window_id,
-            is_remote: false,
-        };
+        let mut ctx =
+            ClientDispatchContext { server: &server, writer: &writer, window_id, is_remote: false };
         let created = |frame| match frame {
             ServerMessage::SessionCreated { session_id, create_launch_id, .. } => {
                 Some((session_id, create_launch_id))
@@ -16705,7 +16520,6 @@ mod tests {
         let writer = test_shared_writer(socket);
         let window_id = WindowId::new();
         let participant = Participant::local(&writer);
-        let attached_ids = Arc::clone(&participant.attached_ids);
         let shares = new_window_shares();
         shares.write().await.insert(
             window_id,
@@ -16721,13 +16535,8 @@ mod tests {
             new_live_session_registry(),
             shares,
         );
-        let mut ctx = ClientDispatchContext {
-            server: &server,
-            writer: &writer,
-            attached_ids: &attached_ids,
-            window_id,
-            is_remote: false,
-        };
+        let mut ctx =
+            ClientDispatchContext { server: &server, writer: &writer, window_id, is_remote: false };
         for _ in 0..2 {
             let create = ClientMessage::CreateSession {
                 workspace_id: WorkspaceId::new(),
@@ -16857,13 +16666,8 @@ mod tests {
             new_live_session_registry(),
             shares,
         );
-        let context = ClientDispatchContext {
-            server: &server,
-            writer: &writer,
-            attached_ids: &Arc::default(),
-            window_id,
-            is_remote: false,
-        };
+        let context =
+            ClientDispatchContext { server: &server, writer: &writer, window_id, is_remote: false };
         let write = |workspace_id, guard| {
             handle_beads_issue_write(
                 (workspace_id, guard),
@@ -16955,8 +16759,7 @@ mod tests {
             new_live_session_registry(),
             shares,
         );
-        let attached_ids = AttachedSessionIds::default();
-        let conn = ConnState { server: &server, writer: &writer, attached_ids: &attached_ids };
+        let conn = ConnState { server: &server, writer: &writer };
         let (mut frames, mut reader) = tokio::io::duplex(4096);
         let serving = Box::pin(run_client_message_loop(&mut reader, window_id, conn, None));
 
@@ -16993,8 +16796,7 @@ mod tests {
             new_live_session_registry(),
             shares,
         );
-        let attached_ids = AttachedSessionIds::default();
-        let conn = ConnState { server: &server, writer: &writer, attached_ids: &attached_ids };
+        let conn = ConnState { server: &server, writer: &writer };
         let (mut frames, mut reader) = tokio::io::duplex(4096);
         let serving = run_client_message_loop(&mut reader, window_id, conn, None);
         tokio::pin!(serving);
@@ -17128,12 +16930,10 @@ mod tests {
 
     fn agent_share(writer: &SharedWriter, capable: bool) -> WindowShare {
         let controller = ControllerIdentity::Local;
-        let attached_ids: AttachedSessionIds = Arc::new(Mutex::new(HashSet::new()));
         let claim = HelloClaim {
             requested_window_id: None,
             intent: ClaimIntent::Plain,
             terminal_images: TerminalImageCapabilities::default(),
-            attached_ids: &attached_ids,
             controller: &controller,
         };
         writer.queue().set_capability(Cap::AgentApi, capable);
@@ -17800,7 +17600,6 @@ mod tests {
         let mut ctx = ClientDispatchContext {
             server: &fixture.server,
             writer: &fixture.writer,
-            attached_ids: &fixture.attached_ids,
             window_id: fixture.source_window,
             is_remote: false,
         };
@@ -18375,6 +18174,15 @@ mod tests {
         sinks.admit(writer);
     }
 
+    /// The live sessions `writer`'s connection is attached to.
+    pub(super) async fn attached_sessions(
+        live_sessions: &LiveSessionRegistry,
+        writer: &SharedWriter,
+    ) -> HashSet<SessionId> {
+        let sessions = live_sessions.read().await;
+        sessions.iter().filter(|(_, s)| s.is_attached(writer)).map(|(id, _)| *id).collect()
+    }
+
     /// Leave `writer` attached to `session_id` beside whoever already is, as
     /// a completed shared attach would: a live sink, admitted.
     pub(super) async fn attach_alongside(
@@ -18402,16 +18210,11 @@ mod tests {
 
         // The new controller's exclusive attach, as a takeover is followed by.
         let (controller, _controller_client) = ci_test_writer();
-        let ids = AttachedSessionIds::default();
         let attached = crate::attach_flow::attach_sessions(
             &[id],
             &[],
             &live_sessions,
-            crate::attach_flow::AttachClientContext {
-                writer: &controller,
-                attached_ids: &ids,
-                additive: false,
-            },
+            crate::attach_flow::AttachClientContext { writer: &controller, additive: false },
         )
         .await;
         assert!(
@@ -18446,7 +18249,6 @@ mod tests {
             SessionExitContext {
                 session_id: id,
                 client_writer: &handles.client_writer,
-                attachment: &handles.attachment,
                 live_sessions: &live_sessions,
                 window_shares: &new_window_shares(),
                 workspace_manager: &Arc::new(RwLock::new(WorkspaceManager::new(Vec::new()))),
@@ -18794,7 +18596,6 @@ mod tests {
             SessionExitContext {
                 session_id,
                 client_writer: &handles.client_writer,
-                attachment: &handles.attachment,
                 live_sessions: &live_sessions,
                 window_shares: &shares,
                 workspace_manager: &workspace_manager,
@@ -19026,14 +18827,8 @@ mod tests {
         server.window_shares.write().await.insert(window_id, share);
         let authority = Arc::clone(&server.live_sessions.read().await[&id].handles.input_authority);
         let generation = authority.lock().unwrap().generation();
-        let attached = Arc::new(Mutex::new(HashSet::new()));
-        let mut remote = ClientDispatchContext {
-            server,
-            writer: &viewer,
-            window_id,
-            attached_ids: &attached,
-            is_remote: true,
-        };
+        let mut remote =
+            ClientDispatchContext { server, writer: &viewer, window_id, is_remote: true };
         store_participant_viewport(server, window_id, &fixture.writer, id, viewport(80, 24)).await;
         handle_attach_sessions(&[id], &[viewport(140, 50)], &mut remote).await;
         assert_eq!(await_screen_repair(&mut viewer_read).await, Some((80, 24)));
@@ -19096,16 +18891,11 @@ mod tests {
         let (next_server_sock, _next_client_sock) = unix_stream_pair();
         let (_next_read, next_write) = tokio::io::split(next_server_sock);
         let next_writer = test_shared_writer(next_write);
-        let next_attached: AttachedSessionIds = Arc::new(Mutex::new(HashSet::new()));
         let reattached = crate::attach_flow::attach_sessions(
             &[session_id],
             &[report(140)],
             &live_sessions,
-            crate::attach_flow::AttachClientContext {
-                writer: &next_writer,
-                attached_ids: &next_attached,
-                additive: false,
-            },
+            crate::attach_flow::AttachClientContext { writer: &next_writer, additive: false },
         )
         .await;
         assert!(reattached.contains(&session_id), "the session must come back attached");
@@ -19132,17 +18922,12 @@ mod tests {
         let (server, _client) = unix_stream_pair();
         let (_read, write) = tokio::io::split(server);
         let writer: SharedWriter = test_shared_writer(write);
-        let attached_ids: AttachedSessionIds = Arc::new(Mutex::new(HashSet::new()));
 
         let attached = crate::attach_flow::attach_sessions(
             &[SessionId::new()],
             &[],
             &live_sessions,
-            crate::attach_flow::AttachClientContext {
-                writer: &writer,
-                attached_ids: &attached_ids,
-                additive: false,
-            },
+            crate::attach_flow::AttachClientContext { writer: &writer, additive: false },
         )
         .await;
 
@@ -20302,13 +20087,11 @@ mod tests {
             mode: scribe_config::SharingMode::FreeForAll,
             ..SharingSnapshot::default()
         };
-        let attached_ids = AttachedSessionIds::default();
         let remote = ControllerIdentity::Remote { device_name: "peer".to_owned() };
         let claim = |intent, controller| HelloClaim {
             requested_window_id: Some(window),
             intent,
             terminal_images: TerminalImageCapabilities::default(),
-            attached_ids: &attached_ids,
             controller,
         };
         let windows = HashSet::from([window]);
@@ -20377,14 +20160,12 @@ mod tests {
         let window_shares = new_window_shares();
         let workspace_manager = Arc::new(RwLock::new(WorkspaceManager::new(Vec::new())));
         let client_writer = initial_client_writer(None);
-        let attachment: SessionAttachment = Arc::new(Mutex::new(None));
 
         finalize_session_exit(
             &gate,
             SessionExitContext {
                 session_id: SessionId::new(),
                 client_writer: &client_writer,
-                attachment: &attachment,
                 live_sessions: &live_sessions,
                 window_shares: &window_shares,
                 workspace_manager: &workspace_manager,
@@ -20664,7 +20445,6 @@ mod tests {
         server: IpcServerState,
         writer: SharedWriter,
         client_read: tokio::io::ReadHalf<tokio::net::UnixStream>,
-        attached_ids: AttachedSessionIds,
         source_window: WindowId,
         left_workspace: WorkspaceId,
         right_workspace: WorkspaceId,
@@ -20742,18 +20522,13 @@ mod tests {
         live_sessions: &LiveSessionRegistry,
         writer: &SharedWriter,
         session_ids: &[SessionId],
-    ) -> AttachedSessionIds {
-        let attached_ids: AttachedSessionIds = Arc::new(Mutex::new(HashSet::new()));
+    ) {
         let live = live_sessions.read().await;
         for &session_id in session_ids {
             if let Some(session) = live.get(&session_id) {
                 attach_sole_sink(session, writer);
-                *session.handles.attachment.lock().await = Some(Arc::clone(&attached_ids));
             }
         }
-        drop(live);
-        attached_ids.lock().await.extend(session_ids.iter().copied());
-        attached_ids
     }
 
     async fn transfer_fixture(env_envelope_ids: [Option<&str>; 2]) -> TransferFixture {
@@ -20789,18 +20564,15 @@ mod tests {
         )
         .await;
         wait_for_live_sessions(&live_sessions, 2).await;
-        let attached_ids =
-            attach_transfer_controller(&live_sessions, &writer, &[left.1, right.1]).await;
-        let mut participant = Participant::local(&writer);
+        attach_transfer_controller(&live_sessions, &writer, &[left.1, right.1]).await;
+        let participant = Participant::local(&writer);
         writer.queue().set_capability(Cap::WorkspaceTransfer, true);
         writer.queue().set_capability(Cap::TabTransfer, true);
-        participant.attached_ids = Arc::clone(&attached_ids);
         shares.write().await.insert(source_window, WindowShare::new_single_controller(participant));
         TransferFixture {
             server: transfer_server_state(workspace_manager, live_sessions, shares),
             writer,
             client_read,
-            attached_ids,
             source_window,
             left_workspace: left.0,
             right_workspace: right.0,
@@ -20980,7 +20752,6 @@ mod tests {
             let mut context = ClientDispatchContext {
                 server: &self.server,
                 writer: &self.writer,
-                attached_ids: &self.attached_ids,
                 window_id: self.source_window,
                 is_remote: false,
             };
@@ -20997,7 +20768,6 @@ mod tests {
             let mut context = ClientDispatchContext {
                 server: &self.server,
                 writer: &self.writer,
-                attached_ids: &self.attached_ids,
                 window_id: self.source_window,
                 is_remote: false,
             };
@@ -21035,8 +20805,6 @@ mod tests {
         target_writer: SharedWriter,
         source_read: tokio::io::ReadHalf<tokio::net::UnixStream>,
         target_read: tokio::io::ReadHalf<tokio::net::UnixStream>,
-        source_attached: AttachedSessionIds,
-        target_attached: AttachedSessionIds,
         source_window: WindowId,
         target_window: WindowId,
         workspaces: [WorkspaceId; 4],
@@ -21079,12 +20847,8 @@ mod tests {
         state
     }
 
-    type MoveFixtureConnection = (
-        SharedWriter,
-        tokio::io::ReadHalf<tokio::net::UnixStream>,
-        AttachedSessionIds,
-        Participant,
-    );
+    type MoveFixtureConnection =
+        (SharedWriter, tokio::io::ReadHalf<tokio::net::UnixStream>, Participant);
 
     async fn move_fixture_connection(
         live_sessions: &LiveSessionRegistry,
@@ -21094,12 +20858,11 @@ mod tests {
         let (_server_read, server_write) = tokio::io::split(server_stream);
         let (client_read, _client_write) = tokio::io::split(client_stream);
         let writer = test_shared_writer(server_write);
-        let attached = attach_transfer_controller(live_sessions, &writer, session_ids).await;
-        let mut participant = Participant::local(&writer);
+        attach_transfer_controller(live_sessions, &writer, session_ids).await;
+        let participant = Participant::local(&writer);
         writer.queue().set_capability(Cap::WorkspaceMove, true);
         writer.queue().set_capability(Cap::TabTransfer, true);
-        participant.attached_ids = Arc::clone(&attached);
-        (writer, client_read, attached, participant)
+        (writer, client_read, participant)
     }
 
     async fn move_fixture(source_count: usize, envelope_ids: [Option<&str>; 4]) -> MoveFixture {
@@ -21140,9 +20903,9 @@ mod tests {
         .await;
         wait_for_live_sessions(&live_sessions, 4).await;
 
-        let (source_writer, source_read, source_attached, source_participant) =
+        let (source_writer, source_read, source_participant) =
             move_fixture_connection(&live_sessions, &sessions[..source_count]).await;
-        let (target_writer, target_read, target_attached, target_participant) =
+        let (target_writer, target_read, target_participant) =
             move_fixture_connection(&live_sessions, &sessions[source_count..]).await;
 
         {
@@ -21156,8 +20919,6 @@ mod tests {
             target_writer,
             source_read,
             target_read,
-            source_attached,
-            target_attached,
             source_window,
             target_window,
             workspaces,
@@ -21176,7 +20937,6 @@ mod tests {
             let mut context = ClientDispatchContext {
                 server: &self.server,
                 writer: &self.source_writer,
-                attached_ids: &self.source_attached,
                 window_id: self.source_window,
                 is_remote: false,
             };
@@ -21203,7 +20963,6 @@ mod tests {
             let mut context = ClientDispatchContext {
                 server: &self.server,
                 writer: &self.source_writer,
-                attached_ids: &self.source_attached,
                 window_id: self.source_window,
                 is_remote: false,
             };
@@ -21258,7 +21017,7 @@ mod tests {
 
     struct TransferViewerFixture {
         client_read: tokio::io::ReadHalf<tokio::net::UnixStream>,
-        attached_ids: AttachedSessionIds,
+        writer: SharedWriter,
     }
 
     async fn add_transfer_viewer(fixture: &TransferFixture) -> TransferViewerFixture {
@@ -21266,14 +21025,11 @@ mod tests {
         let (_viewer_read, viewer_write) = tokio::io::split(viewer_server);
         let (client_read, _viewer_client_write) = tokio::io::split(viewer_client);
         let writer = test_shared_writer(viewer_write);
-        let attached_ids: AttachedSessionIds =
-            Arc::new(Mutex::new(HashSet::from([fixture.left_session, fixture.right_session])));
-        let mut viewer = Participant::new(
+        let viewer = Participant::new(
             &writer,
             ControllerIdentity::Remote { device_name: String::from("viewer") },
             ParticipantTransport::Remote,
         );
-        viewer.attached_ids = Arc::clone(&attached_ids);
         let mut shares = fixture.server.window_shares.write().await;
         if let Some(share) = shares.get_mut(&fixture.source_window) {
             share.mode = scribe_config::SharingMode::FreeForAll;
@@ -21289,7 +21045,8 @@ mod tests {
             sinks.finish_attach(&writer, 0, session_id);
             sinks.admit(&writer);
         }
-        TransferViewerFixture { client_read, attached_ids }
+        drop(live);
+        TransferViewerFixture { client_read, writer }
     }
 
     async fn read_transfer_refresh(
@@ -21376,11 +21133,13 @@ mod tests {
                 !lock_sinks(&sessions[&fixture.right_session].handles.client_writer).is_empty()
             );
         }
-        // The requester's attached set no longer addresses the moved session.
-        let attached = fixture.attached_ids.lock().await.clone();
+        // Neither source connection is attached to the moved session any
+        // more; both are still attached to the one that stayed.
+        let live_sessions = &fixture.server.live_sessions;
+        let attached = attached_sessions(live_sessions, &fixture.writer).await;
         assert!(!attached.contains(&fixture.left_session));
         assert!(attached.contains(&fixture.right_session));
-        let viewer_ids = viewer.attached_ids.lock().await.clone();
+        let viewer_ids = attached_sessions(live_sessions, &viewer.writer).await;
         assert!(!viewer_ids.contains(&fixture.left_session));
         assert!(viewer_ids.contains(&fixture.right_session));
 
@@ -21482,11 +21241,9 @@ mod tests {
             share.add_participant(Participant::local(&viewer_writer));
         }
 
-        let viewer_attached: AttachedSessionIds = Arc::new(Mutex::new(HashSet::new()));
         let mut context = ClientDispatchContext {
             server: &fixture.server,
             writer: &viewer_writer,
-            attached_ids: &viewer_attached,
             window_id: fixture.source_window,
             is_remote: false,
         };
@@ -21616,9 +21373,9 @@ mod tests {
         assert_eq!(live[&fixture.sessions[0]].workspace_id, fixture.workspaces[2]);
         assert_eq!(live[&fixture.sessions[1]].workspace_id, fixture.workspaces[2]);
         drop(live);
-        let attached = fixture.source_attached.lock().await;
+        let attached =
+            attached_sessions(&fixture.server.live_sessions, &fixture.source_writer).await;
         assert!(fixture.sessions[..3].iter().all(|session| attached.contains(session)));
-        drop(attached);
 
         let list = read_move_frame(&mut fixture.source_read).await;
         assert!(matches!(
@@ -21740,7 +21497,6 @@ mod tests {
         let mut context = ClientDispatchContext {
             server: &fixture.server,
             writer: &fixture.source_writer,
-            attached_ids: &fixture.source_attached,
             window_id: fixture.source_window,
             is_remote: false,
         };
@@ -21907,11 +21663,9 @@ mod tests {
             let share = shares.get_mut(&fixture.source_window).expect("share");
             share.add_participant(Participant::local(&viewer_writer));
         }
-        let viewer_attached: AttachedSessionIds = Arc::new(Mutex::new(HashSet::new()));
         let mut context = ClientDispatchContext {
             server: &fixture.server,
             writer: &viewer_writer,
-            attached_ids: &viewer_attached,
             window_id: fixture.source_window,
             is_remote: false,
         };
@@ -21959,10 +21713,9 @@ mod tests {
         )
         .await;
         wait_for_live_sessions(&live_sessions, 2).await;
-        let attached_ids = attach_transfer_controller(&live_sessions, &writer, &tabs).await;
-        let mut participant = Participant::local(&writer);
+        attach_transfer_controller(&live_sessions, &writer, &tabs).await;
+        let participant = Participant::local(&writer);
         writer.queue().set_capability(Cap::TabTransfer, true);
-        participant.attached_ids = Arc::clone(&attached_ids);
         shares.write().await.insert(source_window, WindowShare::new_single_controller(participant));
         let server = transfer_server_state(workspace_manager, live_sessions, shares);
         let _slaves = handoff.slaves;
@@ -21971,7 +21724,6 @@ mod tests {
         let mut context = ClientDispatchContext {
             server: &server,
             writer: &writer,
-            attached_ids: &attached_ids,
             window_id: source_window,
             is_remote: false,
         };
@@ -22045,10 +21797,13 @@ mod tests {
         assert!(lock_sinks(&sessions[&fixture.sessions[0]].handles.client_writer).is_empty());
         assert!(!lock_sinks(&sessions[&fixture.sessions[1]].handles.client_writer).is_empty());
         drop(sessions);
-        assert!(!fixture.source_attached.lock().await.contains(&fixture.sessions[0]));
-        assert!(fixture.source_attached.lock().await.contains(&fixture.sessions[1]));
-        assert!(fixture.target_attached.lock().await.contains(&fixture.sessions[2]));
-        assert!(!fixture.target_attached.lock().await.contains(&fixture.sessions[0]));
+        let live_sessions = &fixture.server.live_sessions;
+        let source_attached = attached_sessions(live_sessions, &fixture.source_writer).await;
+        let target_attached = attached_sessions(live_sessions, &fixture.target_writer).await;
+        assert!(!source_attached.contains(&fixture.sessions[0]));
+        assert!(source_attached.contains(&fixture.sessions[1]));
+        assert!(target_attached.contains(&fixture.sessions[2]));
+        assert!(!target_attached.contains(&fixture.sessions[0]));
 
         for reader in [&mut fixture.source_read, &mut fixture.target_read] {
             let refresh: ServerMessage =
@@ -22096,7 +21851,6 @@ mod tests {
         let mut context = ClientDispatchContext {
             server: &fixture.server,
             writer: &fixture.source_writer,
-            attached_ids: &fixture.source_attached,
             window_id: fixture.source_window,
             is_remote: false,
         };
@@ -22252,7 +22006,7 @@ mod tests {
 
     struct MoveViewer {
         client_read: tokio::io::ReadHalf<tokio::net::UnixStream>,
-        attached_ids: AttachedSessionIds,
+        writer: SharedWriter,
     }
 
     /// Flip one fixture window into a shared one: its local owner and a
@@ -22266,14 +22020,11 @@ mod tests {
         let (_viewer_read, viewer_write) = tokio::io::split(viewer_server);
         let (client_read, _viewer_client_write) = tokio::io::split(viewer_client);
         let writer = test_shared_writer(viewer_write);
-        let attached_ids: AttachedSessionIds =
-            Arc::new(Mutex::new(session_ids.iter().copied().collect()));
-        let mut viewer = Participant::new(
+        let viewer = Participant::new(
             &writer,
             ControllerIdentity::Remote { device_name: String::from("viewer") },
             ParticipantTransport::Remote,
         );
-        viewer.attached_ids = Arc::clone(&attached_ids);
         {
             let mut shares = fixture.server.window_shares.write().await;
             let share = shares.get_mut(&window_id).expect("fixture window share");
@@ -22290,7 +22041,7 @@ mod tests {
             sinks.admit(&writer);
         }
         drop(live);
-        MoveViewer { client_read, attached_ids }
+        MoveViewer { client_read, writer }
     }
 
     async fn read_move_frame(
@@ -22364,7 +22115,6 @@ mod tests {
                 lock_resize_pacer(&live[&moved].resize_pacer).pending.is_none(),
                 "a moved session kept the old window's pending resize"
             );
-            assert!(live[&moved].handles.attachment.lock().await.is_none());
         }
         for stayed in [fixture.sessions[1], fixture.sessions[3]] {
             assert!(
@@ -22374,13 +22124,13 @@ mod tests {
         }
         drop(live);
 
-        for (attached, left, arrived) in [
-            (&fixture.source_attached, fixture.sessions[0], fixture.sessions[2]),
-            (&source_viewer.attached_ids, fixture.sessions[0], fixture.sessions[2]),
-            (&fixture.target_attached, fixture.sessions[2], fixture.sessions[0]),
-            (&target_viewer.attached_ids, fixture.sessions[2], fixture.sessions[0]),
+        for (participant, left, arrived) in [
+            (&fixture.source_writer, fixture.sessions[0], fixture.sessions[2]),
+            (&source_viewer.writer, fixture.sessions[0], fixture.sessions[2]),
+            (&fixture.target_writer, fixture.sessions[2], fixture.sessions[0]),
+            (&target_viewer.writer, fixture.sessions[2], fixture.sessions[0]),
         ] {
-            let ids = attached.lock().await;
+            let ids = attached_sessions(&fixture.server.live_sessions, participant).await;
             assert!(!ids.contains(&left), "a source participant still addresses a moved session");
             assert!(!ids.contains(&arrived), "a source participant adopted an arriving session");
         }
@@ -22433,7 +22183,6 @@ mod tests {
         let mut source_context = ClientDispatchContext {
             server: &fixture.server,
             writer: &fixture.source_writer,
-            attached_ids: &fixture.source_attached,
             window_id: fixture.source_window,
             is_remote: false,
         };
@@ -22463,7 +22212,6 @@ mod tests {
         let target_context = ClientDispatchContext {
             server: &fixture.server,
             writer: &fixture.target_writer,
-            attached_ids: &fixture.target_attached,
             window_id: fixture.target_window,
             is_remote: false,
         };
@@ -22489,12 +22237,8 @@ mod tests {
         // The destination attaches the arrived session, as its client does on
         // the post-move `SessionList`.
         let moved = fixture.sessions[0];
-        let destination_attached = attach_transfer_controller(
-            &fixture.server.live_sessions,
-            &fixture.target_writer,
-            &[moved],
-        )
-        .await;
+        attach_transfer_controller(&fixture.server.live_sessions, &fixture.target_writer, &[moved])
+            .await;
 
         // The source connection's disconnect cleanup asks every live session
         // for its sink, the moved one included.
@@ -22505,12 +22249,11 @@ mod tests {
             !lock_sinks(&live[&moved].handles.client_writer).is_empty(),
             "a stale source disconnect detached the destination's sink"
         );
-        assert!(
-            live[&moved].handles.attachment.lock().await.is_some(),
-            "a stale source disconnect cleared the destination's attachment"
-        );
         drop(live);
-        assert!(destination_attached.lock().await.contains(&moved));
+        assert!(
+            session_attached(&fixture.server.live_sessions, moved, &fixture.target_writer).await,
+            "a stale source disconnect ended the destination's attachment"
+        );
     }
 
     // @lat: [[server#Workspace Move#Typed refusals]]
@@ -22520,17 +22263,15 @@ mod tests {
         let (remote_server, _remote_client) = unix_stream_pair();
         let (_remote_read, remote_write) = tokio::io::split(remote_server);
         let remote_writer = test_shared_writer(remote_write);
-        let remote_attached: AttachedSessionIds = Arc::new(Mutex::new(HashSet::new()));
         {
             let mut shares = fixture.server.window_shares.write().await;
             let share = shares.get_mut(&fixture.source_window).expect("source share");
-            let mut remote = Participant::new(
+            let remote = Participant::new(
                 &remote_writer,
                 ControllerIdentity::Remote { device_name: String::from("peer") },
                 ParticipantTransport::Remote,
             );
             remote_writer.queue().set_capability(Cap::WorkspaceMove, true);
-            remote.attached_ids = Arc::clone(&remote_attached);
             share.add_participant(remote);
             // The remote peer took the source window over and controls it.
             share.mode = scribe_config::SharingMode::SingleController;
@@ -22540,7 +22281,6 @@ mod tests {
         let mut context = ClientDispatchContext {
             server: &fixture.server,
             writer: &remote_writer,
-            attached_ids: &remote_attached,
             window_id: fixture.source_window,
             is_remote: true,
         };
@@ -22632,12 +22372,9 @@ mod tests {
         let fixture = transfer_fixture([None, None]).await;
         let stale_window = WindowId::new();
         // Through the dispatcher: a stale window's CloseSession is dropped…
-        let stale_attached: AttachedSessionIds =
-            Arc::new(Mutex::new(HashSet::from([fixture.left_session])));
         let mut stale_context = ClientDispatchContext {
             server: &fixture.server,
             writer: &fixture.writer,
-            attached_ids: &stale_attached,
             window_id: stale_window,
             is_remote: false,
         };
@@ -22679,7 +22416,6 @@ mod tests {
         let mut owner_context = ClientDispatchContext {
             server: &fixture.server,
             writer: &fixture.writer,
-            attached_ids: &fixture.attached_ids,
             window_id: fixture.source_window,
             is_remote: false,
         };
@@ -22741,7 +22477,6 @@ mod tests {
         let context = ClientDispatchContext {
             server,
             writer: &fixture.writer,
-            attached_ids: &fixture.attached_ids,
             window_id: fixture.source_window,
             is_remote: false,
         };

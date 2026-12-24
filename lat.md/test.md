@@ -277,7 +277,7 @@ A window that asks for its session list is told which of its sessions an agent i
 
 A remote desktop that no longer belongs to its window is not told about the window and cannot add to it.
 
-`a_peer_that_lost_its_window_is_told_nothing_about_it` in `crates/scribe-server/src/ipc_server.rs` dispatches `ListSessions`, `Subscribe`, `RequestSnapshot`, `RequestBeadsBoard` and `CreateWorkspace` as a remote connection that holds the window id and a stale attached set but is not in the share, and reads no frame back; the same five from the connection the share names produce the session list, the board and a new workspace. The guard table's pinned name lists in `message_policy.rs` carry the same five in the membership class.
+`a_peer_that_lost_its_window_is_told_nothing_about_it` in `crates/scribe-server/src/ipc_server.rs` dispatches `ListSessions`, `Subscribe`, `RequestSnapshot`, `RequestBeadsBoard` and `CreateWorkspace` as a remote connection that holds the window id and is still attached to its sessions but is not in the share, and reads no frame back; the same five from the connection the share names produce the session list, the board and a new workspace. The guard table's pinned name lists in `message_policy.rs` carry the same five in the membership class.
 
 `guests_of_a_share_its_owner_left_are_told_they_lost_the_window` detaches the owner of a free-for-all share and reads, on a guest's socket, `ShareEnded { OwnerClosed }` and then `WindowTakenOver`; the guest is no longer a member and its sink is gone from the window's session. `guests_of_a_share_switched_to_take_control_hear_why_before_they_are_displaced` pins the same order for the other way a share ends under its guests: the owner's switch back to take control sends `ShareEnded { ModeChangedToSingleController }` and then `WindowTakenOver`.
 
@@ -660,11 +660,11 @@ Workspace-manager tests derive exact populated-target edge trees, bidirectional
 swap trees, ownership maps, and sole-source close/refusal outcomes. Server tests
 activate unchanged live sessions over real PTY pairs in two populated windows.
 They assert no replacement session is created, both env owners and workspace
-identities survive, and outgoing sinks/attached sets are severed.
+identities survive, and outgoing sinks, and the attachments with them, are severed.
 
 Share-route coverage runs a swap between two shared windows, each with a
 remote participant. It asserts symmetry in both directions: every moved
-session ends with no sink, no session attachment, and no armed pending resize
+session ends with no sink and no armed pending resize
 (armed through the pacer before the move), while sessions that stayed keep
 their window's sink; and neither window's participants retain a departed
 session or adopt an arriving one. The frame oracle then reads each of the four
@@ -675,9 +675,10 @@ dispatcher leaves it alive) while the destination window is authorized, that a
 remote participant holding control is refused `NoSourceWindowControl` with a
 byte-identical state snapshot, and that the session-initiated route flips to
 the destination window while an unmapped legacy session keeps its start-time
-window. The disconnect race replays the source connection's pre-move attached
-set against the registry after the destination has attached the arrived
-session, asserting neither its sink nor its attachment is clobbered.
+window. The disconnect race runs the source connection's disconnect cleanup,
+which asks every live session for that connection's sink, after the destination
+has attached the arrived session, asserting neither its sink nor its attachment
+is clobbered.
 
 Sole-source coverage removes the empty `WindowShare`, reads `Moved` plus
 `WindowClosed`, retries the same move id, then named-MessagePack round-trips the
@@ -5829,7 +5830,7 @@ Focused client/server tests cover atomic top↔lower tab-subtree moves without s
 
 `TabSessions` proves the authoritative root re-file uses the shared departure clamp while pane sessions stay out of the strip; `PaneShell` adopts the resulting two-region tree with exact tab order, pane split, active indices, and focused child session. The painted-tab store pins destination insertion at painted tab midpoints, so a pointer over the workspace pill lands at the front of its bar.
 
-Server manager tests move a split-bearing tab top→lower and lower→top, preserve inactive-region selection, collapse an emptied source only after commit, and serialize/restore the committed tree and workspace membership through handoff. IPC transaction tests prove live PTY routes and attached sets remain intact, the window receives one full `SessionList`, and typed/handoff refusals leave serialized manager/live state unchanged. The named MessagePack fixture freezes the additive `MoveTab` operation under the existing `workspace_move` capability.
+Server manager tests move a split-bearing tab top→lower and lower→top, preserve inactive-region selection, collapse an emptied source only after commit, and serialize/restore the committed tree and workspace membership through handoff. IPC transaction tests prove live PTY routes and attachments remain intact, the window receives one full `SessionList`, and typed/handoff refusals leave serialized manager/live state unchanged. The named MessagePack fixture freezes the additive `MoveTab` operation under the existing `workspace_move` capability.
 
 ### Lower regions reserve their tab bar
 

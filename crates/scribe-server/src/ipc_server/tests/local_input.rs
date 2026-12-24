@@ -13,10 +13,9 @@ fn local_loop(fixture: &TransferFixture) -> (DuplexStream, tokio::task::JoinHand
     let (client, mut reader) = tokio::io::duplex(64 * 1024);
     let server = fixture.server.clone();
     let writer = Arc::clone(&fixture.writer);
-    let attached_ids = Arc::clone(&fixture.attached_ids);
     let window = fixture.source_window;
     let task = tokio::spawn(async move {
-        let conn = ConnState { server: &server, writer: &writer, attached_ids: &attached_ids };
+        let conn = ConnState { server: &server, writer: &writer };
         Box::pin(run_client_message_loop(&mut reader, window, conn, None)).await
     });
     (client, task)

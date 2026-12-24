@@ -133,7 +133,6 @@ impl Phone {
         ClientDispatchContext {
             server: &self.fixture.server,
             writer: &self.fixture.writer,
-            attached_ids: &self.fixture.attached_ids,
             window_id: self.fixture.source_window,
             is_remote: false,
         }
@@ -211,7 +210,6 @@ async fn opt_in(fixture: &mut TransferFixture) {
     let mut context = ClientDispatchContext {
         server: &fixture.server,
         writer: &fixture.writer,
-        attached_ids: &fixture.attached_ids,
         window_id: fixture.source_window,
         is_remote: false,
     };
@@ -774,7 +772,6 @@ async fn the_desktop_is_told_who_is_connected_and_what_each_device_may_do() {
     let mut context = ClientDispatchContext {
         server: &phone.fixture.server,
         writer: &phone.fixture.writer,
-        attached_ids: &phone.fixture.attached_ids,
         window_id: phone.fixture.source_window,
         is_remote: false,
     };
