@@ -3,7 +3,7 @@ use std::ffi::OsStr;
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Output, Stdio};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
@@ -684,13 +684,19 @@ struct RunningGitRefWatcher {
 pub struct GitRefWatcherControl {
     running: Mutex<Option<RunningGitRefWatcher>>,
     changes: tokio::sync::watch::Sender<u64>,
+    /// A sweep is resolving session paths: see [`Self::retain_cwds`].
+    sweeping: AtomicBool,
 }
 
 impl GitRefWatcherControl {
     #[must_use]
     pub fn new(enabled: bool) -> Self {
         let (changes, _) = tokio::sync::watch::channel(0);
-        Self { running: Mutex::new(Self::start(enabled)), changes }
+        Self {
+            running: Mutex::new(Self::start(enabled)),
+            changes,
+            sweeping: AtomicBool::new(false),
+        }
     }
 
     /// Reconcile the live watcher with the setting and report whether it changed.
@@ -722,24 +728,26 @@ impl GitRefWatcherControl {
 
     /// Drop watches no longer covered by a session. Run on the blocking pool;
     /// this canonicalizes paths but never invokes Git.
+    ///
+    /// The paths are resolved before the repository map is taken. Resolving
+    /// one touches the filesystem, and on a mount that has stopped answering
+    /// it does not return; done under the map, that parked every registration
+    /// and rescan behind the sweep. A sweep that is still resolving when the
+    /// next one is due makes that one a no-op, so a dead mount parks one
+    /// blocking thread and not one more every half minute.
     pub fn retain_cwds(&self, cwds: &[PathBuf]) {
         let Some(watcher) = self.watcher() else { return };
-        let mut repositories = lock_repositories(&watcher.repositories);
-        if repositories.is_empty() {
+        if lock_repositories(&watcher.repositories).is_empty() {
             return;
         }
-        let roots: BTreeSet<_> = repositories
-            .values()
-            .flat_map(|watched| watched.repository.worktrees.keys().map(PathBuf::as_path))
-            .collect();
-        let retained = cwds
-            .iter()
-            .filter_map(|cwd| cwd.canonicalize().ok())
-            .filter_map(|cwd| {
-                cwd.ancestors().find(|ancestor| roots.contains(*ancestor)).map(Path::to_path_buf)
-            })
-            .collect();
-        repositories.retain(|_, watched| watched.retain_roots(&retained));
+        if self.sweeping.swap(true, Ordering::Acquire) {
+            debug!("the previous git watch sweep is still resolving paths; skipping this one");
+            return;
+        }
+        let resolved: Vec<PathBuf> =
+            cwds.iter().filter_map(|cwd| cwd.canonicalize().ok()).collect();
+        self.sweeping.store(false, Ordering::Release);
+        watcher.retain_resolved(&resolved);
     }
 
     /// Transfer the internal push stream to its single server-side consumer.
@@ -817,6 +825,24 @@ impl GitRefWatcher {
             Registered::Known { grew } => Ok(grew),
             Registered::New(pending) => self.install_baseline(&pending).map(|()| true),
         }
+    }
+
+    /// Keep only the repositories and worktrees that contain one of `cwds`,
+    /// which are already resolved: nothing here touches the filesystem the
+    /// sessions live on, so it is safe under the repository map.
+    fn retain_resolved(&self, cwds: &[PathBuf]) {
+        let mut repositories = lock_repositories(&self.repositories);
+        let roots: BTreeSet<_> = repositories
+            .values()
+            .flat_map(|watched| watched.repository.worktrees.keys().map(PathBuf::as_path))
+            .collect();
+        let retained = cwds
+            .iter()
+            .filter_map(|cwd| {
+                cwd.ancestors().find(|ancestor| roots.contains(*ancestor)).map(Path::to_path_buf)
+            })
+            .collect();
+        repositories.retain(|_, watched| watched.retain_roots(&retained));
     }
 
     /// Under the repository map, without Git: add the worktree to a repository
@@ -1544,6 +1570,31 @@ mod tests {
         drop(busy);
         assert_eq!(reply, Some(false), "the running check waited behind the stop");
         assert!(stopping.join().expect("join stop"));
+    }
+
+    /// The sweep resolves session paths first and takes the repository map
+    /// second. What runs under the map is given resolved paths and resolves
+    /// nothing: handed a symlink to the checkout it does not follow it, where
+    /// the sweep as a whole does.
+    // @lat: [[test#GitHub CI Tracking#Git ref-state detection#Git runs outside the repository map]]
+    #[cfg(unix)]
+    #[test]
+    fn the_sweep_resolves_paths_before_it_takes_the_repository_map() {
+        let fixture = Fixture::new();
+        let link = fixture.base.join("link-to-work");
+        std::os::unix::fs::symlink(&fixture.work, &link).expect("link to the checkout");
+        let control = GitRefWatcherControl::new(true);
+        let watched = || {
+            let watcher = control.watcher().expect("running");
+            lock_repositories(&watcher.repositories).len()
+        };
+
+        assert!(control.watch_cwd(&fixture.work).expect("watch repository"));
+        control.retain_cwds(std::slice::from_ref(&link));
+        assert_eq!(watched(), 1, "the sweep did not resolve the session's path");
+
+        control.watcher().expect("running").retain_resolved(std::slice::from_ref(&link));
+        assert_eq!(watched(), 0, "a path was resolved under the repository map");
     }
 
     /// A new repository is entered into the map before its baseline is taken,
