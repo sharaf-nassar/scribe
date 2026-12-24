@@ -294,7 +294,7 @@ The reader used to await each of those writes: device attributes, colours, windo
 
 [[crates/scribe-server/src/ipc_server.rs#send_pty_reply]] queues the answer and waits for the queue to empty for at most [[crates/scribe-server/src/ipc_server.rs#PTY_REPLY_WAIT]] (2 s). A PTY that is being read takes the answer at once, so it is still out before the reader looks at anything else. Otherwise the reader goes back to reading with the write kept in the queue, and does not wait on that backlog again. Cancelling the session or a handoff pause ends the wait early, and a reader parked for a handoff writes nothing until it is resumed ([[server#Server#Handoff#Reader Pause]]). The write in progress is a future the queue holds, so turning away from it neither cuts an answer nor repeats one, and answers leave in the order they were queued: an image result still precedes the answer to a device-attributes query behind it. The empty OSC 52 answers for denied reads, once written by a detached task each, take the same queue.
 
-The queue holds 256 answers and 1 MiB behind the one being written. A program that keeps asking without reading loses the newest answers, with one log line per backlog. An OSC 52 answer samples the input authority when it is queued and is sent empty if control changed before it is written.
+The queue holds 256 answers and 1 MiB behind the one being written. A program that keeps asking without reading loses the newest answers, with one log line per backlog. An OSC 52 answer samples the input authority when it is queued and is sent empty if control changed before it is written. Its text is decided with the PTY writer held, so it is decided again if the write is taken back for a park and retried.
 
 ### Input lanes
 

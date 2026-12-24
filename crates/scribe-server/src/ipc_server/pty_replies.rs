@@ -25,8 +25,8 @@
 //! still reach the program during the pause.
 
 use super::{
-    Arc, AtomicBool, ClipboardReplyFormatter, Mutex, Ordering, SessionId, VecDeque, WriteHalf,
-    write_clipboard_reply,
+    Arc, AtomicBool, ClipboardReplyFormatter, Cow, Mutex, Ordering, SessionId, VecDeque, WriteHalf,
+    clipboard_reply_text,
 };
 use crate::session_control::SharedAuthority;
 use std::future::Future;
@@ -225,38 +225,38 @@ impl PtyReplies {
 }
 
 /// Write one reply, raising `begun` once a byte may have reached the PTY.
+///
+/// Until then the write holds at most the PTY writer and has changed nothing,
+/// so [`PtyReplies::hold`] can drop it and queue the reply again. An OSC 52
+/// answer's content is decided here, with the writer held, and is decided
+/// afresh if the write is taken back and retried.
 async fn write_reply(
     pty: PtyWriter,
     session_id: SessionId,
     reply: Arc<PtyReply>,
     begun: Arc<AtomicBool>,
 ) {
-    let written = match reply.as_ref() {
-        PtyReply::Bytes(bytes) => {
-            let mut writer = pty.lock().await;
-            // One `write` first: dropped before it completes it has written
-            // nothing, which is what lets `hold` take this reply back.
-            match writer.write(bytes).await {
-                Ok(0) if !bytes.is_empty() => Err(std::io::ErrorKind::WriteZero.into()),
-                Ok(written) => {
-                    begun.store(true, Ordering::Release);
-                    writer.write_all(bytes.get(written..).unwrap_or_default()).await
-                }
-                Err(error) => Err(error),
-            }
-        }
-        PtyReply::Clipboard(reply) => {
-            // Its content is decided under the writer, so it counts as begun
-            // from here. A reply that waited in the queue through a control
-            // change is answered empty, exactly as one that waited on the
-            // writer is.
+    let mut writer = pty.lock().await;
+    let bytes = match reply.as_ref() {
+        PtyReply::Bytes(bytes) => Cow::Borrowed(bytes.as_slice()),
+        PtyReply::Clipboard(reply) => Cow::Owned(
+            clipboard_reply_text(
+                reply.authority.as_ref(),
+                reply.generation,
+                &reply.formatter,
+                &reply.text,
+            )
+            .into_bytes(),
+        ),
+    };
+    // One `write` first: dropped before it completes it has written nothing.
+    let written = match writer.write(&bytes).await {
+        Ok(0) if !bytes.is_empty() => Err(std::io::ErrorKind::WriteZero.into()),
+        Ok(written) => {
             begun.store(true, Ordering::Release);
-            let authority = reply
-                .authority
-                .clone()
-                .filter(|authority| Some(generation_of(authority)) == reply.generation);
-            write_clipboard_reply(&pty, authority, &reply.formatter, &reply.text).await
+            writer.write_all(bytes.get(written..).unwrap_or_default()).await
         }
+        Err(error) => Err(error),
     };
     if let Err(error) = written {
         debug!(%session_id, %error, "failed to write terminal response to PTY");
@@ -335,6 +335,35 @@ mod tests {
         // Resumed: nothing was lost, repeated or reordered.
         drain(&mut replies).await;
         assert_eq!(received(&mut program), "first;second;");
+    }
+
+    /// An OSC 52 answer is no different: until a byte is out it holds nothing
+    /// a parked reader may keep, and what it says is decided when it is
+    /// finally written, not when it first tried.
+    #[tokio::test]
+    async fn a_held_clipboard_reply_gives_up_the_writer_and_is_decided_again_on_the_retry() {
+        let (mut replies, writer, mut program) = queue();
+        let authority = crate::session_control::SharedAuthority::default();
+        let formatter: super::ClipboardReplyFormatter = Arc::new(|body| format!("<{body}>"));
+        let held = writer.lock().await;
+        replies.push(PtyReply::Clipboard(ClipboardReply::new(
+            Some(Arc::clone(&authority)),
+            formatter,
+            "private clipboard".to_owned(),
+        )));
+        assert!(futures_util::poll!(std::pin::pin!(replies.written())).is_pending());
+
+        replies.hold();
+        drop(held);
+        assert!(writer.try_lock().is_ok(), "a held clipboard reply kept the PTY writer");
+        assert_eq!(received(&mut program), "");
+
+        // A phone takes the session and gives it back before the retry.
+        let phone = crate::session_control::ConnectionId(7);
+        authority.lock().unwrap().claim(phone, "phone".into(), std::time::Instant::now()).unwrap();
+        authority.lock().unwrap().revoke();
+        drain(&mut replies).await;
+        assert_eq!(received(&mut program), "<>");
     }
 
     #[tokio::test]

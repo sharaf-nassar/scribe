@@ -27,7 +27,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use scribe_pty::claude_picker_filter::ClaudePickerTruncationFilter;
 use scribe_pty::ed3_filter::Ed3Filter;
 use scribe_pty::lf_crlf_filter::LfCrlfFilter;
-use tokio::io::{AsyncWriteExt as _, ReadHalf, WriteHalf};
+use tokio::io::{ReadHalf, WriteHalf};
 use tokio::net::unix::UCred;
 use tokio::net::{TcpListener, TcpStream, UnixListener};
 use tokio::sync::{Mutex, RwLock};
@@ -13678,22 +13678,21 @@ async fn handle_clipboard_bridge_read_reply(
     send_pty_reply(state, PtyReply::Clipboard(reply)).await;
 }
 
-async fn write_clipboard_reply(
-    writer: &Mutex<tokio::io::WriteHalf<scribe_pty::async_fd::AsyncPtyFd>>,
-    authority: Option<crate::session_control::SharedAuthority>,
+/// What an OSC 52 read is answered with, decided while the PTY writer is
+/// held: the clipboard's text, or nothing when the session's input authority
+/// has moved on from `generation`. An answer that waited, in the queue or on
+/// the writer, through a phone taking or giving back control cannot inherit
+/// the authority it was requested under.
+fn clipboard_reply_text(
+    authority: Option<&crate::session_control::SharedAuthority>,
+    generation: Option<u64>,
     formatter: &ClipboardReplyFormatter,
     text: &str,
-) -> std::io::Result<()> {
-    let generation = authority.as_ref().map(|authority| {
-        authority.lock().unwrap_or_else(std::sync::PoisonError::into_inner).generation()
-    });
-    let mut writer = writer.lock().await;
-    // A queued reply cannot inherit authority after a claim/release cycle.
-    let allowed = authority.as_ref().zip(generation).is_some_and(|(authority, generation)| {
+) -> String {
+    let allowed = authority.zip(generation).is_some_and(|(authority, generation)| {
         crate::session_control::permits_legacy_at(authority, generation)
     });
-    let response = formatter(if allowed { text } else { "" });
-    writer.write_all(response.as_bytes()).await
+    formatter(if allowed { text } else { "" })
 }
 
 fn update_ai_provider_state(state: &mut PtyReaderState, event: &MetadataEvent) {
@@ -15230,6 +15229,26 @@ mod tests {
     use super::*;
     use scribe_common::ai_state::{AiProcessState, AiProvider, AiState};
     use scribe_common::framing::{read_message, write_server_message};
+    use tokio::io::AsyncWriteExt as _;
+
+    /// An OSC 52 answer as one awaited write: sample the authority, take the
+    /// writer, decide, write. The reader's queue does the same steps around
+    /// the same [`clipboard_reply_text`] (see `pty_replies`), with the sample
+    /// taken when the answer is queued; this is that sequence in the shape
+    /// the control-change test in `session_input` drives it.
+    async fn write_clipboard_reply(
+        writer: &Mutex<tokio::io::WriteHalf<scribe_pty::async_fd::AsyncPtyFd>>,
+        authority: Option<crate::session_control::SharedAuthority>,
+        formatter: &ClipboardReplyFormatter,
+        text: &str,
+    ) -> std::io::Result<()> {
+        let generation = authority.as_ref().map(|authority| {
+            authority.lock().unwrap_or_else(std::sync::PoisonError::into_inner).generation()
+        });
+        let mut writer = writer.lock().await;
+        let response = clipboard_reply_text(authority.as_ref(), generation, formatter, text);
+        writer.write_all(response.as_bytes()).await
+    }
     use scribe_common::protocol::{CiRunState, CiRunStatus, SessionInfo};
     use std::os::unix::net::UnixStream as StdUnixStream;
 
