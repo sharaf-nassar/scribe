@@ -480,7 +480,7 @@ Local ref changes gate GitHub Actions discovery. Open panels can also request jo
 
 Push-target HTTPS, SSH, and scp URLs must resolve to `github.com/{owner}/{repo}`. The pushed remote wins over any fetch remote, so fork pushes track the repository that received the push. Other hosts and malformed coordinates open no window.
 
-One window covers one `(github.com, owner/repo)` head. Roots pushing the same head share that head's window, but a second head opens its own window beside the first instead of replacing it, so branches and worktrees running at once each keep their own bar and their own roots. [[crates/scribe-common/src/protocol.rs#MAX_CI_TRACKED_HEADS]] bounds every side of the feature — poll windows, dismissal memory, and the client's stacked bands — so they cannot drift apart. A push past it retires the head opened first, dropping the detail demand for that head at those roots and publishing `Cleared`.
+One window covers one `(github.com, owner/repo)` head. Roots pushing the same head share that head's window, but a second head opens its own window beside the first instead of replacing it, so branches and worktrees running at once each keep their own bar and their own roots. [[crates/scribe-common/src/protocol/ci.rs#MAX_CI_TRACKED_HEADS]] bounds every side of the feature — poll windows, dismissal memory, and the client's stacked bands — so they cannot drift apart. A push past it retires the head opened first, dropping the detail demand for that head at those roots and publishing `Cleared`.
 
 [[crates/scribe-server/src/github_ci.rs#HttpGithubApi]] validates the fixed production host or an explicit loopback-only `SCRIBE_GITHUB_API_URL` before invoking `gh auth token --hostname github.com`. The token stays inside the server and only enters an Authorization header for that validated URL. The CLI has 90 seconds to finish, including any credential refresh. A superseding push does not interrupt token rotation. The tracker discards idle credentials and refreshes after five minutes of active use.
 
@@ -520,14 +520,14 @@ The server owns what every viewer of a repository's CI is shown. Windows are sen
 heads on show beside the heads dismissed. Every delta passes
 [[crates/scribe-server/src/ipc_server.rs#publish_ci_run_delta]], which puts a
 `Set` among the root's heads by
-[[crates/scribe-common/src/protocol.rs#show_ci_head]], the same function a
+[[crates/scribe-common/src/protocol/ci.rs#show_ci_head]], the same function a
 window applies to what it is sent, so the two cannot come to differ: a head
 already shown is replaced where it stands, a new one drops finished heads
 but never a run still going, and at most
-[[crates/scribe-common/src/protocol.rs#MAX_CI_TRACKED_HEADS]] remain. Only the owner can dismiss a shown head. If local viewers join, the first local participant by monotonic ID remains the owner. Later updates stay hidden. On attach and workspace changes, [[crates/scribe-server/src/ipc_server/ci_replay.rs#CiSubscription]] replays unexpired heads and clears lost roots. Disabling tracking drains the entire view, including heads no longer being polled.
+[[crates/scribe-common/src/protocol/ci.rs#MAX_CI_TRACKED_HEADS]] remain. Only the owner can dismiss a shown head. If local viewers join, the first local participant by monotonic ID remains the owner. Later updates stay hidden. On attach and workspace changes, [[crates/scribe-server/src/ipc_server/ci_replay.rs#CiSubscription]] replays unexpired heads and clears lost roots. Disabling tracking drains the entire view, including heads no longer being polled.
 
 A finished head has a stated time on show.
-[[crates/scribe-common/src/protocol.rs#CiRunState#shown_until_epoch_secs]]
+[[crates/scribe-common/src/protocol/ci.rs#CiRunState#shown_until_epoch_secs]]
 counts from the server's observation time, falling back to the latest workflow update for older messages: ten minutes for one that passed or was
 cancelled, a day for one that failed or whose runs the server lost track
 of, and no end for one still going.

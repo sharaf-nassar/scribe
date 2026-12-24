@@ -875,7 +875,7 @@ Disabling clears all retained heads and dismissals. In a single-controller move 
 What windows and phones are shown is one view the server owns, and a finished head leaves it by the clock. See [[server#Server#Sessions#GitHub Actions Tracking#Shown heads]].
 
 `a_new_head_makes_way_for_itself_among_finished_ones_only` in
-`crates/scribe-common/src/protocol.rs` tests the one rule the server and
+`crates/scribe-common/src/protocol/ci.rs` tests the one rule the server and
 every window apply: a head already shown is replaced where it stands, a new
 head drops finished ones but not a run still going, and the head cap holds.
 `a_finished_head_is_shown_for_a_stated_time_and_a_running_one_until_it_ends`
@@ -904,7 +904,7 @@ Shared unit tests pin wire compatibility, DTO redaction, capability mapping, err
 
 `crates/scribe-common/src/agent.rs` serializes every request, payload, response, world DTO, screen DTO, action result, capability, policy mode, and typed error, then rejects forbidden keys including launch id, prompt state/text, conversation id, model, tool, and agent metadata. The exhaustive automation-action test asserts every current action uses the ordinary or destructive capability intended for it.
 
-`crates/scribe-common/src/protocol.rs` round-trips the request, response, prompt, activity, correlated-action, and completion frames. Legacy Hello/Welcome schemas omit `agent_api` and must decode to false; newer fields remain ignorable by old named-MessagePack schemas.
+`crates/scribe-common/src/protocol/tests/agent.rs` round-trips the request, response, prompt, activity, correlated-action, and completion frames. In `protocol/tests/capabilities.rs`, legacy Hello/Welcome schemas omit `agent_api` and must decode to false; newer fields remain ignorable by old named-MessagePack schemas.
 
 `crates/scribe-common/src/config.rs` proves an absent `[agent_api]` table leaves every axis at `Deny`, over-ceiling numerics clamp to their hard limits, and unknown keys are tolerated. Server config projection tests prove separate loads carry changed modes into the snapshot used by `ConfigReloaded`.
 
