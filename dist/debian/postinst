@@ -892,6 +892,187 @@ cleanup_upgrade_state() {
     rm -f "${STATE_DIR}"/upgrade-log.* 2>/dev/null || true
 }
 
+# upgrade_running_server
+# The `configure` path for a server that is already running: hot-reload it when
+# its binary or runtime contract changed, fall back to a consented cold restart
+# when the handoff fails, then relaunch the clients recorded by preinst. Reads
+# the paths and scan results `configure` set up and leaves its outcome in
+# SERVER_READY, SERVER_COLD_RESTARTED and SERVER_RESTART_DEFERRED. Kept above
+# the SERVER_RUNTIME_GENERATION assignment so
+# tests/install/postinst-regressions.sh can drive it against fixtures.
+upgrade_running_server() {
+    UPGRADE_BIN="$SERVER_BIN_PATH"
+    SERVER_READY=1
+    SERVER_COLD_RESTARTED=0
+    SERVER_RESTART_DEFERRED=0
+
+    # Compare the newly installed binary against the running one.
+    # /proc/PID/exe still points to the old (deleted) binary on disk;
+    # the kernel keeps it readable until the process exits.
+    SERVER_PID="$(pgrep -u "$TARGET_UID" -f "$SERVER_BIN_PATH" | sort -n | head -1)"
+
+    SERVER_BINARY_CHANGED=0
+    if binary_changed "$SERVER_PID" "$UPGRADE_BIN"; then
+        SERVER_BINARY_CHANGED=1
+    fi
+
+    SERVER_RUNTIME_CHANGED=0
+    if server_runtime_generation_changed; then
+        SERVER_RUNTIME_CHANGED=1
+    fi
+
+    if [ "$SERVER_BINARY_CHANGED" = "0" ] && [ "$SERVER_RUNTIME_CHANGED" = "0" ]; then
+        echo ""
+        echo "  Server binary and runtime unchanged — skipping server restart."
+    else
+        # Server binary or runtime changed — launch hot-reload in background.
+        # The --upgrade process takes over from the old server (receives
+        # PTY fds, starts serving). We run it in the background because
+        # it continues running as the new server after handoff.
+        echo ""
+        if [ "$SERVER_BINARY_CHANGED" = "1" ] && [ "$SERVER_RUNTIME_CHANGED" = "1" ]; then
+            echo "${APP_DISPLAY_NAME} server runtime and binary changed. Starting hot-reload..."
+        elif [ "$SERVER_BINARY_CHANGED" = "1" ]; then
+            echo "${APP_DISPLAY_NAME} server binary changed. Starting hot-reload..."
+        else
+            echo "${APP_DISPLAY_NAME} server runtime changed. Starting hot-reload..."
+        fi
+        UPGRADE_OK=0
+        if spawn_upgrade_server "$UPGRADE_BIN"; then
+            UPGRADE_OK=1
+        fi
+
+        if [ "$UPGRADE_OK" = "1" ]; then
+            record_server_runtime_generation
+            if [ "$SERVER_PROCESS_SCAN_OK" = "1" ]; then
+                # Mark a systemd-owned predecessor as intentionally
+                # stopped before the exact process-identity wait falls
+                # back to TERM/KILL. KillMode=process preserves every
+                # handed-off PTY child, and a detached predecessor makes
+                # this stop a no-op.
+                run_user_systemctl stop "$SERVICE_NAME" || true
+                if wait_for_server_process_records_exit \
+                    50 "${ORIGINAL_SERVER_RECORDS[@]}"; then
+                    WORKSPACE_NOTES_CLEANUP_SAFE=1
+                else
+                    WORKSPACE_NOTES_CLEANUP_BLOCK_REASON="a captured old server process did not exit after hot handoff."
+                fi
+            fi
+            echo "  ✓ ${APP_DISPLAY_NAME} server hot-reloaded successfully."
+            echo "    All terminal sessions have been preserved."
+
+            # A conforming predecessor exits cleanly after the ACK.
+            # Older processes can wedge during runtime teardown after
+            # logging `scribe-server stopped`; the bounded identity
+            # wait above retires those without touching the successor or
+            # the handed-off PTY children.
+        else
+            # Handoff failed (likely version mismatch). Cold restart
+            # is mandatory — the new binary can't take over the old
+            # server's state.
+            kill "$UPGRADE_PID" 2>/dev/null || true
+            ORIGINAL_SERVER_ALIVE=0
+            if [ -n "$SERVER_PID" ] && kill -0 "$SERVER_PID" 2>/dev/null; then
+                ORIGINAL_SERVER_ALIVE=1
+            fi
+
+            echo ""
+            if [ "$ORIGINAL_SERVER_ALIVE" = "1" ]; then
+                echo "  ⚠  Hot-reload failed — a cold restart is required."
+                echo "     This will CLOSE all open terminal sessions."
+            else
+                echo "  ⚠  Hot-reload could not contact the previous server."
+                echo "     Starting the new version with a cold restart."
+            fi
+            echo ""
+
+            if [ "$ORIGINAL_SERVER_ALIVE" = "1" ] && [ -f "$DEFER_COLD_RESTART_FLAG" ]; then
+                printf '' > "${RESTART_REQUIRED_FLAG}" 2>/dev/null || true
+                chmod 0600 "${RESTART_REQUIRED_FLAG}" 2>/dev/null || true
+                chown "${TARGET_UID}:${TARGET_UID}" "${RESTART_REQUIRED_FLAG}" 2>/dev/null || true
+                rm -f "${DEFER_COLD_RESTART_FLAG}" 2>/dev/null || true
+                SERVER_RESTART_DEFERRED=1
+                WORKSPACE_NOTES_CLEANUP_BLOCK_REASON="cold restart was deferred with an old server active."
+                echo "  Restart deferred — continue from the ${APP_DISPLAY_NAME} update prompt when ready."
+            else
+                # Prompt only when the previous server is still alive and
+                # a cold restart would terminate any open sessions it owns.
+                if [ "$ORIGINAL_SERVER_ALIVE" = "1" ] && [ -e /dev/tty ]; then
+                    printf "  Save your work, then press Enter to restart... "
+                    read -r _ < /dev/tty 2>/dev/null || true
+                fi
+
+                if cold_restart_server; then
+                    SERVER_COLD_RESTARTED=1
+                    if [ "$SERVER_PROCESS_SCAN_OK" = "1" ]; then
+                        if wait_for_server_process_records_exit \
+                            50 "${ORIGINAL_SERVER_RECORDS[@]}"; then
+                            WORKSPACE_NOTES_CLEANUP_SAFE=1
+                        else
+                            WORKSPACE_NOTES_CLEANUP_BLOCK_REASON="a captured old server process remained after cold restart."
+                        fi
+                    fi
+                    record_server_runtime_generation
+                    echo ""
+                    echo "  ✓ Scribe server restarted with new version."
+                else
+                    echo ""
+                    echo "  ✗ Scribe server restart failed."
+                    echo "    Run 'systemctl --user status ${SERVICE_NAME}' for details."
+                    SERVER_READY=0
+                    WORKSPACE_NOTES_CLEANUP_BLOCK_REASON="server restart failed."
+                fi
+            fi
+        fi
+    fi
+
+    # Relaunch client only if the binary changed.
+    CLIENT_PIDS_FILE="${STATE_DIR}/upgrade-client-pids"
+    CLIENT_PIDS=$(cat "${CLIENT_PIDS_FILE}" 2>/dev/null || true)
+    if [ "$SERVER_RESTART_DEFERRED" = "1" ] && [ -n "$CLIENT_PIDS" ]; then
+        echo "  Skipping client relaunch until the deferred cold restart is approved."
+    elif [ "$CLIENT_VULKAN_READY" != "1" ] && [ -n "$CLIENT_PIDS" ]; then
+        echo "  Skipping client relaunch because the Vulkan probe failed."
+    elif [ "$SERVER_READY" = "1" ] && [ -n "$CLIENT_PIDS" ]; then
+        # Pick first PID for hash comparison (all instances run the same binary).
+        FIRST_CLIENT_PID="${CLIENT_PIDS%% *}"
+        if [ "$SERVER_COLD_RESTARTED" = "1" ] || \
+            binary_changed "$FIRST_CLIENT_PID" "$CLIENT_BIN_PATH"; then
+            echo "  Relaunching client..."
+            # Kill old client instances. If the server also changed, old
+            # clients may already be exiting via ServerDisconnected — the
+            # kill is harmless in that case. After a cold server restart,
+            # the previously running client has already exited, so we
+            # must relaunch even when its binary is unchanged.
+            #
+            # Wait for the old processes to actually exit before
+            # launching the replacement. If a fresh client connects
+            # while the server still marks the old window as connected,
+            # the server assigns a brand-new window ID and the client
+            # falls back to cold-restore replay, which duplicates the
+            # old layout instead of reattaching.
+            #
+            # Multi-window note: we launch exactly ONE client here.
+            # The server's Welcome message includes an `other_windows`
+            # list of all remaining unconnected windows, and the client
+            # automatically spawns a separate process (with --window-id)
+            # for each of them.
+            if stop_client_processes $CLIENT_PIDS; then
+                launch_user_binary "$CLIENT_BIN_PATH"
+            else
+                echo "  Skipping client relaunch because an existing client is still running."
+            fi
+        else
+            echo "  Client binary unchanged — skipping restart."
+        fi
+    elif [ "$SERVER_READY" != "1" ] && [ -n "$CLIENT_PIDS" ]; then
+        echo "  Skipping client restart because the server restart failed."
+    fi
+
+    cleanup_upgrade_state
+    echo ""
+}
+
 SERVER_RUNTIME_GENERATION="$(compute_server_runtime_generation)"
 
 case "$MAINTSCRIPT_PACKAGE" in
@@ -953,176 +1134,7 @@ case "$1" in
         fi
 
         if [ "$SERVER_RUNNING" = "1" ]; then
-            UPGRADE_BIN="$SERVER_BIN_PATH"
-            SERVER_READY=1
-            SERVER_COLD_RESTARTED=0
-            SERVER_RESTART_DEFERRED=0
-
-            # Compare the newly installed binary against the running one.
-            # /proc/PID/exe still points to the old (deleted) binary on disk;
-            # the kernel keeps it readable until the process exits.
-            SERVER_PID="$(pgrep -u "$TARGET_UID" -f "$SERVER_BIN_PATH" | sort -n | head -1)"
-
-            SERVER_BINARY_CHANGED=0
-            if binary_changed "$SERVER_PID" "$UPGRADE_BIN"; then
-                SERVER_BINARY_CHANGED=1
-            fi
-
-            SERVER_RUNTIME_CHANGED=0
-            if server_runtime_generation_changed; then
-                SERVER_RUNTIME_CHANGED=1
-            fi
-
-            if [ "$SERVER_BINARY_CHANGED" = "0" ] && [ "$SERVER_RUNTIME_CHANGED" = "0" ]; then
-                echo ""
-                echo "  Server binary and runtime unchanged — skipping server restart."
-            else
-                # Server binary or runtime changed — launch hot-reload in background.
-                # The --upgrade process takes over from the old server (receives
-                # PTY fds, starts serving). We run it in the background because
-                # it continues running as the new server after handoff.
-                echo ""
-                if [ "$SERVER_BINARY_CHANGED" = "1" ] && [ "$SERVER_RUNTIME_CHANGED" = "1" ]; then
-                    echo "${APP_DISPLAY_NAME} server runtime and binary changed. Starting hot-reload..."
-                elif [ "$SERVER_BINARY_CHANGED" = "1" ]; then
-                    echo "${APP_DISPLAY_NAME} server binary changed. Starting hot-reload..."
-                else
-                    echo "${APP_DISPLAY_NAME} server runtime changed. Starting hot-reload..."
-                fi
-                UPGRADE_OK=0
-                if spawn_upgrade_server "$UPGRADE_BIN"; then
-                    UPGRADE_OK=1
-                fi
-
-                if [ "$UPGRADE_OK" = "1" ]; then
-                    record_server_runtime_generation
-                    if [ "$SERVER_PROCESS_SCAN_OK" = "1" ]; then
-                        # Mark a systemd-owned predecessor as intentionally
-                        # stopped before the exact process-identity wait falls
-                        # back to TERM/KILL. KillMode=process preserves every
-                        # handed-off PTY child, and a detached predecessor makes
-                        # this stop a no-op.
-                        run_user_systemctl stop "$SERVICE_NAME" || true
-                        if wait_for_server_process_records_exit \
-                            50 "${ORIGINAL_SERVER_RECORDS[@]}"; then
-                            WORKSPACE_NOTES_CLEANUP_SAFE=1
-                        else
-                            WORKSPACE_NOTES_CLEANUP_BLOCK_REASON="a captured old server process did not exit after hot handoff."
-                        fi
-                    fi
-                    echo "  ✓ ${APP_DISPLAY_NAME} server hot-reloaded successfully."
-                    echo "    All terminal sessions have been preserved."
-
-                    # A conforming predecessor exits cleanly after the ACK.
-                    # Older processes can wedge during runtime teardown after
-                    # logging `scribe-server stopped`; the bounded identity
-                    # wait above retires those without touching the successor or
-                    # the handed-off PTY children.
-                else
-                    # Handoff failed (likely version mismatch). Cold restart
-                    # is mandatory — the new binary can't take over the old
-                    # server's state.
-                    kill "$UPGRADE_PID" 2>/dev/null || true
-                    ORIGINAL_SERVER_ALIVE=0
-                    if [ -n "$SERVER_PID" ] && kill -0 "$SERVER_PID" 2>/dev/null; then
-                        ORIGINAL_SERVER_ALIVE=1
-                    fi
-
-                    echo ""
-                    if [ "$ORIGINAL_SERVER_ALIVE" = "1" ]; then
-                        echo "  ⚠  Hot-reload failed — a cold restart is required."
-                        echo "     This will CLOSE all open terminal sessions."
-                    else
-                        echo "  ⚠  Hot-reload could not contact the previous server."
-                        echo "     Starting the new version with a cold restart."
-                    fi
-                    echo ""
-
-                    if [ "$ORIGINAL_SERVER_ALIVE" = "1" ] && [ -f "$DEFER_COLD_RESTART_FLAG" ]; then
-                        printf '' > "${RESTART_REQUIRED_FLAG}" 2>/dev/null || true
-                        chmod 0600 "${RESTART_REQUIRED_FLAG}" 2>/dev/null || true
-                        chown "${TARGET_UID}:${TARGET_UID}" "${RESTART_REQUIRED_FLAG}" 2>/dev/null || true
-                        rm -f "${DEFER_COLD_RESTART_FLAG}" 2>/dev/null || true
-                        SERVER_RESTART_DEFERRED=1
-                        WORKSPACE_NOTES_CLEANUP_BLOCK_REASON="cold restart was deferred with an old server active."
-                        echo "  Restart deferred — continue from the ${APP_DISPLAY_NAME} update prompt when ready."
-                    else
-                        # Prompt only when the previous server is still alive and
-                        # a cold restart would terminate any open sessions it owns.
-                        if [ "$ORIGINAL_SERVER_ALIVE" = "1" ] && [ -e /dev/tty ]; then
-                            printf "  Save your work, then press Enter to restart... "
-                            read -r _ < /dev/tty 2>/dev/null || true
-                        fi
-
-                        if cold_restart_server; then
-                            SERVER_COLD_RESTARTED=1
-                            if [ "$SERVER_PROCESS_SCAN_OK" = "1" ]; then
-                                if wait_for_server_process_records_exit \
-                                    50 "${ORIGINAL_SERVER_RECORDS[@]}"; then
-                                    WORKSPACE_NOTES_CLEANUP_SAFE=1
-                                else
-                                    WORKSPACE_NOTES_CLEANUP_BLOCK_REASON="a captured old server process remained after cold restart."
-                                fi
-                            fi
-                            record_server_runtime_generation
-                            echo ""
-                            echo "  ✓ Scribe server restarted with new version."
-                        else
-                            echo ""
-                            echo "  ✗ Scribe server restart failed."
-                            echo "    Run 'systemctl --user status ${SERVICE_NAME}' for details."
-                            SERVER_READY=0
-                            WORKSPACE_NOTES_CLEANUP_BLOCK_REASON="server restart failed."
-                        fi
-                    fi
-                fi
-            fi
-
-            # Relaunch client only if the binary changed.
-            CLIENT_PIDS_FILE="${STATE_DIR}/upgrade-client-pids"
-            CLIENT_PIDS=$(cat "${CLIENT_PIDS_FILE}" 2>/dev/null || true)
-            if [ "$SERVER_RESTART_DEFERRED" = "1" ] && [ -n "$CLIENT_PIDS" ]; then
-                echo "  Skipping client relaunch until the deferred cold restart is approved."
-            elif [ "$CLIENT_VULKAN_READY" != "1" ] && [ -n "$CLIENT_PIDS" ]; then
-                echo "  Skipping client relaunch because the Vulkan probe failed."
-            elif [ "$SERVER_READY" = "1" ] && [ -n "$CLIENT_PIDS" ]; then
-                # Pick first PID for hash comparison (all instances run the same binary).
-                FIRST_CLIENT_PID="${CLIENT_PIDS%% *}"
-                if [ "$SERVER_COLD_RESTARTED" = "1" ] || \
-                    binary_changed "$FIRST_CLIENT_PID" "$CLIENT_BIN_PATH"; then
-                    echo "  Relaunching client..."
-                    # Kill old client instances. If the server also changed, old
-                    # clients may already be exiting via ServerDisconnected — the
-                    # kill is harmless in that case. After a cold server restart,
-                    # the previously running client has already exited, so we
-                    # must relaunch even when its binary is unchanged.
-                    #
-                    # Wait for the old processes to actually exit before
-                    # launching the replacement. If a fresh client connects
-                    # while the server still marks the old window as connected,
-                    # the server assigns a brand-new window ID and the client
-                    # falls back to cold-restore replay, which duplicates the
-                    # old layout instead of reattaching.
-                    #
-                    # Multi-window note: we launch exactly ONE client here.
-                    # The server's Welcome message includes an `other_windows`
-                    # list of all remaining unconnected windows, and the client
-                    # automatically spawns a separate process (with --window-id)
-                    # for each of them.
-                    if stop_client_processes $CLIENT_PIDS; then
-                        launch_user_binary "$CLIENT_BIN_PATH"
-                    else
-                        echo "  Skipping client relaunch because an existing client is still running."
-                    fi
-                else
-                    echo "  Client binary unchanged — skipping restart."
-                fi
-            elif [ "$SERVER_READY" != "1" ] && [ -n "$CLIENT_PIDS" ]; then
-                echo "  Skipping client restart because the server restart failed."
-            fi
-
-            cleanup_upgrade_state
-            echo ""
+            upgrade_running_server
         else
             # Fresh install: clean up any stale socket and start the service
             rm -f "$SOCK" 2>/dev/null || true

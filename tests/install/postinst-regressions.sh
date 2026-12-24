@@ -705,6 +705,198 @@ else
 fi
 rm -rf "$beads_fixture"
 
+# ── upgrade_running_server: the configure path for a running server ──────
+# Each case runs the real function the way dpkg does (`set -e`, called as a
+# plain statement) against a fixture state dir, a `sleep` standing in for the
+# old server and a script standing in for the newly installed binary.
+# systemctl, pgrep, the predecessor retirement, the cold restart and the client
+# relaunch are stubs that record their calls, so nothing here can reach the
+# live session. The stubs replace postinst functions, so this block stays last.
+upgrade_case_dir=""
+upgrade_calls=""
+old_server_pid=""
+cold_restart_status=0
+
+pgrep() {
+    kill -0 "$old_server_pid" 2>/dev/null && printf '%s\n' "$old_server_pid"
+}
+run_user_systemctl() { echo "systemctl $*" >> "$upgrade_calls"; }
+wait_for_server_process_records_exit() { echo "retire $*" >> "$upgrade_calls"; }
+cold_restart_server() {
+    echo "cold_restart_server" >> "$upgrade_calls"
+    return "$cold_restart_status"
+}
+stop_client_processes() { echo "stop_client_processes $*" >> "$upgrade_calls"; }
+launch_user_binary() { echo "launch_user_binary $*" >> "$upgrade_calls"; }
+
+# upgrade_case_begin NEW_SERVER_SCRIPT_BODY
+upgrade_case_begin() {
+    upgrade_case_dir="$(mktemp -d)"
+    upgrade_calls="$upgrade_case_dir/calls"
+    : > "$upgrade_calls"
+    cold_restart_status=0
+
+    APP_SLUG="scribe"
+    APP_DISPLAY_NAME="Scribe"
+    SERVICE_NAME="scribe-server"
+    PRIVILEGED_USER_UID=""
+    TARGET_UID="$(id -u)"
+    XDG_DIR="$upgrade_case_dir"
+    STATE_DIR="$upgrade_case_dir/scribe"
+    mkdir -p "$STATE_DIR"
+    SOCK="$STATE_DIR/server.sock"
+    DEFER_COLD_RESTART_FLAG="$STATE_DIR/update-defer-cold-restart"
+    RESTART_REQUIRED_FLAG="$STATE_DIR/update-restart-required"
+    SERVER_RUNTIME_GENERATION_FILE="$STATE_DIR/server-runtime-generation"
+    SERVER_RUNTIME_GENERATION="fixture-generation"
+    SERVER_BIN_PATH="$upgrade_case_dir/scribe-server"
+    CLIENT_BIN_PATH="$upgrade_case_dir/scribe-client"
+    CLIENT_VULKAN_READY=1
+    SERVER_PROCESS_SCAN_OK=1
+    ORIGINAL_SERVER_RECORDS=("fixture-record")
+    WORKSPACE_NOTES_CLEANUP_SAFE=0
+    WORKSPACE_NOTES_CLEANUP_BLOCK_REASON=""
+    HOT_RELOAD_READY_TIMEOUT_SECS=3
+
+    printf '#!/bin/sh\n%s\n' "$1" > "$SERVER_BIN_PATH"
+    chmod +x "$SERVER_BIN_PATH"
+    # A client recorded by preinst whose binary differs from the installed one.
+    printf 'client\n' > "$CLIENT_BIN_PATH"
+    printf '%s ' "$$" > "$STATE_DIR/upgrade-client-pids"
+
+    sleep 60 &
+    old_server_pid=$!
+    # A fork that has not exec'd yet still shows this shell as its executable,
+    # and the cases compare /proc/PID/exe against the installed binary.
+    while [ "$(readlink "/proc/$old_server_pid/exe")" = "$(readlink "/proc/$$/exe")" ]; do
+        sleep 0.05
+    done
+}
+
+# Runs the function and loads the outcome variables it left behind. A function
+# that `set -e` cut short leaves no result file, which every case treats as a
+# failure through the empty SERVER_READY.
+upgrade_case_run() {
+    SERVER_READY="" SERVER_COLD_RESTARTED="" SERVER_RESTART_DEFERRED="" UPGRADE_PID=""
+    WORKSPACE_NOTES_CLEANUP_SAFE=0
+    (
+        set -e
+        upgrade_running_server
+        {
+            printf 'SERVER_READY=%q\n' "$SERVER_READY"
+            printf 'SERVER_COLD_RESTARTED=%q\n' "$SERVER_COLD_RESTARTED"
+            printf 'SERVER_RESTART_DEFERRED=%q\n' "$SERVER_RESTART_DEFERRED"
+            printf 'UPGRADE_PID=%q\n' "${UPGRADE_PID:-}"
+            printf 'WORKSPACE_NOTES_CLEANUP_SAFE=%q\n' "$WORKSPACE_NOTES_CLEANUP_SAFE"
+        } > "$upgrade_case_dir/result"
+    ) > "$upgrade_case_dir/output" 2>&1 < /dev/null
+    # shellcheck disable=SC1091
+    [ ! -r "$upgrade_case_dir/result" ] || . "$upgrade_case_dir/result"
+}
+
+upgrade_case_called() { grep -q "^$1" "$upgrade_calls"; }
+upgrade_case_said() { grep -qF -- "$1" "$upgrade_case_dir/output"; }
+
+upgrade_case_stop_old_server() {
+    if kill "$old_server_pid" 2>/dev/null; then
+        wait "$old_server_pid" 2>/dev/null
+    fi
+}
+
+upgrade_case_end() {
+    [ -z "$UPGRADE_PID" ] || kill "$UPGRADE_PID" 2>/dev/null
+    upgrade_case_stop_old_server
+    rm -rf "$upgrade_case_dir"
+}
+
+upgrade_case_fail() {
+    echo "FAIL: $1"
+    sed 's/^/    | /' "$upgrade_case_dir/output" "$upgrade_calls" 2>/dev/null
+    failures=$((failures + 1))
+}
+
+# An install that changed neither the binary nor the runtime contract leaves
+# the server alone, and still relaunches a client whose binary did change.
+upgrade_case_begin 'exit 1'
+cp "/proc/$old_server_pid/exe" "$SERVER_BIN_PATH"
+printf '%s\n' "$SERVER_RUNTIME_GENERATION" > "$SERVER_RUNTIME_GENERATION_FILE"
+upgrade_case_run
+if [ "$SERVER_READY" != "1" ] || [ -n "$UPGRADE_PID" ] || [ -e "$STATE_DIR/upgrade.log" ]; then
+    upgrade_case_fail "an unchanged server binary and runtime still started a hot-reload"
+elif upgrade_case_called "systemctl" || upgrade_case_called "retire" || \
+     upgrade_case_called "cold_restart_server"; then
+    upgrade_case_fail "an unchanged server was stopped, retired or cold-restarted"
+elif ! upgrade_case_called "stop_client_processes $$" || \
+     ! upgrade_case_called "launch_user_binary $CLIENT_BIN_PATH"; then
+    upgrade_case_fail "a changed client was not relaunched beside an unchanged server"
+else
+    echo "PASS: unchanged server is left running and a changed client is relaunched"
+fi
+upgrade_case_end
+
+# A successor that reports readiness retires the captured predecessor, records
+# the runtime generation and is never signalled or cold-restarted over.
+upgrade_case_begin 'echo "IPC server listening"; exec sleep 60'
+upgrade_case_run
+if [ "$SERVER_READY" != "1" ] || ! upgrade_case_said "hot-reloaded successfully"; then
+    upgrade_case_fail "a ready successor was not reported as a successful hot-reload"
+elif ! kill -0 "$UPGRADE_PID" 2>/dev/null || upgrade_case_called "cold_restart_server"; then
+    upgrade_case_fail "a ready successor was stopped or cold-restarted over"
+elif ! upgrade_case_called "systemctl stop scribe-server" || \
+     ! upgrade_case_called "retire 50 fixture-record"; then
+    upgrade_case_fail "a ready successor did not retire the captured predecessor"
+elif [ "$(cat "$SERVER_RUNTIME_GENERATION_FILE" 2>/dev/null)" != "fixture-generation" ]; then
+    upgrade_case_fail "a successful hot-reload did not record the runtime generation"
+elif [ "$WORKSPACE_NOTES_CLEANUP_SAFE" != "1" ] || [ -e "$STATE_DIR/upgrade-client-pids" ]; then
+    upgrade_case_fail "a retired predecessor did not open the cleanup gate or preinst state was left behind"
+elif ! upgrade_case_called "launch_user_binary $CLIENT_BIN_PATH"; then
+    upgrade_case_fail "a changed client was not relaunched after a successful hot-reload"
+else
+    echo "PASS: ready successor retires the predecessor and relaunches the client"
+fi
+upgrade_case_end
+
+# A handoff that fails while the old server still serves, under the in-app
+# updater's defer flag, must not restart anything: it stops the dead-end
+# successor, leaves the old server and its clients alone and asks for consent.
+upgrade_case_begin 'exec sleep 60'
+: > "$DEFER_COLD_RESTART_FLAG"
+upgrade_case_run
+if [ "$SERVER_RESTART_DEFERRED" != "1" ] || [ ! -e "$RESTART_REQUIRED_FLAG" ] || \
+   [ -e "$DEFER_COLD_RESTART_FLAG" ]; then
+    upgrade_case_fail "a failed handoff under the defer flag did not defer the cold restart"
+elif ! kill -0 "$old_server_pid" 2>/dev/null || upgrade_case_called "cold_restart_server" || \
+     upgrade_case_called "systemctl" || upgrade_case_called "retire"; then
+    upgrade_case_fail "a deferred cold restart still touched the old server"
+elif kill -0 "$UPGRADE_PID" 2>/dev/null; then
+    upgrade_case_fail "a successor that never took over was left running"
+elif upgrade_case_called "stop_client_processes" || upgrade_case_called "launch_user_binary" || \
+     ! upgrade_case_said "Skipping client relaunch until the deferred cold restart is approved."; then
+    upgrade_case_fail "a deferred cold restart relaunched the client"
+elif [ -e "$SERVER_RUNTIME_GENERATION_FILE" ] || [ "$WORKSPACE_NOTES_CLEANUP_SAFE" = "1" ]; then
+    upgrade_case_fail "a deferred cold restart recorded the new runtime generation or opened the cleanup gate"
+else
+    echo "PASS: failed handoff with a live old server defers the cold restart"
+fi
+upgrade_case_end
+
+# With the old server gone there is nothing left to protect, so the same
+# failure cold-restarts without asking and relaunches the client it took down.
+upgrade_case_begin 'exit 1'
+upgrade_case_stop_old_server
+upgrade_case_run
+if [ "$SERVER_COLD_RESTARTED" != "1" ] || [ "$SERVER_READY" != "1" ] || \
+   ! upgrade_case_called "cold_restart_server"; then
+    upgrade_case_fail "a failed handoff with no old server did not cold-restart"
+elif [ "$(cat "$SERVER_RUNTIME_GENERATION_FILE" 2>/dev/null)" != "fixture-generation" ]; then
+    upgrade_case_fail "a cold restart did not record the runtime generation"
+elif ! upgrade_case_called "launch_user_binary $CLIENT_BIN_PATH"; then
+    upgrade_case_fail "a cold restart did not relaunch the client"
+else
+    echo "PASS: failed handoff with no old server cold-restarts and relaunches the client"
+fi
+upgrade_case_end
+
 if [ "$failures" -gt 0 ]; then
     echo "${failures} postinst regression test(s) failed."
     exit 1

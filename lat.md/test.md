@@ -2377,6 +2377,17 @@ proving lookup finds the target user's executable `~/.local/bin/bd` without
 running it; a forced miss must remain nonfatal and explain that boards stay
 hidden until `bd` is installed.
 
+The last block drives `upgrade_running_server`, the `configure` path for a
+server that is already running, the way dpkg does: under `set -e`, against a
+fixture state directory, with `systemctl`, `pgrep`, predecessor retirement, the
+cold restart and the client relaunch replaced by stubs that record their calls.
+An unchanged binary and runtime must leave the server alone while a changed
+client is still relaunched; a ready successor must retire the captured
+predecessor, record the runtime generation and never be signalled; a failed
+handoff under the updater's defer flag must stop only the successor and leave
+the old server and its clients untouched; and the same failure with no old
+server left must cold-restart without asking.
+
 ## AI Hook Helper
 
 Focused transport tests pin the short-lived helper's delivery contract without requiring an AI provider process.
