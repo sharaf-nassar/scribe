@@ -420,6 +420,37 @@ mod tests {
         );
     }
 
+    /// The reader parks only where nothing it has read is held outside the
+    /// terminal. For the ED 3 filter being between sequences is enough: what
+    /// it withholds is the start of one control sequence. The picker filter's
+    /// signature is five whole sequences, so it withholds bytes at four
+    /// points where the stream is between sequences, and the reader has to
+    /// ask it as well.
+    #[test]
+    fn only_the_picker_filter_withholds_bytes_between_sequences() {
+        let ed3 = b"\x1b[3J";
+        for len in 1..ed3.len() {
+            let prefix = ed3.get(..len).unwrap();
+            let mut filter = crate::ed3_filter::Ed3Filter::new();
+            let _passed_on = filter.filter(prefix);
+            assert!(filter.is_holding());
+            assert!(!tracker_after(prefix).at_boundary(), "ED 3 prefix of {len}");
+        }
+
+        let signature = "\u{276f}\x1b[3C\x1b[39m\u{2026}\x1b[K".as_bytes();
+        let mut held_between_sequences = Vec::new();
+        for len in 1..signature.len() {
+            let prefix = signature.get(..len).unwrap();
+            let mut filter = crate::claude_picker_filter::ClaudePickerTruncationFilter::new();
+            let _passed_on = filter.filter(prefix);
+            assert!(filter.is_holding());
+            if tracker_after(prefix).at_boundary() {
+                held_between_sequences.push(len);
+            }
+        }
+        assert_eq!(held_between_sequences, [3, 7, 12, 15]);
+    }
+
     #[test]
     fn following_a_stream_in_pieces_ends_where_following_it_whole_does() {
         let stream = "plain \x1b[1;31mred\x1b[0m caf\u{e9} \x1b]8;;http://x\x1b\\link\x1b]8;;\x07 \

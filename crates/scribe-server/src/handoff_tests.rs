@@ -1270,6 +1270,112 @@ async fn a_string_longer_than_the_align_budget_is_left_open_and_the_reader_parks
     drop(pause);
 }
 
+/// What a shell's preexec hook prints before it starts Claude Code, which is
+/// what turns the picker filter on for a session.
+const CLAUDE_ARMED: &[u8] = b"\x1b]1337;ScribeAiLaunch=claude_code\x07";
+
+/// The picker filter's 18-byte signature: `❯`, two control sequences, `…`
+/// and an erase-to-end-of-line. Five whole sequences.
+const PICKER_SIGNATURE: &[u8] = b"\xe2\x9d\xaf\x1b[3C\x1b[39m\xe2\x80\xa6\x1b[K";
+
+/// A Claude session that has printed `before` and the first `held` bytes of
+/// the picker signature. Returns the Term commit at that moment: the filter
+/// is withholding the `held` bytes, so they are not in it.
+async fn claude_session_holding(held: usize) -> (LiveReaderFixture, u64) {
+    let fx = LiveReaderFixture::start().await;
+    let armed = fx.commit().await + u64::try_from(CLAUDE_ARMED.len()).unwrap();
+    // The filter is on from the read after the one that carried this.
+    fx.child_writes(CLAUDE_ARMED);
+    fx.wait_for_commit(armed).await;
+    fx.child_writes(b"before");
+    fx.child_writes(&PICKER_SIGNATURE[..held]);
+    fx.wait_for_commit(armed + 6).await;
+    (fx, armed + 6)
+}
+
+/// A Claude session whose settle has just ended `held` bytes into the picker
+/// signature, with the clock frozen. Returns the Term commit at that moment:
+/// the filter is withholding the `held` bytes, so they are not in it.
+async fn settled_inside_the_picker_signature(
+    held: usize,
+) -> (LiveReaderFixture, u64, crate::session_exit::ReaderPause) {
+    let (fx, read) = claude_session_holding(held).await;
+
+    let pause = crate::session_exit::ReaderPause::request(vec![Arc::clone(&fx.attach.exit_gate)]);
+    tokio::time::pause();
+    run_ready_tasks().await;
+    tokio::time::advance(std::time::Duration::from_millis(6)).await;
+    run_ready_tasks().await;
+    assert!(!fx.attach.exit_gate.is_reader_parked(), "a reader parked with {held} bytes withheld");
+    (fx, read, pause)
+}
+
+/// Being between sequences is not enough when a filter is withholding bytes.
+/// The picker filter's signature is five whole sequences, so at four points
+/// the stream is between sequences while three to fifteen bytes are in
+/// neither the Term nor the kernel. A reader that parked there lost them on a
+/// committed handoff. It reads on, a sequence at a time, until the filter has
+/// seen the whole signature, and leaves what follows unread.
+// @lat: [[server#Server#Handoff#Reader Pause]]
+#[tokio::test]
+async fn a_signature_the_picker_filter_is_holding_is_completed_before_the_reader_parks() {
+    for held in [3, 7, 12, 15] {
+        let (fx, read, pause) = settled_inside_the_picker_signature(held).await;
+
+        fx.child_writes(&PICKER_SIGNATURE[held..]);
+        fx.child_writes(b"AFTER");
+        run_tasks_until("the reader parked", || fx.attach.exit_gate.is_reader_parked()).await;
+        tokio::time::resume();
+
+        // The filter replaces a whole signature with as many NULs.
+        let signature = u64::try_from(PICKER_SIGNATURE.len()).unwrap();
+        assert_eq!(fx.commit().await, read + signature, "{held} bytes were held");
+        assert_eq!(fx.read_as_successor(5).await, b"AFTER", "{held} bytes were held");
+        drop(pause);
+    }
+}
+
+/// When what follows is not the signature after all, the filter lets go of
+/// what it held, and that is as good an end: the bytes are in the Term.
+// @lat: [[server#Server#Handoff#Reader Pause]]
+#[tokio::test]
+async fn bytes_the_picker_filter_lets_go_of_reach_the_term_before_the_reader_parks() {
+    for held in [3, 7, 12, 15] {
+        let (fx, read, pause) = settled_inside_the_picker_signature(held).await;
+
+        fx.child_writes(b"zAFTER");
+        run_tasks_until("the reader parked", || fx.attach.exit_gate.is_reader_parked()).await;
+        tokio::time::resume();
+
+        let released = u64::try_from(held + 1).unwrap();
+        assert_eq!(fx.commit().await, read + released, "{held} bytes were held");
+        assert_eq!(fx.read_as_successor(5).await, b"AFTER", "{held} bytes were held");
+        drop(pause);
+    }
+}
+
+/// If nothing more arrives the reader parks all the same, with the bytes
+/// still withheld. A failed handoff resumes and they are released by the next
+/// output; a committed one loses them.
+// @lat: [[server#Server#Handoff#Reader Pause]]
+#[tokio::test]
+async fn a_signature_that_stops_short_does_not_hold_the_park() {
+    let (fx, read) = claude_session_holding(7).await;
+
+    let started = std::time::Instant::now();
+    let pause =
+        ipc_server::pause_pty_readers_for_handoff(&fx.registry, std::time::Duration::from_secs(5))
+            .await;
+    assert!(fx.attach.exit_gate.is_reader_parked(), "the reader must park all the same");
+    assert!(started.elapsed() < std::time::Duration::from_secs(1), "the park waited on the filter");
+    assert_eq!(fx.commit().await, read, "the withheld bytes are not in the Term");
+
+    // The handoff fails: the reader resumes and the next output releases them.
+    drop(pause);
+    fx.child_writes(b"z");
+    fx.wait_for_commit(read + 8).await;
+}
+
 /// Nor does it wait for one: a string its program never terminates costs the
 /// park a bounded moment, far inside what the handoff allows a reader.
 // @lat: [[server#Server#Handoff#Reader Pause]]
