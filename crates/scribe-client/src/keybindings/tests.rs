@@ -504,3 +504,12 @@ fn a_shared_chord_goes_to_the_same_action_it_always_did() {
     ];
     assert_eq!(order, expected);
 }
+
+/// The table is the dispatch order, and it names exactly the config's keys:
+/// what the dispatcher is observed to do with a shared chord is the order of
+/// [`Bindings::NAMES`], no more and no fewer.
+// @lat: [[test#GPUI Client Headless Suites#GPUI keybindings dispatch#Dispatch precedence is pinned]]
+#[test]
+fn the_action_table_is_the_dispatch_order_and_covers_the_config() {
+    assert_eq!(dispatch_order(), Bindings::NAMES);
+}

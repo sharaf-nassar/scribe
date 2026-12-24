@@ -193,7 +193,7 @@ All keybinding actions accept a string or array of strings (combo list, max 5 pe
 
 Actions cover: pane splits, focus directions, workspace splits, workspace cycling, tab management (new, Claude Code new/resume, Codex new/resume, Pi, close, next, prev, select 1-9), clipboard, scrolling, jump to previous prompt, jump to next prompt, jump to last failed command, command palette, find, zoom, settings, new window, and terminal shortcuts (word left/right, delete word, line start/end).
 
-`new_pi_tab` is listed and rebound beside the AI rows. Pi is a first-class provider, while the shortcut uses the [[client#Client#GPUI Client Spike#Tab Strip And Key Dispatch#A tool tab binds to its tool|negotiated launch path]] and deliberately has no resume partner. [[crates/scribe-client/src/settings/model.rs#keybinding_actions]] remains the single list the page renders from.
+`new_pi_tab` is listed and rebound beside the AI rows. Pi is a first-class provider, while the shortcut uses the [[client#Client#GPUI Client Spike#Tab Strip And Key Dispatch#A tool tab binds to its tool|negotiated launch path]] and deliberately has no resume partner. [[crates/scribe-client/src/settings/model.rs#KEYBINDING_SECTIONS]] is the single table the page renders from: its sections in order and each section's actions in order. The list of rows and the section each sits under used to be two things, a list in the model and four string predicates in the window.
 
 The settings window writes these keys itself — see [[settings#Settings#GPUI Settings Window#Shortcut capture]] — so a rebind is a keystroke rather than a config-file edit. A captured combo replaces the action's whole list; alternates beyond the first stay a `config.toml` feature.
 

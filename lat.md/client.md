@@ -3626,6 +3626,14 @@ GPUI's backends do not spell shifted symbols uniformly. Linux resolves the keysy
 
  parses every configurable action from  (invalid combos skipped with a warning).  reads the same combo vocabulary as , mapping `cmd`/`super` onto GPUI's platform modifier, and  requires an exact modifier match (ignoring the GPUI function flag) on a key-down event, comparing characters against the unshifted base case-insensitively.  runs the legacy three-level intercept order — layout shortcuts, then command-palette/settings/find, then the seven fixed terminal-shortcut escape sequences — returning a ; the generic byte encoder handles level 4 when it returns `None`. All 50+  variants are enumerated one-for-one against the legacy tables. The module also owns the shell's fixed overlay chords, so that the "a configured binding always wins" rule lives next to the table it outranks — see .
 
+#### One table of bindable actions
+
+Every bindable action is declared once, as a `name => what it fires` row of the `bindable_actions!` table in [[crates/scribe-client/src/keybindings.rs]].
+
+The name is the action's key under `[keybindings]`. From the rows come the `Bindings` struct with one field per action, its parser, which reads the config field of the same name, and the dispatch table: the first row that has a chord fires, so the order of the rows is the dispatch order. A row naming no config field does not compile, and a config field with no row fails the precedence test. Before, an action was a struct field, a parser line and a row in one of five dispatch tables, and a forgotten row left a shortcut that could be configured and never fired.
+
+Two things stay outside the table on purpose. `KeybindingsConfig` in scribe-common is the file format, with its platform-specific defaults; it is pinned by a snapshot test rather than generated. And the settings page has its own order and sections, which are layout ([[settings#Config Application#Keybinding Keys]]).
+
 ### Layout Actions
 
 Over 50 variants in the `LayoutAction` enum covering pane, workspace, and tab management, clipboard, scrolling, zoom, and more.

@@ -8798,7 +8798,7 @@ fn control_section(page: SettingsPage, key: &str) -> &'static str {
         SettingsPage::Ai => ai_section(key),
         SettingsPage::Terminal => terminal_section(key),
         SettingsPage::Environment => "Environment persistence",
-        SettingsPage::Keybindings => keybinding_section(key),
+        SettingsPage::Keybindings => crate::settings::model::keybinding_section(key),
         SettingsPage::Workspaces if key.starts_with("workspaces.badge_colors.") => "Badge colors",
         SettingsPage::Workspaces => "Workspace configuration",
         SettingsPage::Updates if key.starts_with("action.") => "Release service",
@@ -8861,90 +8861,6 @@ fn terminal_section(key: &str) -> &'static str {
     } else {
         "Session"
     }
-}
-
-fn keybinding_section(key: &str) -> &'static str {
-    if key.starts_with("workspace_") {
-        "Workspaces"
-    } else if pane_keybinding(key) {
-        "Panes"
-    } else if tab_keybinding(key) {
-        "Tabs"
-    } else if matches!(key, "copy" | "paste") {
-        "Clipboard"
-    } else if terminal_editing_keybinding(key) {
-        "Terminal editing"
-    } else if navigation_keybinding(key) {
-        "Navigation"
-    } else {
-        "Application"
-    }
-}
-
-fn pane_keybinding(key: &str) -> bool {
-    matches!(
-        key,
-        "split_vertical"
-            | "split_horizontal"
-            | "close_pane"
-            | "cycle_pane"
-            | "focus_left"
-            | "focus_right"
-            | "focus_up"
-            | "focus_down"
-            | "equalize"
-    )
-}
-
-fn tab_keybinding(key: &str) -> bool {
-    matches!(
-        key,
-        "new_tab"
-            | "new_claude_tab"
-            | "new_claude_resume_tab"
-            | "new_codex_tab"
-            | "new_codex_resume_tab"
-            | "new_pi_tab"
-            | "close_tab"
-            | "next_tab"
-            | "prev_tab"
-            | "select_tab_1"
-            | "select_tab_2"
-            | "select_tab_3"
-            | "select_tab_4"
-            | "select_tab_5"
-            | "select_tab_6"
-            | "select_tab_7"
-            | "select_tab_8"
-            | "select_tab_9"
-    )
-}
-
-fn terminal_editing_keybinding(key: &str) -> bool {
-    matches!(
-        key,
-        "word_left"
-            | "word_right"
-            | "delete_word_backward"
-            | "delete_word_backward_ctrl"
-            | "delete_word_forward"
-            | "line_start"
-            | "line_end"
-    )
-}
-
-fn navigation_keybinding(key: &str) -> bool {
-    matches!(
-        key,
-        "scroll_up"
-            | "scroll_down"
-            | "scroll_top"
-            | "scroll_bottom"
-            | "find"
-            | "jump_to_failure"
-            | "prompt_jump_up"
-            | "prompt_jump_down"
-    )
 }
 
 fn notification_section(key: &str) -> &'static str {
