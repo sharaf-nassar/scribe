@@ -1,0 +1,178 @@
+//! An attach waits before it installs its sink: for the session's replay
+//! order, for a replay build slot, for the build. The connection's right to
+//! the session can end while it waits, and the sink must then not go in.
+
+use super::*;
+use std::time::Duration;
+use tokio::time::timeout;
+
+const LIMIT: Duration = Duration::from_secs(3);
+
+/// A shared window whose remote guest has asked to attach the left session
+/// again, with that attach parked just before its sink goes in.
+struct ParkedAttach {
+    fixture: TransferFixture,
+    guest: TransferViewerFixture,
+    /// Held: the attach is waiting for it. Dropping it lets the attach go on.
+    order: tokio::sync::OwnedMutexGuard<()>,
+    attach: tokio::task::JoinHandle<()>,
+}
+
+async fn parked_guest_attach() -> ParkedAttach {
+    let fixture = transfer_fixture([None, None]).await;
+    let guest = add_transfer_viewer(&fixture).await;
+    let id = fixture.left_session;
+    let order = {
+        let sessions = fixture.server.live_sessions.read().await;
+        Arc::clone(&lock_sinks(&sessions[&id].handles.client_writer).replay_order)
+    };
+    let held = Arc::clone(&order).lock_owned().await;
+    let waiting = Arc::strong_count(&order);
+
+    let (server, writer, window_id) =
+        (fixture.server.clone(), Arc::clone(&guest.writer), fixture.source_window);
+    let attach = tokio::spawn(async move {
+        let mut context =
+            ClientDispatchContext { server: &server, writer: &writer, window_id, is_remote: true };
+        handle_attach_sessions(&[id], &[], &mut context).await;
+    });
+    // The attach task takes its own handle on the order lock just before it
+    // waits for it.
+    timeout(LIMIT, async {
+        while Arc::strong_count(&order) == waiting {
+            tokio::time::sleep(Duration::from_millis(2)).await;
+        }
+    })
+    .await
+    .expect("the attach never reached its replay order");
+    tokio::time::sleep(Duration::from_millis(20)).await;
+    ParkedAttach { fixture, guest, order: held, attach }
+}
+
+impl ParkedAttach {
+    /// Let the parked attach finish and require that it left the guest off
+    /// the session: no sink, no attachment, and no replay of it sent.
+    async fn finish_and_expect_nothing_attached(mut self) {
+        drop(self.order);
+        timeout(LIMIT, self.attach).await.expect("the attach never finished").unwrap();
+
+        let id = self.fixture.left_session;
+        let live_sessions = &self.fixture.server.live_sessions;
+        assert!(!has_sink(&self.fixture.server, id, &self.guest.writer).await, "a sink went in");
+        assert!(!session_attached(live_sessions, id, &self.guest.writer).await);
+        while let Ok(Ok(frame)) = timeout(
+            Duration::from_millis(200),
+            read_message::<ServerMessage, _>(&mut self.guest.client_read),
+        )
+        .await
+        {
+            let replayed = matches!(
+                &frame,
+                ServerMessage::SessionReplay { session_id, .. }
+                | ServerMessage::SessionCreated { session_id, .. } if *session_id == id
+            );
+            assert!(!replayed, "the guest was sent the session after losing it: {frame:?}");
+        }
+    }
+}
+
+/// The window goes back to single control while a guest's attach is queued.
+/// The switch removes the guest from the share and takes its sinks out; the
+/// queued attach used to put one straight back and be admitted.
+// @lat: [[server#Server#Sessions#Detach and Reattach#An attach is authorized again when its sink goes in]]
+#[tokio::test]
+async fn an_attach_queued_across_a_switch_to_single_control_installs_nothing() {
+    let parked = parked_guest_attach().await;
+
+    reconcile_shares_for_mode_change(&parked.fixture.server, SharingSnapshot::default()).await;
+
+    parked.finish_and_expect_nothing_attached().await;
+}
+
+/// The owner of a shared window disconnects while a guest's attach is queued.
+// @lat: [[server#Server#Sessions#Detach and Reattach#An attach is authorized again when its sink goes in]]
+#[tokio::test]
+async fn an_attach_queued_across_the_owner_leaving_installs_nothing() {
+    let parked = parked_guest_attach().await;
+    let (window, owner) = (parked.fixture.source_window, Arc::clone(&parked.fixture.writer));
+
+    detach_client_window(window, &parked.fixture.server, &owner, false).await;
+
+    parked.finish_and_expect_nothing_attached().await;
+}
+
+/// The session's workspace moves to another window while a guest's attach is
+/// queued. The guest has no part in that window, and an attach admitted there
+/// would pass `Subscribe`, `RequestSnapshot` and a clipboard answer, which
+/// check only membership of the guest's own window and the attachment.
+// @lat: [[server#Server#Sessions#Detach and Reattach#An attach is authorized again when its sink goes in]]
+#[tokio::test]
+async fn an_attach_queued_across_a_workspace_transfer_installs_nothing() {
+    let mut parked = parked_guest_attach().await;
+    let workspace = parked.fixture.left_workspace;
+
+    let moved = parked.fixture.run(31, workspace, WindowId::new()).await;
+    assert_eq!(moved, WorkspaceTransferResult::Transferred);
+
+    parked.finish_and_expect_nothing_attached().await;
+}
+
+/// The second line: a sink that went in while its connection still had the
+/// window is removed, not admitted, when the batch is admitted after the
+/// connection lost it.
+// @lat: [[server#Server#Sessions#Detach and Reattach#An attach is authorized again when its sink goes in]]
+#[tokio::test]
+async fn admitting_a_connection_that_lost_its_window_removes_its_sink() {
+    let fixture = transfer_fixture([None, None]).await;
+    let guest = add_transfer_viewer(&fixture).await;
+    let (id, live_sessions) = (fixture.left_session, &fixture.server.live_sessions);
+    let authority = AttachAuthority {
+        window_shares: Arc::clone(&fixture.server.window_shares),
+        workspace_manager: Arc::clone(&fixture.server.workspace_manager),
+        window_id: fixture.source_window,
+    };
+
+    // Still a participant: admitted, and the sink stays.
+    admit_attached_sessions(&authority, live_sessions, [id], &guest.writer).await;
+    assert!(session_attached(live_sessions, id, &guest.writer).await);
+
+    let mut shares = fixture.server.window_shares.write().await;
+    shares.get_mut(&fixture.source_window).unwrap().remove_participant_by_writer(&guest.writer);
+    drop(shares);
+    admit_attached_sessions(&authority, live_sessions, [id], &guest.writer).await;
+    assert!(!has_sink(&fixture.server, id, &guest.writer).await);
+    assert!(has_sink(&fixture.server, id, &fixture.writer).await, "the owner's sink was touched");
+
+    // A session another window owns is refused the same way.
+    let other = fixture.right_session;
+    fixture.server.workspace_manager.write().await.assign_session_to_window(WindowId::new(), other);
+    admit_attached_sessions(&authority, live_sessions, [other], &fixture.writer).await;
+    assert!(!has_sink(&fixture.server, other, &fixture.writer).await);
+}
+
+/// A create is an attach too: the creator's initial sink is admitted only if
+/// the creator still has the window once the session has started.
+// @lat: [[server#Server#Sessions#Detach and Reattach#An attach is authorized again when its sink goes in]]
+#[tokio::test]
+async fn a_creator_that_lost_its_window_is_not_left_attached_to_what_it_created() {
+    let fixture = transfer_fixture([None, None]).await;
+    let (creator, _client) = ci_test_writer();
+    let id = fixture.left_session;
+    {
+        let sessions = fixture.server.live_sessions.read().await;
+        let mut sinks = lock_sinks(&sessions[&id].handles.client_writer);
+        sinks.set_sole(Arc::clone(&creator), creator.queue());
+    }
+    // Not in the window's share: displaced, or removed from it, mid-create.
+    let context = ClientDispatchContext {
+        server: &fixture.server,
+        writer: &creator,
+        window_id: fixture.source_window,
+        is_remote: true,
+    };
+
+    admit_created_session(&context, id).await;
+
+    assert!(!has_sink(&fixture.server, id, &creator).await);
+    assert!(!session_attached(&fixture.server.live_sessions, id, &creator).await);
+}

@@ -10,8 +10,8 @@ use scribe_common::protocol::{ServerMessage, TerminalSize};
 use scribe_common::screen_replay::{SessionReplay, build_session_replay};
 
 use crate::ipc_server::{
-    AttachSessionData, LiveSessionRegistry, SharedWriter, TermCommit, TerminalGridTarget,
-    begin_sink_attach, drain_image_replay_debt, finish_sink_attach, note_unpaced_resize_apply,
+    AttachAuthority, AttachSessionData, LiveSessionRegistry, SharedWriter, TermCommit,
+    TerminalGridTarget, drain_image_replay_debt, finish_sink_attach, note_unpaced_resize_apply,
     resize_term, send_message, set_pty_winsize,
 };
 use crate::session_manager::snapshot_term;
@@ -41,6 +41,9 @@ pub struct AttachClientContext<'a> {
     /// additively (a shared-mode viewer joins) rather than replacing it (the
     /// `SingleController` / legacy takeover re-point).
     pub additive: bool,
+    /// What the attach was authorized against, asked again as each session's
+    /// sink goes in.
+    pub authority: &'a AttachAuthority,
 }
 
 pub async fn attach_sessions(
@@ -52,7 +55,7 @@ pub async fn attach_sessions(
     // A shared attach reports a viewport, never an unconditional PTY resize.
     let dimensions = if client.additive { &[] } else { dimensions };
     let entries = prepare_attach_entries(session_ids, dimensions, live_sessions).await;
-    attach_prepared_entries(entries, client.writer, live_sessions, client.additive).await
+    attach_prepared_entries(entries, live_sessions, client).await
 }
 
 /// Collapse an `AttachSessions` request to one (session, geometry) pair per
@@ -116,17 +119,18 @@ async fn prepare_attach_entries(
 /// final wire writes without blocking the parallel snapshot work.
 async fn attach_prepared_entries(
     entries: Vec<AttachSessionData>,
-    writer: &SharedWriter,
     live_sessions: &LiveSessionRegistry,
-    additive: bool,
+    client: AttachClientContext<'_>,
 ) -> HashSet<SessionId> {
+    let additive = client.additive;
     let mut handles = Vec::with_capacity(entries.len());
     for entry in entries {
-        let writer = Arc::clone(writer);
+        let writer = Arc::clone(client.writer);
         let live_sessions = Arc::clone(live_sessions);
+        let authority = client.authority.clone();
         handles.push(tokio::spawn(async move {
             let session_id = entry.session_id;
-            attach_one_session(&entry, &writer, &live_sessions, additive)
+            attach_one_session(&entry, &writer, &live_sessions, (additive, &authority))
                 .await
                 .then_some(session_id)
         }));
@@ -164,6 +168,11 @@ async fn attach_prepared_entries(
 /// already contains everything emitted during it — with the one exception the
 /// exit-gate check below covers.
 ///
+/// The wait is also long enough for the connection to lose the window, or the
+/// window the session, after the request was authorized. So the sink goes in
+/// through [`AttachAuthority::begin_sink_attach`], which asks again and
+/// installs nothing for a connection that may no longer attach.
+///
 /// Returns whether the session's sink was installed and released. The
 /// connection is attached once its handler admits the batch
 /// ([`AttachedSinks::admit`](crate::ipc_server::AttachedSinks)).
@@ -171,7 +180,7 @@ async fn attach_one_session(
     entry: &AttachSessionData,
     writer: &SharedWriter,
     live_sessions: &LiveSessionRegistry,
-    additive: bool,
+    (additive, authority): (bool, &AttachAuthority),
 ) -> bool {
     let order = Arc::clone(&crate::ipc_server::lock_sinks(&entry.client_writer).replay_order);
     let _order = order.lock().await;
@@ -188,7 +197,14 @@ async fn attach_one_session(
         info!(session_id = %entry.session_id, "session exited while attach queued; not attaching");
         return false;
     }
-    begin_sink_attach(&entry.client_writer, writer, additive).await;
+    if !authority.begin_sink_attach(entry.session_id, &entry.client_writer, writer, additive).await
+    {
+        info!(
+            session_id = %entry.session_id,
+            "connection lost the session while its attach was queued; not attaching"
+        );
+        return false;
+    }
     // Sharing has no exclusive phone lease. Advancing the epoch on a join
     // would invalidate other desktops' keys until the replay finishes.
     if !additive {
@@ -440,7 +456,10 @@ mod tests {
         let (_read, write) = tokio::io::split(server);
         let writer: SharedWriter = crate::ipc_server::test_shared_writer(write);
 
-        let attached = attach_prepared_entries(entries, &writer, &live_sessions, false).await;
+        let authority = AttachAuthority::sole_controller(&writer);
+        let client =
+            AttachClientContext { writer: &writer, additive: false, authority: &authority };
+        let attached = attach_prepared_entries(entries, &live_sessions, client).await;
 
         assert_eq!(attached, expected_ids);
     }
@@ -479,7 +498,10 @@ mod tests {
         let writer: SharedWriter = crate::ipc_server::test_shared_writer(write);
 
         let mut fan_out = tokio::spawn(async move {
-            attach_prepared_entries(entries, &writer, &live_sessions, false).await
+            let authority = AttachAuthority::sole_controller(&writer);
+            let client =
+                AttachClientContext { writer: &writer, additive: false, authority: &authority };
+            attach_prepared_entries(entries, &live_sessions, client).await
         });
 
         // Deterministic, not a race: with every slot held the attach cannot
@@ -508,7 +530,10 @@ mod tests {
         let (_read, write) = tokio::io::split(server);
         let writer: SharedWriter = crate::ipc_server::test_shared_writer(write);
 
-        let attached = attach_prepared_entries(vec![entry], &writer, &live_sessions, false).await;
+        let authority = AttachAuthority::sole_controller(&writer);
+        let client =
+            AttachClientContext { writer: &writer, additive: false, authority: &authority };
+        let attached = attach_prepared_entries(vec![entry], &live_sessions, client).await;
 
         assert!(attached.is_empty(), "an exited session must not report as attached");
         assert!(

@@ -1403,19 +1403,122 @@ async fn session_attached(
     sessions.get(&session_id).is_some_and(|session| session.is_attached(writer))
 }
 
+/// What an attach or a create was authorized against: the window its
+/// connection claimed.
+///
+/// The authorization is asked again as each sink goes in
+/// ([`AttachAuthority::begin_sink_attach`]) and as the batch is admitted
+/// ([`admit_attached_sessions`]), because an attach waits in between: for the
+/// session's replay order, for one of the replay build slots, and for the
+/// build itself. The connection can lose the window while it does (a switch
+/// back to single control, the owner of a share leaving, a takeover) and the
+/// window can lose the session (a workspace or tab move). A sink installed on
+/// the strength of the first answer alone would put the connection back on a
+/// session it had just been removed from.
+#[derive(Clone)]
+pub struct AttachAuthority {
+    window_shares: WindowShares,
+    workspace_manager: Arc<RwLock<WorkspaceManager>>,
+    window_id: WindowId,
+}
+
+impl AttachAuthority {
+    fn of(context: &ClientDispatchContext<'_>) -> Self {
+        Self {
+            window_shares: Arc::clone(&context.server.window_shares),
+            workspace_manager: Arc::clone(&context.server.workspace_manager),
+            window_id: context.window_id,
+        }
+    }
+
+    /// Whether `writer` may attach `session_id` as things stand under the
+    /// caller's two guards: it still belongs to its window's share
+    /// ([`share_connection_is_attached`]), and no other window owns the
+    /// session. A session the manager never mapped stays attachable, as in
+    /// [`filter_attachable_sessions`].
+    fn permits(
+        &self,
+        shares: &HashMap<WindowId, WindowShare>,
+        workspaces: &WorkspaceManager,
+        session_id: SessionId,
+        writer: &SharedWriter,
+    ) -> bool {
+        shares.get(&self.window_id).is_some_and(|share| share_connection_is_attached(share, writer))
+            && workspaces.window_for_session(session_id).is_none_or(|owner| owner == self.window_id)
+    }
+
+    /// An authority that answers yes for `writer` and any session: a window
+    /// of its own that `writer` alone controls, and a workspace manager that
+    /// has mapped nothing. For tests that attach without a window fixture.
+    #[cfg(test)]
+    pub fn sole_controller(writer: &SharedWriter) -> Self {
+        let window_id = WindowId::new();
+        let share = WindowShare::new_single_controller(Participant::local(writer));
+        Self {
+            window_shares: Arc::new(RwLock::new(HashMap::from([(window_id, share)]))),
+            workspace_manager: Arc::new(RwLock::new(WorkspaceManager::new(Vec::new()))),
+            window_id,
+        }
+    }
+
+    /// Install an attaching connection's sink on a session in the buffering
+    /// state (see [`AttachedSinks::begin_attach`]), unless the connection has
+    /// lost the right to attach it while the attach was queued. Returns
+    /// whether the sink went in.
+    ///
+    /// The share registry and the workspace manager are read-locked, in that
+    /// order, across the check and the install. Whatever ends the
+    /// connection's right to the session does so under the write side of one
+    /// of the two and removes the connection's sinks afterwards, so the
+    /// install either comes first and is removed with the rest, or sees the
+    /// change and does not happen.
+    pub async fn begin_sink_attach(
+        &self,
+        session_id: SessionId,
+        client_writer: &ClientWriter,
+        writer: &SharedWriter,
+        additive: bool,
+    ) -> bool {
+        let shares = self.window_shares.read().await;
+        let workspaces = self.workspace_manager.read().await;
+        if !self.permits(&shares, &workspaces, session_id, writer) {
+            return false;
+        }
+        lock_sinks(client_writer).begin_attach(writer, writer.queue(), additive);
+        true
+    }
+}
+
 /// Mark `writer`'s connection attached to each of `session_ids`, the last step
-/// of a completed attach or create ([`AttachedSinks::admit`]). A session that
+/// of a completed attach or create ([`AttachedSinks::admit`]), if it still may
+/// be ([`AttachAuthority::permits`]). Where it may not, its sink is removed
+/// instead: it was installed while the connection still had the window, and
+/// nothing else is left to take it out.
+///
+/// The three registries are read-locked in the server's order (live sessions,
+/// window shares, workspace manager) across the whole pass. A session that
 /// has left the registry, or whose sink another connection's attach replaced
 /// while this one finished, is skipped.
 async fn admit_attached_sessions(
+    authority: &AttachAuthority,
     live_sessions: &LiveSessionRegistry,
     session_ids: impl IntoIterator<Item = SessionId>,
     writer: &SharedWriter,
 ) {
     let sessions = live_sessions.read().await;
+    let shares = authority.window_shares.read().await;
+    let workspaces = authority.workspace_manager.read().await;
     for session_id in session_ids {
-        if let Some(session) = sessions.get(&session_id) {
+        let Some(session) = sessions.get(&session_id) else { continue };
+        if authority.permits(&shares, &workspaces, session_id, writer) {
             lock_sinks(&session.handles.client_writer).admit(writer);
+        } else {
+            warn!(
+                %session_id,
+                window_id = %authority.window_id,
+                "attach finished after its connection lost the session; removing its sink"
+            );
+            detach_one_session(session, session_id, writer);
         }
     }
 }
@@ -5579,18 +5682,22 @@ async fn detach_client_window(
         writer,
     )
     .await;
-    // Detach only the sessions still routed to THIS connection. A feature-013
-    // takeover may already have re-pointed them at the new controller, whose
-    // output + clipboard-bridge routing (T016) must survive this old client's
-    // disconnect; the ptr-eq guard inside `detach_sessions` enforces that.
-    detach_sessions(&server.live_sessions, writer).await;
-
     // Determine ownership and release under one share-registry write lock (see
     // `resolve_window_detach`), then apply the sends/audit with no lock held (D5).
     let detach = {
         let mut shares = server.window_shares.write().await;
         resolve_window_detach(&mut shares, window_id, writer)
     };
+    // Detach only the sessions still routed to THIS connection. A feature-013
+    // takeover may already have re-pointed them at the new controller, whose
+    // output + clipboard-bridge routing (T016) must survive this old client's
+    // disconnect; the ptr-eq guard inside `detach_sessions` enforces that.
+    //
+    // After the share has let the connection go, not before: an attach of
+    // its own that is still queued asks the share before it installs a sink
+    // ([`AttachAuthority::begin_sink_attach`]), so one that got in ahead of
+    // the release is removed here and one behind it installs nothing.
+    detach_sessions(&server.live_sessions, writer).await;
 
     // Feature 013 (T027): trace the Controlled → Unconnected transition, naming the
     // controller whose window just became reattachable.
@@ -5629,7 +5736,7 @@ async fn detach_client_window(
         )
         .await;
         send_message(remote, &holder.window_taken_over()).await;
-        detach_writer_from_window_sessions(server, window_id, remote).await;
+        detach_sessions(&server.live_sessions, remote).await;
     }
     // Feature 015 (T019/T022/T014): a participant leaving a still-running share
     // regrows the min-of-viewports grid and re-broadcasts the roster to the
@@ -5701,9 +5808,12 @@ async fn clear_focused_issues_for_disconnect(
 /// client's disconnect must not detach it (which would break the new
 /// controller's output + clipboard-bridge routing, FR-014).
 ///
-/// Every live session is asked, not a list the connection kept: the sink set
-/// is the record of what the connection is attached to, and a sink installed
-/// by an attach that had not finished when the connection ended is found too.
+/// Every live session is asked, not a list the connection kept and not the
+/// sessions of one window: the sink set is the record of what the connection
+/// is attached to, a connection has one window, and a session of it that
+/// moved to another a moment ago must not keep the sink. So this is also what
+/// takes a remote participant's sinks out when a switch to single control or
+/// the owner of its share leaving ends its part in the window.
 async fn detach_sessions(live_sessions: &LiveSessionRegistry, writer: &SharedWriter) {
     // The sink and pacer work is sync, so the whole walk runs under the
     // registry guard and awaits nothing (see [`LiveSessionRegistry`]).
@@ -5992,14 +6102,16 @@ fn reclone_clipboard_command(cmd: &ClipboardCommand) -> ClipboardCommand {
 /// (key input, resize, close) re-validate the workspace manager's
 /// session→window mapping instead of trusting the attachment alone.
 ///
-/// A re-home ends every attachment to the session it moves
-/// ([`rehome_session`]), under the guards that change this mapping, so for an
-/// attached session this now repeats what the attach check already refused.
-/// It is kept: it costs one read, it is the only check for the frames that
-/// name a session without attaching to it (a tab mirror, `MoveSession`), and
-/// it does not depend on every future way of moving a session remembering to
-/// end the attachments. An unmapped session stays permitted — legacy
-/// no-window flows never enter the mapping.
+/// This is not redundant with the attach check. A re-home ends every
+/// attachment to the session it moves ([`rehome_session`]), and an attach is
+/// authorized again as its sink goes in ([`AttachAuthority`]), so a
+/// connection should not be attached to a session its window lost. But the
+/// attachment is a record on the session, kept in step by each path that
+/// moves one, while this asks the workspace manager, the authority on
+/// ownership, every time. It is also the only check for the frames that name
+/// a session without attaching to it (a tab mirror, `MoveSession`). An
+/// unmapped session stays permitted — legacy no-window flows never enter the
+/// mapping.
 async fn session_owned_by_window(
     workspace_manager: &Arc<RwLock<WorkspaceManager>>,
     session_id: SessionId,
@@ -8080,7 +8192,7 @@ async fn handle_create_session(
     // image capability. Without it a client's own bootstrapped shell stays
     // text-only forever and no application running in it is ever answered.
     let _ = admit_image_capable_sessions(vec![session_id], Vec::new(), context).await;
-    admit_attached_sessions(&context.server.live_sessions, [session_id], context.writer).await;
+    admit_created_session(context, session_id).await;
     if seeded_recovery || seeded_notice {
         // A fresh session streams from byte zero, so the seeded content needs
         // one full replay to reach the client; the drain task sends it after
@@ -8088,6 +8200,17 @@ async fn handle_create_session(
         context.writer.mark_session_replay_dirty(session_id);
         info!(%session_id, seeded_recovery, seeded_notice, "seeded a new session's terminal");
     }
+}
+
+/// Mark the creating connection attached to the session it just started, if
+/// it still has the window ([`admit_attached_sessions`]). Starting a PTY takes
+/// long enough for the creator to be displaced or removed from its share in
+/// the meantime; its initial sink is then removed rather than admitted, and
+/// the session stays with the window for whoever holds it now.
+async fn admit_created_session(context: &ClientDispatchContext<'_>, session_id: SessionId) {
+    let authority = AttachAuthority::of(context);
+    let live_sessions = &context.server.live_sessions;
+    admit_attached_sessions(&authority, live_sessions, [session_id], context.writer).await;
 }
 
 /// While the server is on the config fallback, look at the file again before
@@ -10349,7 +10472,7 @@ async fn reconcile_shares_for_mode_change(server: &IpcServerState, snapshot: Sha
             .await;
             // The owning machine ("this machine") is now the sole controller.
             send_message(writer, &ControllerIdentity::Local.window_taken_over()).await;
-            detach_writer_from_window_sessions(server, window_id, writer).await;
+            detach_sessions(&server.live_sessions, writer).await;
         }
         broadcast_share_roster(server, window_id, true).await;
         audit_membership_event(window_id, "mode-change", &ControllerIdentity::Local);
@@ -10402,23 +10525,6 @@ fn apply_mode_change_to_share(
     Some(action)
 }
 
-/// Remove one connection's sink from every session of a window (feature 015 T032) —
-/// used when a mode flip detaches a remote participant so its sessions stop fanning
-/// output to it.
-async fn detach_writer_from_window_sessions(
-    server: &IpcServerState,
-    window_id: WindowId,
-    writer: &SharedWriter,
-) {
-    let session_ids = server.workspace_manager.read().await.sessions_for_window(window_id);
-    let sessions = server.live_sessions.read().await;
-    for session_id in session_ids {
-        if let Some(session) = sessions.get(&session_id) {
-            lock_sinks(&session.handles.client_writer).detach(writer);
-        }
-    }
-}
-
 /// Handle `AttachSessions` — take ownership of detached sessions, set the
 /// client writer, and send back session + workspace info for each.
 async fn handle_attach_sessions(
@@ -10440,6 +10546,7 @@ async fn handle_attach_sessions(
         return;
     };
     let additive = !matches!(mode, scribe_config::SharingMode::SingleController);
+    let authority = AttachAuthority::of(context);
 
     let (session_ids, dimensions) =
         filter_attachable_sessions(session_ids, dimensions, context).await;
@@ -10453,7 +10560,11 @@ async fn handle_attach_sessions(
         &session_ids,
         &dimensions,
         &context.server.live_sessions,
-        crate::attach_flow::AttachClientContext { writer: context.writer, additive },
+        crate::attach_flow::AttachClientContext {
+            writer: context.writer,
+            additive,
+            authority: &authority,
+        },
     )
     .await;
     if additive {
@@ -10470,7 +10581,8 @@ async fn handle_attach_sessions(
             }
         }
     }
-    admit_attached_sessions(&context.server.live_sessions, attached, context.writer).await;
+    admit_attached_sessions(&authority, &context.server.live_sessions, attached, context.writer)
+        .await;
     ci_replay::refresh_window(context.server, context.window_id).await;
     session_access::notify_desktop_window(context.server, context.window_id).await;
 }
@@ -15410,6 +15522,7 @@ fn resolve_window_assignment<V>(
 #[cfg(test)]
 mod tests {
     mod agent_compat;
+    mod attach_authority;
     mod ci_delivery;
     mod config_applied;
     mod local_input;
@@ -18210,18 +18323,23 @@ mod tests {
 
         // The new controller's exclusive attach, as a takeover is followed by.
         let (controller, _controller_client) = ci_test_writer();
+        let authority = AttachAuthority::sole_controller(&controller);
         let attached = crate::attach_flow::attach_sessions(
             &[id],
             &[],
             &live_sessions,
-            crate::attach_flow::AttachClientContext { writer: &controller, additive: false },
+            crate::attach_flow::AttachClientContext {
+                writer: &controller,
+                additive: false,
+                authority: &authority,
+            },
         )
         .await;
         assert!(
             !session_attached(&live_sessions, id, &controller).await,
             "an attach is admitted by its handler, after the whole batch"
         );
-        admit_attached_sessions(&live_sessions, attached, &controller).await;
+        admit_attached_sessions(&authority, &live_sessions, attached, &controller).await;
 
         assert!(session_attached(&live_sessions, id, &controller).await);
         assert!(!session_attached(&live_sessions, id, &displaced).await);
@@ -18895,7 +19013,11 @@ mod tests {
             &[session_id],
             &[report(140)],
             &live_sessions,
-            crate::attach_flow::AttachClientContext { writer: &next_writer, additive: false },
+            crate::attach_flow::AttachClientContext {
+                writer: &next_writer,
+                additive: false,
+                authority: &AttachAuthority::sole_controller(&next_writer),
+            },
         )
         .await;
         assert!(reattached.contains(&session_id), "the session must come back attached");
@@ -18927,7 +19049,11 @@ mod tests {
             &[SessionId::new()],
             &[],
             &live_sessions,
-            crate::attach_flow::AttachClientContext { writer: &writer, additive: false },
+            crate::attach_flow::AttachClientContext {
+                writer: &writer,
+                additive: false,
+                authority: &AttachAuthority::sole_controller(&writer),
+            },
         )
         .await;
 

@@ -41,7 +41,8 @@ async fn a_reader_that_panics_ends_its_session_through_the_exit_funnel() {
     ))
     .await;
     // As create does once the session is registered.
-    admit_attached_sessions(&live_sessions, [session_id], &writer).await;
+    let authority = AttachAuthority::sole_controller(&writer);
+    admit_attached_sessions(&authority, &live_sessions, [session_id], &writer).await;
     let (gate, sinks) = {
         let sessions = live_sessions.read().await;
         let handles = &sessions[&session_id].handles;
