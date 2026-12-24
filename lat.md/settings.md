@@ -491,6 +491,8 @@ A fixed settings key is typed once, in [[crates/scribe-client/src/settings/field
 
 [[crates/scribe-client/src/settings/values.rs#current_value]] and [[crates/scribe-client/src/settings/apply.rs#apply_config_key]] are both a lookup in that table, so a control's read and its write cannot name different fields. Enums go through their serde tokens in both directions. Special storage stays a custom entry: the preset write that drops the inline theme, the prompt-bar font size that follows the terminal font while unset, the update interval shown in hours and stored in seconds, and the participant limit whose `0` is stored as none.
 
+A keybinding write goes through the same serialized map [[crates/scribe-client/src/settings/values.rs#keybinding_combos]] reads from, so the 56 actions need no per-action setter. An action the config has no field for is refused by name rather than dropped.
+
 Outside the table are the keys that cannot be rows. Four families are computed: `theme.<color>`, `ai_states.<state>.<field>`, `workspaces.badge_colors.<n>` and `keybindings.<action>`. The structural commands are `workspaces.add_root`, `workspaces.remove_root`, `workspaces.reset_badge_colors`, `terminal.smart_selection` and its reset. Those remain functions in the two modules.
 
 A control row in [[crates/scribe-client/src/settings/model.rs#page_controls]] still names its key, because the page inventory is a separate fact from how a key is stored.
