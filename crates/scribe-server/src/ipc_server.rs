@@ -10397,8 +10397,8 @@ fn audit_membership_event(window_id: WindowId, event: &str, identity: &Controlle
 struct ModeChangeAction {
     window_id: WindowId,
     /// Remote participants detached by a `→ SingleController` flip: each is sent
-    /// `WindowTakenOver` + `ShareEnded { ModeChangedToSingleController }` and its
-    /// sink is removed from the window's sessions.
+    /// `ShareEnded { ModeChangedToSingleController }` and then `WindowTakenOver`,
+    /// and its sink is removed from the window's sessions.
     detached: Vec<SharedWriter>,
 }
 
@@ -10420,8 +10420,9 @@ async fn reconcile_shares_for_mode_change(server: &IpcServerState, snapshot: Sha
     for action in actions {
         let window_id = action.window_id;
         for writer in &action.detached {
-            // The owning machine ("this machine") is now the sole controller.
-            send_message(writer, &ControllerIdentity::Local.window_taken_over()).await;
+            // `ShareEnded` first, as when the owner leaves: a displaced
+            // desktop reads nothing after `WindowTakenOver`, so the notice
+            // that tears its roster down has to arrive ahead of it.
             send_message(
                 writer,
                 &ServerMessage::ShareEnded {
@@ -10430,6 +10431,8 @@ async fn reconcile_shares_for_mode_change(server: &IpcServerState, snapshot: Sha
                 },
             )
             .await;
+            // The owning machine ("this machine") is now the sole controller.
+            send_message(writer, &ControllerIdentity::Local.window_taken_over()).await;
             detach_writer_from_window_sessions(server, window_id, writer).await;
         }
         broadcast_share_roster(server, window_id, true).await;
@@ -20043,6 +20046,43 @@ mod tests {
         let sessions = server.live_sessions.read().await;
         let session = sessions.get(&session_id).expect("live session");
         lock_sinks(&session.handles.client_writer).contains(writer)
+    }
+
+    /// The owner switches a shared window back to take control. Its remote
+    /// guests are detached, and each is told why before the frame that
+    /// displaces it: a displaced desktop reads nothing after
+    /// `WindowTakenOver`, so a `ShareEnded` sent second never tore its roster
+    /// down.
+    // @lat: [[test#Test Harness#A Peer Without Its Window]]
+    #[tokio::test]
+    async fn guests_of_a_share_switched_to_take_control_hear_why_before_they_are_displaced() {
+        let fixture = transfer_fixture([None, None]).await;
+        let (guest, mut guest_client) = ci_test_writer();
+        let window = fixture.source_window;
+        {
+            let mut shares = fixture.server.window_shares.write().await;
+            let share = shares.get_mut(&window).expect("the fixture's share");
+            share.mode = scribe_config::SharingMode::FreeForAll;
+            share.control = ControlState::FreeForAll;
+            share.add_participant(remote_peer(&guest));
+        }
+
+        // The default snapshot is take control.
+        reconcile_shares_for_mode_change(&fixture.server, SharingSnapshot::default()).await;
+
+        let notice = next_frame(&mut guest_client, "the share ending").await;
+        assert!(matches!(
+            notice,
+            ServerMessage::ShareEnded {
+                reason: scribe_common::protocol::ShareEndReason::ModeChangedToSingleController,
+                ..
+            }
+        ));
+        let displaced = next_frame(&mut guest_client, "the lost-control notice").await;
+        assert!(matches!(displaced, ServerMessage::WindowTakenOver { .. }));
+        assert!(
+            connection_may_attach(&fixture.server.window_shares, window, &guest).await.is_none()
+        );
     }
 
     /// The owner of a shared window disconnects. The share goes with it, so
