@@ -4063,10 +4063,11 @@ impl TerminalView {
             overlay.update(cx, |overlay, ctx| overlay.set_cursor_blink(cursor_blink, ctx));
         }
 
-        announce_config_reload(&self.shared, &self.sink);
         // The file this window just read is the one the server could not, and
-        // the announcement above makes the server read it again.
-        if !plan.file_rejected() {
+        // the announcement makes the server read it again. A file this window
+        // refused is not announced: the server would only read it too.
+        if plan.announces_to_server() {
+            announce_config_reload(&self.shared, &self.sink);
             self.shared.clear_config_fallback();
         }
 
