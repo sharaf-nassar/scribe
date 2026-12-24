@@ -2467,6 +2467,14 @@ committing is replaced by a cold restart. `stop_uncommitted_upgrade_server`
 must refuse a successor whose commit landed late, ignore a symlinked status
 file, and stop only a successor with nothing to its name.
 
+The stop itself is driven with `kill` wrapped to record every signal. A
+successor with no marker must receive exactly SIGSTOP then SIGKILL. One whose
+`committing` or `committed` marker appears between the last look and the stop
+must receive SIGSTOP then SIGCONT, stay alive and not be left stopped. A
+successor that only reached `committing` by the end of both waits is left
+running while the old server is not retired and no generation is recorded, and
+one that dies after `committing` is replaced by a cold restart.
+
 ## AI Hook Helper
 
 Focused transport tests pin the short-lived helper's delivery contract without requiring an AI provider process.
@@ -5431,6 +5439,20 @@ Those two are the Linux updater's flag files and share the prefix and the direct
 [[crates/scribe-server/src/updater/post_upgrade.rs#write_upgrade_status]] writes exactly `<phase> <pid>` and a later phase replaces the earlier one.
 
 Debian `postinst` parses that line with `read -r phase pid`, so the words and the field order are a compatibility surface (see [[server#Server#Handoff#Installer status file]]).
+
+### The phases are published in the order the installer relies on
+
+An [[crates/scribe-server/src/updater/post_upgrade.rs#InstallerStatus]] on a scratch directory writes `committing`, `committed`, then `ready`, and writes nothing for a process that acknowledged no handoff.
+
+### An ACK is never on the wire without its marker
+
+[[crates/scribe-server/src/handoff.rs#acknowledge_handoff]] over a socket pair: a peer that reads the ACK and then the status file finds `committing` or `committed`, never nothing, and the file reads `committed` once the call returns.
+
+This is the pin for the half of the installer contract that lives in Rust. Without it, deleting the commit record made `postinst` fall back to the log grep and nothing failed.
+
+### A failed ACK never reads as committed
+
+With the peer gone the ACK fails, the file stays at `committing`, and a later readiness report writes nothing: nothing may retire an old server that never received an ACK.
 
 ### A status update leaves nothing but the status file
 

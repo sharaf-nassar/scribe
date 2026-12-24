@@ -1476,8 +1476,7 @@ upgrade_case_end
 upgrade_case_begin 'exit 0'
 UPGRADE_LOG="$STATE_DIR/upgrade.log"
 : > "$UPGRADE_LOG"
-sleep 60 &
-UPGRADE_PID=$!
+UPGRADE_PID="$(sh -c 'sleep 60 >/dev/null 2>&1 & echo $!')"
 printf 'committed %s\n' "$UPGRADE_PID" > "$STATE_DIR/upgrade-status"
 if stop_uncommitted_upgrade_server; then
     upgrade_case_fail "a successor that committed at the last moment was stopped"
@@ -1488,12 +1487,110 @@ else
     ln -s "$STATE_DIR/status-target" "$STATE_DIR/upgrade-status"
     if [ -n "$(upgrade_successor_phase)" ]; then
         upgrade_case_fail "a symlinked status file was followed by the root-run installer"
-    elif ! stop_uncommitted_upgrade_server || { sleep 0.2; kill -0 "$UPGRADE_PID" 2>/dev/null; }; then
+    elif ! stop_uncommitted_upgrade_server || { sleep 0.2; ! pid_has_exited "$UPGRADE_PID"; }; then
         upgrade_case_fail "a successor that never took over was left running"
     else
-        wait "$UPGRADE_PID" 2>/dev/null
         echo "PASS: only a successor that never took over is ever signalled"
     fi
+fi
+upgrade_case_end
+
+# ── Stopping a successor: look, freeze, look again, then decide ──────────
+# `kill` is wrapped so each case sees the signals in order, and can make a
+# commit land in the gap the old code left open: after the last look and
+# before the signal.
+upgrade_signals=""
+commit_on_stop=""
+kill() {
+    printf '%s\n' "$*" >> "$upgrade_signals"
+    if [ "$1" = "-STOP" ] && [ -n "$commit_on_stop" ]; then
+        printf '%s %s\n' "$commit_on_stop" "$2" > "$STATE_DIR/upgrade-status"
+    fi
+    builtin kill "$@"
+}
+upgrade_signals_sent() {
+    grep -v '^-0 ' "$upgrade_signals" | cut -d' ' -f1 | tr '\n' ' '
+}
+upgrade_stop_begin() {
+    upgrade_case_begin 'exit 0'
+    upgrade_signals="$upgrade_case_dir/signals"
+    : > "$upgrade_signals"
+    UPGRADE_LOG="$STATE_DIR/upgrade.log"
+    : > "$UPGRADE_LOG"
+    # Not a job of this shell, so its SIGKILL is not announced on stderr.
+    UPGRADE_PID="$(sh -c 'sleep 60 >/dev/null 2>&1 & echo $!')"
+    wait_for_exec "$UPGRADE_PID"
+}
+
+# Nothing to its name before or after the freeze: it never sent an ACK, so it
+# is killed, and with SIGKILL because a stopped process acts on nothing else.
+upgrade_stop_begin
+commit_on_stop=""
+stop_uncommitted_upgrade_server
+stop_status=$?
+sleep 0.2
+if [ "$stop_status" -ne 0 ] || ! pid_has_exited "$UPGRADE_PID"; then
+    upgrade_case_fail "an uncommitted successor was not stopped (returned ${stop_status})"
+elif [ "$(upgrade_signals_sent)" != "-STOP -KILL " ]; then
+    upgrade_case_fail "an uncommitted successor was signalled '$(upgrade_signals_sent)', not frozen and then killed"
+else
+    echo "PASS: uncommitted successor is frozen, looked at again, and only then killed"
+fi
+upgrade_case_end
+
+# The marker lands after the last look and before the signal — the window in
+# which the old code sent SIGTERM to a successor whose status already read
+# committed. Frozen, it is seen, and the successor is let go on unharmed.
+for commit_on_stop in committing committed; do
+    upgrade_stop_begin
+    stop_uncommitted_upgrade_server
+    stop_status=$?
+    read -r successor_stat < "/proc/$UPGRADE_PID/stat" 2>/dev/null
+    successor_state="${successor_stat##*) }"
+    if [ "$stop_status" -ne 1 ] || ! builtin kill -0 "$UPGRADE_PID" 2>/dev/null; then
+        upgrade_case_fail "a successor that reached '${commit_on_stop}' during the stop was not spared"
+    elif [ "$(upgrade_signals_sent)" != "-STOP -CONT " ]; then
+        upgrade_case_fail "a successor that reached '${commit_on_stop}' was signalled '$(upgrade_signals_sent)'"
+    elif [ "${successor_state%% *}" = "T" ]; then
+        upgrade_case_fail "a spared successor was left stopped"
+    else
+        echo "PASS: successor that reaches '${commit_on_stop}' as it is being stopped is resumed, not killed"
+    fi
+    upgrade_case_end
+done
+commit_on_stop=""
+unset -f kill
+
+# `committing` is written before the ACK, so it means "do not signal me" and
+# nothing more: the old server may still own every session. A successor stuck
+# there is left running, and nothing retires the old server or records the
+# new runtime generation on its word.
+upgrade_case_begin 'printf "committing %s\n" "$$" > "$STATUS"; exec sleep 60'
+upgrade_case_run
+if ! kill -0 "$UPGRADE_PID" 2>/dev/null || upgrade_case_called "cold_restart_server"; then
+    upgrade_case_fail "a successor about to send its ACK was stopped or cold-restarted over"
+elif upgrade_case_called "retire" || upgrade_case_called "systemctl stop" || \
+     ! kill -0 "$old_server_pid" 2>/dev/null; then
+    upgrade_case_fail "the old server was retired before the successor's ACK was known to be sent"
+elif [ -e "$SERVER_RUNTIME_GENERATION_FILE" ] || [ "$WORKSPACE_NOTES_CLEANUP_SAFE" = "1" ]; then
+    upgrade_case_fail "an unacknowledged handoff recorded the new runtime generation or opened the cleanup gate"
+elif [ "$SERVER_STILL_RESTORING" != "1" ] || ! upgrade_case_said "began taking over"; then
+    upgrade_case_fail "a successor about to send its ACK was not reported as left running"
+else
+    echo "PASS: successor that has only announced its ACK is left running and retires nothing"
+fi
+upgrade_case_end
+
+# An ACK that fails after the marker ends in the successor exiting, and a
+# dead successor is the cold-restart outcome whatever its last word was.
+upgrade_case_begin 'printf "committing %s\n" "$$" > "$STATUS"; exit 1'
+upgrade_case_stop_old_server
+upgrade_case_run
+if [ "$SERVER_COLD_RESTARTED" != "1" ] || ! upgrade_case_called "cold_restart_server" || \
+   upgrade_case_called "systemctl stop"; then
+    upgrade_case_fail "a successor that died before its ACK was not replaced by a cold restart"
+else
+    echo "PASS: successor that dies after announcing its ACK is replaced by a cold restart"
 fi
 upgrade_case_end
 

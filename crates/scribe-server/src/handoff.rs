@@ -1409,13 +1409,11 @@ pub fn receive_handoff() -> Result<ReceivedHandoff, ScribeError> {
     }
     let (_lock, listener) = crate::ipc_server::acquire_server_socket(&server_socket_path(), true)?;
 
-    // Send ACK.
-    send_ack(fd)?;
-
-    // From the ACK on this process is the only owner of the sessions, so the
-    // installer must hear it now: the lock wait below can outlast its watchdog,
-    // and one that saw no commit by then would stop this process.
-    crate::updater::post_upgrade::record_handoff_committed();
+    // Send ACK, telling the installer on both sides of it. From the ACK on
+    // this process is the only owner of the sessions, and the lock wait below
+    // can outlast the installer's watchdog: one that saw no commit by then
+    // would stop this process.
+    acknowledge_handoff(fd, crate::updater::post_upgrade::installer_status())?;
 
     // The old process releases its advisory lock only after observing the ACK
     // and defusing the handed-off PTYs. Keep the replacement out of its accept
@@ -1451,12 +1449,25 @@ fn send_upgrade_request(fd: RawFd) -> Result<(), ScribeError> {
     Ok(())
 }
 
-/// Send the ACK magic bytes.
-fn send_ack(fd: RawFd) -> Result<(), ScribeError> {
+/// Send the ACK magic bytes, with the installer's status file written on both
+/// sides of the send.
+///
+/// This is the only place an ACK is sent, so no receiver can acknowledge
+/// without publishing `committing` first and `committed` after. The first is
+/// what lets the installer stop a successor that never took over without ever
+/// stopping one that did: a process it finds without the marker has not sent
+/// the ACK. An ACK that fails leaves `committing` behind and this process
+/// exits on the error, which the installer reads as a dead successor.
+pub(crate) fn acknowledge_handoff(
+    fd: RawFd,
+    status: &crate::updater::post_upgrade::InstallerStatus,
+) -> Result<(), ScribeError> {
+    status.committing();
     let iov = [IoSlice::new(ACK)];
     socket::sendmsg::<()>(fd, &iov, &[], MsgFlags::empty(), None).map_err(|e| {
         ScribeError::IpcError { reason: format!("handoff sendmsg (ACK) failed: {e}") }
     })?;
+    status.committed();
     Ok(())
 }
 
