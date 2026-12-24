@@ -206,10 +206,58 @@ run_user_systemctl() {
     fi
 }
 
+# Everything under STATE_DIR lives in the user's own runtime directory, and
+# this script runs as root. A user process can put a symlink at any name in
+# there before the script gets to it: root truncating, chmod-ing or chown-ing
+# `upgrade.log` after `ln -sf /etc/shadow upgrade.log` hands the user the
+# shadow file. So root never creates, truncates, chmods or chowns anything in
+# that directory. Those writes are made as the user, who can do no more
+# through a symlink than they could do directly, and never through whatever
+# is already at the name.
+
+# state_dir_is_safe
+# Whether STATE_DIR is a real directory owned by the user being upgraded.
+state_dir_is_safe() {
+    local owner=""
+
+    [ -d "$STATE_DIR" ] && [ ! -L "$STATE_DIR" ] || return 1
+    owner="$(stat -c '%u' "$STATE_DIR" 2>/dev/null || true)"
+    [ -n "$owner" ] && [ "$owner" = "$TARGET_UID" ]
+}
+
+# ensure_state_dir
+# Create STATE_DIR as the user and keep it private to them. Returns non-zero
+# when what is there afterwards is not a directory of theirs.
 ensure_state_dir() {
-    mkdir -p "$STATE_DIR" 2>/dev/null || true
-    chmod 0700 "$STATE_DIR" 2>/dev/null || true
-    chown "${TARGET_UID}:${TARGET_UID}" "$STATE_DIR" 2>/dev/null || true
+    if [ ! -L "$STATE_DIR" ]; then
+        run_user_command mkdir -p "$STATE_DIR" 2>/dev/null || true
+        run_user_command chmod 0700 "$STATE_DIR" 2>/dev/null || true
+    fi
+    state_dir_is_safe
+}
+
+# write_user_state_file PATH [LINE]
+# Create PATH with mode 0600 holding LINE (or nothing), as the user. Whatever
+# is at the name is removed first and the new file is created exclusively, so
+# a symlink planted there is replaced, never followed.
+write_user_state_file() {
+    run_user_command sh -c '
+        umask 077
+        rm -f -- "$1"
+        set -C
+        if [ -n "$2" ]; then
+            printf "%s\n" "$2" > "$1"
+        else
+            : > "$1"
+        fi
+    ' _ "$1" "${2-}" 2>/dev/null
+}
+
+# regular_state_file PATH
+# Whether PATH is a plain file root may read: not a symlink to somewhere
+# else, and not a FIFO that would hold this script forever.
+regular_state_file() {
+    [ -f "$1" ] && [ ! -L "$1" ]
 }
 
 sha256_file_or_missing() {
@@ -302,16 +350,14 @@ refresh_service_enablement() {
 
 server_runtime_generation_changed() {
     local current=""
-    if [ -r "${SERVER_RUNTIME_GENERATION_FILE}" ]; then
-        current="$(tr -d '[:space:]' < "${SERVER_RUNTIME_GENERATION_FILE}" 2>/dev/null || true)"
+    if regular_state_file "${SERVER_RUNTIME_GENERATION_FILE}"; then
+        { read -r current _ < "${SERVER_RUNTIME_GENERATION_FILE}"; } 2>/dev/null || true
     fi
     [ "$current" != "$SERVER_RUNTIME_GENERATION" ]
 }
 
 record_server_runtime_generation() {
-    printf '%s\n' "$SERVER_RUNTIME_GENERATION" > "${SERVER_RUNTIME_GENERATION_FILE}" 2>/dev/null || true
-    chmod 0600 "${SERVER_RUNTIME_GENERATION_FILE}" 2>/dev/null || true
-    chown "${TARGET_UID}:${TARGET_UID}" "${SERVER_RUNTIME_GENERATION_FILE}" 2>/dev/null || true
+    write_user_state_file "${SERVER_RUNTIME_GENERATION_FILE}" "$SERVER_RUNTIME_GENERATION" || true
 }
 
 compute_server_runtime_generation() {
@@ -505,7 +551,8 @@ attempt_workspace_notes_cleanup() {
 # Removal condition: upgrading straight from a release older than v0.0.6 is no
 # longer supported. That is a product decision — nothing else needs the block.
 # Removing it takes is_hex_color, normalize_hex_color, mix_hex_colors,
-# migrate_prompt_bar_config and its one call in `configure`; none of them is
+# migrate_prompt_bar_config, migrate_prompt_bar_config_as_user and its one
+# call in `configure`; none of them is
 # part of compute_server_runtime_generation. The config loader goes on reading
 # the old key through its serde alias, so all such an upgrade would lose is
 # the colour re-mix.
@@ -632,6 +679,19 @@ migrate_prompt_bar_config() {
     chown "$owner" "$tmp_path" 2>/dev/null || true
     mv "$tmp_path" "$config_path"
     echo "  Migrated legacy prompt bar colors in ${config_path}."
+}
+
+# migrate_prompt_bar_config_as_user CONFIG_PATH
+# The config file is the user's, in a directory the user controls, and the
+# migration creates, chmods, chowns and renames a file there. Run as root it
+# would do each of those through whatever the user put at those names, so the
+# functions are handed to a shell running as the user instead.
+migrate_prompt_bar_config_as_user() {
+    run_user_command bash -c "
+        $(declare -f is_hex_color normalize_hex_color mix_hex_colors migrate_prompt_bar_config)
+        TARGET_UID=\"\$2\"
+        migrate_prompt_bar_config \"\$1\"
+    " _ "$1" "$TARGET_UID"
 }
 
 run_user_command() {
@@ -916,14 +976,19 @@ upgrade_successor_phase() {
         [ "$pid" = "$UPGRADE_PID" ] || phase=""
     fi
 
-    if [ "$phase" = "ready" ] || \
-        grep -q "IPC server listening" "${UPGRADE_LOG}" 2>/dev/null; then
+    if [ "$phase" = "ready" ] || upgrade_log_says "IPC server listening"; then
         printf 'ready\n'
-    elif [ "$phase" = "committed" ] || \
-        grep -q "handoff received" "${UPGRADE_LOG}" 2>/dev/null; then
+    elif [ "$phase" = "committed" ] || upgrade_log_says "handoff received"; then
         printf 'committed\n'
     fi
     return 0
+}
+
+# upgrade_log_says TEXT
+# Whether the successor's log contains TEXT. Root reads the log only while it
+# is a plain file.
+upgrade_log_says() {
+    regular_state_file "${UPGRADE_LOG}" && grep -q "$1" "${UPGRADE_LOG}" 2>/dev/null
 }
 
 # wait_for_upgrade_ready SECONDS
@@ -983,11 +1048,21 @@ spawn_upgrade_server() {
     # startup via rotate_if_oversized, and the --upgrade server mirrors its
     # tracing there too. So upgrade.log duplicates an already-bounded
     # stream — rotating it as well was evaluated and ruled a non-goal.
+    #
+    # It is truncated in place, as the user. A symlink or anything else that
+    # is not a plain file at the name is removed first: root following one
+    # here used to truncate its target and hand it to the user.
     UPGRADE_LOG="${STATE_DIR}/upgrade.log"
-    : > "${UPGRADE_LOG}" 2>/dev/null || UPGRADE_LOG=$(mktemp)
-    chmod 0600 "${UPGRADE_LOG}" 2>/dev/null || true
-    # The redirect is opened by the target user; chown so it can write.
-    chown "${TARGET_UID}:${TARGET_UID}" "${UPGRADE_LOG}" 2>/dev/null || true
+    if ! run_user_command sh -c '
+            umask 077
+            if [ -L "$1" ] || { [ -e "$1" ] && [ ! -f "$1" ]; }; then
+                rm -f -- "$1" || exit 1
+            fi
+            : > "$1" && chmod 0600 "$1"
+        ' _ "${UPGRADE_LOG}" 2>/dev/null; then
+        UPGRADE_LOG="$(run_user_command mktemp 2>/dev/null || true)"
+        [ -n "$UPGRADE_LOG" ] || UPGRADE_LOG="/dev/null"
+    fi
     # A status file left by the previous upgrade describes another process.
     rm -f "${STATE_DIR}/upgrade-status" 2>/dev/null || true
 
@@ -1062,6 +1137,16 @@ cleanup_upgrade_state() {
     # writing to it. This glob only clears the mktemp logs left behind by
     # packages that predate the fixed-name log.
     rm -f "${STATE_DIR}"/upgrade-log.* 2>/dev/null || true
+}
+
+# set_state_paths DIR
+# Point every per-user state path at DIR.
+set_state_paths() {
+    STATE_DIR="$1"
+    SOCK="${STATE_DIR}/server.sock"
+    DEFER_COLD_RESTART_FLAG="${STATE_DIR}/update-defer-cold-restart"
+    RESTART_REQUIRED_FLAG="${STATE_DIR}/update-restart-required"
+    SERVER_RUNTIME_GENERATION_FILE="${STATE_DIR}/server-runtime-generation"
 }
 
 # upgrade_running_server
@@ -1187,9 +1272,7 @@ upgrade_running_server() {
             echo ""
 
             if [ "$ORIGINAL_SERVER_ALIVE" = "1" ] && [ -f "$DEFER_COLD_RESTART_FLAG" ]; then
-                printf '' > "${RESTART_REQUIRED_FLAG}" 2>/dev/null || true
-                chmod 0600 "${RESTART_REQUIRED_FLAG}" 2>/dev/null || true
-                chown "${TARGET_UID}:${TARGET_UID}" "${RESTART_REQUIRED_FLAG}" 2>/dev/null || true
+                write_user_state_file "${RESTART_REQUIRED_FLAG}" || true
                 rm -f "${DEFER_COLD_RESTART_FLAG}" 2>/dev/null || true
                 SERVER_RESTART_DEFERRED=1
                 WORKSPACE_NOTES_CLEANUP_BLOCK_REASON="cold restart was deferred with an old server active."
@@ -1290,11 +1373,7 @@ case "$1" in
     configure)
         TARGET_UID="${PRIVILEGED_USER_UID:-$(id -u)}"
         XDG_DIR="/run/user/${TARGET_UID}"
-        STATE_DIR="/run/user/${TARGET_UID}/${APP_SLUG}"
-        SOCK="${STATE_DIR}/server.sock"
-        DEFER_COLD_RESTART_FLAG="${STATE_DIR}/update-defer-cold-restart"
-        RESTART_REQUIRED_FLAG="${STATE_DIR}/update-restart-required"
-        SERVER_RUNTIME_GENERATION_FILE="${STATE_DIR}/server-runtime-generation"
+        set_state_paths "/run/user/${TARGET_UID}/${APP_SLUG}"
         WORKSPACE_NOTES_CLEANUP_SAFE=0
         WORKSPACE_NOTES_CLEANUP_TARGET_KNOWN=1
         WORKSPACE_NOTES_CLEANUP_BLOCK_REASON="server lifecycle did not establish a safe cleanup point."
@@ -1303,11 +1382,20 @@ case "$1" in
         fi
 
         diagnose_beads_cli
-        ensure_state_dir
+        if ! ensure_state_dir && { [ -e "$STATE_DIR" ] || [ -L "$STATE_DIR" ]; }; then
+            # Not a directory of the user's own: a symlink, or someone else's.
+            # Root keeps out of it entirely. An empty private directory
+            # stands in, so the running server is not found there and is left
+            # alone; nothing below can then follow that path as root.
+            echo "  ⚠ ${STATE_DIR} is not a directory owned by the target user."
+            echo "    Leaving the running ${APP_DISPLAY_NAME} server untouched; remove it and reinstall."
+            UNSAFE_STATE_DIR_STAND_IN="$(mktemp -d)"
+            set_state_paths "$UNSAFE_STATE_DIR_STAND_IN"
+        fi
         probe_client_vulkan || true
         CONFIG_HOME="$(user_config_home || true)"
         if [ -n "$CONFIG_HOME" ]; then
-            migrate_prompt_bar_config "${CONFIG_HOME}/${APP_SLUG}/config.toml" || true
+            migrate_prompt_bar_config_as_user "${CONFIG_HOME}/${APP_SLUG}/config.toml" || true
         fi
         run_user_systemctl daemon-reload || true
         refresh_service_enablement || true
@@ -1431,6 +1519,9 @@ case "$1" in
         # terminal.pi_integration, so a second copy of that decision in this
         # root-run script could only drift from it.
 
+        if [ -n "${UNSAFE_STATE_DIR_STAND_IN:-}" ]; then
+            rmdir "$UNSAFE_STATE_DIR_STAND_IN" 2>/dev/null || true
+        fi
         ;;
 esac
 
