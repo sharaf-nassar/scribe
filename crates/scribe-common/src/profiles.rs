@@ -143,12 +143,24 @@ pub fn save_current_as_profile(name: &str) -> Result<String, ScribeError> {
     Ok(profile_name)
 }
 
+/// The config a stored profile applies as: the stored table held to every
+/// bound a config read from `config.toml` is held to.
+///
+/// `profiles.toml` is as hand-editable as `config.toml`, and a profile saved
+/// by an older build predates the bounds. A switch writes this over
+/// `config.toml` and hands it to the running window directly, so it is the one
+/// place a stored profile reaches the program without passing the loader.
+fn stored_profile(store: &ProfileStore, profile_name: &str) -> Result<ScribeConfig, ScribeError> {
+    let stored = store.profiles.get(profile_name).cloned().ok_or_else(|| {
+        ScribeError::ConfigError { reason: format!("profile not found: {profile_name}") }
+    })?;
+    Ok(stored.clamped())
+}
+
 pub fn switch_profile(name: &str) -> Result<ScribeConfig, ScribeError> {
     let profile_name = validate_profile_name(name)?;
     let mut store = load_profile_store()?;
-    let config = store.profiles.get(&profile_name).cloned().ok_or_else(|| {
-        ScribeError::ConfigError { reason: format!("profile not found: {profile_name}") }
-    })?;
+    let config = stored_profile(&store, &profile_name)?;
     save_config(&config)?;
     store.active_profile = profile_name;
     save_profile_store(&store)?;
@@ -190,4 +202,45 @@ pub fn import_profile(name: &str, path: &Path, activate: bool) -> Result<String,
     }
     save_profile_store(&store)?;
     Ok(profile_name)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{ProfileStore, stored_profile};
+    use crate::config::{FONT_SIZE_BOUND, STATUS_BAR_HEIGHT_BOUND};
+
+    // @lat: [[test#Test Harness#Config bounds#A stored profile is clamped when it is applied]]
+    #[test]
+    fn a_stored_profile_is_held_to_the_bounds_when_it_is_applied() {
+        let store: ProfileStore = toml::from_str(
+            r#"
+active_profile = "default"
+
+[profiles.default]
+
+[profiles.huge.appearance]
+font_size = 500.0
+status_bar_height = 500.0
+
+[profiles.huge.remote]
+port = 443
+"#,
+        )
+        .expect("profile store parses");
+
+        // The store itself keeps what the file said.
+        let raw = store.profiles.get("huge").expect("stored profile");
+        assert!(raw.appearance.font_size > FONT_SIZE_BOUND.max);
+
+        let applied = stored_profile(&store, "huge").expect("profile exists");
+        assert!((applied.appearance.font_size - FONT_SIZE_BOUND.max).abs() < f32::EPSILON);
+        assert!(
+            (applied.appearance.status_bar_height - STATUS_BAR_HEIGHT_BOUND.max).abs()
+                < f32::EPSILON
+        );
+        // What the runtime honours as given is not narrowed, as on any load.
+        assert_eq!(applied.remote.port, 443);
+
+        assert!(stored_profile(&store, "absent").is_err());
+    }
 }

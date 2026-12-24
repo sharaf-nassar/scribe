@@ -7878,6 +7878,12 @@ A file with every bounded value far above its range loads with each at its maxim
 
 The values the runtime acts on as given come through unchanged: a 60 s pulse, a 9000 s timeout, a year-long update interval, ports 80 and 443, a participant limit of 500. The two runtime floors apply: a 1 s update interval loads as 300 s and a negative state timeout as zero. A default config is unchanged by the clamp, and an unset prompt-bar size stays unset.
 
+### A stored profile is clamped when it is applied
+
+Switching to a stored profile applies it through the same bounds a config read from `config.toml` gets, so a hand-edited or older `profiles.toml` cannot put an out-of-range value into the running window.
+
+The store keeps what its file said; the config the switch writes and returns has an oversized font and status bar at their maximums, and a chosen port is left as written.
+
 ### An empty table equals the default
 
 Every config struct parsed from an empty table equals its `Default`, and a bare table header in the file changes nothing.
