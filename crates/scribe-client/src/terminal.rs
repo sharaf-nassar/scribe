@@ -461,7 +461,8 @@ impl DisplayOnlyTerminal {
     /// The bytes are parsed in steps short enough that ordinary output cannot
     /// fill the ring's headroom, and [`Self::settle_overflow`] counts the rows
     /// each step pushed past the configured scrollback. Away from a full ring
-    /// the whole frame is one step.
+    /// the whole frame is one step. A synchronized update is replayed inside
+    /// the step that ends it; [`Self::ring_limit_for_step`] makes room for it.
     pub fn advance_output(&mut self, bytes: &[u8]) -> FeedOutputResult {
         if !bytes.is_empty() {
             self.bump_content_revision();
@@ -469,10 +470,11 @@ impl DisplayOnlyTerminal {
         let mut needs_redraw = false;
         let mut rest = bytes;
         loop {
+            let limit = self.ring_limit_for_step();
             let (step, later) = rest.split_at(self.overflow_safe_len(rest.len()));
             self.output_processor.advance(&mut self.term, step);
             needs_redraw |= self.output_processor.sync_bytes_count() < step.len();
-            self.settle_scroll_overflow();
+            self.settle_scroll_overflow(limit);
             rest = later;
             if rest.is_empty() {
                 break;
@@ -512,6 +514,12 @@ impl DisplayOnlyTerminal {
     /// The eviction count moves by the oldest rows the replacement no longer
     /// holds, the same amount the scrolled anchor moves by. A reshaped grid
     /// re-wraps its rows, so no row count carries across it.
+    ///
+    /// Only the net change in size is visible here. A snapshot taken after the
+    /// server's own full ring evicted rows this client never parsed (a
+    /// reconnect after missed output) has the same size and different rows,
+    /// and nothing on the client can tell how many: anchors recorded before
+    /// such a rebuild are off by the rows missed.
     fn rebuild(&mut self, bytes: &[u8], columns: usize, lines: usize, kept_rows: usize) -> bool {
         let evicted_before = self.evictions.rows;
         let old_history = self.history_size();
@@ -566,7 +574,10 @@ impl DisplayOnlyTerminal {
     /// drops the selection under the same rule as [`Self::advance_output`].
     pub fn flush_parser_sync_timeout(&mut self, now: Instant) -> bool {
         if self.parser_sync_deadline().is_some_and(|deadline| deadline <= now) {
+            // The replay scrolls like any parse step, so it is counted like one.
+            let limit = self.ring_limit_for_step();
             self.output_processor.stop_sync(&mut self.term);
+            self.settle_scroll_overflow(limit);
             if !self.selection_dragging {
                 self.selection.clear();
             }
@@ -684,7 +695,7 @@ impl DisplayOnlyTerminal {
                     usize::try_from(rows.unsigned_abs()).unwrap_or(usize::MAX).min(end - start);
                 if rows > 0 {
                     self.term.grid_mut().scroll_up::<Color>(&region, positions);
-                    self.settle_scroll_overflow();
+                    self.settle_scroll_overflow(ring_capacity(self.scrollback_lines));
                 } else {
                     self.term.grid_mut().scroll_down(&region, positions);
                 }
@@ -728,7 +739,7 @@ impl DisplayOnlyTerminal {
         // A reflow can push rows past the configured scrollback. They are
         // trimmed like any overflow; a re-wrapped grid has no exact row count
         // to report, so a full ring is not treated as a lost count here.
-        self.settle_overflow();
+        self.settle_overflow(ring_capacity(self.scrollback_lines));
         self.bump_content_revision();
         self.selection.clear();
         self.make_content();
@@ -851,13 +862,52 @@ impl DisplayOnlyTerminal {
     /// character wrapping at the last column), so a step shorter than the room
     /// left in the ring cannot fill it. Only a stream of multi-row scroll
     /// sequences can, and [`Self::settle_overflow`] reports that.
+    ///
+    /// On the alternate screen the primary screen's history cannot be read and
+    /// may be full, and the step may leave the alternate screen part-way, so
+    /// the room is taken to be the bare headroom.
     fn overflow_safe_len(&self, len: usize) -> usize {
-        let room = ring_capacity(self.scrollback_lines).saturating_sub(self.history_size());
+        let room = if self.on_alt_screen() {
+            EVICTION_HEADROOM
+        } else {
+            ring_capacity(self.scrollback_lines).saturating_sub(self.history_size())
+        };
         len.min(room.saturating_sub(1).max(1))
+    }
+
+    fn on_alt_screen(&self) -> bool {
+        self.term.mode().contains(TermMode::ALT_SCREEN)
+    }
+
+    /// Make room for the step about to run and return the ring limit in force
+    /// for it.
+    ///
+    /// The parser holds a synchronized update back and replays all of it in
+    /// the step that ends it, so that one step can scroll a row per held byte
+    /// on top of its own. The ring is widened by the held byte count for that
+    /// step, up to `scrollback + screen` rows: a replay that scrolls more than
+    /// that has pushed every row an anchor could name out of the ring anyway,
+    /// so retiring the anchors is then exact, not a fallback.
+    ///
+    /// On the alternate screen nothing is widened: the primary grid is out of
+    /// reach there. A replay that leaves the alternate screen and then scrolls
+    /// more than the headroom is the one case left to
+    /// [`Self::forget_row_positions`].
+    fn ring_limit_for_step(&mut self) -> usize {
+        let ring = ring_capacity(self.scrollback_lines);
+        let held = self.output_processor.sync_bytes_count();
+        if held == 0 || self.on_alt_screen() {
+            return ring;
+        }
+        let every_row = self.scrollback_lines.saturating_add(self.term.screen_lines());
+        let limit = ring.saturating_add(held.min(every_row));
+        self.term.grid_mut().update_history(limit);
+        limit
     }
 
     /// Trim the ring back to the configured scrollback after a step that may
     /// have scrolled rows into it, counting the rows that left the top.
+    /// `limit` is the ring limit that was in force for the step.
     ///
     /// Returns `true` when the ring was full: it may then have evicted rows
     /// before this trim could count them.
@@ -866,25 +916,52 @@ impl DisplayOnlyTerminal {
     /// are relative to the live screen and this trim never leaves fewer rows
     /// of history than the step began with, so every selected line is still
     /// addressable, and a drag in progress survives streaming output.
-    fn settle_overflow(&mut self) -> bool {
+    fn settle_overflow(&mut self, limit: usize) -> bool {
+        // The alternate grid keeps no history, and must never be given a limit.
+        let full = !self.on_alt_screen() && self.trim_to_scrollback(limit);
+        self.clamp_to_history();
+        full
+    }
+
+    fn trim_to_scrollback(&mut self, limit: usize) -> bool {
         let scrollback = self.scrollback_lines;
         let before = self.history_size();
-        if before <= scrollback {
-            return false;
-        }
-        let ring = ring_capacity(scrollback);
         let grid = self.term.grid_mut();
-        grid.update_history(scrollback);
-        grid.update_history(ring);
+        if before > scrollback {
+            grid.update_history(scrollback);
+        }
+        // Also undoes a widening no overflow followed.
+        grid.update_history(ring_capacity(scrollback));
         self.count_evicted(before.saturating_sub(self.history_size()));
-        before >= ring
+        before >= limit
+    }
+
+    /// Pull the viewport and the vi cursor back inside the history.
+    ///
+    /// Alacritty clamps both to the ring limit, which here is larger than the
+    /// history the trim leaves. A scroll while the viewport is scrolled up
+    /// raises the display offset by the rows scrolled, and carries a vi cursor
+    /// at the top of the viewport with it; neither may end up above the
+    /// oldest row, where there is nothing to show or to move over.
+    fn clamp_to_history(&mut self) {
+        let excess = self.display_offset().saturating_sub(self.history_size());
+        if excess > 0 {
+            let back = grid_i32(excess).saturating_neg();
+            self.term.grid_mut().scroll_display(Scroll::Delta(back));
+            self.bump_content_revision();
+        }
+        let oldest = self.term.grid().topmost_line();
+        let cursor = &mut self.term.vi_mode_cursor.point;
+        if cursor.line < oldest {
+            cursor.line = oldest;
+        }
     }
 
     /// [`Self::settle_overflow`] after a scroll whose row count is exact
     /// unless the ring filled, in which case every recorded position is
     /// retired ([`Self::forget_row_positions`]).
-    fn settle_scroll_overflow(&mut self) {
-        if self.settle_overflow() {
+    fn settle_scroll_overflow(&mut self, limit: usize) {
+        if self.settle_overflow(limit) {
             self.forget_row_positions();
         }
     }
@@ -2336,6 +2413,144 @@ mod tests {
         assert_eq!(terminal.history_size(), 8);
         marks.settle_evictions(session, terminal.evictions());
         assert!(marks.marks(session).is_empty(), "a mark survived an eviction of unknown size");
+    }
+
+    const BEGIN_SYNC: &str = "\x1b[?2026h";
+    const END_SYNC: &str = "\x1b[?2026l";
+
+    /// `count` numbered lines, each ended by a line feed, starting at `first`.
+    fn numbered_lines(first: usize, count: usize) -> String {
+        let mut lines =
+            (first..first + count).map(|n| format!("l{n:04}")).collect::<Vec<_>>().join("\r\n");
+        lines.push_str("\r\n");
+        lines
+    }
+
+    /// A 20x4 grid whose 2000-row ring is full, with a mark on its cursor row.
+    fn full_ring_with_a_mark() -> (DisplayOnlyTerminal, PromptMarks, SessionId, String) {
+        let mut terminal = DisplayOnlyTerminal::with_scrollback(20, 4, 2000);
+        terminal.feed_output(numbered_lines(1, 2100).as_bytes());
+        terminal.feed_output(b"prompt");
+        assert_eq!(terminal.history_size(), 2000);
+        let mut marks = PromptMarks::new();
+        let session = SessionId::new();
+        marks.record(session, PromptMarkKind::PromptStart, None, terminal.prompt_anchor());
+        let marked = marks.marks(session)[0].abs_pos;
+        let text = text_at_abs(&mut terminal, marked);
+        assert_eq!(text, "prompt");
+        (terminal, marks, session, text)
+    }
+
+    /// Where the one surviving mark sits after settling, and the text there.
+    fn settled_mark(
+        terminal: &mut DisplayOnlyTerminal,
+        marks: &mut PromptMarks,
+        session: SessionId,
+    ) -> Option<String> {
+        marks.settle_evictions(session, terminal.evictions());
+        let row = marks.marks(session).first()?.abs_pos;
+        Some(text_at_abs(terminal, row))
+    }
+
+    // @lat: [[test#GPUI Terminal Viewport#A synchronized update is counted through a full ring]]
+    #[gpui::test]
+    fn a_synchronized_update_is_counted_through_a_full_ring() {
+        let (mut terminal, mut marks, session, text) = full_ring_with_a_mark();
+        let before = terminal.evictions().rows;
+        // The parser holds the update back and replays all 600 lines in the
+        // step that ends it: more rows than the ring's headroom in one step.
+        let update = format!("\r\n{BEGIN_SYNC}{}{END_SYNC}", numbered_lines(3000, 599));
+        terminal.feed_output(update.as_bytes());
+        assert_eq!(terminal.history_size(), 2000);
+        assert_eq!(terminal.evictions().rows, before + 600);
+        assert_eq!(settled_mark(&mut terminal, &mut marks, session), Some(text));
+    }
+
+    // @lat: [[test#GPUI Terminal Viewport#A synchronized update is counted through a full ring]]
+    #[gpui::test]
+    fn a_step_that_leaves_the_alternate_screen_is_counted() {
+        let (mut terminal, mut marks, session, text) = full_ring_with_a_mark();
+        let before = terminal.evictions().rows;
+        terminal.feed_output(b"\x1b[?1049h");
+        // One short frame that returns to the primary screen and then scrolls
+        // 600 rows through its full ring. Sized by the alternate screen's empty
+        // history, it would be parsed in a single step.
+        let frame = format!("\x1b[?1049l{}", "\n".repeat(600));
+        terminal.feed_output(frame.as_bytes());
+        assert_eq!(terminal.evictions().rows, before + 600);
+        assert_eq!(settled_mark(&mut terminal, &mut marks, session), Some(text));
+    }
+
+    // @lat: [[test#GPUI Terminal Viewport#A synchronized update is counted through a full ring]]
+    #[gpui::test]
+    fn an_update_larger_than_the_ring_retires_the_marks_it_evicted() {
+        let mut terminal = small_ring_with_numbered_lines(40);
+        let mut marks = PromptMarks::new();
+        let session = SessionId::new();
+        marks.record(session, PromptMarkKind::PromptStart, None, terminal.prompt_anchor());
+        // Six hundred lines through a ring of eight rows under a four-row
+        // screen: the marked row is long gone, whatever the exact count.
+        let update = format!("\r\n{BEGIN_SYNC}{}{END_SYNC}", numbered_lines(3000, 599));
+        terminal.feed_output(update.as_bytes());
+        assert_eq!(terminal.history_size(), 8);
+        assert_eq!(settled_mark(&mut terminal, &mut marks, session), None);
+    }
+
+    // @lat: [[test#GPUI Terminal Viewport#A timed-out synchronized update is trimmed and counted]]
+    #[gpui::test]
+    fn a_timed_out_synchronized_update_is_trimmed_and_counted() {
+        let (mut terminal, mut marks, session, text) = full_ring_with_a_mark();
+        let before = terminal.evictions().rows;
+        // The update never ends; its bytes are replayed when it times out.
+        let update = format!("\r\n{BEGIN_SYNC}{}", numbered_lines(3000, 599));
+        terminal.feed_output(update.as_bytes());
+        assert_eq!(
+            terminal.evictions().rows,
+            before + 1,
+            "only the line feed ahead of it scrolled"
+        );
+        let later = Instant::now() + std::time::Duration::from_secs(1);
+        assert!(terminal.flush_parser_sync_timeout(later));
+        assert_eq!(terminal.history_size(), 2000, "the replay left rows over the configured size");
+        assert_eq!(terminal.scroll_metrics().history_size, 2000);
+        assert_eq!(terminal.evictions().rows, before + 600);
+        assert_eq!(settled_mark(&mut terminal, &mut marks, session), Some(text));
+
+        // The same with no scrollback at all.
+        let mut bare = DisplayOnlyTerminal::with_scrollback(20, 4, 0);
+        bare.feed_output(format!("{BEGIN_SYNC}{}", numbered_lines(1, 100)).as_bytes());
+        assert!(bare.flush_parser_sync_timeout(later));
+        assert_eq!(bare.history_size(), 0);
+    }
+
+    // @lat: [[test#GPUI Terminal Viewport#The viewport and the vi cursor stay inside the history]]
+    #[gpui::test]
+    fn the_viewport_and_the_vi_cursor_stay_inside_the_history() {
+        // A vi cursor at the top of a viewport scrolled to the oldest row.
+        let mut terminal = small_ring_with_numbered_lines(40);
+        terminal.toggle_vi_mode();
+        terminal.scroll(Scroll::Top);
+        terminal.vi_motion(ViMotion::High);
+        let oldest = |grid: &DisplayOnlyTerminal| -grid_i32(grid.history_size());
+        assert_eq!(vi_mode::vi_cursor(&terminal.term).row, oldest(&terminal));
+        // Output scrolls through the full ring. Alacritty carries the viewport
+        // and the cursor up with it, into rows the trim then drops.
+        terminal.feed_output(b"\r\nmore\r\nrows\r\nhere");
+        assert_eq!(terminal.history_size(), 8);
+        assert_eq!(vi_mode::vi_cursor(&terminal.term).row, oldest(&terminal));
+        assert_eq!(terminal.display_offset(), 8);
+        // The cursor is on a painted row and can move.
+        terminal.vi_motion(ViMotion::Right);
+        assert!(terminal.content().vi_cursor.is_some());
+
+        // A scroll inside a region that does not start at the top row adds no
+        // history, but still raises the offset of a scrolled viewport.
+        let mut region = small_ring_with_numbered_lines(40);
+        region.scroll(Scroll::Top);
+        assert_eq!(region.display_offset(), 8);
+        region.feed_output(b"\x1b[2;4r\x1b[4;1H\n\n\n");
+        assert_eq!(region.history_size(), 8);
+        assert!(region.display_offset() <= region.history_size(), "the viewport left the history");
     }
 
     // @lat: [[test#GPUI Terminal Viewport#A live drag survives output through a full ring]]

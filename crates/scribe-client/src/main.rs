@@ -3942,7 +3942,9 @@ impl TerminalView {
     fn sync_ime(&mut self, frame: &FrameSnapshot, cx: &mut Context<Self>) -> ImePaint {
         // Read off the published projection rather than the grid: this runs on
         // every paint, and a paint must never queue behind a VTE parse.
-        let placement = frame.focused_frame().map(|focused| focused.cursor);
+        let focused = frame.focused_frame();
+        let placement = focused.map(|focused| focused.cursor);
+        let evictions = focused.map(|focused| focused.evictions);
         // A composition belongs to the owner it started under: a dialog or the
         // find field opening mid-composition must not leave it painted at the
         // shell cursor.
@@ -3950,6 +3952,11 @@ impl TerminalView {
         let preedit = self.ime.update(cx, |ime, _| {
             if owner_changed {
                 ime.clear();
+            }
+            // Rows the full ring evicted since the last frame moved every
+            // absolute row; a composition in flight follows its own.
+            if let Some(evictions) = evictions {
+                ime.settle_evictions(evictions.grid, evictions.rows);
             }
             if let Some(placement) = placement {
                 ime.set_anchor(placement.abs_row, placement.col);
@@ -23162,6 +23169,42 @@ mod tests {
 
     fn composing(window: WindowHandle<SuspendRouterProbe>, cx: &mut gpui::TestAppContext) -> bool {
         with_view(window, cx, |view, view_cx| view.ime.read(view_cx).is_composing())
+    }
+
+    /// The frame a paint would capture with `session`'s pane focused.
+    fn frame_of(view: &TerminalView, session: SessionId) -> FrameSnapshot {
+        let frames = view.pane_frame(session).map(|frame| (session, frame)).into_iter().collect();
+        FrameSnapshot { focused: Some(session), frames }
+    }
+
+    // @lat: [[client#GPUI Client Spike#GPUI IME Composition#A composition follows its row through evictions]]
+    #[gpui::test]
+    fn the_paint_pass_settles_a_composition_against_evictions(cx: &mut gpui::TestAppContext) {
+        let backend = suspend_test_backend();
+        let session = focused_test_session(&backend);
+        let window = suspend_test_window(cx, &backend);
+        // Fill the pane's ring, so that every further row evicts one.
+        let rows = with_view(window, cx, |view, view_cx| {
+            let pane = view.pane_for(session).unwrap();
+            let rows = pane.with_terminal(|terminal| {
+                let filler = "line\r\n".repeat(12_000);
+                terminal.feed_output(filler.as_bytes());
+                terminal.evictions().rows
+            });
+            view.sync_ime(&frame_of(view, session), view_cx);
+            rows.unwrap()
+        });
+        assert!(rows > 0, "the ring is full");
+        mark_preedit(window, cx);
+        let (before, after) = with_view(window, cx, |view, view_cx| {
+            let started =
+                view.sync_ime(&frame_of(view, session), view_cx).preedit.unwrap().start_row;
+            // Five rows scroll through the full ring while the composition is held.
+            let pane = view.pane_for(session).unwrap();
+            pane.with_terminal(|terminal| terminal.feed_output(b"a\r\nb\r\nc\r\nd\r\ne\r\n"));
+            (started, view.sync_ime(&frame_of(view, session), view_cx).preedit.unwrap().start_row)
+        });
+        assert_eq!(after + 5, before, "the composition stayed on a row that moved");
     }
 
     // @lat: [[test#GPUI Client Headless Suites#GPUI Negotiated Keyboard Routing#A composition ends with the owner it started under]]

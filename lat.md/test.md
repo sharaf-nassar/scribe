@@ -7492,6 +7492,22 @@ A second prompt lands in the same space as the first, and the first mark is reti
 
 A run of whole-screen scroll sequences fills the ring inside one parse step, so rows leave before they can be counted. The marks recorded before it are all retired.
 
+### A synchronized update is counted through a full ring
+
+A 600-line synchronized update is replayed through a full 2000-row ring in the one step that ends it. The count is exact and a mark recorded before it is still on its row.
+
+The same holds for a short frame that leaves the alternate screen and then scrolls 600 rows. An update larger than the whole ring retires the marks it evicted, which pins the fallback: marks are dropped, never misplaced.
+
+### A timed-out synchronized update is trimmed and counted
+
+An update that never ends is replayed when it times out. The history is back at the configured size afterwards, with or without scrollback, and the rows it pushed out are counted.
+
+### The viewport and the vi cursor stay inside the history
+
+With the viewport scrolled to the oldest row and the vi cursor on it, output through a full ring leaves both on the oldest surviving row, and the cursor can still move.
+
+A scroll inside a region below the top row does not push the display offset past the history.
+
 ### A live drag survives output through a full ring
 
 A selection being dragged while output streams through a full ring keeps its range: the counted trim does not clear it the way an explicit trim does.
