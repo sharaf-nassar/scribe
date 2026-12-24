@@ -189,8 +189,8 @@ pub(super) fn guard(msg: &ClientMessage) -> Guard {
         // workspace's Beads board, and a new workspace for it. A desktop that
         // lost its window drops every reply to these unread, so it loses
         // nothing. `RequestSnapshot`'s own check is the connection's
-        // attachment to the session, which such a peer keeps until the new
-        // controller attaches the session itself.
+        // attachment to the session, which such a peer still has until its
+        // sinks are taken out, a step behind the change to the share.
         ClientMessage::CloseWorkspace { .. }
         | ClientMessage::MoveSession { .. }
         | ClientMessage::ReportWorkspaceTree { .. }

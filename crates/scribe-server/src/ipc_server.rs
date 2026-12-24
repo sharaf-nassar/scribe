@@ -4757,6 +4757,25 @@ fn welcome_message(
     }
 }
 
+/// Tell each connection a takeover displaced who holds its window now, and
+/// take its sinks out as its own disconnect would.
+///
+/// A displaced client freezes on the notice and expects no more output, and a
+/// session the new controller never attaches (a background tab) would
+/// otherwise go on streaming to it, and stay attached to it, until it hung
+/// up. It gets the window back by dialling again, which attaches from
+/// nothing.
+async fn release_displaced(
+    server: &IpcServerState,
+    displaced: &[SharedWriter],
+    controller: &ControllerIdentity,
+) {
+    for displaced_writer in displaced {
+        send_message(displaced_writer, &controller.window_taken_over()).await;
+        detach_sessions(&server.live_sessions, displaced_writer).await;
+    }
+}
+
 async fn handle_client_hello(
     claim: HelloClaim<'_>,
     server: &IpcServerState,
@@ -4788,13 +4807,7 @@ async fn handle_client_hello(
             // is the only takeover side effect outside the claim lock; capability bits
             // and controller identity rebound atomically in `resolve_and_register_claim`.
             // so no stale clipboard-gating or policy state can survive the swap.
-            // The clipboard-bridge routing then follows automatically — the new
-            // controller's AttachSessions re-points each session's client writer,
-            // and the displaced clients' later disconnect can no longer detach them
-            // (see `detach_sessions`' ptr-eq guard).
-            for displaced_writer in &displaced {
-                send_message(displaced_writer, &claim.controller.window_taken_over()).await;
-            }
+            release_displaced(server, &displaced, claim.controller).await;
 
             if !other_windows.is_empty() {
                 info!(%window_id, other_count = other_windows.len(), "Welcome includes other_windows — client will spawn additional processes");
@@ -5298,10 +5311,10 @@ fn release_window_if_owned(
 /// identity token (same `Arc::ptr_eq` test as [`release_window_if_owned`] and
 /// [`detach_sessions`]), so a connection that a takeover displaced — its window
 /// re-bound to another controller under the claim lock — fails this and is barred
-/// from mutating the window or re-attaching its sessions, even though it is
-/// still attached to every session the new controller has not attached over
-/// (the takeover re-binds the window; only an attach replaces a sink). A local
-/// Unix-socket
+/// from mutating the window or re-attaching its sessions. Its sinks are taken
+/// out right after the re-bind ([`release_displaced`]), not under the same
+/// lock, so for that moment it is still attached to the window's sessions and
+/// this check is what refuses it. A local Unix-socket
 /// client is always its own window's registered controller (a local no-takeover
 /// claim assigns a *different* window rather than displacing one), so this is a
 /// no-op for the local path; a `LostControl` reconnect (never registered) also
@@ -5766,8 +5779,9 @@ async fn detach_client_window(
 
 /// Clear any liveness binding before its owning local controller disconnects.
 ///
-/// A connection a takeover displaced stays attached to every session the new
-/// controller has not attached over, so prove this writer is still the local
+/// Being attached is not being the owner: a guest of a shared window is
+/// attached too, and a connection a takeover displaced is for the moment
+/// before its sinks are taken out. So prove this writer is still the local
 /// single-controller owner before clearing. A remote or shared connection
 /// fails that proof and sees no liveness frame.
 async fn clear_focused_issues_for_disconnect(
@@ -5935,13 +5949,13 @@ async fn dispatch_message(mut msg: ClientMessage, context: &mut ClientDispatchCo
     {
         *env_envelope_id = None;
     }
-    // Feature 013 takeover authorization: a takeover re-binds the window, and a
-    // displaced connection's sink leaves a session only when the new controller
-    // attaches it. Until then, and for a session the controller never attaches,
-    // the per-session attach check alone would still let the displaced
-    // connection mutate the window it lost
-    // (KeyInput/Resize/CloseSession/CloseWindow/FocusChanged) or read its
-    // scrollback (SearchRequest). Bar those unless this connection is STILL the
+    // Feature 013 takeover authorization: a takeover re-binds the window under
+    // the share lock and takes the displaced connection's sinks out after it.
+    // In between, the per-session attach check alone would still let the
+    // displaced connection mutate the window it lost
+    // (KeyInput/Resize/CloseSession/FocusChanged) or read its scrollback
+    // (SearchRequest), and `CloseWindow` and `CreateSession` name no session
+    // for an attach check to refuse at any time. Bar those unless this connection is STILL the
     // window's registered controller; local clients always are. `AttachSessions` is guarded in
     // `filter_attachable_sessions`.
     let shares = &context.server.window_shares;
@@ -7883,10 +7897,10 @@ fn sever_moved_session_routes<'a>(
         for (writer, _) in viewers {
             sinks.detach(writer);
         }
-        // A sink that is left belongs to no participant of either window: a
-        // connection a takeover displaced, which the new controller never
-        // attached over. It keeps its output, as before, and loses the
-        // attachment with everyone else's.
+        // A sink that is left belongs to no participant of either window.
+        // None should be: whatever removes a connection from its share takes
+        // its sinks out too. If one is, it loses the attachment here with
+        // everyone else's.
         sinks.revoke_all();
     }
     lock_resize_pacer(&session.resize_pacer).discard_pending();
@@ -15927,9 +15941,9 @@ mod tests {
             decision: scribe_common::protocol::ClipboardDecision::AlwaysAllow,
         };
 
-        // The peer attached the session while it held the window and nothing
-        // has attached over it since, so it is attached still; the window's
-        // share no longer has the peer.
+        // The peer attached the session while it held the window and its
+        // sinks have not been taken out yet, as in the moment after a
+        // takeover re-binds the share; the share no longer has the peer.
         let (peer, _peer_client) = ci_test_writer();
         attach_alongside(&fixture.server.live_sessions, fixture.left_session, &peer).await;
         assert!(session_attached(&fixture.server.live_sessions, fixture.left_session, &peer).await);

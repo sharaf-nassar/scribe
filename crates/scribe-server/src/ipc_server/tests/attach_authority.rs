@@ -178,10 +178,10 @@ async fn a_creator_that_lost_its_window_is_not_left_attached_to_what_it_created(
 }
 
 /// A re-home ends the attachment of every sink left on the moved session, not
-/// only the participants' it removes. A connection a takeover displaced keeps
-/// its sink on a session the new controller never attached; when that session
-/// moves to another window the sink stays, as it did, and the connection is
-/// no longer attached to it.
+/// only the participants' it removes. No sink should belong to a connection
+/// outside both windows, since whatever removes a connection from its share
+/// takes its sinks out; this is the backstop for one that does. The sink
+/// stays, and its connection is no longer attached.
 #[tokio::test]
 async fn a_rehome_ends_the_attachment_of_a_sink_no_participant_owns() {
     let mut fixture = transfer_fixture([None, None]).await;
@@ -195,4 +195,62 @@ async fn a_rehome_ends_the_attachment_of_a_sink_no_participant_owns() {
 
     assert!(has_sink(&fixture.server, id, &displaced).await, "only participants are detached");
     assert!(!session_attached(&fixture.server.live_sessions, id, &displaced).await);
+}
+
+/// A takeover takes the displaced connection's sinks out, as its own
+/// disconnect would. It used to leave them: a session the new controller
+/// never attached, a background tab, went on streaming to the connection that
+/// had lost the window, and stayed attached to it, until it hung up.
+// @lat: [[server#Server#Sessions#Detach and Reattach#Attachment is read from the sink set]]
+#[tokio::test]
+async fn a_takeover_detaches_the_displaced_connection_from_every_session() {
+    let mut fixture = transfer_fixture([None, None]).await;
+    let (server, window) = (fixture.server.clone(), fixture.source_window);
+    let sessions = [fixture.left_session, fixture.right_session];
+    let take = |controller| HelloClaim {
+        requested_window_id: Some(window),
+        intent: ClaimIntent::Takeover,
+        terminal_images: TerminalImageCapabilities::default(),
+        controller,
+    };
+
+    let (peer, _peer_client) = ci_test_writer();
+    let remote = ControllerIdentity::Remote { device_name: "peer".to_owned() };
+    assert_eq!(handle_client_hello(take(&remote), &server, &peer).await, window);
+
+    let notice = next_frame(&mut fixture.client_read, "the takeover notice").await;
+    assert!(matches!(notice, ServerMessage::WindowTakenOver { .. }), "{notice:?}");
+    for id in sessions {
+        assert!(!has_sink(&server, id, &fixture.writer).await, "the displaced sink stayed");
+        assert!(!session_attached(&server.live_sessions, id, &fixture.writer).await);
+    }
+
+    // The new controller attaches one session and leaves the other alone.
+    let mut controller = ClientDispatchContext {
+        server: &server,
+        writer: &peer,
+        window_id: window,
+        is_remote: true,
+    };
+    handle_attach_sessions(&sessions[..1], &[], &mut controller).await;
+    assert!(session_attached(&server.live_sessions, sessions[0], &peer).await);
+
+    // The owner takes the window back on a new connection and attaches as
+    // any connection does; the peer is detached in its turn.
+    let (owner, _owner_client) = ci_test_writer();
+    assert_eq!(
+        handle_client_hello(take(&ControllerIdentity::Local), &server, &owner).await,
+        window
+    );
+    assert!(!has_sink(&server, sessions[0], &peer).await);
+    let mut reclaimed = ClientDispatchContext {
+        server: &server,
+        writer: &owner,
+        window_id: window,
+        is_remote: false,
+    };
+    handle_attach_sessions(&sessions, &[], &mut reclaimed).await;
+    for id in sessions {
+        assert!(session_attached(&server.live_sessions, id, &owner).await);
+    }
 }
