@@ -648,3 +648,35 @@ async fn a_remote_controllers_always_allow_is_an_allow_once() {
     .await;
     assert_eq!(next, Some(true), "the peer's \"always\" outlived the request it answered");
 }
+
+/// A handoff carries the cell size last applied, not the one last reported.
+/// The successor answers `CSI 14 t` from what it is handed, and the PTY it
+/// inherits keeps the winsize of the last applied resize, so a report that
+/// was recorded and never applied must not travel: here an attach that named
+/// cells and no grid.
+#[tokio::test]
+async fn a_handoff_carries_the_applied_cell_size_not_an_unapplied_report() {
+    let fixture = transfer_fixture([None, None]).await;
+    let (id, live_sessions) = (fixture.left_session, &fixture.server.live_sessions);
+    let applied = TerminalSize { cols: 100, rows: 30, cell_width: 9, cell_height: 18 };
+    apply_session_resize(id, applied, live_sessions).await;
+    let cells_only = TerminalSize { cols: 0, rows: 0, cell_width: 11, cell_height: 23 };
+    drop(
+        live_sessions.write().await.get_mut(&id).unwrap().prepare_attach_data(id, Some(cells_only)),
+    );
+    {
+        let sessions = live_sessions.read().await;
+        let reported = (sessions[&id].meta.cell_width, sessions[&id].meta.cell_height);
+        assert_eq!(reported, (11, 23), "the report was not recorded");
+    }
+
+    let (handed, _fds) = serialize_live_for_handoff(live_sessions).await;
+    let session = handed.iter().find(|session| session.session_id == id).expect("handed off");
+    assert_eq!((session.cell_width, session.cell_height), (9, 18));
+    let pty = rustix::termios::tcgetwinsize(fixture.slaves.first().unwrap()).unwrap();
+    assert_eq!(
+        (pty.ws_xpixel / pty.ws_col, pty.ws_ypixel / pty.ws_row),
+        (session.cell_width, session.cell_height),
+        "the cells handed off are not the PTY's"
+    );
+}

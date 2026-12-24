@@ -15220,7 +15220,7 @@ impl LiveSession {
     /// handoff walk can await the Term and image-seam locks with the registry
     /// guard already released.
     fn stage_for_handoff(&self, session_id: SessionId) -> StagedHandoffSession {
-        let handoff = self.meta.to_handoff(HandoffIdentity {
+        let mut handoff = self.meta.to_handoff(HandoffIdentity {
             session_id,
             workspace_id: self.workspace_id,
             child_pid: self.child_pid,
@@ -15228,6 +15228,17 @@ impl LiveSession {
             env_window_id: self.env_window_id,
             env_envelope_id: self.env_envelope_id.clone(),
         });
+        // The cell size the successor starts from is the one last APPLIED,
+        // which the grid observer holds, not the one last reported, which
+        // `meta` holds. The successor seeds its own observer from this and
+        // answers `CSI 14 t` from that, while the PTY it inherits still
+        // carries the winsize of the last applied resize. A report that was
+        // recorded and never applied (a resize a phone's override deferred,
+        // an attach that named cells and no grid) would otherwise make the
+        // two disagree from the successor's first reply on.
+        let applied = self.handles.grid_observer.observation();
+        handoff.cell_width = applied.cell_width_pixels;
+        handoff.cell_height = applied.cell_height_pixels;
         (
             handoff,
             Arc::clone(&self.handles.term),

@@ -120,7 +120,8 @@ impl SessionMeta {
 
     /// This session's handoff record, before the handoff walk fills in the
     /// grid size, replay and image state it reads under the session's own
-    /// locks.
+    /// locks, and replaces the cell size written here, the last one reported,
+    /// with the last one applied.
     ///
     /// The legacy Codex label mirrors the task label for older receivers, and
     /// the provider hint carries the effective provider so it survives the AI
