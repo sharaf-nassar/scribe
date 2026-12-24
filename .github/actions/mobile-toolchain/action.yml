@@ -24,9 +24,13 @@ runs:
         channel: stable
         cache: true
 
+    # The app's own rust-toolchain.toml names no components, and it is the
+    # one in force inside apps/mobile/rust, so the lint tools are asked for
+    # here.
     - uses: dtolnay/rust-toolchain@79536f047a033aa558f358128a1e991ee36b3583 # 1.95.0
       with:
         targets: aarch64-linux-android
+        components: clippy, rustfmt
 
     - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
       with:

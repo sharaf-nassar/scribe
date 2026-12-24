@@ -315,10 +315,25 @@ request or a push to `main` that touches the same inputs it analyzes the app,
 runs its tests and runs the build script with `SCRIBE_ANDROID_DEV_BUILD=1`:
 the same build and page-size check without the key, the signer check or any
 output. Without it the app would first be built at tag time, where a failure
-stops the desktop release too. It also regenerates the phone interface and
-fails if the committed output differs, and runs the tests of the app's Rust
-side, which is its own Cargo workspace that the repository's tests never
-reach.
+stops the desktop release too. It also regenerates both of the app's
+committed generators' output, the phone interface and the bridge to the app's
+Rust side, and fails if either differs from what is committed. A stale bridge
+compiles: its encoders end in `unimplemented!` and write fields one by one, so
+it panics or leaves a field out the first time a phone is sent what it lacks.
+The bridge's generator is built from source at a pinned version with the
+`cargo-expand` it calls, and the two binaries are cached under a key naming
+both versions; left alone the generator installs the newest `cargo-expand`,
+which needs a newer Rust than the app's.
+
+The app's Rust side is its own Cargo workspace, which the repository's
+format, lint and test runs never reach, so the same job runs `cargo fmt
+--check`, `cargo clippy -D warnings` and the tests on it. Its lint table in
+`apps/mobile/rust/Cargo.toml` is the workspace's panic-preventing subset
+(`unwrap_used`, `expect_used`, `panic`, `indexing_slicing`, `todo`,
+`unimplemented`), and the root `clippy.toml` applies to it as to any crate
+below it. The generated `frb_generated.rs` is exempt from both tools on its
+`mod` line in `apps/mobile/rust/src/lib.rs`, because the generator formats it
+its own way and unwraps freely.
 
 No workflow builds the iPhone app. That needs a Mac, a job that compiled it
 and ran its simulator tests took half an hour of one on every change to the
@@ -331,7 +346,7 @@ does ship one.
 
 New Rust lint suppressions are blocked by a committed baseline so contributors must fix the underlying warning instead of adding `#[allow]` or `#[expect]`.
 
-`tools/check-no-new-lint-suppressions.sh` scans the staged, working, or CI target tree and compares the discovered suppression inventory against `tools/lint-suppressions-allowlist.txt`. That keeps the repo's narrowly scoped unavoidable suppressions explicit while rejecting any drift. The guard runs in pre-commit, `just lint-suppressions`, and the normal pull-request quality workflow. `third_party/` is pruned from the scan so vendored upstream suppressions do not need allowlist entries. The two `flutter_rust_bridge` generated binding files under `apps/mobile/` and the spike are allowlisted by their canonical header because codegen rewrites that header on every run; the allowlist key is the whitespace-stripped attribute, not the displayed text.
+`tools/check-no-new-lint-suppressions.sh` scans the staged, working, or CI target tree and compares the discovered suppression inventory against `tools/lint-suppressions-allowlist.txt`. That keeps the repo's narrowly scoped unavoidable suppressions explicit while rejecting any drift. The guard runs in pre-commit, `just lint-suppressions`, and the normal pull-request quality workflow. `third_party/` is pruned from the scan so vendored upstream suppressions do not need allowlist entries. The two `flutter_rust_bridge` generated binding files under `apps/mobile/` and the spike are allowlisted by their canonical header because codegen rewrites that header on every run; the allowlist key is the whitespace-stripped attribute, not the displayed text. The app's `lib.rs` carries one more entry, on the `mod` line of that generated file, for the lints its own crate's table and the root `clippy.toml` add.
 
 In `--working-tree` mode, `git worktree list --porcelain` resolves every other linked worktree of the repo (such as an implement-ready task checkout under `.worktrees/`) and prunes those paths from the walk, since a sibling worktree's own tracked source is not part of this working tree's suppression inventory. Staged and range scans already exclude other worktrees because `git checkout-index` and `git archive` only ever materialize tracked content for the target ref, so this pruning is `--working-tree`-only. `tools/check-no-new-lint-suppressions-tests.sh` (run via `just lint-suppressions-tests`, and by the Quality workflow's lint-suppression job) is the regression coverage: it builds an isolated fixture repo with a nested linked worktree to prove that worktree's suppressions are ignored while a real new suppression in tracked source is still rejected.
 

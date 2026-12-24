@@ -767,15 +767,14 @@ impl RemoteSession {
             let ids = chunk.to_vec();
             let previews =
                 self.request(async { self.observer.lock().await.previews(ids).await }).await?;
-            for preview in previews {
-                if cache.get(&preview.session_id) != Some(&preview.frame) {
-                    cache.insert(preview.session_id.clone(), preview.frame.clone());
-                    changed.push(PanePreview {
+            changed.extend(
+                previews.into_iter().filter(|preview| newly_shown(&mut cache, preview)).map(
+                    |preview| PanePreview {
                         session_id: preview.session_id,
                         frame: display_frame(preview.frame, &ControlStatus::default()),
-                    });
-                }
-            }
+                    },
+                ),
+            );
         }
         Ok(changed)
     }
@@ -1137,6 +1136,19 @@ impl RemoteSession {
     }
 }
 
+/// Keep `preview` as the screen last returned for its session, and say
+/// whether it differs from the one kept before.
+fn newly_shown(
+    cache: &mut std::collections::HashMap<String, Frame>,
+    preview: &session::Preview,
+) -> bool {
+    if cache.get(&preview.session_id) == Some(&preview.frame) {
+        return false;
+    }
+    cache.insert(preview.session_id.clone(), preview.frame.clone());
+    true
+}
+
 /// The page of one workflow run, for a repository GitHub could have named.
 /// The name comes from the computer and ends up in a link, so anything else
 /// yields no link at all.
@@ -1278,10 +1290,10 @@ fn parse_pin(value: &str) -> Result<[u8; 32], Failure> {
         return Err(failure(FailureCode::Pin, "Saved host fingerprint is invalid."));
     }
     let mut bytes = [0u8; 32];
-    for (index, pair) in value.as_bytes().chunks_exact(2).enumerate() {
+    for (byte, pair) in bytes.iter_mut().zip(value.as_bytes().chunks_exact(2)) {
         let hex = std::str::from_utf8(pair)
             .map_err(|_| failure(FailureCode::Pin, "Invalid host fingerprint."))?;
-        bytes[index] = u8::from_str_radix(hex, 16)
+        *byte = u8::from_str_radix(hex, 16)
             .map_err(|_| failure(FailureCode::Pin, "Invalid host fingerprint."))?;
     }
     Ok(bytes)
@@ -1773,6 +1785,30 @@ mod tests {
         assert_eq!(failure.code, FailureCode::SessionEnded);
         assert_eq!(failure.message, "That session has ended.");
         assert_eq!(session.sessions().await.unwrap().len(), 4);
+    }
+
+    /// Previews through the bridge the app calls: a screen crosses it once
+    /// and again only when it changed, or when it was not asked for in between.
+    #[tokio::test]
+    async fn a_preview_is_sent_again_only_when_it_changed_or_was_forgotten() {
+        let session = Dial::new().connect_demo().await.unwrap();
+        let rows = session.sessions().await.unwrap();
+        let ids: Vec<String> = rows.iter().map(|row| row.id.clone()).collect();
+        let first = session.previews(ids.clone()).await.unwrap();
+        let mut shown: Vec<&str> =
+            first.iter().map(|preview| preview.session_id.as_str()).collect();
+        shown.sort_unstable();
+        let mut asked: Vec<&str> = ids.iter().map(String::as_str).collect();
+        asked.sort_unstable();
+        assert_eq!(shown, asked);
+        // The note on connecting a real computer never changes by itself.
+        let note = rows[3].id.clone();
+        assert!(session.previews(vec![note.clone()]).await.unwrap().is_empty());
+        // Asking for nothing forgets them all, so the next asking returns it.
+        assert!(session.previews(Vec::new()).await.unwrap().is_empty());
+        let again = session.previews(vec![note.clone()]).await.unwrap();
+        assert_eq!(again.len(), 1);
+        assert_eq!(again[0].session_id, note);
     }
 
     /// A run's times are the computer's, and the two clocks need not agree.
