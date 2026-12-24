@@ -3030,7 +3030,8 @@ fn welcome_message(
 }
 
 /// Tell each connection a takeover displaced who holds its window now, and
-/// take its sinks out as its own disconnect would.
+/// take its sinks and any tab mirror it had open out as its own disconnect
+/// would.
 ///
 /// A displaced client freezes on the notice and expects no more output, and a
 /// session the new controller never attaches (a background tab) would
@@ -3045,6 +3046,7 @@ async fn release_displaced(
     for displaced_writer in displaced {
         send_message(displaced_writer, &controller.window_taken_over()).await;
         detach_sessions(&server.live_sessions, displaced_writer).await;
+        crate::mirror_stream::viewer_disconnected(server, displaced_writer).await;
     }
 }
 
