@@ -366,7 +366,7 @@ The size a phone gave the session ends with its control, so the same step takes 
 
 The generation used to move on every exclusive attach. The client learns the new one only after the replay, so on a slow link the start of a command typed after a tab switch was dropped without a word.
 
-Input that names another generation is dropped and logged at debug level, and its sender alone is sent the current `SessionControls` ([[crates/scribe-server/src/ipc_server.rs#input_generation_current]]), so a client fenced by a real control change learns the new generation from its first dropped key. A previous generation is never accepted.
+Input that names another generation is dropped and logged at debug level, and its sender alone is sent the current `SessionControls` ([[crates/scribe-server/src/ipc_server.rs#input_generation_current]]), so a client fenced by a real control change learns the new generation from its first dropped key. Reading an inventory and queueing it are one step under one lock, so an older one never lands after a newer one. A previous generation is never accepted.
 
 #### Lossless Attach
 
