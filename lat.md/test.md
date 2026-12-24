@@ -5407,6 +5407,12 @@ Only `update-*` directories are reaped. Any that exist at startup are orphaned b
 
 The reaper leaves `server.sock`, `handoff.sock`, and lock files alone — deleting a live socket would strand every connected client.
 
+### The reaper leaves the updater's flag files alone
+
+[[crates/scribe-server/src/updater/post_upgrade.rs#reap_orphaned_stages]] removes an `update-*` directory and leaves `update-defer-cold-restart` and `update-restart-required` in place.
+
+Those two are the Linux updater's flag files and share the prefix and the directory. The reaper used to try each as a tree, which failed with a warning on every in-app upgrade.
+
 ### The status file names the phase and the owning process
 
 [[crates/scribe-server/src/updater/post_upgrade.rs#write_upgrade_status]] writes exactly `<phase> <pid>` and a later phase replaces the earlier one.
