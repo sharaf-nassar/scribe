@@ -9146,25 +9146,26 @@ impl TerminalView {
     /// session in a region the user was not in while the focus ring stayed
     /// put. A live tab no pane could take yet is filed again for the next
     /// pass; a replay pairs its own answers and leaves the rest to the strip.
+    /// An arrival that exited before this pass has no tab and is dropped, so
+    /// it can never be handed a pane some other request queued.
     fn adopt_arrivals(&mut self, cx: &mut Context<Self>) -> bool {
         let mut changed = false;
         for arrival in self.shared.focus.take_arrivals() {
             let assigned = self.shell.assigned_sessions();
-            if tab_adoption_candidate(self.restore.is_replaying(), Some(arrival), &assigned)
-                .is_some()
-            {
+            let unplaced =
+                tab_adoption_candidate(self.restore.is_replaying(), Some(arrival), &assigned);
+            if unplaced.is_some() && self.has_tab(arrival) {
                 changed |= self.adopt_arrival(arrival, cx);
             }
         }
         changed
     }
 
-    /// One arrival of [`Self::adopt_arrivals`], reporting whether a pane took it.
+    /// One live arrival of [`Self::adopt_arrivals`], reporting whether a pane
+    /// took it.
     fn adopt_arrival(&mut self, session_id: SessionId, cx: &mut Context<Self>) -> bool {
         if !self.adopt_unplaced_session(session_id, cx) {
-            if self.has_tab(session_id) {
-                self.shared.focus.arrived(session_id);
-            }
+            self.shared.focus.arrived(session_id);
             return false;
         }
         if self.shell.focused_session(cx) == Some(session_id) {
@@ -24365,6 +24366,13 @@ mod tests {
         let beside = rig.arrive(here);
         assert_eq!(rig.typed_into(), Some(focused), "not before the view has placed it");
         assert_eq!(rig.settle(cx), (Some(beside), Some(beside)));
+
+        // One that exits before the view has run is never placed at all.
+        let gone = rig.arrive(here);
+        rig.exit(gone);
+        assert_eq!(rig.settle(cx), (Some(beside), Some(beside)));
+        let assigned = with_view(rig.window, cx, |view, _| view.shell.assigned_sessions());
+        assert!(!assigned.contains(&gone), "a dead arrival was handed a pane");
     }
 
     /// A window showing one tab whose region has been split once in
