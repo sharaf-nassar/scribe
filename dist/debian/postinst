@@ -1425,6 +1425,14 @@ upgrade_running_server() {
         if [ "$UPGRADE_RESULT" != "1" ]; then
             if [ "$HANDOFF_COMMITTED" = "1" ]; then
                 record_server_runtime_generation
+                # The in-app updater asks for a failed handoff to be deferred
+                # by leaving this flag, and removes it when dpkg returns. But
+                # the updater is the old server, which exits on the ACK,
+                # usually before dpkg is done: the flag then outlived every
+                # successful in-app update, and a later install from a
+                # terminal whose handoff failed was deferred silently, to an
+                # update prompt nobody was showing.
+                rm -f "${DEFER_COLD_RESTART_FLAG}" 2>/dev/null || true
             fi
 
             if [ "$UPGRADE_RESULT" = "0" ]; then
@@ -1482,6 +1490,8 @@ upgrade_running_server() {
 
                 if cold_restart_server; then
                     SERVER_COLD_RESTARTED=1
+                    # Whoever left the defer flag is gone with the old server.
+                    rm -f "${DEFER_COLD_RESTART_FLAG}" 2>/dev/null || true
                     if [ "$SERVER_PROCESS_SCAN_OK" = "1" ]; then
                         if wait_for_server_process_records_exit \
                             50 "${ORIGINAL_SERVER_RECORDS[@]}"; then

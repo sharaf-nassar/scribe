@@ -2476,6 +2476,9 @@ must be followed by a second look that promotes the outcome to ready. A
 successor whose commit lands as it is being stopped must be waited for and end
 as a normal hot-reload.
 
+A successful hot-reload and a cold restart with no old server left must each
+remove the updater's `update-defer-cold-restart` flag.
+
 The stop itself is driven with `kill` wrapped to record every signal. A
 successor with no marker must receive exactly SIGSTOP then SIGKILL. One whose
 `committing` or `committed` marker appears between the last look and the stop
