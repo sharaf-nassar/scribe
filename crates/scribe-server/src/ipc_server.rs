@@ -4367,7 +4367,29 @@ async fn dispatch_mirror_message(msg: ClientMessage, context: &ClientDispatchCon
         .await
     {
         crate::mirror_stream::handle_viewer(msg, context.server, context.writer).await;
+        end_mirror_opened_too_late(session_id, context).await;
     }
+}
+
+/// Take out the mirror this connection may just have opened if it lost the
+/// window or the session while the frame was being handled.
+///
+/// Whatever takes either away also ends its mirrors, after the share or the
+/// workspace manager has changed. A viewer installed behind that sweep sees
+/// the change here, and one installed ahead of it is swept.
+async fn end_mirror_opened_too_late(session_id: SessionId, context: &ClientDispatchContext<'_>) {
+    let server = context.server;
+    let member = !context.is_remote
+        || connection_may_attach(&server.window_shares, context.window_id, context.writer)
+            .await
+            .is_some();
+    if member
+        && session_owned_by_window(&server.workspace_manager, session_id, context.origin()).await
+    {
+        return;
+    }
+    let mine = |viewer: &SharedWriter| Arc::ptr_eq(viewer, context.writer);
+    crate::mirror_stream::viewer_lost_session(server, session_id, mine).await;
 }
 
 async fn dispatch_clipboard_answer(msg: ClientMessage, context: &mut ClientDispatchContext<'_>) {
@@ -6391,7 +6413,8 @@ async fn finalize_workspace_move(
 
 /// Route cleanup for a committed transfer or workspace move, in commit order:
 /// tell the env store where each re-homed session went, then delete the
-/// superseded env envelopes. The commit itself ended the moved sessions'
+/// superseded env envelopes. A tab mirror of the session open in the window it
+/// left ends here too. The commit itself ended the moved sessions'
 /// attachments ([`sever_moved_session_routes`]), so there is no roster left to
 /// sweep here. Runs under the transfer gate with no registry guard held,
 /// before [`finalize_workspace_transfer`] or [`finalize_workspace_move`] emits
@@ -6412,7 +6435,16 @@ async fn cleanup_rehomed_routes(
         let home =
             server.live_sessions.read().await.get(&session_id).map(|live| live.env_window_id);
         match home {
-            Some(window) => server.env_store.rehome_session(session_id, window).await,
+            Some(window) => {
+                // The mirror a participant of the window it left had open.
+                let shares = server.window_shares.read().await;
+                let outside = |viewer: &SharedWriter| {
+                    shares.get(&window).is_none_or(|s| s.participant_for_writer(viewer).is_none())
+                };
+                crate::mirror_stream::viewer_lost_session(server, session_id, outside).await;
+                drop(shares);
+                server.env_store.rehome_session(session_id, window).await;
+            }
             None => server.env_store.drop_scheduler(session_id).await,
         }
     }
