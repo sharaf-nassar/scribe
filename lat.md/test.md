@@ -8002,6 +8002,12 @@ The litter is a status line, an open menu with filter, highlight and preview, an
 
 With the preset menu open and a preset previewed under the pointer, Escape closes the menu and drops the preview and the keyboard highlight. Before the fix the preview stayed painted over the page.
 
+### Text inputs keep their parts together
+
+A settings text input's text, in-flight composition and rejection are one value, so replacing the text cannot leave a composition range or an error that belonged to the old text.
+
+Replacing drops both; a bare text write is the one operation that leaves them alone, used where an open field is re-seeded. Reverting to the opening value and clearing leave nothing of the edit behind.
+
 ### Shared numeric ranges
 
 A stepper's range and the range its write path clamps to are one constant, and a step never moves a value against the pressed direction.

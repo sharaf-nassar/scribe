@@ -106,8 +106,10 @@ use crate::settings::smart_selection_editor::{
 use crate::settings::values::{current_value, keybinding_combos};
 use crate::tab_bar::srgba;
 
+mod input_field;
 mod server_actions;
 
+use input_field::InputField;
 use server_actions::{
     ActionsInFlight, CHECK_FOR_UPDATES_ACTION, SERVER_ACTION_TIMEOUT, ServerAction, TrustMutation,
     TrustState, UPDATE_CHECK_TIMEOUT, fetch_trust, mutate_trust,
@@ -354,27 +356,21 @@ pub struct SettingsWindow {
     focus_handle: FocusHandle,
     search_handle: FocusHandle,
     search_query: String,
-    choice_filter_handle: FocusHandle,
-    choice_filter: String,
-    choice_filter_marked_range: Option<Range<usize>>,
-    workspace_root_handle: FocusHandle,
-    workspace_root_input: String,
-    workspace_root_marked_range: Option<Range<usize>>,
-    workspace_root_error: Option<String>,
+    /// The theme menu's filter. It never shows a rejection.
+    choice_filter: InputField,
+    /// The Workspaces page's path field.
+    workspace_root: InputField,
     /// The one inline text editor, shared by text, color, and numeric controls:
     /// at most one row is in edit at a time, so the field, its opening value
     /// (the Escape target), and its rejection ink are single-slot state.
-    edit_handle: FocusHandle,
+    edit: InputField,
     /// Numeric exact-entry commits when its native input loses focus.
     _edit_blur: Subscription,
-    edit_input: String,
     edit_original: String,
     /// The control the open edit belongs to. The whole control rather than its
     /// key, because the commit path needs its kind: a color canonicalizes
     /// before it is written, general free text does not.
     edit_control: Option<Control>,
-    edit_marked_range: Option<Range<usize>>,
-    edit_error: Option<String>,
     /// The keybinding action whose row is listening for a keystroke, and the
     /// reason the last capture was refused. Single-slot for the same reason the
     /// inline editor is: one row records at a time.
@@ -1016,20 +1012,12 @@ impl SettingsWindow {
             focus_handle: cx.focus_handle(),
             search_handle: cx.focus_handle().tab_index(0),
             search_query: String::new(),
-            choice_filter_handle: cx.focus_handle(),
-            choice_filter: String::new(),
-            choice_filter_marked_range: None,
-            workspace_root_handle: cx.focus_handle().tab_index(0),
-            workspace_root_input: String::new(),
-            workspace_root_marked_range: None,
-            workspace_root_error: None,
-            edit_handle,
+            choice_filter: InputField::new(cx.focus_handle()),
+            workspace_root: InputField::new(cx.focus_handle().tab_index(0)),
+            edit: InputField::new(edit_handle),
             _edit_blur: edit_blur,
-            edit_input: String::new(),
             edit_original: String::new(),
             edit_control: None,
-            edit_marked_range: None,
-            edit_error: None,
             capture_action: None,
             capture_error: None,
             active_input: None,
@@ -1440,7 +1428,7 @@ impl SettingsWindow {
             if !self.save_edit_before_leaving(cx) {
                 return;
             }
-            let edit_was_focused = self.edit_handle.is_focused(window);
+            let edit_was_focused = self.edit.is_focused(window);
             let edit_was_active = self.clear_inline_edit();
             if (edit_was_focused || edit_was_active) && !self.search_handle.is_focused(window) {
                 window.focus(&self.focus_handle, cx);
@@ -1732,7 +1720,7 @@ impl SettingsWindow {
             Some(SettingsFocusTarget::WorkspaceRootInput) => {
                 self.active_input = Some(NativeInputTarget::WorkspaceRoot);
                 self.input_selection = NativeInputSelection::Caret;
-                window.focus(&self.workspace_root_handle, cx);
+                window.focus(self.workspace_root.handle(), cx);
             }
             Some(SettingsFocusTarget::SmartAction(SmartActionTarget::SelectRule(index))) => {
                 let row = f32::from(u16::try_from(index).unwrap_or(u16::MAX)) * 52.0;
@@ -1745,7 +1733,7 @@ impl SettingsWindow {
                 if matches!(control.kind, ControlKind::Text) =>
             {
                 self.begin_inline_edit(&control);
-                window.focus(&self.edit_handle, cx);
+                window.focus(self.edit.handle(), cx);
             }
             _ => {
                 self.active_input = None;
@@ -1786,11 +1774,9 @@ impl SettingsWindow {
         }
         if self.edit_key() != Some(control.key.as_str()) {
             let value = self.inline_edit_value(control);
-            self.edit_input.clone_from(&value);
+            self.edit.replace(&value);
             self.edit_original = value;
             self.edit_control = Some(control.clone());
-            self.edit_marked_range = None;
-            self.edit_error = None;
         }
         self.active_input = Some(NativeInputTarget::Inline);
         // Exact entry on a stepper replaces rather than appends: the field opens
@@ -1828,7 +1814,7 @@ impl SettingsWindow {
         if !self.switch_inline_edit(control, cx) {
             return;
         }
-        window.focus(&self.edit_handle, cx);
+        window.focus(self.edit.handle(), cx);
         cx.notify();
     }
 
@@ -1905,10 +1891,8 @@ impl SettingsWindow {
     fn clear_inline_edit(&mut self) -> bool {
         let was_active = release_inline_input(&mut self.active_input, &mut self.input_selection);
         self.edit_control = None;
-        self.edit_input.clear();
+        self.edit.clear();
         self.edit_original.clear();
-        self.edit_marked_range = None;
-        self.edit_error = None;
         was_active
     }
 
@@ -1946,7 +1930,7 @@ impl SettingsWindow {
                 }
                 ControlKind::Stepper { .. } | ControlKind::Text => {
                     self.begin_inline_edit(&control);
-                    window.focus(&self.edit_handle, cx);
+                    window.focus(self.edit.handle(), cx);
                     cx.notify();
                 }
                 ControlKind::Action => self.run_action(&control.key, window, cx),
@@ -1966,7 +1950,7 @@ impl SettingsWindow {
             SettingsFocusTarget::WorkspaceRootInput => {
                 self.active_input = Some(NativeInputTarget::WorkspaceRoot);
                 self.input_selection = NativeInputSelection::Caret;
-                window.focus(&self.workspace_root_handle, cx);
+                window.focus(self.workspace_root.handle(), cx);
                 cx.notify();
             }
             SettingsFocusTarget::WorkspaceRootBrowse => {
@@ -2127,44 +2111,39 @@ impl SettingsWindow {
         cx.stop_propagation();
     }
 
-    fn active_input_text(&self) -> &str {
-        match self.active_input {
-            Some(NativeInputTarget::WorkspaceRoot) => &self.workspace_root_input,
-            Some(NativeInputTarget::Inline) => &self.edit_input,
-            Some(NativeInputTarget::ChoiceFilter) => &self.choice_filter,
-            None => "",
+    /// The input a native-input target names.
+    fn input(&self, target: NativeInputTarget) -> &InputField {
+        match target {
+            NativeInputTarget::WorkspaceRoot => &self.workspace_root,
+            NativeInputTarget::Inline => &self.edit,
+            NativeInputTarget::ChoiceFilter => &self.choice_filter,
         }
+    }
+
+    fn input_mut(&mut self, target: NativeInputTarget) -> &mut InputField {
+        match target {
+            NativeInputTarget::WorkspaceRoot => &mut self.workspace_root,
+            NativeInputTarget::Inline => &mut self.edit,
+            NativeInputTarget::ChoiceFilter => &mut self.choice_filter,
+        }
+    }
+
+    fn active_input_text(&self) -> &str {
+        self.active_input.map_or("", |target| self.input(target).text())
     }
 
     fn active_input_marked_range(&self) -> Option<&Range<usize>> {
-        match self.active_input {
-            Some(NativeInputTarget::WorkspaceRoot) => self.workspace_root_marked_range.as_ref(),
-            Some(NativeInputTarget::Inline) => self.edit_marked_range.as_ref(),
-            Some(NativeInputTarget::ChoiceFilter) => self.choice_filter_marked_range.as_ref(),
-            None => None,
-        }
+        self.active_input.and_then(|target| self.input(target).marked_range())
     }
 
     fn active_input_state_mut(&mut self) -> Option<(&mut String, &mut Option<Range<usize>>)> {
-        match self.active_input {
-            Some(NativeInputTarget::WorkspaceRoot) => {
-                Some((&mut self.workspace_root_input, &mut self.workspace_root_marked_range))
-            }
-            Some(NativeInputTarget::Inline) => {
-                Some((&mut self.edit_input, &mut self.edit_marked_range))
-            }
-            Some(NativeInputTarget::ChoiceFilter) => {
-                Some((&mut self.choice_filter, &mut self.choice_filter_marked_range))
-            }
-            None => None,
-        }
+        let target = self.active_input?;
+        Some(self.input_mut(target).editing())
     }
 
     fn clear_active_input_error(&mut self) {
-        match self.active_input {
-            Some(NativeInputTarget::WorkspaceRoot) => self.workspace_root_error = None,
-            Some(NativeInputTarget::Inline) => self.edit_error = None,
-            Some(NativeInputTarget::ChoiceFilter) | None => {}
+        if let Some(target) = self.active_input {
+            self.input_mut(target).clear_error();
         }
     }
 
@@ -2205,7 +2184,7 @@ impl SettingsWindow {
 
     fn cancel_native_input(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.active_input == Some(NativeInputTarget::ChoiceFilter) {
-            let closed = self.choice_filter.is_empty();
+            let closed = self.choice_filter.text().is_empty();
             self.dismiss_transient_state(cx);
             if closed {
                 window.focus(&self.focus_handle, cx);
@@ -2229,12 +2208,7 @@ impl SettingsWindow {
         // hands the row back to −/+ and Left/Right on the saved value. A text
         // row rests open and only reverts.
         let closes_exact_entry = self.is_active_stepper_edit();
-        revert_inline_input(
-            &mut self.edit_input,
-            &self.edit_original,
-            &mut self.edit_marked_range,
-            &mut self.edit_error,
-        );
+        self.edit.revert_to(&self.edit_original);
         self.input_selection = NativeInputSelection::Caret;
         if closes_color_picker || closes_exact_entry {
             self.open_color = None;
@@ -2409,16 +2383,16 @@ impl SettingsWindow {
         // GPUI's native input path.
         if self.open_choice.is_some() {
             let handled = self.handle_open_choice_key(event, window, cx)
-                || (self.choice_filter_handle.is_focused(window)
+                || (self.choice_filter.is_focused(window)
                     && self.handle_native_input_key(event, window, cx));
             if handled {
                 cx.stop_propagation();
             }
             return;
         }
-        if (self.workspace_root_handle.is_focused(window)
-            || self.edit_handle.is_focused(window)
-            || self.choice_filter_handle.is_focused(window))
+        if (self.workspace_root.is_focused(window)
+            || self.edit.is_focused(window)
+            || self.choice_filter.is_focused(window))
             && self.handle_native_input_key(event, window, cx)
         {
             cx.stop_propagation();
@@ -2444,7 +2418,7 @@ impl SettingsWindow {
                 };
                 if let Some(control) = control {
                     self.begin_inline_edit(&control);
-                    window.focus(&self.edit_handle, cx);
+                    window.focus(self.edit.handle(), cx);
                     cx.notify();
                     true
                 } else {
@@ -2483,12 +2457,12 @@ impl SettingsWindow {
             return true;
         }
         match dismiss_choice_or_search(
-            &mut self.choice_filter,
+            self.choice_filter.editing().0,
             &mut self.open_choice,
             &mut self.search_query,
         ) {
             Some(DismissedTransient::ChoiceFilter) => {
-                self.choice_filter_marked_range = None;
+                self.choice_filter.clear_composition();
                 self.align_choice_highlight();
             }
             // The same close every other path uses. Escape used to take only
@@ -2557,10 +2531,10 @@ impl SettingsWindow {
         let key = control.key.clone();
         let value = match &control.kind {
             ControlKind::Stepper { min, max, decimals, .. } => {
-                match numeric_inline_value(&self.edit_input, *min, *max, *decimals) {
+                match numeric_inline_value(self.edit.text(), *min, *max, *decimals) {
                     Ok(value) => value,
                     Err(error) => {
-                        self.edit_error = Some(error);
+                        self.edit.set_error(error);
                         cx.notify();
                         return false;
                     }
@@ -2571,21 +2545,21 @@ impl SettingsWindow {
                     && let Err(error) = validate_smart_inline_value(
                         &self.config.terminal.smart_selection,
                         &key,
-                        &self.edit_input,
+                        self.edit.text(),
                     )
                 {
-                    self.edit_error = Some(error);
+                    self.edit.set_error(error);
                     cx.notify();
                     return false;
                 }
                 match inline_commit_value(
                     matches!(&control.kind, ControlKind::Color),
                     &key,
-                    &self.edit_input,
+                    self.edit.text(),
                 ) {
                     Ok(stored) => Value::String(stored),
                     Err(error) => {
-                        self.edit_error = Some(error);
+                        self.edit.set_error(error);
                         cx.notify();
                         return false;
                     }
@@ -2598,17 +2572,14 @@ impl SettingsWindow {
         };
         if self.commit_control_value(&key, value, cx) {
             let stored = self.inline_edit_value(&control);
-            self.edit_input.clone_from(&stored);
+            self.edit.replace(&stored);
             self.edit_original = stored;
-            self.edit_marked_range = None;
-            self.edit_error = None;
             self.input_selection = NativeInputSelection::Caret;
             true
         } else {
-            self.edit_error = Some(format!(
-                "{} was not saved — check the status below.",
-                self.commit_label(&key)
-            ));
+            let rejection =
+                format!("{} was not saved — check the status below.", self.commit_label(&key));
+            self.edit.set_error(rejection);
             cx.notify();
             false
         }
@@ -2644,22 +2615,20 @@ impl SettingsWindow {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let value = Value::String(self.workspace_root_input.clone());
+        let value = Value::String(self.workspace_root.text().to_owned());
         let root = match workspace_root_from_value(&value) {
             Ok(root) => root,
             Err(error) => {
-                self.workspace_root_error = Some(error);
+                self.workspace_root.set_error(error);
                 cx.notify();
                 return;
             }
         };
         if self.commit("workspaces.add_root", Value::String(root), cx) {
-            self.workspace_root_input.clear();
-            self.workspace_root_marked_range = None;
-            self.workspace_root_error = None;
+            self.workspace_root.clear();
             self.restore_workspace_root_focus(intended_focus, window, cx);
         } else {
-            self.workspace_root_error = Some(
+            self.workspace_root.set_error(
                 "Workspace root was not saved — check the status below and try again.".to_owned(),
             );
         }
@@ -2701,9 +2670,7 @@ impl SettingsWindow {
             settings
                 .update_in(async_cx, |settings, prompt_window, prompt_cx| match selection {
                     Ok(path) => {
-                        settings.workspace_root_input = path;
-                        settings.workspace_root_marked_range = None;
-                        settings.workspace_root_error = None;
+                        settings.workspace_root.replace(&path);
                         settings.add_workspace_root(
                             &SettingsFocusTarget::WorkspaceRootBrowse,
                             prompt_window,
@@ -2711,7 +2678,7 @@ impl SettingsWindow {
                         );
                     }
                     Err(error) => {
-                        settings.workspace_root_error = Some(error);
+                        settings.workspace_root.set_error(error);
                         prompt_cx.notify();
                     }
                 })
@@ -3066,9 +3033,11 @@ impl SettingsWindow {
         // editor never shows a number the config no longer holds.
         if let Some(control) = self.edit_control.clone().filter(|control| control.key == key) {
             let stored = self.inline_edit_value(&control);
-            self.edit_input.clone_from(&stored);
+            // Text and rejection only: this is a re-seed of an open field, and
+            // it has never ended a composition.
+            self.edit.set_text(&stored);
             self.edit_original = stored;
-            self.edit_error = None;
+            self.edit.clear_error();
         }
     }
 
@@ -3183,7 +3152,7 @@ impl SettingsWindow {
     }
 
     fn reset_badge_colors(&mut self, key: &str, window: &mut Window, cx: &mut Context<Self>) {
-        let edit_was_focused = self.edit_handle.is_focused(window);
+        let edit_was_focused = self.edit.is_focused(window);
         if !self.commit(key, Value::Bool(true), cx) {
             return;
         }
@@ -5506,7 +5475,7 @@ impl SettingsWindow {
         let SmartFieldSpec { label, description, control } = spec;
         let colors = self.colors;
         let error = (self.edit_key() == Some(control.key.as_str()))
-            .then(|| self.edit_error.clone())
+            .then(|| self.edit.error().map(str::to_owned))
             .flatten();
         div()
             .w_full()
@@ -5626,7 +5595,7 @@ impl SettingsWindow {
 
     fn editor_control_text(&self, key: &str) -> String {
         if self.edit_key() == Some(key) {
-            self.edit_input.clone()
+            self.edit.text().to_owned()
         } else {
             self.control_value(key).as_str().unwrap_or("").to_owned()
         }
@@ -5760,7 +5729,7 @@ impl SettingsWindow {
         let colors = self.colors;
         let field = self.render_workspace_root_field(window, cx);
         let (browse, add) = self.render_workspace_root_actions(cx);
-        let error = self.workspace_root_error.clone().map(|error| {
+        let error = self.workspace_root.error().map(str::to_owned).map(|error| {
             div()
                 .id("workspace-root-error")
                 .role(Role::Alert)
@@ -5781,7 +5750,7 @@ impl SettingsWindow {
             .role(Role::Group)
             .aria_label("Add workspace root")
             .w_full()
-            .h(px(if self.workspace_root_error.is_some() { 72.0 } else { 46.0 }))
+            .h(px(if self.workspace_root.error().is_some() { 72.0 } else { 46.0 }))
             .flex_none()
             .flex()
             .flex_col()
@@ -5800,14 +5769,14 @@ impl SettingsWindow {
         cx: &mut Context<Self>,
     ) -> gpui::AnyElement {
         let colors = self.colors;
-        let focus = self.workspace_root_handle.clone();
+        let focus = self.workspace_root.handle().clone();
         let input_focus = focus.clone();
         let settings_entity = cx.entity();
-        let focused = self.workspace_root_handle.is_focused(window);
-        let value = self.workspace_root_input.clone();
+        let focused = self.workspace_root.is_focused(window);
+        let value = self.workspace_root.text().to_owned();
         let description = self
-            .workspace_root_error
-            .as_deref()
+            .workspace_root
+            .error()
             .unwrap_or("Enter an absolute path or a home-relative path starting with ~/.");
         div()
             .id("workspace-root-input")
@@ -5859,18 +5828,7 @@ impl SettingsWindow {
                 el.child(div().ml(px(2.0)).w(px(2.0)).h(px(14.0)).flex_none().bg(colors.accent))
             })
             .child(
-                canvas(
-                    |_bounds, _window, _cx| {},
-                    move |bounds, (), input_window, app| {
-                        input_window.handle_input(
-                            &input_focus,
-                            ElementInputHandler::new(bounds, settings_entity),
-                            app,
-                        );
-                    },
-                )
-                .absolute()
-                .size_full(),
+                native_input_host(input_focus, settings_entity),
             )
             .into_any_element()
     }
@@ -6322,7 +6280,7 @@ impl SettingsWindow {
             // recording row's hint or its own description occupies, so none
             // overlaps its neighbour.
             .h(px(
-                if (self.edit_key() == Some(control.key.as_str()) && self.edit_error.is_some())
+                if (self.edit_key() == Some(control.key.as_str()) && self.edit.error().is_some())
                     || self.capture_action.as_deref() == Some(control.key.as_str())
                 {
                     ROW_HEIGHT + 26.0
@@ -6595,7 +6553,7 @@ impl SettingsWindow {
         let token = self.control_value(&control.key).as_str().unwrap_or("").to_owned();
         let theme_menu = control.key == "theme.preset";
         let filtered =
-            filter_choice_options(options, if theme_menu { &self.choice_filter } else { "" });
+            filter_choice_options(options, if theme_menu { self.choice_filter.text() } else { "" });
         let filtered_count = filtered.len();
         let rows = filtered
             .into_iter()
@@ -6722,7 +6680,7 @@ impl SettingsWindow {
                 this.close_choice_menu(ctx);
                 choice_window.focus(&this.focus_handle, ctx);
             }))
-            .when(theme_menu, |menu| menu.track_focus(&self.choice_filter_handle))
+            .when(theme_menu, |menu| menu.track_focus(self.choice_filter.handle()))
             .w(px(if theme_menu { THEME_MENU_WIDTH } else { CHOICE_WIDTH }))
             .mt(px(34.0))
             .max_h(px(CHOICE_MENU_MAX_HEIGHT))
@@ -6758,11 +6716,11 @@ impl SettingsWindow {
 
     fn render_choice_filter(&self, window: &Window, cx: &mut Context<Self>) -> gpui::AnyElement {
         let colors = self.colors;
-        let focus = self.choice_filter_handle.clone();
+        let focus = self.choice_filter.handle().clone();
         let input_focus = focus.clone();
         let settings_entity = cx.entity();
         let focused = focus.is_focused(window);
-        let value = self.choice_filter.clone();
+        let value = self.choice_filter.text().to_owned();
         div()
             .px(px(4.0))
             .pt(px(4.0))
@@ -6811,20 +6769,7 @@ impl SettingsWindow {
                             div().ml(px(2.0)).w(px(2.0)).h(px(14.0)).flex_none().bg(colors.accent),
                         )
                     })
-                    .child(
-                        canvas(
-                            |_bounds, _window, _cx| {},
-                            move |bounds, (), input_window, app| {
-                                input_window.handle_input(
-                                    &input_focus,
-                                    ElementInputHandler::new(bounds, settings_entity),
-                                    app,
-                                );
-                            },
-                        )
-                        .absolute()
-                        .size_full(),
-                    ),
+                    .child(native_input_host(input_focus, settings_entity)),
             )
             .into_any_element()
     }
@@ -6855,7 +6800,7 @@ impl SettingsWindow {
             if key == "theme.preset" {
                 self.active_input = Some(NativeInputTarget::ChoiceFilter);
                 self.input_selection = NativeInputSelection::Caret;
-                window.focus(&self.choice_filter_handle, cx);
+                window.focus(self.choice_filter.handle(), cx);
             }
         }
         cx.notify();
@@ -6894,7 +6839,7 @@ impl SettingsWindow {
         };
         let selected = self.control_value(&control.key).as_str().unwrap_or("").to_owned();
         let options = self.choice_options(&control.key, declared);
-        let query = if control.key == "theme.preset" { &self.choice_filter } else { "" };
+        let query = if control.key == "theme.preset" { self.choice_filter.text() } else { "" };
         let filtered = filter_choice_options(&options, query);
         let highlighted = self.choice_highlight.as_deref();
         let index = highlighted
@@ -6915,7 +6860,7 @@ impl SettingsWindow {
         };
         let selected = self.control_value(&control.key).as_str().unwrap_or("").to_owned();
         let options = self.choice_options(&control.key, declared);
-        let query = if control.key == "theme.preset" { &self.choice_filter } else { "" };
+        let query = if control.key == "theme.preset" { self.choice_filter.text() } else { "" };
         let filtered = filter_choice_options(&options, query);
         let current = self
             .choice_highlight
@@ -6942,7 +6887,7 @@ impl SettingsWindow {
             return;
         };
         let options = self.choice_options(&control.key, declared);
-        let query = if control.key == "theme.preset" { &self.choice_filter } else { "" };
+        let query = if control.key == "theme.preset" { self.choice_filter.text() } else { "" };
         let filtered = filter_choice_options(&options, query);
         let Some(token) = self
             .choice_highlight
@@ -6962,7 +6907,6 @@ impl SettingsWindow {
         self.preview_theme = None;
         self.choice_highlight = None;
         self.choice_filter.clear();
-        self.choice_filter_marked_range = None;
         if self.active_input == Some(NativeInputTarget::ChoiceFilter) {
             self.active_input = None;
             self.input_selection = NativeInputSelection::Caret;
@@ -7019,7 +6963,7 @@ impl SettingsWindow {
         let stored = match inline_commit_value(true, key, value) {
             Ok(stored) => stored,
             Err(error) => {
-                self.edit_error = Some(error);
+                self.edit.set_error(error);
                 cx.notify();
                 return false;
             }
@@ -7028,10 +6972,8 @@ impl SettingsWindow {
             return false;
         }
         if self.edit_key() == Some(key) {
-            self.edit_input.clone_from(&stored);
+            self.edit.replace(&stored);
             self.edit_original = stored;
-            self.edit_marked_range = None;
-            self.edit_error = None;
         }
         true
     }
@@ -7185,7 +7127,7 @@ impl SettingsWindow {
         let plus = self.render_step_adjustment(control, state, StepDirection::Increase, cx);
         let value = self.render_stepper_value(control, (min, decimals), window, cx);
         let error = (self.edit_key() == Some(control.key.as_str()))
-            .then(|| self.edit_error.clone())
+            .then(|| self.edit.error().map(str::to_owned))
             .flatten()
             .map(|error| {
                 div()
@@ -7249,7 +7191,7 @@ impl SettingsWindow {
         cx: &mut Context<Self>,
     ) -> gpui::AnyElement {
         let (min, decimals) = shape;
-        if self.edit_key() == Some(control.key.as_str()) && self.edit_handle.is_focused(window) {
+        if self.edit_key() == Some(control.key.as_str()) && self.edit.is_focused(window) {
             // Exact entry is the one place the number does not size itself: a
             // field that shrank to its text would move the caret on every
             // keystroke.
@@ -7478,7 +7420,7 @@ impl SettingsWindow {
         let palette = self.render_custom_color_palette(control, &current, cx);
 
         let error = (self.edit_key() == Some(control.key.as_str()))
-            .then(|| self.edit_error.clone())
+            .then(|| self.edit.error().map(str::to_owned))
             .flatten()
             .map(|error| {
                 div()
@@ -7678,16 +7620,15 @@ impl SettingsWindow {
     ) -> gpui::AnyElement {
         let colors = self.colors;
         let is_color = matches!(control.kind, ControlKind::Color);
-        let editing =
-            self.edit_key() == Some(control.key.as_str()) && self.edit_handle.is_focused(window);
+        let editing = self.edit_key() == Some(control.key.as_str()) && self.edit.is_focused(window);
         let saved = self.control_value(&control.key).as_str().unwrap_or("").to_owned();
-        let value = if editing { self.edit_input.clone() } else { saved.clone() };
+        let value = if editing { self.edit.text().to_owned() } else { saved.clone() };
         let swatch_color = color_swatch(&self.theme, &control.key, &value)
             .or_else(|| color_swatch(&self.theme, &control.key, &saved))
             .map_or(colors.input_bg, srgba);
         let field = self.render_inline_field(control, window, cx);
         let error = (self.edit_key() == Some(control.key.as_str()))
-            .then(|| self.edit_error.clone())
+            .then(|| self.edit.error().map(str::to_owned))
             .flatten()
             .map(|error| {
                 div()
@@ -7741,15 +7682,14 @@ impl SettingsWindow {
         cx: &mut Context<Self>,
     ) -> gpui::AnyElement {
         let colors = self.colors;
-        let editing =
-            self.edit_key() == Some(control.key.as_str()) && self.edit_handle.is_focused(window);
+        let editing = self.edit_key() == Some(control.key.as_str()) && self.edit.is_focused(window);
         let saved = self.control_value(&control.key).as_str().unwrap_or("").to_owned();
-        let value = if editing { self.edit_input.clone() } else { saved };
+        let value = if editing { self.edit.text().to_owned() } else { saved };
         let is_color = matches!(control.kind, ControlKind::Color);
         let placeholder = inline_placeholder(&control.key, is_color);
         let shown =
             if value.is_empty() && !editing { placeholder.to_owned() } else { value.clone() };
-        let focus = self.edit_handle.clone();
+        let focus = self.edit.handle().clone();
         let input_focus = focus.clone();
         let settings_entity = cx.entity();
         let pointer_target = SettingsFocusTarget::Control(control.clone());
@@ -7795,18 +7735,7 @@ impl SettingsWindow {
                 el.track_focus(&input_focus)
                     .child(div().ml(px(2.0)).w(px(2.0)).h(px(14.0)).flex_none().bg(colors.accent))
                     .child(
-                        canvas(
-                            |_bounds, _window, _cx| {},
-                            move |bounds, (), input_window, app| {
-                                input_window.handle_input(
-                                    &input_focus,
-                                    ElementInputHandler::new(bounds, settings_entity),
-                                    app,
-                                );
-                            },
-                        )
-                        .absolute()
-                        .size_full(),
+                        native_input_host(input_focus, settings_entity),
                     )
             })
             .into_any_element()
@@ -8454,6 +8383,23 @@ fn read_only_value(
         .into_any_element()
 }
 
+/// The invisible layer over a text field that registers it with the platform
+/// as a text input, so typed and composed text reaches the window's
+/// [`EntityInputHandler`] while `focus` holds focus. One for all three fields.
+fn native_input_host(
+    focus: FocusHandle,
+    settings: gpui::Entity<SettingsWindow>,
+) -> impl IntoElement {
+    canvas(
+        |_bounds, _window, _cx| {},
+        move |bounds, (), input_window, app| {
+            input_window.handle_input(&focus, ElementInputHandler::new(bounds, settings), app);
+        },
+    )
+    .absolute()
+    .size_full()
+}
+
 /// Route AccessKit text-input actions back into the settings entity.
 fn a11y_workspace_root_handler(
     weak_settings: gpui::WeakEntity<SettingsWindow>,
@@ -8465,9 +8411,7 @@ fn a11y_workspace_root_handler(
         let input = action_value.to_string();
         weak_settings
             .update(app, move |this, ctx| {
-                this.workspace_root_input = input;
-                this.workspace_root_marked_range = None;
-                this.workspace_root_error = None;
+                this.workspace_root.replace(&input);
                 this.active_input = Some(NativeInputTarget::WorkspaceRoot);
                 this.input_selection = NativeInputSelection::Caret;
                 ctx.notify();
@@ -8488,12 +8432,10 @@ fn a11y_inline_edit_handler(
         let control = set_control.clone();
         weak_settings
             .update(app, move |this, ctx| {
-                this.edit_input = input;
+                this.edit.replace(&input);
                 this.edit_original = this.inline_edit_value(&control);
                 let smart = is_smart_control_key(&control.key);
                 this.edit_control = Some(control);
-                this.edit_marked_range = None;
-                this.edit_error = None;
                 this.active_input = Some(NativeInputTarget::Inline);
                 this.input_selection =
                     if smart { NativeInputSelection::All } else { NativeInputSelection::Caret };
@@ -9353,7 +9295,7 @@ mod tests {
         settings.status = Some("left over".to_owned());
         settings.open_choice = Some("theme.preset".to_owned());
         settings.choice_highlight = Some("custom".to_owned());
-        settings.choice_filter = "sol".to_owned();
+        settings.choice_filter.set_text("sol");
         settings.preview_theme = Some(scribe_common::theme::minimal_dark());
         settings.open_color = Some("theme.cursor".to_owned());
         settings.capture_action = Some("copy".to_owned());
@@ -9369,7 +9311,7 @@ mod tests {
                 &settings.status,
                 &settings.open_choice,
                 &settings.choice_highlight,
-                &settings.choice_filter,
+                settings.choice_filter.text(),
                 settings.preview_theme.is_some(),
                 &settings.open_color,
                 &settings.capture_action,

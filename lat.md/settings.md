@@ -556,6 +556,12 @@ Enter/Space only, letting settings-wide keys continue to the root.
 
 Closing the menu on Escape is the same close every other path runs, so the hovered preset's page-wide preview and the keyboard highlight go with it. The row under the pointer is removed with the menu and sends no hover-leave, which is why the close cannot rely on one.
 
+### Transient state lives in child modules
+
+The window's transient interaction state is being moved out of loose fields on `SettingsWindow` into child modules under `settings/window/`, each owning its fields and exposing the operations that must happen together.
+
+[[crates/scribe-client/src/settings/window/input_field.rs#InputField]] is one native text input: focus handle, text, the range an input method is composing, and the rejection under the field. The window holds three (the workspace-root path, the shared inline editor, the theme menu's filter) and reaches the active one through [[crates/scribe-client/src/settings/window.rs#SettingsWindow#input_mut]]. All three register with the platform through the one [[crates/scribe-client/src/settings/window.rs#native_input_host]].
+
 ### Leaving a page
 
 A page changes in two ways, and both clear the same transient UI through [[crates/scribe-client/src/settings/window.rs#SettingsWindow#show_page]]: the status line, an open choice menu with its filter, highlight and preview, an open color palette, a listening shortcut row, and the shared scroller's offset.
