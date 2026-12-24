@@ -14569,16 +14569,16 @@ fn convert_metadata_event(
         MetadataEvent::IconTitleChanged(title) => {
             Some((ServerMessage::IconTitleChanged { session_id, title }, None))
         }
-        MetadataEvent::TaskLabelChanged { provider: AiProvider::CodexCode, label }
-        | MetadataEvent::CodexTaskLabelChanged(label) => {
+        // Codex labels keep the wire spelling they had before labels carried
+        // a provider, which is the one clients read for Codex.
+        MetadataEvent::TaskLabelChanged { provider: AiProvider::CodexCode, label } => {
             Some((ServerMessage::CodexTaskLabelChanged { session_id, task_label: label }, None))
         }
         MetadataEvent::TaskLabelChanged { provider, label } => Some((
             ServerMessage::TaskLabelChanged { session_id, provider, task_label: label },
             None,
         )),
-        MetadataEvent::TaskLabelCleared { provider: AiProvider::CodexCode }
-        | MetadataEvent::CodexTaskLabelCleared => {
+        MetadataEvent::TaskLabelCleared { provider: AiProvider::CodexCode } => {
             Some((ServerMessage::CodexTaskLabelCleared { session_id }, None))
         }
         MetadataEvent::TaskLabelCleared { provider } => {
