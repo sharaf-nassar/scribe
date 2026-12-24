@@ -222,7 +222,7 @@ impl TerminalView {
     /// Recompute only at a path, config or tab-order edge. During replay the
     /// restored order must first bind all its panes; during drag slots are live.
     pub(super) fn sync_projects(&mut self, tabs: &mut super::TabSessions, cx: &App) -> bool {
-        if self.restore.replaying
+        if self.restore.is_replaying()
             || (self.project_drag.is_some() && self.workspace_drag.is_engaged())
             || self.tab_subtree_drag.is_some()
             || self.region_chrome.drag.is_some()
