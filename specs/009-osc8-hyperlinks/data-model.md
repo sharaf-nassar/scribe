@@ -19,7 +19,7 @@ trimmed.
 | Field | Type | Notes |
 |---|---|---|
 | `uri` | `String` | The full URI from the OSC 8 sequence. Length cap honoured upstream (no Scribe-side check needed for FR-010 v1; see Outstanding Risks in research.md if upstream cap differs from the spec target). |
-| `id` | `Option<String>` | The `id=` parameter, if any. Used for span reconnection per FR-005 (scoped per the *open/close run* by upstream, matching the Q3 clarify outcome). |
+| `id` | `Option<String>` | The `id=` parameter, if any. Paired with the URI for span reconnection per FR-005. |
 
 **Access**: Cells expose this via `Cell::hyperlink() -> Option<&Hyperlink>`
 (upstream public API).
@@ -43,17 +43,15 @@ heuristic detector).
 | Change | Description |
 |---|---|
 | Extend `SpanKind` with `Osc8Hyperlink` | A new variant marking the span as originating from OSC 8 (not heuristic), so the hit-test prefers it (FR-004) and the context menu can show the new "Copy hyperlink address" item (FR-007). |
-| Extend `scan_visible_urls` | Add a second pass that walks the visible grid via the existing display iterator, reads `cell.hyperlink()`, and emits an `UrlSpan { kind: Osc8Hyperlink, url: <cell.hyperlink().uri()>, … }` for each contiguous run of cells sharing the same hyperlink Arc. The new pass runs **before** the heuristic pass; the heuristic pass MUST NOT add a span over cells already covered by an OSC 8 span (FR-004 precedence). |
+| Extend `scan_visible_urls` | Add a second pass that walks the visible grid via the existing display iterator, reads `cell.hyperlink()`, and emits an `UrlSpan { kind: Osc8Hyperlink, url: <cell.hyperlink().uri()>, … }` for each group of runs linked by FR-005. The new pass runs **before** the heuristic pass; the heuristic pass MUST NOT add a span over cells already covered by an OSC 8 span (FR-004 precedence). |
 | `url_at(row, col)` resolution | When multiple spans overlap, prefer `Osc8Hyperlink` first, then `Url`, then `FilePath`. Same shape as today (linear scan over cache) — no algorithmic change. |
 
 **Invariants**:
 - Two contiguous cells with the same `Arc<CellExtra>` (i.e., same
   hyperlink) merge into one `UrlSpan` with `kind: Osc8Hyperlink`.
-- Two non-adjacent cells sharing the same `id` (per FR-005) are
-  represented as TWO `UrlSpan` entries pointing at the same URI; both
-  activate to the same destination. (We don't need to physically merge
-  them in the cache; the precedence rules in `url_at` and the activation
-  path are unaffected.)
+- Runs sharing an `id` and URI on the same or consecutive rows share
+  one `UrlSpan` even when other hyperlinks intervene. Each segment covers
+  only its own cells, so adjacent table columns stay independent.
 - Cache rebuilds dirty whenever the grid mutates (existing behavior; the
   OSC 8 pass piggybacks on the same `mark_dirty` triggers).
 

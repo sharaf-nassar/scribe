@@ -27,13 +27,10 @@ distinguish a displayed label from its real destination.
   **Cancel** action that dismisses without opening. No hard block; the user
   chooses.
 - Q: What is the matching scope for OSC 8 `id=` cross-cell reconnection? →
-  A: Per-open-sequence scope on a single pane. Cells share a span only
-  when their `id` matches AND they were tagged inside the same open/close
-  run (or immediately-adjacent open/close runs sharing the `id` with no
-  intervening differently-opened OSC 8). A later, separately-opened OSC 8
-  reusing the same `id` value starts a new span; this prevents cross-tool
-  id-claim attacks where a malicious program reuses a previously-emitted
-  `id` to redirect later activations.
+  A: Within a pane, the same `id` and URI reconnect runs on the same or
+  consecutive rows, even across other links in neighboring table columns.
+  A different URI always starts a separate target, so reusing an `id`
+  cannot redirect an earlier link.
 - Q: Do OSC 8 URIs survive on *replayed* scrollback after server hot
   reattach (zero-downtime upgrade) and cold-restart restore? → A: Firm
   MUST for *live* (post-reattach) cells; replayed-scrollback fidelity is
@@ -239,16 +236,11 @@ confirm the same URI fires. Independently demonstrable once US1+US2 exist.
   the OSC 8 URI, NOT a heuristic re-scan of the cell's displayed text.
 - **FR-004**: An OSC 8 URI MUST take precedence over heuristic URL
   detection on the same cell.
-- **FR-005**: A non-empty `id=` parameter MUST link cells with matching
-  `id` into a single conceptual hyperlink span when those cells were tagged
-  inside the *same* OSC 8 open/close run on the same pane, or inside
-  immediately-adjacent open/close runs sharing the `id` with no
-  intervening differently-opened OSC 8. A later, separately-opened OSC 8
-  reusing the same `id` value with a *different* URI MUST start a new
-  span; the system MUST NOT retroactively merge it with the prior span
-  carrying that `id`. This narrows the merge surface to the wrapped-line
-  use case the standard exists to solve, while resisting cross-tool
-  id-claim redirection.
+- **FR-005**: Within a pane, runs sharing a non-empty `id=` and the same
+  URI MUST form one hyperlink span when each run resumes on the same or
+  next row, even if other hyperlinks intervene. Only the matching cells
+  belong to that span. A skipped row, a different URI or a different `id`
+  MUST keep spans separate.
 - **FR-006**: The system MUST expose the OSC 8 URI to the user before
   activation through both (a) the existing tooltip overlay
   (`crates/scribe-client/src/tooltip.rs`, anchored above or below the
@@ -360,8 +352,7 @@ confirm the same URI fires. Independently demonstrable once US1+US2 exist.
 
 - **Hyperlink span**: A set of terminal cells associated with a single URI
   emitted by an OSC 8 open/close pair, optionally reconnected across line
-  wraps by a shared `id` parameter, scoped per FR-005 to the same (or
-  immediately-adjacent same-`id`) open/close run on the same pane. The
+  wraps by a shared `id` and URI on the same pane per FR-005. The
   span references the URI via a per-pane URI table handle (FR-016) rather
   than storing the URI string per cell.
 - **Per-pane URI table**: A pane-scoped intern table mapping URI handles
