@@ -236,7 +236,7 @@ pub(super) async fn admit<'a>(
     context: &ClientDispatchContext<'_>,
     sender: Sender,
 ) -> Admitted<'a> {
-    let window = context.window_id;
+    let (window, remote) = context.origin();
     if !connection_may_type(&conn.server.window_shares, window, conn.writer, &msg).await
         || !session_message_is_authorized(&msg, context).await
     {
@@ -269,8 +269,10 @@ pub(super) async fn admit<'a>(
         }
         _ => return [None, None],
     };
-    let input = handles
-        .map(|handles| Input { job: Job { id, window, conn, handles, msg, kind }, paste_bytes });
+    let input = handles.map(|handles| Input {
+        job: Job { id, window, remote, conn, handles, msg, kind },
+        paste_bytes,
+    });
     [input, None]
 }
 
@@ -286,7 +288,8 @@ async fn admit_focus<'a>(
         gained: focused.then_some(id),
         lost: (!focused).then_some(id),
     };
-    let job = Job { id, window: context.window_id, conn, handles, msg, kind: Kind::Focus };
+    let (window, remote) = context.origin();
+    let job = Job { id, window, remote, conn, handles, msg, kind: Kind::Focus };
     Some(Input { job, paste_bytes: 0 })
 }
 
@@ -483,6 +486,8 @@ impl<'a> Pending<'a> {
 struct Job<'a> {
     id: SessionId,
     window: WindowId,
+    /// Whether the sender is a remote connection, for the ownership check.
+    remote: bool,
     conn: ConnState<'a>,
     handles: LegacyInputHandles,
     msg: ClientMessage,
@@ -513,7 +518,7 @@ impl Job<'_> {
                 && session_owned_by_window(
                     &self.conn.server.workspace_manager,
                     self.id,
-                    self.window,
+                    (self.window, self.remote),
                 )
                 .await
         };
