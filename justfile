@@ -785,6 +785,7 @@ e2e-all-visual: (_ensure-e2e-image "visual")
         'visual/remote-control.sh|e2e-visual-remote-control'
         'visual/restore-child-focus-recency.sh|e2e-visual-restore-child-focus-recency'
         'visual/scrollbar.sh|e2e-visual-scrollbar'
+        'visual/selection-release.sh|e2e-visual'
         'visual/server-lifecycle.sh|e2e-visual-server-lifecycle'
         'visual/server-upgrade-reattach.sh|e2e-visual-server-upgrade-reattach'
         'visual/session-tooling.sh|e2e-visual-session-tooling'

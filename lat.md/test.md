@@ -4134,6 +4134,14 @@ The vi-mode phase asserts three things, because the mode is only correct if all 
 
 Split-scroll needs both halves of its gate, so the phase posts a real `state_changed` event through `scribe-hook-helper` to make the client believe the pane is a Claude Code session, then pages up and requires the reported `pin_rows` to be non-zero. Finally a right-click over a viewport filled with URLs must log `smart selection matched` naming the `URI` rule, which only the live context-menu path can write.
 
+#### A selection drag ends wherever the button is released
+
+`tests/e2e/visual/selection-release.sh` drags a selection, releases the button somewhere the grid band's own listeners do not hear it, and requires a bare pointer move afterwards to leave the grid unchanged.
+
+A headless test calls the release handler directly and cannot show which listener a real release reaches, so this is driven with a real pointer through XTEST. Each phase captures the grid after the release and again after moving the pointer, no button held, to a far part of the pane. An ended selection changes at most hover chrome (a few hundred pixels at most); one still armed repaints every row in between (about 391,000 pixels before the fix).
+
+Phase 2 releases over the open find box, a child of the grid band that stops the event; that is the case the window-level release listener fixed. Phase 3 releases over the status bar, outside the band, which failed on the audit base and was fixed one step earlier. It runs on the shared-pane rig through the generic `just e2e-visual`.
+
 ### The wheel scrolls and mouse reports reach the PTY
 
 `tests/e2e/visual/mouse-reporting.sh` is the app-level oracle for : the wheel over the terminal grid, and the X10 / SGR-1006 reports a mouse-tracking application receives.
