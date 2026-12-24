@@ -1001,6 +1001,10 @@ struct Shared {
     /// attention request, so the reader only records the session that belled and
     /// the lifecycle tick drains the queue on the thread that owns the window.
     bells: Arc<Mutex<Vec<SessionId>>>,
+    /// Server errors that name no create, taken off the wire by the IPC reader
+    /// and not yet shown. A toast is view state, so the reader parks the text
+    /// ([`park_server_error`]) and the lifecycle tick raises it.
+    server_errors: Arc<Mutex<Vec<String>>>,
     /// AI transitions the IPC reader has taken off the wire and the foreground
     /// has not yet run through the [`NotificationCenter`] gate. Queued for the
     /// same reason bells are: the decision needs the window's focus state and
@@ -6628,6 +6632,27 @@ impl TerminalView {
         });
     }
 
+    /// Raise every server error the IPC reader parked as a toast.
+    ///
+    /// These are the errors that name no create: input the server discarded
+    /// because a pane stopped reading, a paste over the size limit. Nothing
+    /// else in the window changes when one arrives, so without the toast the
+    /// only trace is a log line. A message whose toast is still up is not
+    /// stacked a second time.
+    fn poll_server_errors(&mut self, cx: &mut Context<Self>) {
+        let parked = self
+            .shared
+            .server_errors
+            .lock()
+            .map(|mut parked| std::mem::take(&mut *parked))
+            .unwrap_or_default();
+        for message in parked {
+            if !self.toasts.iter().any(|(_, shown)| *shown == message) {
+                self.push_toast(message, cx);
+            }
+        }
+    }
+
     /// Run every AI transition the IPC reader queued through the notification
     /// gate, on the thread that owns the window.
     ///
@@ -6865,6 +6890,7 @@ impl TerminalView {
             cx.notify();
         }
         self.poll_bells(cx);
+        self.poll_server_errors(cx);
         self.poll_notifications(cx);
         self.poll_notification_clicks(cx);
         self.poll_beads_writes(cx);
@@ -16949,6 +16975,7 @@ fn prepare_window_backend(
         lifecycle: Arc::new(Mutex::new(WindowLifecycle::new())),
         process_shutdown,
         bells: Arc::new(Mutex::new(Vec::new())),
+        server_errors: Arc::new(Mutex::new(Vec::new())),
         ai_notices: Arc::new(Mutex::new(Vec::new())),
         notification_focus: Arc::new(Mutex::new(Vec::new())),
         deferred_grids: Arc::new(Mutex::new(Vec::new())),
@@ -21310,22 +21337,61 @@ fn on_workspace_move_result(ctx: &ReaderCtx, move_id: u64, result: WorkspaceMove
     }
 }
 
-/// Log one server rejection as window status.
+/// Log one server rejection as window status, and show one that names no
+/// create to the user.
 ///
 /// A refusal that names the `CreateSession` it refuses retires exactly that
-/// request, so every other pairing is left as it was. One that names nothing —
-/// any other error, or a refusal from an older server or on a remote
-/// connection — could be about any request, so arrival order stops being proof
-/// of anything.
+/// request, so every other pairing is left as it was. One that names nothing
+/// is either some other error (discarded input, a refused paste) or a refusal
+/// from a server that names none: an older one, or any on a remote
+/// connection. Where the connection has named an answer it cannot be the
+/// second, so nothing about arrival order became uncertain. Everywhere else
+/// it could be about any request, and arrival order stops being proof of
+/// anything.
 fn on_server_error(ctx: &ReaderCtx, message: &str, create_launch_id: Option<&str>) {
-    match create_launch_id {
-        Some(launch_id) => {
-            ctx.shared.note_named_answer();
-            fail_refused_create(ctx, launch_id);
+    if let Some(launch_id) = create_launch_id {
+        ctx.shared.note_named_answer();
+        fail_refused_create(ctx, launch_id);
+    } else {
+        if !ctx.shared.names_answers() {
+            ctx.sink.invalidate_pending_create_origin();
         }
-        None => ctx.sink.invalidate_pending_create_origin(),
+        park_server_error(ctx, message);
     }
     log_window_status(&ctx.shared.generation, message);
+}
+
+/// Most characters of a server error a toast shows.
+const SERVER_ERROR_TOAST_CHARS: usize = 160;
+
+/// Most server errors held for the foreground at once; a window that is not
+/// ticking must not grow the queue without bound.
+const MAX_PARKED_SERVER_ERRORS: usize = 8;
+
+/// Park an unnamed server error for [`TerminalView::poll_server_errors`].
+///
+/// The text is the sending server's, and on a remote window that is another
+/// machine: only its first line is kept, without control characters and at a
+/// bounded length. A message already waiting is not parked twice.
+fn park_server_error(ctx: &ReaderCtx, message: &str) {
+    let text: String = message
+        .lines()
+        .next()
+        .unwrap_or_default()
+        .chars()
+        .filter(|c| !c.is_control())
+        .take(SERVER_ERROR_TOAST_CHARS)
+        .collect();
+    if text.is_empty() {
+        return;
+    }
+    let Ok(mut parked) = ctx.shared.server_errors.lock() else {
+        tracing::warn!("server error queue mutex poisoned; the error is only logged");
+        return;
+    };
+    if parked.len() < MAX_PARKED_SERVER_ERRORS && !parked.contains(&text) {
+        parked.push(text);
+    }
 }
 
 /// Retire the create the server refused by name and tell whoever waits on it.
@@ -23848,6 +23914,69 @@ mod tests {
         assert!(exchange.is_strip_tab(stranger), "the stranger took the split's request");
         assert!(exchange.is_pane(split), "the split became a tab");
         assert_eq!(exchange.completions(), vec![(51, AgentActionOutcome::Completed, Some(split))]);
+    }
+
+    /// The error a server sends when it discards input names no create. On a
+    /// connection that names its create answers it is therefore not about a
+    /// create: it is shown, and the origin fallback stays trusted. On one that
+    /// names nothing it may be a refusal, so it is shown and the fallback goes.
+    // @lat: [[test#GPUI IPC Bridge#Named create answers take their own request]]
+    #[tokio::test]
+    async fn an_unnamed_error_is_parked_for_a_toast_and_only_an_unnaming_server_loses_its_origin() {
+        let discarded = "Session input backlog full; input was discarded";
+        let unnamed = |message: &str| ServerMessage::Error {
+            message: message.to_owned(),
+            create_launch_id: None,
+        };
+        let parked = |exchange: &CreateExchange| {
+            std::mem::take(&mut *exchange.ctx.shared.server_errors.lock().unwrap())
+        };
+
+        let mut naming = CreateExchange::new();
+        let sink = naming.ctx.sink.clone();
+        sink.create_session(naming.launch("first")).unwrap();
+        naming.answer(Some("first")).await;
+        sink.create_session(naming.launch("in-flight")).unwrap();
+        naming.dispatch(unnamed(discarded)).await;
+        naming.dispatch(unnamed(discarded)).await;
+        assert_eq!(parked(&naming), vec![discarded.to_owned()], "one toast per message");
+        assert!(
+            matches!(sink.claim_pending_create(), Some((PendingCreate::Tab(_), Some(false)))),
+            "an error that cannot be a create refusal cost the request its origin"
+        );
+
+        let mut older = CreateExchange::new();
+        let older_sink = older.ctx.sink.clone();
+        older_sink.create_session(older.launch("in-flight")).unwrap();
+        older.dispatch(unnamed("failed to create session\n\u{1b}[31mdetail")).await;
+        assert_eq!(parked(&older), vec!["failed to create session".to_owned()]);
+        assert!(matches!(older_sink.claim_pending_create(), Some((PendingCreate::Tab(_), None))));
+    }
+
+    #[gpui::test]
+    fn a_parked_server_error_is_raised_as_one_toast(cx: &mut gpui::TestAppContext) {
+        let backend = suspend_test_backend();
+        let shared = backend.shared.clone();
+        let window = suspend_test_window(cx, &backend);
+        let discarded = "Session input backlog full; input was discarded";
+        let park = || shared.server_errors.lock().unwrap().push(discarded.to_owned());
+        let shown = |view: &TerminalView| {
+            view.toasts.iter().map(|(_, message)| message.clone()).collect::<Vec<_>>()
+        };
+
+        park();
+        with_view(window, cx, |view, cx| {
+            view.poll_server_errors(cx);
+            assert_eq!(shown(view), vec![discarded.to_owned()]);
+        });
+        assert!(shared.server_errors.lock().unwrap().is_empty());
+
+        // The same message again while its toast is still up adds nothing.
+        park();
+        with_view(window, cx, |view, cx| {
+            view.poll_server_errors(cx);
+            assert_eq!(shown(view), vec![discarded.to_owned()]);
+        });
     }
 
     // @lat: [[test#GPUI IPC Bridge#Named create answers take their own request]]
