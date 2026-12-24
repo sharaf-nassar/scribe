@@ -469,7 +469,7 @@ clear one frame shape rather than two teardown paths.
 
 `Welcome.config_fallback: Option<String>` is set only while the server runs on its fail-closed config fallback (see [[server#Configuration#Startup fallback]]): one sanitized line saying why `config.toml` was not applied.
 
-It is additive on the named MessagePack wire, `#[serde(default)]` and left off when absent, so a `Welcome` without it is byte-identical to an older server's and an older client ignores one that carries it. Only a local connection is sent it. There is no frame for "the fallback ended": a `Welcome` that lacks the field says so to a client that reconnects, and a client already connected clears its notice when its own reload of the same file succeeds. The client does not render it yet; `on_welcome` in `crates/scribe-client/src/main.rs` is where it arrives.
+It is additive on the named MessagePack wire, `#[serde(default)]` and left off when absent, so a `Welcome` without it is byte-identical to an older server's and an older client ignores one that carries it. Only a local connection is sent it. There is no frame for "the fallback ended": a `Welcome` that lacks the field says so to a client that reconnects, and a client already connected clears its notice when its own reload of the same file succeeds. The client parks it in its connection-scoped state and shows it as a status-bar warning (see [[client#GPUI Client Spike#Session Lifecycle#Connection-scoped state]]).
 
 #### Beads detail capability defaults safely
 
