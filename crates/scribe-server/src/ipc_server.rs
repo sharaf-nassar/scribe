@@ -6131,6 +6131,7 @@ async fn dispatch_workspace_message(msg: ClientMessage, context: &mut ClientDisp
                 context.is_remote,
             )
             .await;
+            replay_agent_activity(context.server, context.window_id).await;
         }
         ClientMessage::RequestBeadsBoard { workspace_id, protocol_version } => {
             handle_request_beads_board(workspace_id, protocol_version, context).await;
@@ -15085,6 +15086,20 @@ pub fn spawn_agent_activity_forwarder(server: &IpcServerState) {
     });
 }
 
+/// Tell a window which of its sessions an agent is acting on right now.
+///
+/// A connection asks for its session list once, when it starts or
+/// reconnects, and it starts from no indicators at all. The tracker only
+/// speaks on an edge, so without this a still-active agent stayed invisible
+/// in a reconnected window until its lease ended and another began.
+/// Replaying the active edge goes through the same forwarder as the live
+/// ones, after the list this follows: capability-filtered, and harmless to a
+/// participant that already shows it.
+async fn replay_agent_activity(server: &IpcServerState, window_id: WindowId) {
+    let sessions = server.workspace_manager.read().await.sessions_for_window(window_id);
+    server.agent_api.activity().rebroadcast_active(&sessions);
+}
+
 /// Helper for the agent-activity forwarder loop: resolves the session's
 /// window and sends one transition to its `agent_api`-capable participants.
 async fn forward_agent_activity(
@@ -17274,6 +17289,48 @@ mod tests {
             .is_err(),
             "a participant without the agent_api bit received an AgentActivity frame"
         );
+    }
+
+    /// A client that reconnects starts with no agent indicators and asks for
+    /// its session list. The agent still acting on one of its sessions raised
+    /// its edge before the reconnect, so the list is followed by that edge
+    /// again, and by nothing for the session nobody is acting on.
+    // @lat: [[test#Test Harness#Agent Activity After Reconnect]]
+    #[tokio::test]
+    async fn a_session_list_is_followed_by_the_agent_activity_already_under_way() {
+        let mut fixture = transfer_fixture([None, None]).await;
+        fixture.writer.queue().set_capability(Cap::AgentApi, true);
+        spawn_agent_activity_forwarder(&fixture.server);
+        let busy = fixture.left_session;
+        let lease = fixture.server.agent_api.activity().acquire(busy, 1);
+        let first = next_frame(&mut fixture.client_read, "the first edge").await;
+        assert!(matches!(
+            first,
+            ServerMessage::AgentActivity { session_id, active: true } if session_id == busy
+        ));
+
+        let mut ctx = ClientDispatchContext {
+            server: &fixture.server,
+            writer: &fixture.writer,
+            attached_ids: &fixture.attached_ids,
+            window_id: fixture.source_window,
+            is_remote: false,
+        };
+        dispatch_message(ClientMessage::ListSessions, &mut ctx).await;
+
+        let list = next_frame(&mut fixture.client_read, "the session list").await;
+        assert!(matches!(list, ServerMessage::SessionList { sessions, .. } if sessions.len() == 2));
+        let replayed = next_frame(&mut fixture.client_read, "the replayed edge").await;
+        assert!(matches!(
+            replayed,
+            ServerMessage::AgentActivity { session_id, active: true } if session_id == busy
+        ));
+        let quiet = tokio::time::timeout(
+            std::time::Duration::from_millis(100),
+            read_message::<ServerMessage, _>(&mut fixture.client_read),
+        );
+        assert!(quiet.await.is_err(), "an idle session was announced as active");
+        drop(lease);
     }
 
     // @lat: [[protocol#Server Messages#CI Run State#Capability and repository scoping]]

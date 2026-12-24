@@ -128,6 +128,8 @@ Per-session activity uses reference-counted leases so overlapping calls cannot c
 
 `ReadScreen` and `WriteInput` hold leases for their named session, and authorized actions hold one under the origin rules in [[server#Server#Agent API#Action activity leases]]. [[crates/scribe-server/src/ipc_server.rs#spawn_agent_activity_forwarder]] resolves each transition to the session's window and sends `AgentActivity` only to participants that advertised the `agent_api` capability bit.
 
+The tracker speaks only on an edge, and a connection starts from no indicators. So after every `SessionList` it answers, [[crates/scribe-server/src/ipc_server.rs#replay_agent_activity]] replays the active edge for the window's sessions through [[crates/scribe-server/src/agent_api/activity.rs#AgentActivityTracker#rebroadcast_active]], the call a workspace transfer already makes. A client that reconnects mid-call used to show nothing until that lease ended and another began. The replay reaches every capable participant of the window; one that already shows the indicator ignores it.
+
 ### Metadata-only call audit
 
 Every completed call emits one named `agent_call` event on target `scribe::agent_api`.
