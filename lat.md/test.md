@@ -4187,7 +4187,8 @@ Phase 12 hands OS activation to `xmessage`, then moves across Scribe's panes.
 Internal pane focus must change while `_NET_ACTIVE_WINDOW` stays on `xmessage`;
 the wheel must still move the pointed-at pane without raising Scribe. Phase 13
 holds a scrollbar press while crossing the split and requires focus to stay
-put until the first button-free move after release.
+put until the first button-free move after release; the press must scroll the
+pane, which is what shows it reached the scrollbar.
 
 `ctrl+-` must log `level=-1`, repaint the grid, and publish a smaller cell box with *more* columns; two `ctrl+=` presses must reach `level=1` with a bigger cell box and fewer columns than both the zoomed-out grid and the baseline. The column assertions are the point: a client that rescales glyphs inside a frozen `cols`x`rows` box also repaints and also emits a `Resize`, so pixels and frame counts alone cannot tell a real zoom from a cosmetic one. `ctrl+0` must return `level=0`, republish the pre-zoom geometry field for field, and leave a frame within a few hundred pixels of the pre-zoom capture — the seeded rows are short enough that no zoom level wraps them, so a restored grid is a restored image.
 
