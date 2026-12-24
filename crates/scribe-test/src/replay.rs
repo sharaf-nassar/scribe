@@ -26,7 +26,7 @@ use std::str::FromStr as _;
 use alacritty_terminal::Term;
 use alacritty_terminal::grid::Dimensions;
 use scribe_common::ids::SessionId;
-use scribe_common::screen::ScreenSnapshot;
+use scribe_common::screen::{ScreenCell, ScreenSnapshot};
 use scribe_common::screen_replay::{SessionReplay, decompress_session_replay};
 use scribe_pty::event_listener::{ScribeEventListener, SessionEvent};
 use scribe_server::session_manager::{build_term_config, snapshot_term};
@@ -165,8 +165,13 @@ pub fn snapshot_text(snapshot: &ScreenSnapshot) -> String {
     if cols == 0 {
         return String::new();
     }
-    let mut out = String::with_capacity(snapshot.cells.len());
-    for row in snapshot.cells.chunks(cols) {
+    cells_text(&snapshot.cells, cols)
+}
+
+/// Render `cols`-wide rows of cells as text lines, trailing blanks trimmed.
+fn cells_text(cells: &[ScreenCell], cols: usize) -> String {
+    let mut out = String::with_capacity(cells.len());
+    for row in cells.chunks(cols) {
         let line: String =
             row.iter().map(|cell| if cell.c == '\0' { ' ' } else { cell.c }).collect();
         out.push_str(line.trim_end());
@@ -277,6 +282,29 @@ pub fn screen(session_id: &str, json_path: Option<&std::path::Path>) -> Result<(
     }
 }
 
+/// Print the text a recorded `SessionReplay` payload rebuilds, history first.
+///
+/// The wire recorder keeps a replay as the frame carried it, zstd-compressed.
+/// This is how a script reads one back when the daemon was not the peer that
+/// received it.
+pub fn decode(input: impl io::Read) -> Result<(), TestError> {
+    let text = decoded_text(input).map_err(TestError::InfraError)?;
+    io::stdout()
+        .lock()
+        .write_all(text.as_bytes())
+        .map_err(|e| TestError::InfraError(format!("failed to write replay text: {e}")))
+}
+
+fn decoded_text(input: impl io::Read) -> Result<String, String> {
+    let replay: SessionReplay =
+        serde_json::from_reader(input).map_err(|e| format!("not a SessionReplay payload: {e}"))?;
+    let (view, _) = ReplayView::apply(SessionId::new(), &replay)?;
+    let snapshot = view.snapshot();
+    let mut text = cells_text(&snapshot.scrollback, usize::from(snapshot.cols));
+    text.push_str(&snapshot_text(&snapshot));
+    Ok(text)
+}
+
 /// Assert that the replayed view matches the server's own screen.
 ///
 /// This is the losslessness oracle: the view holds the replay plus every
@@ -299,4 +327,30 @@ pub fn assert_matches(session_id: &str) -> Result<(), TestError> {
 fn parse_session_id(session_id: &str) -> Result<SessionId, TestError> {
     SessionId::from_str(session_id)
         .map_err(|e| TestError::InfraError(format!("invalid session id: {e}")))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_recorded_replay_decodes_to_its_history_and_screen() {
+        let dims = ViewDims { cols: 12, rows: 2 };
+        let (event_tx, _event_rx) = mpsc::unbounded_channel::<SessionEvent>();
+        let listener = ScribeEventListener::new(SessionId::new(), event_tx);
+        let mut source = ReplayView {
+            term: Term::new(build_term_config(VIEW_SCROLLBACK_ROWS), &dims, listener),
+            processor: AnsiProcessor::new(),
+            dims,
+        };
+        source.feed(b"scrolled\r\nabove\r\nbelow");
+        let replay = scribe_common::screen_replay::build_session_replay(&source.snapshot())
+            .expect("the snapshot compresses");
+        let recorded = serde_json::to_vec(&replay).expect("the replay serializes");
+
+        let text = decoded_text(recorded.as_slice()).expect("the recorded payload decodes");
+
+        assert_eq!(text, "scrolled\nabove\nbelow\n");
+        assert!(decoded_text(&b"{}"[..]).is_err());
+    }
 }

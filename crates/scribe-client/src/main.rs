@@ -20993,9 +20993,8 @@ fn on_session_exited(
 ///
 /// The snapshot's ANSI starts with RIS, so the pane is replaced rather than
 /// appended onto — everything on screen afterwards came out of this snapshot.
-/// That is also what makes the repaint assertable from
-/// outside the process, which the `RequestSnapshot` E2E relies on, so the
-/// applied grid's dimensions are logged alongside the session.
+/// That is also what makes the repaint assertable from outside the process, so
+/// the applied grid's dimensions are logged alongside the session.
 ///
 /// The snapshot's own `cols`/`rows` and `scrollback_rows` go with the bytes
 /// rather than being dropped here: they are the geometry and history count the
@@ -21049,6 +21048,10 @@ async fn forward_replay(ctx: &ReaderCtx, session_id: SessionId, replay: SessionR
                 InboundEvent::PaneRebuild { session_id, bytes, cols, rows, scrollback_rows },
             )
             .await;
+            // Assertable from outside the process, like the line in
+            // `apply_screen_snapshot`: the server answers a `RequestSnapshot`
+            // with this frame.
+            tracing::info!(%session_id, cols, rows, "repainted pane from server replay");
         }
         Err(error) => {
             log_window_status(&ctx.shared.generation, &error.to_string());

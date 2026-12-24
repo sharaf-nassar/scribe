@@ -4238,11 +4238,11 @@ The trim phase drives the server's real AI path — arm the pane with `ScribeAiL
 
 Neither message could be proven by a headless test, because the gap was reachability — the frames existed in the frozen protocol and nowhere in the client. The run therefore reuses the  wire tap (`SCRIBE_SHARE_TAP=1`) purely as a recorder, truncating `/output/share-wire.jsonl` at each phase boundary so a frame found afterwards can only have come from the action that phase performed. Phase 0 is the same daemon-stop-and-relaunch preamble as `overlay-actions.sh`, which is what puts the client on the `ListSessions` →  path.
 
-The `Subscribe` half asserts a client frame naming the attached session, that its record line follows the `AttachSessions` that authorises it, and that `scribe-server` logged no `Subscribe denied for unattached session`. The `RequestSnapshot` half types a marker into the pane, edits `appearance.font_size` under the running window so  fires, then asserts the request follows its `Resize`, that the server answered with a `ScreenSnapshot` whose per-cell grid contains the marker, and that the client logged `repainted pane from server screen snapshot` with the same `cols`/`rows` the recorded frame carried — tying the repaint to that exact reply rather than to some other snapshot.
+The `Subscribe` half asserts a client frame naming the attached session, that its record line follows the `AttachSessions` that authorises it, and that `scribe-server` logged no `Subscribe denied for unattached session`. The `RequestSnapshot` half types a marker into the pane, edits `appearance.font_size` under the running window so  fires, then asserts the request follows its `Resize`, that the server answered behind it with a `SessionReplay` whose decoded text (`scribe-test replay decode`) contains the marker, and that the client logged `repainted pane from server replay` with the same `cols`/`rows` the recorded frame carried — tying the repaint to that exact reply rather than to some other snapshot.
 
-#### ScreenSnapshot resize resync preserves scrollback
+#### SessionReplay resize resync preserves scrollback
 
-The session-tooling run fills history and pages up before a font-size reload drives a `ScreenSnapshot`. That resync must leave the viewport scrolled.
+The session-tooling run fills history and pages up before a font-size reload drives a `SessionReplay`. That resync must leave the viewport scrolled.
 
 A following `shift+End` must move to offset zero, which rules out a resync that silently returned the pane to the live bottom.
 

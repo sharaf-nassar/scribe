@@ -40,8 +40,8 @@ CONFIG_FILE="$CONFIG_DIR/config.toml"
 mkdir -p "$CONFIG_DIR"
 
 # The text typed into the attached pane. It has to survive a round trip through
-# the server's `Term` and come back inside the per-cell snapshot, so it is
-# asserted both in the recorded `ScreenSnapshot` payload and as ink on screen.
+# the server's `Term` and come back inside the snapshot, so it is asserted both
+# in the recorded `SessionReplay` payload and as ink on screen.
 MARKER="SNAPSHOT_PROBE_OK"
 
 WIN_X=0
@@ -178,15 +178,14 @@ print(f"{first} at line {seen[first]} precedes {second} at line {seen[second]}")
 PY
 }
 
-# Print the text of every recorded ScreenSnapshot for $2, visible grid first
-# then scrollback, so a marker typed into the pane can be located in the reply
-# the server actually put on the wire.
-snapshot_text() {
+# Print the reply to session $1's `RequestSnapshot`: the payload of the first
+# `SessionReplay` for it the server put on the wire behind that request. Fails
+# while there is none.
+snapshot_reply() {
     python3 - "$RECORD" "$1" <<'PY'
 import json, sys
 path, session = sys.argv[1:3]
-def chars(cells):
-    return "".join(cell.get("c", " ") for cell in cells)
+asked = False
 with open(path) as fh:
     for line in fh:
         try:
@@ -194,41 +193,24 @@ with open(path) as fh:
         except ValueError:
             continue
         msg = row.get("message", {})
-        if row.get("dir") != "server" or msg.get("type") != "ScreenSnapshot":
+        if msg.get("session_id") != session:
             continue
-        if session and msg.get("session_id") != session:
-            continue
-        snap = msg.get("snapshot", {})
-        print(chars(snap.get("cells", [])))
-        print(chars(snap.get("scrollback", [])))
+        kind = (row.get("dir"), msg.get("type"))
+        if kind == ("client", "RequestSnapshot"):
+            asked = True
+        elif asked and kind == ("server", "SessionReplay"):
+            print(json.dumps(msg["replay"]))
+            sys.exit(0)
+sys.exit(1)
 PY
 }
 
-# The `cols`x`rows` of the last recorded ScreenSnapshot for $1, so the client's
-# own "repainted" log line can be tied to the frame on the wire rather than to
-# some other snapshot.
-snapshot_dims() {
-    python3 - "$RECORD" "$1" <<'PY'
-import json, sys
-path, session = sys.argv[1:3]
-dims = None
-with open(path) as fh:
-    for line in fh:
-        try:
-            row = json.loads(line)
-        except ValueError:
-            continue
-        msg = row.get("message", {})
-        if row.get("dir") != "server" or msg.get("type") != "ScreenSnapshot":
-            continue
-        if session and msg.get("session_id") != session:
-            continue
-        snap = msg.get("snapshot", {})
-        dims = (snap.get("cols"), snap.get("rows"))
-if dims is None:
-    sys.exit(1)
-print(f"cols={dims[0]} rows={dims[1]}")
-PY
+wait_for_snapshot_reply() {
+    for _ in $(seq 1 50); do
+        snapshot_reply "$1" >/output/snapshot-reply.json && return 0
+        sleep 0.3
+    done
+    return 1
 }
 
 # ── Phase 0: hand the relaunched client the harness session ───────
@@ -291,7 +273,7 @@ fi
 echo "PHASE 2 PASS: '$MARKER' is on screen and in the server's Term (ink $MARKER_INK)"
 
 # Seed real history and leave the live pane scrolled away from its bottom. The
-# font reload below drives Resize -> RequestSnapshot -> ScreenSnapshot, so this
+# font reload below drives Resize -> RequestSnapshot -> SessionReplay, so this
 # is the non-tab resync path that must retain the viewport.
 send_keys Return
 type_text 'for i in $(seq 1 200); do echo "snapshot-scrollback-$i"; done'
@@ -315,7 +297,7 @@ echo "PHASE 2b PASS: the pane is scrolled before the resize resync"
 # re-derive the post-SIGWINCH grid itself — follows it with `RequestSnapshot`.
 reset_record
 RELOADS_BEFORE=$(count_log "config hot-reloaded")
-SNAPSHOTS_BEFORE=$(count_log "repainted pane from server screen snapshot")
+SNAPSHOTS_BEFORE=$(count_log "repainted pane from server replay")
 cat > "$CONFIG_FILE" <<'EOF'
 [appearance]
 font_size = 21.0
@@ -331,16 +313,20 @@ if ! wait_for_frame client RequestSnapshot "$SESSION" 15; then
 fi
 assert_order Resize RequestSnapshot || \
     fail "PHASE 4 FAIL: RequestSnapshot did not follow the Resize it resyncs"
-if ! wait_for_frame server ScreenSnapshot "$SESSION" 15; then
-    fail "PHASE 4 FAIL: the server sent no ScreenSnapshot for session $SESSION"
+if ! wait_for_snapshot_reply "$SESSION"; then
+    fail "PHASE 4 FAIL: the server answered no SessionReplay for session $SESSION"
 fi
 if grep -q "RequestSnapshot denied for unattached session" "$SERVER_LOG" 2>/dev/null; then
     fail "PHASE 4 FAIL: the server rejected the RequestSnapshot as unattached"
 fi
-if ! snapshot_text "$SESSION" | grep -qF "$MARKER"; then
+# The marker was typed before 200 lines of output, so finding it means the reply
+# carries the pane's history and not only its visible rows.
+scribe-test replay decode </output/snapshot-reply.json >/output/snapshot-reply.txt \
+    || fail "PHASE 4 FAIL: the SessionReplay reply does not decode"
+if ! grep -qF "$MARKER" /output/snapshot-reply.txt; then
     echo "--- snapshot text ---"
-    snapshot_text "$SESSION" | head -5
-    fail "PHASE 4 FAIL: the ScreenSnapshot reply does not carry the pane's content"
+    head -5 /output/snapshot-reply.txt
+    fail "PHASE 4 FAIL: the SessionReplay reply does not carry the pane's content"
 fi
 echo "PHASE 4 PASS: RequestSnapshot rode the Resize and came back carrying '$MARKER'"
 
@@ -349,15 +335,17 @@ echo "PHASE 4 PASS: RequestSnapshot rode the Resize and came back carrying '$MAR
 # the pane shows after this point was painted by the snapshot: a blank window
 # would mean the reset landed without its content, and unchanged pixels would
 # mean the reply never reached the pane at all.
-if ! wait_for_log_growth "repainted pane from server screen snapshot" \
+if ! wait_for_log_growth "repainted pane from server replay" \
         "${SNAPSHOTS_BEFORE:-0}" 15; then
-    fail "PHASE 5 FAIL: the client never applied the ScreenSnapshot to the pane"
+    fail "PHASE 5 FAIL: the client never applied the SessionReplay to the pane"
 fi
 # Tie the applied snapshot to the recorded frame: the log line carries the
 # dimensions of the grid the reader actually fed into the pane.
-DIMS=$(snapshot_dims "$SESSION") || fail "PHASE 5 FAIL: no ScreenSnapshot dimensions on the wire"
+DIMS=$(python3 -c 'import json, sys
+replay = json.load(sys.stdin)
+print("cols={cols} rows={rows}".format(**replay))' </output/snapshot-reply.json)
 if ! sed 's/\x1b\[[0-9;]*m//g' "$CLIENT_LOG" \
-        | grep -F "repainted pane from server screen snapshot" \
+        | grep -F "repainted pane from server replay" \
         | grep -qF "$DIMS"; then
     fail "PHASE 5 FAIL: the applied snapshot ($DIMS) is not the one recorded on the wire"
 fi
@@ -373,7 +361,7 @@ if cmp -s /output/01-marker-typed.png /output/02-snapshot-repaint.png; then
 fi
 echo "PHASE 5 PASS: the snapshot repainted the window (ink $MARKER_INK -> $AFTER_INK)"
 
-# @lat: [[test#Visual E2E Tests#Subscribe and snapshot session tooling#ScreenSnapshot resize resync preserves scrollback]]
+# @lat: [[test#Visual E2E Tests#Subscribe and snapshot session tooling#SessionReplay resize resync preserves scrollback]]
 SCROLL_END_BEFORE=$(count_log "terminal scrollback moved")
 focus
 send_keys shift+End
@@ -383,9 +371,9 @@ fi
 LINE=$(last_log_line "terminal scrollback moved")
 case "$LINE" in
     *"moved=true"*"offset=0"*) ;;
-    *) fail "PHASE 5b FAIL: ScreenSnapshot reset the viewport: $LINE" ;;
+    *) fail "PHASE 5b FAIL: the resync reset the viewport: $LINE" ;;
 esac
-echo "PHASE 5b PASS: the ScreenSnapshot resync preserved the scrolled viewport"
+echo "PHASE 5b PASS: the SessionReplay resync preserved the scrolled viewport"
 
 echo ""
 echo "PASS: visual session-tooling test"
@@ -393,5 +381,5 @@ echo "  Inspect screenshots in test-output/:"
 echo "    00-attached.png           — relaunched client attached to the harness session"
 echo "    01-marker-typed.png       — the marker typed into the attached pane"
 echo "    02-scrolled-before-snapshot.png — the pane before its resize resync"
-echo "    02-snapshot-repaint.png   — pane repainted from the server's ScreenSnapshot"
+echo "    02-snapshot-repaint.png   — pane repainted from the server's SessionReplay"
 echo "  Wire record: test-output/share-wire.jsonl"
