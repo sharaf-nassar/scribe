@@ -4,6 +4,7 @@ mod ipc_bridge;
 mod key_router;
 mod mirror_size;
 mod mirror_window;
+mod pane_geometry;
 mod pane_shell;
 mod project_tabs;
 mod remote_connection;
@@ -227,6 +228,7 @@ use crate::{
         run_drain, write_or_tear,
     },
     key_router::KeyboardOwner,
+    pane_geometry::{PaneGeometry, ReaderGeometry},
     pane_shell::{
         BoardReservation, ClosedPane, PANE_CARD_MARGIN, PanePlacement, PaneShell, RegionGeometry,
         SnapshotSources, WorkspaceInfo, WorkspaceInfoOutcome,
@@ -905,8 +907,10 @@ struct Shared {
     /// its only writer; the reader posts the session it attached as an intent
     /// the reconcile pass settles. See [`SessionFocus`].
     focus: SessionFocus,
-    /// The focused pane's live grid, republished by [`TerminalView::publish_pane_sizes`]
-    /// whenever the measured layout or the cell metrics move.
+    /// The reader's side of the view's pane geometry: the focused pane's live
+    /// grid, republished by [`TerminalView::publish_pane_sizes`] whenever the
+    /// measured layout or the cell metrics move, and the sessions whose attach
+    /// announced no grid.
     ///
     /// The IPC reader attaches on its own thread and cannot measure anything, so
     /// it used to carry the nominal [`COLUMNS`]x[`ROWS`] startup box for the
@@ -914,8 +918,9 @@ struct Shared {
     /// grid before the next redraw drove it back, which is a shrink and a regrow
     /// the foreground process sees as two `SIGWINCH`es. An attach is always
     /// "show this session in the focused pane", so the focused pane's own grid
-    /// is the geometry it should carry.
-    focused_size: Arc<Mutex<TerminalSize>>,
+    /// is the geometry it should carry. See [`ReattachPane`] for why a Codex
+    /// pane announces no grid and is deferred to the next publish instead.
+    geometry: ReaderGeometry,
     /// Ordered tab strip. The IPC reader rebuilds it from `SessionList` /
     /// `SessionCreated` / `SessionExited`; the key-dispatch path moves its
     /// selection for the `next_tab` / `prev_tab` / `select_tab_N` shortcuts.
@@ -991,12 +996,6 @@ struct Shared {
     /// dispatcher's own output thread, drained by the lifecycle tick — raising
     /// the window and selecting a tab are both foreground-only.
     notification_focus: Arc<Mutex<Vec<SessionId>>>,
-    /// Sessions whose cached pane grid [`reattach_visible_sessions`] left
-    /// deliberately unannounced, so [`TerminalView::publish_pane_sizes`] must
-    /// forget what it last sent and publish the real grid again. The reader
-    /// cannot reach `pane_sizes` — it lives on the view — so it parks the ids
-    /// here instead. See [`ReattachPane`] for why a Codex pane takes this route.
-    deferred_grids: Arc<Mutex<Vec<SessionId>>>,
     /// Latest `SearchResults` reply. The IPC reader stores it; the find
     /// overlay adopts it on the next redraw and the paint path highlights the
     /// on-screen spans it names.
@@ -2432,26 +2431,11 @@ struct TerminalView {
     smart_selection: CompiledSmartSelection,
     /// Pixel height of the focused pane's split-scroll pin on its last frame.
     split_scroll: SplitScrollState,
-    /// Where each pane painted its grid last frame, filled in by that pane's
-    /// own grid canvas so a pointer position can be lowered onto a cell.
-    ///
-    /// Keyed by session because the pointer gestures that need a rect do not
-    /// all belong to the focused pane: the wheel and the overlay scrollbar act
-    /// on whichever pane is under the pointer, and a split window paints their
-    /// rects side by side. One sink per pane is the only thing that keeps a hit
-    /// test agreeing with what paint actually drew.
-    pane_bounds: HashMap<SessionId, GridBounds>,
+    /// The rects paint measured for the grid area and each pane, and the grid
+    /// each session's server side was last told. See [`PaneGeometry`].
+    geometry: PaneGeometry,
     /// Overlay-scrollbar fade/hover state and the in-flight thumb drag.
     scrollbars: ScrollbarSurfaces,
-    /// Pixel rect of the whole grid *area* — every pane plus the dividers
-    /// between them — as of the last painted frame, recorded by the measuring
-    /// canvas in [`Self::render_grid`]. This is what a pane's cell count is
-    /// divided out of, so a font change re-lays the grid into the window it
-    /// actually has instead of a box derived from the font itself.
-    grid_area: GridBounds,
-    /// Grid-area size the pane geometry was last published for, so a window
-    /// resize (or a chrome band appearing) republishes exactly once.
-    published_grid_area: Option<(f32, f32)>,
     /// Theme-derived prompt-bar palette, resolved once at view creation.
     prompt_colors: PromptBarColors,
     /// Warn/danger bands and per-band colours for the AI context-window meter.
@@ -2461,10 +2445,6 @@ struct TerminalView {
     /// The window's live pane and workspace split layout. Every pane action
     /// mutates it and the render pass resolves it into the grid area's panes.
     shell: PaneShell,
-    /// The grid geometry last published to the server for each pane's session,
-    /// so a redraw only re-sends `Resize` when a split actually changed a
-    /// pane's size.
-    pane_sizes: HashMap<SessionId, TerminalSize>,
     /// One projected-GPU-bounded source cache shared by every pane in this view.
     image_cache: Rc<RefCell<GpuiImageCache>>,
     pane_content_views: HashMap<PaneId, Entity<terminal_element::PaneContentView>>,
@@ -2475,9 +2455,6 @@ struct TerminalView {
     /// This frame's AI border colour per region, read again by the tab
     /// bridges so a squared pane corner carries the border through.
     ai_borders: HashMap<WorkspaceId, gpui::Rgba>,
-    /// Geometry of the focused pane, which is where a new tab or a split's
-    /// session opens. Starts at the whole window and shrinks with the layout.
-    focused_pane_size: TerminalSize,
     /// The split trees this view recently put on the wire, newest last, so a
     /// repaint that left the topology alone does not re-report it. Bounded at
     /// [`Self::REPORTED_TREE_HISTORY`]; empty until the first report. Kept as
@@ -3515,6 +3492,7 @@ impl TerminalView {
             titlebar.update(cx, |bar, _| bar.set_remote_host(&target.label));
         }
         let painted_tabs = titlebar.read(cx).painted_tabs();
+        let geometry = PaneGeometry::new(seed.terminal_size, shared.geometry.clone());
         Self {
             shared,
             sink,
@@ -3531,15 +3509,12 @@ impl TerminalView {
             zoom,
             smart_selection,
             split_scroll: SplitScrollState::new(),
-            pane_bounds: HashMap::new(),
+            geometry,
             scrollbars: ScrollbarSurfaces::new(scrollbar_style),
-            grid_area: GridBounds::default(),
-            published_grid_area: None,
             prompt_colors: PromptBarColors::from(&chrome),
             context_thresholds,
             prompt_bar,
             shell: PaneShell::new(chrome.accent, cx),
-            pane_sizes: HashMap::new(),
             image_cache: Rc::new(RefCell::new(GpuiImageCache::new())),
             pane_content_views: HashMap::new(),
             render_frames: None,
@@ -3547,7 +3522,6 @@ impl TerminalView {
             last_chrome_frame: Instant::now(),
             visible_ai_sessions: HashMap::new(),
             ai_borders: HashMap::new(),
-            focused_pane_size: seed.terminal_size,
             reported_trees: VecDeque::new(),
             titlebar,
             tab_bar_height,
@@ -4096,12 +4070,7 @@ impl TerminalView {
         if tab_changed {
             self.titlebar.update(cx, |bar, ctx| bar.set_height(tab_bar_height, ctx));
         }
-        self.grid_area.set(None);
-        self.published_grid_area = None;
-        self.pane_sizes.clear();
-        for bounds in self.pane_bounds.values() {
-            bounds.set(None);
-        }
+        self.geometry.invalidate_all();
         tracing::info!(tab_bar_height, status_bar_height, "config reload: chrome geometry applied");
     }
 
@@ -6073,14 +6042,14 @@ impl TerminalView {
 
     /// Where one pane painted its grid last frame.
     fn pane_grid_bounds(&self, session_id: SessionId) -> Option<Bounds<Pixels>> {
-        self.pane_bounds.get(&session_id)?.get()
+        self.geometry.pane_bounds.get(&session_id)?.get()
     }
 
     /// The sink a pane's grid canvas writes its rect into each frame. A pane
     /// with no session yet gets a throwaway cell nothing ever reads.
     fn pane_bounds_sink(&self, session_id: Option<SessionId>) -> GridBounds {
         session_id
-            .and_then(|session| self.pane_bounds.get(&session))
+            .and_then(|session| self.geometry.pane_bounds.get(&session))
             .map_or_else(GridBounds::default, Rc::clone)
     }
 
@@ -6097,7 +6066,8 @@ impl TerminalView {
     /// the focus. Panes never overlap, so the first rect that contains the
     /// point is the only one that can.
     fn pane_at(&self, position: Point<Pixels>) -> Option<SessionId> {
-        self.pane_bounds
+        self.geometry
+            .pane_bounds
             .iter()
             .find(|(_, sink)| sink.get().is_some_and(|rect| rect.contains(&position)))
             .map(|(session_id, _)| *session_id)
@@ -7090,13 +7060,15 @@ impl TerminalView {
     fn chrome_redraw_interval(&self) -> Option<Duration> {
         let live_prompt = self.prompt_bar.enabled
             && self.shared.ai.lock().is_ok_and(|ai| {
-                self.pane_bounds.keys().filter_map(|session| ai.visible_prompts(*session)).any(
-                    |data| {
+                self.geometry
+                    .pane_bounds
+                    .keys()
+                    .filter_map(|session| ai.visible_prompts(*session))
+                    .any(|data| {
                         data.prompts.prompt_count > 0
                             && data.prompts.latest_prompt_at.is_some()
                             && data.prompts.latest_prompt_finished_at.is_none()
-                    },
-                )
+                    })
             });
         let live_ci =
             self.ci_regions.iter().any(|region| region.bands.iter().any(|band| band.live));
@@ -7135,7 +7107,7 @@ impl TerminalView {
             .scrollbars
             .panes
             .iter()
-            .filter(|(session, _)| self.pane_bounds.contains_key(session))
+            .filter(|(session, _)| self.geometry.pane_bounds.contains_key(session))
             .filter_map(|(_, state)| state.borrow().redraw_delay(now))
             .min()
             .map(|delay| now + delay);
@@ -7448,7 +7420,7 @@ impl TerminalView {
             self.restore.mark_layout_dirty();
             return;
         }
-        if self.grid_area.get().is_none() {
+        if self.geometry.grid_area.get().is_none() {
             return;
         }
         let Some(snapshot) = self.restore.pending.take() else { return };
@@ -7839,7 +7811,7 @@ impl TerminalView {
         }
         let session_launch = SessionLaunch {
             workspace_id,
-            size: self.focused_pane_size,
+            size: self.geometry.focused(),
             cwd,
             command: launch.command,
             ai_launch: launch.ai_launch,
@@ -8047,9 +8019,7 @@ impl TerminalView {
             if let Err(error) = result {
                 tracing::warn!(%error, "restore attach dropped: IPC writer closed");
             }
-            if let Ok(mut deferred) = self.shared.deferred_grids.lock() {
-                deferred.push(session_id);
-            }
+            self.shared.geometry.defer([session_id]);
             return;
         }
         // The attach replay is the first frame the switched-to tab paints, so
@@ -8058,14 +8028,14 @@ impl TerminalView {
         // row count even when both sessions share one pane.
         let size = self
             .placed_pane_size(session_id, cx)
-            .or_else(|| self.pane_sizes.get(&session_id).copied())
-            .unwrap_or(self.focused_pane_size);
-        let previous = self.pane_sizes.insert(session_id, size);
+            .or_else(|| self.geometry.announced(session_id))
+            .unwrap_or(self.geometry.focused());
+        let previous = self.geometry.announce(session_id, size);
         if !self.shared.share.lock().is_ok_and(|share| share.shared_grid()) {
             self.resize_pane_grid(session_id, size);
         }
         if self.shell.focused_session(cx) == Some(session_id) {
-            self.adopt_focused_pane_size(size);
+            self.geometry.set_focused(size);
         }
         // Hover and tab focus leave a retained pane streaming. Don't replay
         // its entire history and image scene on every focus change.
@@ -8251,7 +8221,7 @@ impl TerminalView {
     /// application that had already right-padded a line to the first width
     /// wrapped it against the second.
     fn measured_pane_viewport(&self) -> Option<Rect> {
-        let bounds = self.grid_area.get()?;
+        let bounds = self.geometry.grid_area.get()?;
         let width = f32::from(bounds.size.width);
         let height = f32::from(bounds.size.height);
         (width > 0.0 && height > 0.0).then_some(Rect { x: 0.0, y: 0.0, width, height })
@@ -8272,12 +8242,9 @@ impl TerminalView {
         // would mark a size as published that never was, and a later real
         // measurement that happened to match it would then be skipped.
         let Some(viewport) = self.measured_pane_viewport() else { return };
-        let measured = (viewport.width, viewport.height);
-        if self.published_grid_area == Some(measured) {
-            return;
+        if self.geometry.area_changed((viewport.width, viewport.height)) {
+            self.publish_pane_sizes(cx);
         }
-        self.published_grid_area = Some(measured);
-        self.publish_pane_sizes(cx);
     }
 
     /// Split the focused pane and ask the server for the session it will host.
@@ -8480,7 +8447,7 @@ impl TerminalView {
         self.shell.name_pending_launch(&launch_id);
         let session_launch = SessionLaunch {
             workspace_id,
-            size: self.focused_pane_size,
+            size: self.geometry.focused(),
             cwd,
             command: None,
             ai_launch: None,
@@ -8580,7 +8547,7 @@ impl TerminalView {
 
     /// Stop streaming `session_id` and drop the state its pane owned.
     fn detach_session(&mut self, session_id: SessionId) {
-        self.pane_sizes.remove(&session_id);
+        self.geometry.forget(session_id);
         if let Ok(mut attached) = self.shared.attached.lock() {
             attached.remove(&session_id);
         }
@@ -8673,15 +8640,7 @@ impl TerminalView {
         // A pane the reader reattached without announcing a grid
         // ([`reattach_visible_sessions`]) has to be re-published even though
         // nothing about the layout moved, so forget what was last sent for it.
-        let deferred = self
-            .shared
-            .deferred_grids
-            .lock()
-            .map(|mut ids| std::mem::take(&mut *ids))
-            .unwrap_or_default();
-        for id in &deferred {
-            self.pane_sizes.remove(id);
-        }
+        let deferred = self.geometry.take_deferred();
         let placements = self.shell.placements(viewport, self.tab_bar_height, cx);
         let live: HashSet<SessionId> =
             placements.iter().filter_map(|placement| placement.session_id).collect();
@@ -8696,18 +8655,19 @@ impl TerminalView {
             |_| live.clone(),
             |tabs| tabs.entries().map(|tab| tab.session_id).collect(),
         );
-        self.pane_sizes.retain(|session, _| live.contains(session) || open.contains(session));
+        self.geometry
+            .retain_announced(|session| live.contains(&session) || open.contains(&session));
         let shared_grid = self.shared.share.lock().is_ok_and(|share| share.shared_grid());
         for placement in placements {
             let size = self.grid_size_for(self.painted_pane_rect(&placement));
             if placement.focused {
-                self.adopt_focused_pane_size(size);
+                self.geometry.set_focused(size);
             }
             let Some(session_id) = placement.session_id else { continue };
-            if self.pane_sizes.get(&session_id) == Some(&size) {
+            if self.geometry.announced(session_id) == Some(size) {
                 continue;
             }
-            let first = self.pane_sizes.insert(session_id, size).is_none();
+            let first = self.geometry.announce(session_id, size).is_none();
             // Fresh shells have no attach replay to seed their display grid.
             let needs_seed = first && !deferred.contains(&session_id);
             let reshaped = (!shared_grid || needs_seed) && self.resize_pane_grid(session_id, size);
@@ -8742,21 +8702,6 @@ impl TerminalView {
                 grid_h = f32::from(grid.size.height),
                 "published a pane's grid size"
             );
-        }
-    }
-
-    /// Record the focused pane's grid on both sides of the window.
-    ///
-    /// A new tab and a split both open into the focused pane, so the size they
-    /// announce has to be that pane's, not the window's. The IPC reader attaches
-    /// into that same pane from its own thread and can measure nothing, so the
-    /// value is mirrored into [`Shared`] rather than kept on the view alone.
-    fn adopt_focused_pane_size(&mut self, size: TerminalSize) {
-        self.focused_pane_size = size;
-        if let Ok(mut focused) = self.shared.focused_size.lock() {
-            *focused = size;
-        } else {
-            tracing::warn!("focused-size mutex poisoned; the reader keeps the old grid");
         }
     }
 
@@ -9348,7 +9293,7 @@ impl TerminalView {
     ) -> Rc<HashSet<SessionId>> {
         let sessions: HashSet<_> =
             placements.iter().filter_map(|placement| placement.session_id).collect();
-        prepare_pane_bounds(&mut self.pane_bounds, &sessions);
+        prepare_pane_bounds(&mut self.geometry.pane_bounds, &sessions);
         let motion_enabled = self.animations().enabled();
         for session_id in &sessions {
             self.scrollbars
@@ -9486,7 +9431,7 @@ impl TerminalView {
         let viewport = self.pane_viewport();
         if viewport.width <= 0.0 || viewport.height <= 0.0 {
             self.retain_mirrored_visible();
-            self.pane_bounds.clear();
+            self.geometry.pane_bounds.clear();
             self.visible_ai_sessions.clear();
             self.ai_borders.clear();
             self.pane_content_views.clear();
@@ -9935,9 +9880,10 @@ impl TerminalView {
     }
 
     fn workspace_drag_grid_origin(&self) -> DragPoint {
-        self.grid_area.get().map_or(DragPoint { x: 0.0, y: self.tab_bar_height }, |bounds| {
-            DragPoint { x: f32::from(bounds.origin.x), y: f32::from(bounds.origin.y) }
-        })
+        self.geometry.grid_area.get().map_or(
+            DragPoint { x: 0.0, y: self.tab_bar_height },
+            |bounds| DragPoint { x: f32::from(bounds.origin.x), y: f32::from(bounds.origin.y) },
+        )
     }
 
     fn workspace_drag_layout_point(&self, point: DragPoint) -> DragPoint {
@@ -12216,7 +12162,7 @@ impl TerminalView {
 
     /// Translate a window pointer position into the grid band's local space.
     fn grid_local_position(&self, position: Point<Pixels>) -> Option<(f32, f32)> {
-        let bounds = self.grid_area.get()?;
+        let bounds = self.geometry.grid_area.get()?;
         Some((
             f32::from(position.x) - f32::from(bounds.origin.x),
             f32::from(position.y) - f32::from(bounds.origin.y),
@@ -12608,7 +12554,7 @@ impl TerminalView {
             },
         );
         for (session_id, state) in &self.scrollbars.panes {
-            if !self.pane_bounds.contains_key(session_id) {
+            if !self.geometry.pane_bounds.contains_key(session_id) {
                 continue;
             }
             let display_offset = offsets.get(session_id).copied().unwrap_or(0);
@@ -15143,7 +15089,7 @@ impl TerminalView {
     /// follow-up, deferred so the publish still runs on the view rather than
     /// mid-paint, and only on the frame the band actually moved.
     fn grid_area_probe(&self, cx: &mut Context<Self>) -> gpui::AnyElement {
-        let area = Rc::clone(&self.grid_area);
+        let area = Rc::clone(&self.geometry.grid_area);
         let handle = cx.weak_entity();
         canvas(
             move |bounds, _window, app| {
@@ -16779,7 +16725,7 @@ fn prepare_window_backend(
         attached: Arc::new(Mutex::new(HashSet::new())),
         generation: Arc::new(RedrawSignal::default()),
         focus: SessionFocus::default(),
-        focused_size: Arc::new(Mutex::new(terminal_size)),
+        geometry: ReaderGeometry::new(terminal_size),
         tabs: Arc::new(Mutex::new(TabSessions::new())),
         connected: Arc::new(AtomicBool::new(false)),
         reclaim: Arc::new(AtomicBool::new(false)),
@@ -16807,7 +16753,6 @@ fn prepare_window_backend(
         server_errors: Arc::new(Mutex::new(Vec::new())),
         ai_notices: Arc::new(Mutex::new(Vec::new())),
         notification_focus: Arc::new(Mutex::new(Vec::new())),
-        deferred_grids: Arc::new(Mutex::new(Vec::new())),
         find: Arc::new(Mutex::new(FindResults::default())),
         lan: Arc::new(Mutex::new(LanChrome::new())),
         prompt_marks: Arc::new(Mutex::new(PromptMarks::new())),
@@ -19116,7 +19061,7 @@ struct ReaderCtx {
 /// opens at, so a poisoned lock costs at most the resize a first redraw would
 /// have published anyway.
 fn reader_attach_size(ctx: &ReaderCtx) -> TerminalSize {
-    ctx.shared.focused_size.lock().map_or_else(|_| default_terminal_size(), |size| *size)
+    ctx.shared.geometry.focused().unwrap_or_else(default_terminal_size)
 }
 
 /// Park a clicked notification's session for the foreground's lifecycle tick.
@@ -20916,12 +20861,61 @@ fn is_codex_session(info: &SessionInfo) -> bool {
         == Some(scribe_common::ai_state::AiProvider::CodexCode)
 }
 
-/// One retained pane's reattach: the grid its `AttachSessions` announces, and
-/// whether the reconnect may follow that attach with a `Resize`.
+/// One session's attach as the reader announces it: the grid its
+/// `AttachSessions` carries, and whether a `Resize` may follow that attach.
 struct ReattachPane {
     session_id: SessionId,
     size: TerminalSize,
     resize_now: bool,
+}
+
+/// The reader's one rule for what an attach announces.
+///
+/// `grid` is the display grid the session already streams into, when it has
+/// one, and that — not the focused pane's — is the geometry it comes back at.
+/// With no grid, or when `defer` holds, the attach announces a zero size and
+/// takes no `Resize`: the server then replays the session at its current
+/// dimensions, and [`send_reader_attach`] parks it so the view's next publish
+/// announces the grid it measures. The callers decide `defer`: a shared display
+/// grid may be another participant's smaller size, and a reattaching Codex pane
+/// repaints over its replay on `SIGWINCH`.
+fn reader_attach(
+    session_id: SessionId,
+    grid: Option<GridSize>,
+    cell_size: (f32, f32),
+    defer: bool,
+) -> ReattachPane {
+    ReattachPane {
+        session_id,
+        size: attach_dimensions_for_session(grid, cell_size, defer),
+        resize_now: grid.is_some() && !defer,
+    }
+}
+
+/// Put `panes` on the wire the one way the reader does it: a single
+/// `AttachSessions` naming every pane's grid, a `Resize` behind it for each
+/// pane that announced one, the rest parked for the view's next publish, and
+/// the `Subscribe` last.
+///
+/// A pane that announced no grid must not stay at the size the view last
+/// published, or [`TerminalView::publish_pane_sizes`] would skip it forever
+/// and the server would never hear the real one.
+fn send_reader_attach(ctx: &ReaderCtx, panes: &[ReattachPane]) -> Result<(), String> {
+    let session_ids: Vec<SessionId> = panes.iter().map(|pane| pane.session_id).collect();
+    ctx.out_tx
+        .send(ClientMessage::AttachSessions {
+            session_ids: session_ids.clone(),
+            dimensions: panes.iter().map(|pane| pane.size).collect(),
+        })
+        .map_err(|error| error.to_string())?;
+    // Announce the client size through the sink, ahead of any KeyInput.
+    for pane in panes.iter().filter(|pane| pane.resize_now) {
+        ctx.sink.resize(pane.session_id, pane.size).map_err(|error| error.to_string())?;
+    }
+    ctx.shared
+        .geometry
+        .defer(panes.iter().filter(|pane| !pane.resize_now).map(|pane| pane.session_id));
+    ctx.sink.subscribe(session_ids).map_err(|error| error.to_string())
 }
 
 /// Decide what each retained pane announces when its connection is replaced.
@@ -20932,8 +20926,7 @@ struct ReattachPane {
 /// `TIOCSWINSZ` only for a size that has a grid, and Codex renders through Ink,
 /// which repaints on `SIGWINCH` and would paint over the history the replay has
 /// just restored. The real grid is not lost — it is deferred to the ordinary
-/// publish cycle, which is why the caller also parks the pane in
-/// `Shared::deferred_grids`.
+/// publish cycle, which is why [`send_reader_attach`] also parks the pane.
 fn reattach_panes(
     sessions: &[SessionInfo],
     retained: &[SessionId],
@@ -20949,11 +20942,7 @@ fn reattach_panes(
         .map(|(session_id, grid)| {
             // A shared display grid may be another participant's smaller size.
             let defer = shared_grid || codex.contains(session_id);
-            ReattachPane {
-                session_id: *session_id,
-                size: attach_dimensions_for_session(Some(*grid), cell_size, defer),
-                resize_now: !defer,
-            }
+            reader_attach(*session_id, Some(*grid), cell_size, defer)
         })
         .collect()
 }
@@ -21008,25 +20997,7 @@ fn reattach_visible_sessions(ctx: &ReaderCtx, sessions: &[SessionInfo]) -> Resul
             "attaching to session"
         );
     }
-    ctx.out_tx
-        .send(ClientMessage::AttachSessions {
-            session_ids: retained.clone(),
-            dimensions: panes.iter().map(|pane| pane.size).collect(),
-        })
-        .map_err(|error| error.to_string())?;
-    for pane in panes.iter().filter(|pane| pane.resize_now) {
-        ctx.sink.resize(pane.session_id, pane.size).map_err(|error| error.to_string())?;
-    }
-    // The GPUI half of the retired client's `mark_reconnected_grids`: a pane
-    // that announced no grid must not stay at the size the view last published,
-    // or `publish_pane_sizes` would skip it forever and the server would never
-    // hear the real one.
-    if let Ok(mut deferred) = ctx.shared.deferred_grids.lock() {
-        deferred.extend(panes.iter().filter(|pane| !pane.resize_now).map(|pane| pane.session_id));
-    } else {
-        tracing::warn!("deferred-grid queue poisoned; a reattached pane may keep a stale size");
-    }
-    ctx.sink.subscribe(retained).map_err(|error| error.to_string())
+    send_reader_attach(ctx, &panes)
 }
 
 /// A pane's current display grid, when it has one the protocol can carry.
@@ -22063,11 +22034,8 @@ fn dispatch_share_message(message: ServerMessage, ctx: &ReaderCtx) {
                 mode_changed = was_shared != share.shared_grid();
             });
             // A live mode switch clears the server's viewport inventory.
-            if mode_changed
-                && let Ok(attached) = ctx.shared.attached.lock()
-                && let Ok(mut deferred) = ctx.shared.deferred_grids.lock()
-            {
-                deferred.extend(attached.iter().copied());
+            if mode_changed && let Ok(attached) = ctx.shared.attached.lock() {
+                ctx.shared.geometry.defer(attached.iter().copied());
                 ctx.shared.generation.bump();
             }
         }
@@ -22269,33 +22237,18 @@ fn announce_attach(ctx: &ReaderCtx, session_id: SessionId) -> Result<(), String>
     // PTY to it crushes the session's real screen. A zero size makes the
     // server replay at the session's current dimensions; the deferred entry
     // makes the first measured publish announce the real grid.
-    let size = if ctx.shared.share.lock().is_ok_and(|share| share.shared_grid()) {
-        None
-    } else {
-        ctx.shared.panes.lock().ok().and_then(|panes| pane_display_grid(&panes, session_id)).map(
-            |grid| TerminalSize { cols: grid.cols, rows: grid.rows, ..reader_attach_size(ctx) },
-        )
-    };
-    let announced = size.unwrap_or_default();
+    let shared_grid = ctx.shared.share.lock().is_ok_and(|share| share.shared_grid());
+    let grid = ctx.shared.panes.lock().ok().and_then(|panes| pane_display_grid(&panes, session_id));
+    let focused = reader_attach_size(ctx);
+    let cell_size = (f32::from(focused.cell_width), f32::from(focused.cell_height));
+    let pane = reader_attach(session_id, grid, cell_size, shared_grid);
     tracing::info!(
         %session_id,
-        cols = announced.cols,
-        rows = announced.rows,
+        cols = pane.size.cols,
+        rows = pane.size.rows,
         "attaching to session"
     );
-    ctx.out_tx
-        .send(ClientMessage::AttachSessions {
-            session_ids: vec![session_id],
-            dimensions: vec![announced],
-        })
-        .map_err(|error| error.to_string())?;
-    // Announce the client size through the sink, ahead of any KeyInput.
-    if let Some(size) = size {
-        ctx.sink.resize(session_id, size).map_err(|error| error.to_string())?;
-    } else if let Ok(mut deferred) = ctx.shared.deferred_grids.lock() {
-        deferred.push(session_id);
-    }
-    ctx.sink.subscribe(vec![session_id]).map_err(|error| error.to_string())
+    send_reader_attach(ctx, &[pane])
 }
 
 /// Take up a session the server attached on this client's behalf.
@@ -22806,8 +22759,8 @@ mod tests {
         let window = suspend_test_window(cx, backend);
         with_view(window, cx, |view, _| {
             let band = Bounds::new(point(px(0.), px(0.)), size(px(800.), px(600.)));
-            view.grid_area.set(Some(band));
-            view.pane_bounds.insert(session, Rc::new(std::cell::Cell::new(Some(band))));
+            view.geometry.grid_area.set(Some(band));
+            view.geometry.pane_bounds.insert(session, Rc::new(std::cell::Cell::new(Some(band))));
             // Copy-on-select would reach for the host clipboard.
             let mut config = scribe_common::config::ScribeConfig::default();
             config.terminal.clipboard.copy_on_select = false;
@@ -23805,7 +23758,9 @@ mod tests {
         view.restore.claimed_window = Some(snapshot.window_id);
         view.restore.window_id = Some(snapshot.window_id);
         view.restore.pending = Some(snapshot);
-        view.grid_area.set(Some(Bounds::new(point(px(0.), px(0.)), size(px(800.), px(600.)))));
+        view.geometry
+            .grid_area
+            .set(Some(Bounds::new(point(px(0.), px(0.)), size(px(800.), px(600.)))));
         view.replay_cold_restart(cx);
         assert!(view.restore.replaying);
     }
@@ -26554,6 +26509,66 @@ mod tests {
         assert!(panes[1].resize_now);
     }
 
+    #[test]
+    fn the_reader_announces_a_grid_only_for_a_session_that_has_one_and_is_not_deferred() {
+        let session = SessionId::new();
+        let streamed = GridSize { cols: 90, rows: 20 };
+        let sized = TerminalSize { cols: 90, rows: 20, cell_width: 8, cell_height: 16 };
+        let none = TerminalSize::default();
+        for (grid, defer, size, resize_now) in [
+            (Some(streamed), false, sized, true),
+            // A fresh window's first attach: nothing streamed into a grid yet.
+            (None, false, none, false),
+            // A shared display grid, or a reattaching Codex pane.
+            (Some(streamed), true, none, false),
+            (None, true, none, false),
+        ] {
+            let pane = reader_attach(session, grid, (8.0, 16.0), defer);
+            assert_eq!(
+                (pane.session_id, pane.size, pane.resize_now),
+                (session, size, resize_now),
+                "grid {grid:?}, defer {defer}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_reader_attach_resizes_what_it_sized_and_parks_what_it_did_not() {
+        let mut exchange = CreateExchange::new();
+        let [sized, deferred] = std::array::from_fn(|_| SessionId::new());
+        let grid = GridSize { cols: 90, rows: 20 };
+        let panes = [
+            reader_attach(sized, Some(grid), (8.0, 16.0), false),
+            reader_attach(deferred, Some(grid), (8.0, 16.0), true),
+        ];
+        send_reader_attach(&exchange.ctx, &panes).unwrap();
+
+        let size = TerminalSize { cols: 90, rows: 20, cell_width: 8, cell_height: 16 };
+        let both = vec![sized, deferred];
+        let sent = drain_outbound(&mut exchange.backend);
+        assert!(
+            matches!(
+                sent.as_slice(),
+                [
+                    ClientMessage::AttachSessions { session_ids, dimensions },
+                    ClientMessage::Resize { session_id, size: resized },
+                    ClientMessage::Subscribe { session_ids: subscribed },
+                ] if *session_ids == both
+                    && *dimensions == [size, TerminalSize::default()]
+                    && *session_id == sized
+                    && *resized == size
+                    && *subscribed == both
+            ),
+            "unexpected attach frames: {sent:?}"
+        );
+        // The view's cache learns which pane the server has no grid for.
+        let mut geometry =
+            PaneGeometry::new(TerminalSize::default(), exchange.ctx.shared.geometry.clone());
+        geometry.announce(deferred, size);
+        assert_eq!(geometry.take_deferred(), vec![deferred]);
+        assert_eq!(geometry.announced(deferred), None);
+    }
+
     // @lat: [[lat.md/client#Client#GPUI Client Spike#Server Lifecycle Wiring]]
     #[test]
     fn fresh_window_bootstrap_is_claimed_exactly_once() {
@@ -26737,7 +26752,8 @@ mod tests {
                 probe.0.update(cx, |view, cx| {
                     view.sync_tabs(cx);
                     view.reconcile_panes(cx);
-                    view.grid_area
+                    view.geometry
+                        .grid_area
                         .set(Some(Bounds::new(point(px(0.), px(0.)), size(px(800.), px(600.)))));
                     view.stats_config.usage.compute.cpu = false;
                     view.stats_config.usage.compute.gpu = false;
@@ -26759,7 +26775,7 @@ mod tests {
                             terminal.feed_output(b"\x1b[?25l");
                             terminal.resize(1, 1);
                         });
-                        view.pane_sizes.clear();
+                        view.geometry.retain_announced(|_| false);
                         view.restore.state_target = Some(StateAssert {
                             state: WindowState::Maximized,
                             attempts,
@@ -26793,7 +26809,7 @@ mod tests {
             window
                 .update(cx, |probe, _, cx| {
                     probe.0.update(cx, |view, _| {
-                        assert!(view.pane_sizes.contains_key(&session));
+                        assert!(view.geometry.announced(session).is_some());
                     });
                 })
                 .unwrap();
@@ -26823,7 +26839,8 @@ mod tests {
                 probe.0.update(cx, |view, cx| {
                     view.sync_tabs(cx);
                     view.reconcile_panes(cx);
-                    view.grid_area
+                    view.geometry
+                        .grid_area
                         .set(Some(Bounds::new(point(px(0.), px(0.)), size(px(800.), px(600.)))));
                     view.publish_pane_sizes(cx);
                     let pane = view.pane_for(session).unwrap();
