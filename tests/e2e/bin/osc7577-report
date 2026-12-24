@@ -1,0 +1,20 @@
+#!/bin/sh
+# Report the given command as this process's resume command over the Program
+# Resume Protocol (OSC 7577), the way a real program does, then stay alive as
+# its owner until signalled. The token comes from OSC7577_TOKEN, so a test can
+# forge a report by overriding it.
+set -eu
+
+argv=""
+for argument do
+    argv="${argv:+$argv,}$(printf '%s' "$argument" | base64 | tr -d '\n')"
+done
+body="pid=$$:time=$(date +%s):argv=$argv"
+# printf is a builtin here, so the token never appears in the process list.
+mac=$(printf '%s:%s' "$body" "$OSC7577_TOKEN" | sha256sum | cut -c1-64)
+printf '\033]7577;%s:mac=%s\033\\' "$body" "$mac" > /dev/tty
+
+trap 'exit 0' HUP INT TERM
+while :; do
+    sleep 1
+done

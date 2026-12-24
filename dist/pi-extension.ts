@@ -3,7 +3,7 @@
 
 import { type ChildProcess, spawn } from "node:child_process";
 import { randomUUID } from "node:crypto";
-import { basename, dirname } from "node:path";
+import { basename, dirname, isAbsolute } from "node:path";
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 
 const REGISTRATION = Symbol.for("scribe.pi.lifecycle-extension");
@@ -28,6 +28,24 @@ type EventName =
 
 type Payload = Record<string, string | number>;
 type QueuedEvent = { event: EventName; payload: Payload; generation: number };
+
+// The session file a cold restart reopens with `pi --session <file>`. The path
+// rather than the id: Pi opens a path directly, but stops to ask about forking
+// an id whose session belongs to another directory. Scribe truncates a
+// conversation id past 256 characters and drops its control characters, and a
+// path altered either way names a different file, so such a path is withheld.
+function resumableSessionFile(ctx: unknown): string | undefined {
+  let file: unknown;
+  try {
+    file = (ctx as { sessionManager?: { getSessionFile?: () => unknown } })
+      .sessionManager?.getSessionFile?.();
+  } catch {
+    return undefined;
+  }
+  if (typeof file !== "string" || !isAbsolute(file)) return undefined;
+  if (Array.from(file).length > 256 || /\p{Cc}/u.test(file)) return undefined;
+  return file;
+}
 
 function taskLabel(prompt: string): string {
   for (const rawLine of prompt.split(/\r?\n/)) {
@@ -998,6 +1016,7 @@ export default function scribePiExtension(pi: ExtensionAPI) {
   let capturedInputs = 0;
   let latestAssistant = "";
   let latestError = false;
+  let sessionFile: string | undefined;
   let shuttingDown = false;
   let shutdownPromise: Promise<void> | undefined;
   let parentState: { event: "state_changed" | "session_stopped"; payload: Payload } = {
@@ -1199,6 +1218,11 @@ export default function scribePiExtension(pi: ExtensionAPI) {
 
   function enqueue(event: EventName, payload: Payload = {}) {
     if (shuttingDown || pending.length + (active ? 1 : 0) >= MAX_OUTSTANDING) return;
+    // Every state edge names the session, so one dropped event cannot leave
+    // Scribe's restore record without it.
+    if (sessionFile && (event === "state_changed" || event === "session_stopped")) {
+      payload = { ...payload, conversation_id: sessionFile };
+    }
     pending.push({ event, payload, generation });
     drain();
   }
@@ -1208,6 +1232,7 @@ export default function scribePiExtension(pi: ExtensionAPI) {
     latestAssistant = "";
     latestError = false;
     lastPercent = undefined;
+    sessionFile = resumableSessionFile(ctx);
     if (ctx.mode === "tui") {
       // A zero-line widget is the one public path to the live TUI handle;
       // it is removed again in the same tick, so the layout never changes.

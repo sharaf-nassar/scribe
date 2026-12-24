@@ -238,6 +238,7 @@ async fn create_session(
         // persistence store has no file to copy, but the launch id remains the
         // server-owned identity that a move must preserve.
         env_envelope_id: Some(scribe_common::ids::new_launch_id()),
+        resume_program: None,
     })
     .await?;
     let message = peer

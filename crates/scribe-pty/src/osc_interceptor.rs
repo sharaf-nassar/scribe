@@ -95,4 +95,26 @@ mod tests {
             ]
         );
     }
+
+    // @lat: [[pty#OSC Interceptor#Intercepted Sequences]]
+    #[test]
+    fn passes_a_program_resume_report_through_whole_or_not_at_all() {
+        let mut parser = vte::Parser::new();
+        let mut events = Vec::new();
+        let mut interceptor = OscInterceptor::new(&mut events);
+
+        // A body far past the old 1 KiB OSC buffer, split across two reads.
+        let body = format!("pid=1:time=2:argv={}:mac=00", "QQ".repeat(1500));
+        let report = format!("\x1b]7577;{body}\x1b\\");
+        let (first, second) = report.as_bytes().split_at(1700);
+        parser.advance(&mut interceptor, first);
+        parser.advance(&mut interceptor, second);
+        // A `;` is not part of any report, and an oversized one cannot be
+        // verified: neither is handed on.
+        parser.advance(&mut interceptor, b"\x1b]7577;pid=1;time=2\x07");
+        let oversized = format!("\x1b]7577;{}\x07", "a".repeat(17 * 1024));
+        parser.advance(&mut interceptor, oversized.as_bytes());
+
+        assert_eq!(events, [MetadataEvent::ProgramResumeReport(body)]);
+    }
 }

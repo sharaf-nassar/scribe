@@ -18,7 +18,7 @@ use scribe_common::ids::{SessionId, WindowId, WorkspaceId, new_launch_id};
 use scribe_common::protocol::{
     AiLaunchSpec, AiResumeMode, AutomationAction, BEADS_BOARD_PROTOCOL_VERSION, BeadsBoardState,
     BeadsEpicGraphOutcome, BeadsIssueWrite, BeadsIssueWriteGuards, BeadsIssueWriteResult,
-    ClientMessage, ServerMessage, ShellTool, TerminalSize, pi_launch_metadata,
+    ClientMessage, ServerMessage, ShellTool, TerminalSize,
 };
 use scribe_common::screen::ScreenSnapshot;
 use scribe_common::screen_replay::SessionReplay;
@@ -175,6 +175,8 @@ struct DaemonState {
     /// surfaced by `scribe-test session envelope-id` so an E2E script can assert
     /// that the harness create path really names an envelope.
     envelope_ids: HashMap<SessionId, String>,
+    /// The resume command (OSC 7577) the server last reported per session.
+    resume_programs: HashMap<SessionId, Option<scribe_common::protocol::ResumeProgram>>,
     /// Most recent action the server asked this daemon window to run.
     last_action: Option<AutomationAction>,
     /// Most recent terminal Beads-board reply, paired with its workspace.
@@ -199,6 +201,7 @@ impl DaemonState {
             session_created_frames: HashMap::new(),
             window_id: None,
             envelope_ids: HashMap::new(),
+            resume_programs: HashMap::new(),
             last_action: None,
             beads_board: None,
             beads_write: None,
@@ -585,6 +588,7 @@ pub async fn run() -> Result<(), ScribeError> {
         ci_run_bar,
         pi_provider,
         ai_background_wait,
+        program_resume,
         ..
     } = &mut hello
     {
@@ -599,6 +603,7 @@ pub async fn run() -> Result<(), ScribeError> {
         *pi_provider = pi_provider_capability();
         // The Pi-capable stand-in is a current client in every AI respect.
         *ai_background_wait = pi_provider_capability();
+        *program_resume = true;
     }
     crate::ipc::send(&mut raw_server_writer, &hello).await?;
 
@@ -733,6 +738,9 @@ impl MessageDispatch<'_> {
             | ServerMessage::BeadsIssueWriteResult { .. }
             | ServerMessage::BeadsEpicGraph { .. }) => {
                 dispatch_beads_message(msg, self.state, self.notifiers).await;
+            }
+            ServerMessage::ResumeProgramChanged { session_id, program } => {
+                self.state.lock().await.resume_programs.insert(session_id, program);
             }
             // Keep ignored frames exhaustive so new variants force a routing decision.
             unused_server_message!() => {}
@@ -1314,6 +1322,9 @@ async fn process_request(
         }
         DaemonRequest::WindowId => handle_window_id(state).await,
         DaemonRequest::EnvelopeId { session_id } => handle_envelope_id(session_id, state).await,
+        DaemonRequest::ResumeProgram { session_id } => DaemonResponse::ResumeProgram {
+            program: state.lock().await.resume_programs.get(&session_id).cloned().flatten(),
+        },
         DaemonRequest::LastAction => {
             let action = state.lock().await.last_action.clone();
             DaemonResponse::LastAction { action }
@@ -1583,6 +1594,7 @@ struct CreateSessionParams {
     ai_conversation_id: Option<String>,
     cwd: Option<PathBuf>,
     env_envelope_id: Option<String>,
+    resume_argv: Vec<String>,
 }
 
 fn create_session_params(request: DaemonRequest) -> Result<CreateSessionParams, String> {
@@ -1595,6 +1607,7 @@ fn create_session_params(request: DaemonRequest) -> Result<CreateSessionParams, 
             ai_conversation_id,
             cwd,
             env_envelope_id,
+            resume_argv,
         } => Ok(CreateSessionParams {
             size: harness_size(cols, rows),
             ai_provider,
@@ -1602,6 +1615,7 @@ fn create_session_params(request: DaemonRequest) -> Result<CreateSessionParams, 
             ai_conversation_id,
             cwd,
             env_envelope_id,
+            resume_argv,
         }),
         _ => Err("internal request routing error: expected CreateSession".to_owned()),
     }
@@ -1612,11 +1626,12 @@ fn create_session_params(request: DaemonRequest) -> Result<CreateSessionParams, 
 ///
 /// A harness that did not advertise `pi_provider` must not put `AiProvider::Pi`
 /// on the wire, so Pi falls back to the legacy [`ShellTool::Pi`] representation
-/// — the same shape an old client sends and an old restore file stores. Every
-/// other provider keeps the structured AI launch unconditionally.
+/// — the same shape an old client sends and an old restore file stores. A
+/// negotiated Pi and every other provider keep the structured AI launch, so a
+/// Pi resume carries its session file the way a cold-restart replay sends it.
 fn pi_aware_launch(params: &CreateSessionParams) -> (Option<AiLaunchSpec>, Option<ShellTool>) {
     match params.ai_provider {
-        Some(AiProvider::Pi) => pi_launch_metadata(pi_provider_capability()),
+        Some(AiProvider::Pi) if !pi_provider_capability() => (None, Some(ShellTool::Pi)),
         Some(provider) => (
             Some(AiLaunchSpec {
                 provider,
@@ -1672,6 +1687,9 @@ async fn handle_create_session(
         ai_launch,
         shell_tool,
         env_envelope_id: Some(envelope_id.clone()),
+        resume_program: (!params.resume_argv.is_empty()).then(|| {
+            Box::new(scribe_common::protocol::ResumeProgram { argv: params.resume_argv, cwd: None })
+        }),
     };
     if let Err(e) = send_to_server(server_writer, &msg).await {
         return DaemonResponse::Error { message: format!("failed to send CreateSession: {e}") };

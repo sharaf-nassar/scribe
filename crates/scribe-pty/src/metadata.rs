@@ -6,6 +6,11 @@ use scribe_common::protocol::{PromptMarkKind, SessionContext};
 /// Maximum length for window title strings (chars). Longer titles are truncated.
 pub(crate) const MAX_TITLE_LEN: usize = 4096;
 
+/// Longest Program Resume (OSC 7577) body the server will verify. The protocol
+/// requires at least 2048 bytes for the whole sequence; a longer body cannot be
+/// verified here and is ignored, leaving the earlier record in place.
+const MAX_PROGRAM_RESUME_BODY_LEN: usize = 16 * 1024;
+
 /// Maximum length for shell context fields (host, tmux session).
 const MAX_CONTEXT_FIELD_LEN: usize = 256;
 
@@ -65,6 +70,10 @@ pub enum MetadataEvent {
         click_events: bool,
         exit_code: Option<i32>,
     },
+    /// The unverified body of a Program Resume Protocol report (OSC 7577).
+    /// The server checks it against the session's token; nothing here is
+    /// trusted yet.
+    ProgramResumeReport(String),
 }
 
 /// Stateless parser helpers that extract OSC metadata from a VTE Perform implementation.
@@ -82,6 +91,7 @@ impl MetadataParser {
             b"7" => Self::parse_cwd(params),
             b"133" => Self::parse_prompt_mark(params),
             b"1337" => Self::parse_iterm2(params),
+            b"7577" => Self::parse_program_resume(params),
             _ => None,
         }
     }
@@ -115,6 +125,18 @@ impl MetadataParser {
         let normalized = normalize_path(&PathBuf::from(decoded));
 
         if normalized.is_absolute() { Some(MetadataEvent::CwdChanged(normalized)) } else { None }
+    }
+
+    /// A report body holds no `;`, so it is exactly one OSC parameter. Anything
+    /// else, an oversized body included, was not received as sent and cannot
+    /// be verified.
+    fn parse_program_resume(params: &[&[u8]]) -> Option<MetadataEvent> {
+        let [_, body] = params else { return None };
+        if body.len() > MAX_PROGRAM_RESUME_BODY_LEN {
+            return None;
+        }
+        let body = std::str::from_utf8(body).ok()?;
+        Some(MetadataEvent::ProgramResumeReport(body.to_owned()))
     }
 
     fn parse_prompt_mark(params: &[&[u8]]) -> Option<MetadataEvent> {

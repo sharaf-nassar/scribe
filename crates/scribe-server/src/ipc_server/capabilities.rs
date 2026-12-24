@@ -34,6 +34,10 @@ pub(super) enum Cap {
     WorkspaceMove,
     /// It implements a cross-window tab transfer.
     TabTransfer,
+    /// It can decode `ServerMessage::ResumeProgramChanged`. Cleared for a
+    /// remote connection whatever it advertised: a resume command stays on
+    /// this machine.
+    ProgramResume,
 }
 
 impl Cap {
@@ -49,6 +53,7 @@ impl Cap {
             Self::WorkspaceTransfer => 1 << 7,
             Self::WorkspaceMove => 1 << 8,
             Self::TabTransfer => 1 << 9,
+            Self::ProgramResume => 1 << 10,
         }
     }
 }
@@ -66,6 +71,15 @@ impl ConnectionCaps {
     #[must_use]
     pub(super) const fn with(self, cap: Cap, on: bool) -> Self {
         if on { Self(self.0 | cap.bit()) } else { Self(self.0 & !cap.bit()) }
+    }
+
+    /// What of these the server serves a peer, given where it connects from.
+    ///
+    /// A resume command is this machine's to keep, so a remote connection is
+    /// never sent one whatever its `Hello` says it can decode.
+    #[must_use]
+    pub(super) const fn served_to(self, is_remote: bool) -> Self {
+        self.with(Cap::ProgramResume, self.has(Cap::ProgramResume) && !is_remote)
     }
 
     /// Read the capability bits of a `Hello`; any other frame advertises none.
@@ -87,6 +101,7 @@ impl ConnectionCaps {
             tab_transfer,
             ai_background_wait,
             lan_approval_dismiss,
+            program_resume,
             binary_output,
             protocol_generation: _,
         } = hello
@@ -104,6 +119,7 @@ impl ConnectionCaps {
             .with(Cap::WorkspaceTransfer, *workspace_transfer)
             .with(Cap::WorkspaceMove, *workspace_move)
             .with(Cap::TabTransfer, *tab_transfer)
+            .with(Cap::ProgramResume, *program_resume)
     }
 }
 
@@ -126,7 +142,7 @@ mod tests {
     use super::{Cap, ClientMessage, ConnectionCaps, SharedCaps};
     use scribe_common::terminal_images::TerminalImageCapabilities;
 
-    const ALL: [Cap; 10] = [
+    const ALL: [Cap; 11] = [
         Cap::BinaryOutput,
         Cap::PiProvider,
         Cap::AiBackgroundWait,
@@ -137,6 +153,7 @@ mod tests {
         Cap::WorkspaceTransfer,
         Cap::WorkspaceMove,
         Cap::TabTransfer,
+        Cap::ProgramResume,
     ];
 
     /// A `Hello` advertising exactly `cap`.
@@ -156,6 +173,7 @@ mod tests {
             tab_transfer: on(Cap::TabTransfer),
             ai_background_wait: on(Cap::AiBackgroundWait),
             lan_approval_dismiss: on(Cap::LanApprovalDismiss),
+            program_resume: on(Cap::ProgramResume),
             binary_output: on(Cap::BinaryOutput),
             protocol_generation: None,
         }
@@ -170,6 +188,21 @@ mod tests {
                 assert_eq!(caps.has(cap), cap == advertised, "{advertised:?} set {cap:?}");
             }
         }
+    }
+
+    // @lat: [[test#Test Harness#Program Resume#Only capable clients are told]]
+    #[test]
+    fn a_remote_peer_is_never_served_the_program_resume_capability() {
+        let mut everything = ConnectionCaps::default();
+        for cap in ALL {
+            everything = everything.with(cap, true);
+        }
+        assert_eq!(everything.served_to(false), everything);
+        let remote = everything.served_to(true);
+        for cap in ALL {
+            assert_eq!(remote.has(cap), cap != Cap::ProgramResume, "{cap:?}");
+        }
+        assert_eq!(ConnectionCaps::default().served_to(true), ConnectionCaps::default());
     }
 
     #[test]

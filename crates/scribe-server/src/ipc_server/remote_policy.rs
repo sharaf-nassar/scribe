@@ -209,6 +209,7 @@ pub(super) mod tests {
                 ai_launch: None,
                 shell_tool: None,
                 env_envelope_id: None,
+                resume_program: None,
             },
             ClientMessage::CloseSession { session_id },
             ClientMessage::AttachSessions { session_ids: Vec::new(), dimensions: Vec::new() },

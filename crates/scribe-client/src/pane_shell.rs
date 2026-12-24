@@ -2462,6 +2462,7 @@ mod tests {
                 cwd: Some(root.clone()),
                 kind: LaunchKind::Shell,
                 prompts: scribe_common::protocol::SessionPromptState::default(),
+                resume: None,
             }],
         };
 
@@ -2522,6 +2523,7 @@ mod tests {
                 launch_id: launch_id.to_owned(),
                 kind: LaunchKind::Shell,
                 fallback_cwd: None,
+                resume: None,
             };
             let bindings = HashMap::from([
                 (first_tab, binding("first")),

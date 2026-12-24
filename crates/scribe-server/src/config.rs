@@ -6,8 +6,8 @@ use tracing::{error, info, warn};
 use scribe_common::agent::AgentPolicyMode;
 use scribe_common::config::{
     AgentApiConfig, ClipboardMode, ClipboardPolicyConfig, ControlAcquisition, GithubCiConfig,
-    LanRemoteConfig, MAX_SCROLLBACK_LINES, RemoteConfig, SharingMode, TerminalEnvPersistenceConfig,
-    UpdateConfig,
+    LanRemoteConfig, MAX_SCROLLBACK_LINES, ProgramResumeConfig, RemoteConfig, SharingMode,
+    TerminalEnvPersistenceConfig, UpdateConfig,
 };
 use scribe_common::error::ScribeError;
 
@@ -50,6 +50,9 @@ pub struct ScribeConfig {
     /// `[terminal.env_persistence]`, carried on the same snapshot as every
     /// other reloaded setting so a reload never re-reads disk for it.
     pub env_persistence: scribe_common::config::TerminalEnvPersistenceConfig,
+    /// `[terminal.program_resume]`: whether panes are handed a Program Resume
+    /// token, and which reported commands a cold-restart replay may run.
+    pub program_resume: ProgramResumeConfig,
 }
 
 impl Default for ScribeConfig {
@@ -66,6 +69,7 @@ impl Default for ScribeConfig {
             github_ci: GithubCiConfig::default(),
             agent_api: AgentApiConfig::default(),
             env_persistence: scribe_common::config::TerminalEnvPersistenceConfig::default(),
+            program_resume: ProgramResumeConfig::default(),
         }
     }
 }
@@ -117,6 +121,13 @@ impl ScribeConfig {
             },
             // Shell environments are not captured or written to disk.
             env_persistence: TerminalEnvPersistenceConfig { enabled: false },
+            // No pane is handed a resume token, and no command a program
+            // asked to be brought back with is run.
+            program_resume: ProgramResumeConfig {
+                enabled: false,
+                trust: Vec::new(),
+                allow_root: false,
+            },
             // Nothing is sent to GitHub unasked: no CI polling, and no
             // background release checks. A check the user clicks still runs.
             github_ci: GithubCiConfig { enabled: false },
@@ -520,6 +531,7 @@ pub(crate) fn project_config(full: scribe_common::config::ScribeConfig) -> Scrib
     let github_ci = full.github_ci;
     let agent_api = full.agent_api;
     let env_persistence = full.terminal.env_persistence;
+    let program_resume = full.terminal.program_resume;
 
     let config = ScribeConfig {
         workspace_roots,
@@ -533,6 +545,7 @@ pub(crate) fn project_config(full: scribe_common::config::ScribeConfig) -> Scrib
         github_ci,
         agent_api,
         env_persistence,
+        program_resume,
     };
 
     info!(
@@ -604,6 +617,9 @@ mod tests {
         assert_eq!(cfg.agent_api.dispatch_destructive_action, AgentPolicyMode::Deny);
         assert_eq!(cfg.agent_api.write_input, AgentPolicyMode::Deny);
         assert!(!cfg.env_persistence.enabled);
+        assert!(!cfg.program_resume.enabled);
+        assert!(cfg.program_resume.trust.is_empty());
+        assert!(!cfg.program_resume.allow_root);
         assert!(!cfg.github_ci.enabled);
         assert!(!cfg.update.enabled);
         assert!(cfg.ai_terminal.preserve_ai_scrollback);

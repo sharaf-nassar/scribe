@@ -36,6 +36,8 @@ Scribe intercepts title, directory, prompt, and shell-context metadata that upst
 
 OSC 0/1 carries icon/tab title, OSC 7 current directory, OSC 133 shell prompt marks, and OSC 1337 only `ScribeContext` plus the `ScribeAiLaunch` pre-arm sentinel. AI tool state arrives through the hook channel; see .
 
+OSC 7577 is a [[server#Server#Program Resume|Program Resume]] report. The interceptor hands its body on as `ProgramResumeReport` without reading it, and only when it arrived as one parameter of at most 16 KiB: the server has to hash the exact bytes it was sent, so a body that was split on a `;` or cut short is dropped, not repaired.
+
 ### Passed Through
 
 All other VTE events (CSI sequences, ESC dispatch, printable characters, DCS hooks, C0 control bytes) are intentional no-ops. The interceptor only cares about metadata-bearing OSC sequences.

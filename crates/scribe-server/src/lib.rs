@@ -23,6 +23,7 @@ pub mod kitty_decode;
 pub mod lan;
 pub use scribe_common::macos_proc;
 pub mod mirror_stream;
+pub mod program_resume;
 pub mod pty_guard;
 pub mod releases;
 pub mod search_cache;

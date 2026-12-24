@@ -2534,9 +2534,9 @@ Unit and transport tests pin Pi's shared provider boundary and every mixed-versi
 
 ### Provider identity and config
 
-Pi's stable identity, no-resume contract, and independent default-on config gate are fixed across common types.
+Pi's stable identity, session-file resume argument, and independent default-on config gate are fixed across common types.
 
-Its id is `pi`, display name is `Pi`, binary is `pi`, and named-MessagePack serde identity is stable. Pi belongs to the user-visible provider list but has no resume capability or arguments. `terminal.pi_integration` can disable Pi alone and never enables the synthetic `System` provider.
+Its id is `pi`, display name is `Pi`, binary is `pi`, and named-MessagePack serde identity is stable. Pi belongs to the user-visible provider list and resumes with `--session`; only the synthetic `System` provider has no resume arguments. `terminal.pi_integration` can disable Pi alone and never enables the synthetic `System` provider.
 
 ### Local capability negotiation
 
@@ -2562,13 +2562,15 @@ Remote protocol v8 returns the existing typed incompatibility refusal to a v7 pe
 
 ### Fresh restore from legacy records
 
-Cold restore remains readable across the shell-tool-to-provider transition without implying Pi conversation resume.
+A legacy `ShellTool::Pi` snapshot stays readable and restarts Pi fresh, because it never recorded a session file.
 
 Fixtures retain legacy `ShellTool::Pi` snapshots and require
 [[crates/scribe-client/src/restore_replay.rs#promote_pi_replay_launches]] to
 upgrade them only after capability negotiation. The replay keeps launch identity
 and CWD but emits `AiResumeMode::New`, no conversation id, and exactly zero Pi
 resume arguments. A peer without Pi support leaves the legacy record unchanged.
+A structured record that names a session file replays as a `Resume` of it; see
+[[client#GPUI Client Spike#Cold Restart Restore#Snapshot survives rebuild round trip]].
 
 ### Installation, repair, and rollback
 
@@ -2607,14 +2609,83 @@ lat check
 ```
 
 `tests/e2e/func/ai-launch-smoke.sh` proves zero argv, project-root CWD,
-helper discovery, negotiated tracked launch, legacy fallback, and tab exit.
+helper discovery, negotiated tracked launch, legacy fallback, the
+`--session <file>` resume argv, and tab exit.
 `tests/e2e/func/pi-ai-lifecycle.sh` drives the real helper path through
 Processing, prompt/task events, stop classification, Error, rounded context,
 clear, abrupt exit, and old-client filtering; its recipe first runs the
 extension harness below, which also proves no `PermissionPrompt` and child
 suppression. `tests/e2e/visual/ai-indicator.sh` proves shared enabled/disabled
 chrome, `tests/e2e/visual/settings-entry.sh` proves keyboard access, and
-`tests/e2e/visual/multi-window-restore.sh` proves fresh no-resume cold replay.
+`tests/e2e/visual/multi-window-restore.sh` proves a cold replay reopens the
+session file the Pi tab reported, and then the resume command Pi itself
+reported; see [[test#Test Harness#Program Resume#End-to-end program resume]].
+
+## Program Resume
+
+Unit, real-shell, and end-to-end tests pin the terminal side of the [[server#Server#Program Resume|Program Resume Protocol]]: what is believed, what is kept, and what is ever run.
+
+### Reports are verified before they are believed
+
+The specification's own example reports verify against their published `mac`s, and every way a report can fail lands on the outcome the protocol assigns it.
+
+A set and a clear produced by Pi 1.11.0's own encoder verify too, with flags and a `cwd` holding a space, so interoperability with the program this exists for is pinned and not inferred.
+
+A wrong, missing, or misplaced `mac`, another pane's token, a `time` outside the 60-second window, and a missing `time` are ignored and change nothing. A report that verifies but is malformed is rejected with its owner's pid: a relative program or `cwd`, both or neither of `argv` and `clear`, an unimplemented `need`, a repeated key, an empty or flag-like program, bad base64, incomplete padding, and a newline inside an argument. Unpadded base64 and unknown keys are accepted.
+
+### Records follow their owner
+
+A session's record tracks the reports and the life of the process that made them.
+
+A report that proves nothing leaves even the command the session was launched with in place; the first verified one retires it. The owner's directory stands in for a missing `cwd`, one owner keeps one record, an older report cannot replace a newer one, a rejected report drops the owner's record, and a report naming a dead or foreign process is not kept. A record survives its owner's exit for the two-second grace and no longer, and the clock restarts if the owner is seen alive again.
+
+### A resume command reaches the shell as data
+
+The argv built for each shell is a fixed command text followed by the command's arguments, and real shells run it without evaluating any of them.
+
+The shape test fixes the text per shell, checks that zsh and fish keep the restore-delta preamble, and that Nushell, PowerShell, and an unrecognised shell get no argv at all. The real-shell test runs bash, zsh, and fish, when installed, against a startup file that shadows the program with a function and aliases `exec`, `command`, and `exit`. The program on `PATH` must still run and receive `$(touch pwned)`, `a; b`, an empty argument, and a quote exactly as given, with no file created.
+
+### Only a trusted command is resumed
+
+A replayed command runs when a trust rule names it and starts a plain shell in every other case, never the AI launch sent beside it.
+
+The default policy trusts what a plain Pi reports and gives the launch a provider hint and the reported directory. An extra flag, another program, a vanished directory, a disabled policy, and a shell that cannot take data each leave no record, no provider hint, and no AI origin. A pane gets a 64-character token only where a report could later be honoured and an empty one otherwise, never the same twice. Config parsing keeps defaults for keys a table does not mention, a user list replaces the default rule, and `*` covers exactly one argument.
+
+### Only capable clients are told
+
+`ResumeProgramChanged` is withheld from a connection that did not advertise `Hello.program_resume` and delivered once it has.
+
+An older client cannot decode the variant, so sending it during a server-only upgrade would break a running window.
+
+A remote connection is not served the capability whatever it advertised, and a session list names a session's command to this machine and leaves it out for a remote peer.
+
+### A remote peer cannot replay a resume command
+
+A `CreateSession` from another machine that carries a resume command starts a plain shell.
+
+The command and every launch intent beside it are dropped, the launch id is kept, a local replay is untouched, and a remote create without a resume command is left as it was sent.
+
+### The wire additions are additive
+
+Each field and frame Program Resume added leaves the bytes of a peer that does not use it unchanged, and a peer that predates it reads past it.
+
+A `Hello` that does not announce `program_resume` writes the handshake bytes pinned before the field existed; announcing it adds one pair ahead of `binary_output` and moves nothing else. A `CreateSession` without a replay re-encodes byte for byte through the schema that predates the field, and one with a replay round-trips its arguments, quotes and an empty one included, and still decodes there. `ResumeProgramChanged` round-trips with and without a command and carries no AI metadata. A `SessionList` row writes no key without a command and round-trips one. The golden wire fixture pins all four as records of their own: `local_hello_program_resume`, `create_session_resume_program`, `resume_program_changed` and `resume_program_cleared`.
+
+### A handoff keeps the token and the command
+
+A session restored from a handoff has the token and the command its predecessor held, and hands both on again.
+
+On the wire the state is one more named key: a session record from a sender that predates it decodes to a pane with no token, a receiver that predates it ignores the key, and adding it asks for no newer handoff version.
+
+### End-to-end program resume
+
+`just e2e-func func/program-resume.sh` drives the protocol against a real server, and the visual restore test proves the whole cold-restart loop.
+
+Both run as root in the container, so both turn `allow_root` on before the server that spawns their panes starts: the functional script restarts the server onto the file it writes, and the visual one seeds it through its `# e2e-config:` header. A spawn is held to the config the server applied, so writing the file under a running server would change nothing.
+
+`tests/e2e/bin/osc7577-report` reports a command with the pane's token the way a real program does and stays alive as its owner. The functional script requires a distinct 64-character token per pane, a verified report to reach the client with a space-bearing and an empty argument intact and the reporter's directory as `cwd`, the record to disappear after the reporter is interrupted, and a report signed with another token to change nothing. It then replays a trusted command and requires the `pi` stub to receive an argument holding `$(...)` as one untouched argument, and replays two untrusted ones and requires a plain shell with nothing run. `scribe-test session resume-program <id>` prints the command the server last reported; `session create --resume-argv <arg>` (repeatable) sends the replay.
+
+`tests/e2e/visual/multi-window-restore.sh` phase 6 is the app-level oracle: the `pi` stub reports `pi --session <id>` over OSC 7577 from a restored tab, and the next cold restart must launch exactly that command in place of the session-file fallback phase 5 proves.
 
 ## Pi Extension Harness
 
@@ -2655,6 +2726,16 @@ order that leaves a reattached pane without a stale label.
 
 The first load also sets an unset `PI_CLIPBOARD_OSC52` to `1`
 ([[server#Server#Hook Channel#Pi Extension Adapter#Clipboard over a remote attach]]).
+
+### Session file for cold restart
+
+A `session_start` whose session manager names a session file puts that path on
+every later state edge as `conversation_id`, on `session_stopped` as well as
+`state_changed`.
+
+A relative path, one past the 256-character cap, one holding a control
+character, and a session with no file each start a session whose edges carry no
+`conversation_id` at all, so Scribe never restores a path it would have altered.
 
 ### Input sources and order
 
@@ -2907,11 +2988,11 @@ It runs lint and unit tests only and never invokes the Scribe runtime, so it is 
 
 The functional harness can launch structured AI sessions and inspect the provider process without requiring a GPUI client.
 
-`scribe-test session create --ai-provider <claude|codex|pi>` populates production launch metadata; `--ai-resume-mode <new|resume>` defaults to `new`, and `--ai-conversation-id <id>` supplies resumable providers' target. The daemon advertises no Pi capability by default, preserving the old-client fixture and selecting `ShellTool::Pi`; starting it with `SCRIBE_TEST_PI_PROVIDER=1` selects a fresh structured Pi launch. `--cwd <path>` names the PTY working directory, while `--env-envelope-id <id>` overrides the harness-minted launch id. Omitting every new flag preserves plain-session behavior.
+`scribe-test session create --ai-provider <claude|codex|pi>` populates production launch metadata; `--ai-resume-mode <new|resume>` defaults to `new`, and `--ai-conversation-id <id>` supplies the resume target (for Pi, a session file). The daemon advertises no Pi capability by default, preserving the old-client fixture and selecting `ShellTool::Pi`, which drops both; starting it with `SCRIBE_TEST_PI_PROVIDER=1` sends the structured Pi launch as given. `--cwd <path>` names the PTY working directory, while `--env-envelope-id <id>` overrides the harness-minted launch id. Omitting every new flag preserves plain-session behavior.
 
 `tests/e2e/bin/claude` and `tests/e2e/bin/pi` are deterministic provider stand-ins on the functional container's `/tests/bin` PATH. Each writes argv one argument per line, an `--ENV--` delimiter, then locale-sorted environment entries outside the read-only `/tests` mount. Pi remains alive until signalled so the harness can prove provider exit closes the tab.
 
-`tests/e2e/func/ai-launch-smoke.sh` requests a resumed Claude launch, then creates Pi once through legacy metadata and once through negotiated structured metadata. It asserts exact argv, project-root `PWD`, hook discovery and session identity, capability-dependent chrome delivery, envelope preservation, and tab exit.
+`tests/e2e/func/ai-launch-smoke.sh` requests a resumed Claude launch, then creates Pi once through legacy metadata, once through negotiated structured metadata, and once as a resume of a session file whose name holds a space and a quote. It asserts exact argv, project-root `PWD`, hook discovery and session identity, capability-dependent chrome delivery, envelope preservation, and tab exit.
 
 ## E2E Functional Tests
 
@@ -3984,7 +4065,7 @@ Pi runs in shell command position, then the shell exits with Pi's status, so qui
 
 Focused unit regressions cover structured and legacy Pi launch representation beyond the visual launch.
 
-Both forms require Bash/Zsh/unknown-shell `pi; exit $?`, fish `pi; exit $status`, nushell `pi; exit $env.LAST_EXIT_CODE`, and PowerShell's existing `pi` command form. Zsh and fish assertions retain the restore-delta preamble. Structured Pi ignores malformed resume metadata, so no Pi argv can carry a resume flag or conversation id. A warm `SessionInfo` seeds client metadata and reconstructs `LaunchKind::ShellTool`; named handoff serialization round-trips `ShellTool::Pi` while older payloads default it to none; request normalization discards a simultaneous legacy command with precedence `ai_launch > shell_tool > command`. Structured provider compatibility and the v8 handoff gate are covered separately by [[test#Test Harness#Pi Provider Compatibility]].
+Both forms require Bash/Zsh/unknown-shell `pi; exit $?`, fish `pi; exit $status`, nushell `pi; exit $env.LAST_EXIT_CODE`, and PowerShell's existing `pi` command form. Zsh and fish assertions retain the restore-delta preamble. Structured Pi resumes only a named session file, as `pi --session '<file>'` quoted for the shell; a resume that names none is the fresh `pi`. A warm `SessionInfo` seeds client metadata and reconstructs `LaunchKind::ShellTool`; named handoff serialization round-trips `ShellTool::Pi` while older payloads default it to none; request normalization discards a simultaneous legacy command with precedence `ai_launch > shell_tool > command`. Structured provider compatibility and the v8 handoff gate are covered separately by [[test#Test Harness#Pi Provider Compatibility]].
 
 ### Tab mirrors open, repaint, type, and pin
 
@@ -4493,6 +4574,8 @@ The server outlives the client and keeps every session, so nothing here is a col
 It is the warm counterpart of , and the two are complementary rather than redundant: nothing here is replayed. Each window comes back by claiming the window id the server still holds its sessions under, so the test fails if the client ignores `Welcome`'s `other_windows` (only one window returns), if it replays a snapshot over live sessions (every pane doubles), or if a deliberate new window sends the unnamed restart claim (it adopts a window the user already had instead of spawning a PTY).
 
 Phase 0 closes the entrypoint's client and stops the daemon so exactly one window with sessions is left to adopt. Phase 1 presses Ctrl+Shift+N and requires the second window to map, to own a PTY of its own, and for both snapshots to reach disk. Phase 2 quits through the close dialog — Ctrl+Shift+D, then Tab off the safe Cancel default onto "Quit Scribe" — and asserts both windows exited *and* both snapshots survived, because a quit ends the client rather than the sessions. Phase 3 relaunches and requires exactly two windows, exactly one of them reopened from `other_windows`, and no cold-restart replay at all. Phase 4 presses Ctrl+Shift+N again and asserts the server spawned a new PTY, which an adopted window would not have needed.
+
+Phases 5 and 6 are cold restarts of a Pi tab, with client and server both killed. Phase 5 sends the state edge the Pi extension sends and requires the restore to be `pi --session <file>`. Phase 6 lets the restored `pi` stub report its own resume command over OSC 7577 and requires the next restore to run exactly that command, which outranks the session file.
 
 The wire tap is not interposed: the script quits and relaunches the client repeatedly, and the tap's renamed socket does not survive that.
 

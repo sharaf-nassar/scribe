@@ -309,6 +309,40 @@ async function testStartupAndDuplicateGuard() {
   return starts(logPath);
 }
 
+// @lat: [[test#Test Harness#Pi Extension Harness#Session file for cold restart]]
+async function testSessionFileRidesStateEdges() {
+  const logPath = join(tempDir, "session-file.jsonl");
+  setHarnessEnv(logPath);
+  const api = new FakeExtensionAPI();
+  extensionFactory(api);
+  const sessionStart = api.handler("session_start");
+  const withFile = (file) => ({ ...makeContext(), sessionManager: { getSessionFile: () => file } });
+  const sessionFile = join(tempDir, "sessions", "session.jsonl");
+
+  sessionStart({ type: "session_start", reason: "startup" }, withFile(sessionFile));
+  api.handler("agent_settled")({ type: "agent_settled" }, makeContext());
+  // A path Scribe would truncate or strip names another file, and an ephemeral
+  // session has none: each must start a session that reports no file at all.
+  const unusable = ["sessions/relative.jsonl", `/${"a".repeat(256)}`, "/tmp/a\nb.jsonl", undefined];
+  for (const file of unusable) {
+    sessionStart({ type: "session_start", reason: "new" }, withFile(file));
+  }
+
+  const expected = 3 + 2 * unusable.length;
+  await waitFor(async () => (await starts(logPath)).length >= expected, "session file events missing");
+  assert.deepEqual(parsedCalls(await starts(logPath)), [
+    { event: "task_label_cleared", payload: {} },
+    { event: "state_changed", payload: { state: "idle_prompt", conversation_id: sessionFile } },
+    { event: "session_stopped", payload: { last_message: "", conversation_id: sessionFile } },
+    ...unusable.flatMap(() => [
+      { event: "task_label_cleared", payload: {} },
+      { event: "state_changed", payload: { state: "idle_prompt" } },
+    ]),
+  ]);
+  await shutdown(api);
+  return starts(logPath);
+}
+
 // @lat: [[test#Test Harness#Pi Extension Harness#Input sources and order]]
 async function testInputSourcesAndOrder() {
   const logPath = join(tempDir, "input.jsonl");
@@ -1392,6 +1426,7 @@ async function testAbsentEnvironmentHelperAndChildSuppression() {
 const allStarts = [];
 try {
   allStarts.push(...await testStartupAndDuplicateGuard());
+  allStarts.push(...await testSessionFileRidesStateEdges());
   allStarts.push(...await testInputSourcesAndOrder());
   allStarts.push(...await testSharedQuestionnaireWait());
   allStarts.push(...await testRetryAndSettleBehavior());

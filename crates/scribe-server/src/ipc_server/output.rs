@@ -887,6 +887,11 @@ impl OutputSink {
         {
             return None;
         }
+        if matches!(msg, ServerMessage::ResumeProgramChanged { .. })
+            && !caps.has(Cap::ProgramResume)
+        {
+            return None;
+        }
         let (pi_provider, background_wait) =
             (caps.has(Cap::PiProvider), caps.has(Cap::AiBackgroundWait));
         if (pi_provider && background_wait) || !msg.carries_ai_metadata() {

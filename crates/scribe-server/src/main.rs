@@ -210,6 +210,7 @@ async fn run_normal_server(launchd_slot: Option<LaunchdSlot>) -> Result<(), Scri
         )
         .with_session_cap(fd_budget::session_cap());
         sm.set_shell_integration_enabled(cfg.shell_integration_enabled);
+        sm.set_program_resume_policy(cfg.program_resume.clone());
         Arc::new(sm)
     };
     let workspace_manager = Arc::new(RwLock::new(workspace_manager::WorkspaceManager::new(
@@ -517,6 +518,7 @@ async fn run_server_loop(
         Arc::clone(&git_ref_watcher),
     );
     ipc_server::spawn_env_store_sweeper(Arc::clone(&env_store), Arc::clone(&live_sessions));
+    ipc_server::spawn_program_resume_sweeper(Arc::clone(&live_sessions));
     let server_state = ipc_server::IpcServerState {
         config,
         session_manager: Arc::clone(&session_manager),

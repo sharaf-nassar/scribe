@@ -14,7 +14,9 @@ use std::path::PathBuf;
 
 use scribe_common::ai_state::{AiProcessState, AiProvider};
 use scribe_common::ids::{SessionId, WindowId, WorkspaceId};
-use scribe_common::protocol::{SessionContext, SessionInfo, SessionPromptState, ShellTool};
+use scribe_common::protocol::{
+    ResumeProgram, SessionContext, SessionInfo, SessionPromptState, ShellTool,
+};
 
 use crate::child_identity::ChildIdentity;
 use crate::handoff::HandoffSession;
@@ -82,6 +84,9 @@ pub struct SessionListing {
     pub workspace_id: WorkspaceId,
     pub launch_id: Option<String>,
     pub git_branch: Option<String>,
+    /// The command that brings the session's program back, for a peer that
+    /// may be told it.
+    pub resume_program: Option<ResumeProgram>,
 }
 
 impl SessionMeta {
@@ -154,6 +159,8 @@ impl SessionMeta {
             env_window_id: Some(identity.env_window_id),
             env_envelope_id: identity.env_envelope_id,
             image_state: None,
+            // Not metadata: the caller hands over the session's own state.
+            program_resume: crate::program_resume::ProgramResumeState::default(),
         }
     }
 
@@ -177,6 +184,7 @@ impl SessionMeta {
             ai_launch_origin: self.ai_launch_origin,
             shell_tool: self.shell_tool,
             prompt_state: self.prompt_state.clone(),
+            resume_program: listing.resume_program,
         }
     }
 }

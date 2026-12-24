@@ -282,6 +282,13 @@ fn populated_session(variant: &SessionVariant) -> HandoffSession {
         env_window_id: Some(winid(1)),
         env_envelope_id: Some(fixed_uuid(0xe0, n)),
         image_state: image_scene(variant.images),
+        program_resume: crate::program_resume::ProgramResumeState::new(
+            Some(format!("golden-resume-token-{n}")),
+            Some(scribe_common::protocol::ResumeProgram {
+                argv: vec![String::from("pi"), String::from("--session"), format!("session-{n}")],
+                cwd: Some(PathBuf::from(format!("/home/dev/project-{n}"))),
+            }),
+        ),
     }
 }
 
@@ -314,6 +321,7 @@ fn bare_session(n: u8, workspace: u8) -> HandoffSession {
         env_window_id: None,
         env_envelope_id: None,
         image_state: None,
+        program_resume: crate::program_resume::ProgramResumeState::default(),
     }
 }
 

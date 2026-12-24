@@ -383,6 +383,22 @@ pub struct AiLaunchSpec {
     pub conversation_id: Option<String>,
 }
 
+/// The command a program asked to be brought back with after a terminal
+/// restart, from an accepted Program Resume Protocol (OSC 7577) report.
+///
+/// Every `argv` element reaches the resumed program as one argument,
+/// unchanged: the server never builds shell source text from it. This type is
+/// also persisted in client restore-state TOML.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ResumeProgram {
+    /// The program, a bare command name or an absolute path, then its arguments.
+    pub argv: Vec<String>,
+    /// The directory to resume in: the report's `cwd` key, else the reporting
+    /// process's own directory when the report was accepted.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cwd: Option<PathBuf>,
+}
+
 /// A launch-only CLI a tab runs after its shell's startup files.
 ///
 /// Deliberately *not* an [`AiProvider`]: a shell tool has no hook channel, no
@@ -558,6 +574,12 @@ pub enum ClientMessage {
         /// to this freshly-spawned PTY. `None` for plain new sessions.
         #[serde(default)]
         env_envelope_id: Option<String>,
+        /// Cold-restart replay of a program's own resume command (OSC 7577).
+        /// The server runs it only when `terminal.program_resume` trusts it,
+        /// and otherwise starts a plain shell rather than a different command.
+        /// Boxed so a rare replay does not widen every `ClientMessage`.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        resume_program: Option<Box<ResumeProgram>>,
     },
     CloseSession {
         session_id: SessionId,
@@ -762,6 +784,12 @@ pub enum ClientMessage {
         /// by hand.
         #[serde(default)]
         lan_approval_dismiss: bool,
+        /// [`ServerMessage::ResumeProgramChanged`] support. Missing means the
+        /// peer cannot decode it and never learns a session's resume command.
+        /// Not written when `false`, so a `Hello` that does not announce it
+        /// keeps the bytes it had before the field existed.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        program_resume: bool,
         /// Accept `MessagePack` binary payloads for PTY output and session replay.
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         binary_output: bool,
@@ -1014,6 +1042,7 @@ impl ClientMessage {
             tab_transfer: false,
             ai_background_wait: false,
             lan_approval_dismiss: false,
+            program_resume: false,
             binary_output: false,
             protocol_generation: None,
         }
@@ -1107,6 +1136,13 @@ pub enum ServerMessage {
     CwdChanged {
         session_id: SessionId,
         cwd: PathBuf,
+    },
+    /// The command that brings a session's program back changed, or (`None`)
+    /// there is no longer one. Sent only to clients that advertised
+    /// `Hello.program_resume`.
+    ResumeProgramChanged {
+        session_id: SessionId,
+        program: Option<ResumeProgram>,
     },
     SessionContextChanged {
         session_id: SessionId,
@@ -1886,6 +1922,10 @@ pub struct SessionInfo {
     /// Original typed AI launch. Absent metadata from old peers is unknown.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ai_launch_origin: Option<bool>,
+    /// The command that brings the session's program back (OSC 7577), if it
+    /// reported one. Absent on payloads from servers that predate the field.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resume_program: Option<ResumeProgram>,
 }
 
 impl SessionInfo {
@@ -1930,6 +1970,7 @@ macro_rules! server_frames_without_ai_metadata {
             | ServerMessage::SessionReplay { .. }
             | ServerMessage::AiStateCleared { .. }
             | ServerMessage::CwdChanged { .. }
+            | ServerMessage::ResumeProgramChanged { .. }
             | ServerMessage::SessionContextChanged { .. }
             | ServerMessage::TitleChanged { .. }
             | ServerMessage::IconTitleChanged { .. }

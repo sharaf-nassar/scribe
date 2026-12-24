@@ -39,6 +39,9 @@ pub enum DaemonRequest {
         cwd: Option<PathBuf>,
         #[serde(default)]
         env_envelope_id: Option<String>,
+        /// A resume command (OSC 7577) to replay, the way a cold restart does.
+        #[serde(default)]
+        resume_argv: Vec<String>,
     },
     /// Attach to a session, optionally naming the grid to attach at.
     ///
@@ -164,6 +167,11 @@ pub enum DaemonRequest {
     EnvelopeId {
         session_id: SessionId,
     },
+    /// Ask for the resume command (OSC 7577) the server last reported for
+    /// `session_id`.
+    ResumeProgram {
+        session_id: SessionId,
+    },
     /// Read the most recent automation action delivered to the daemon.
     LastAction,
     /// Clear the recorded automation action before an assertion phase.
@@ -213,6 +221,11 @@ pub enum DaemonResponse {
     /// `CreateSession`.
     EnvelopeId {
         envelope_id: String,
+    },
+    /// The session's resume command, or `None` when the server reported none
+    /// or reported that it is gone.
+    ResumeProgram {
+        program: Option<scribe_common::protocol::ResumeProgram>,
     },
     /// Most recent `RunAction`, or `None` after startup/reset and before one
     /// arrives.

@@ -787,6 +787,41 @@ fn current_version_payload_round_trips_shell_tool() {
     assert_eq!(decoded.sessions.first().expect("one session").shell_tool, Some(ShellTool::Pi));
 }
 
+// @lat: [[test#Test Harness#Program Resume#A handoff keeps the token and the command]]
+/// The Program Resume state is one more named key. A sender that predates it
+/// hands over a pane with no token, an older receiver ignores the key, and
+/// between two current servers the token and the command both arrive.
+#[test]
+fn program_resume_state_is_additive_on_the_handoff_wire() {
+    use crate::program_resume::ProgramResumeState;
+    use scribe_common::protocol::ResumeProgram;
+
+    let prior = rmp_serde::to_vec_named(&prior_session(4242)).unwrap();
+    let from_prior: HandoffSession = rmp_serde::from_slice(&prior).unwrap();
+    assert_eq!(from_prior.program_resume.token(), None);
+    assert_eq!(from_prior.program_resume.current(), None);
+
+    let program = ResumeProgram {
+        argv: ["pi", "--session", "0199-abc"].map(String::from).to_vec(),
+        cwd: Some(std::path::PathBuf::from("/tmp")),
+    };
+    let (mut state, _masters, _slaves) = make_handoff_state(1);
+    state.sessions.first_mut().expect("one session").program_resume =
+        ProgramResumeState::new(Some(String::from("token-of-the-pane")), Some(program.clone()));
+
+    let bytes = rmp_serde::to_vec_named(&state).unwrap();
+    let decoded: HandoffState = rmp_serde::from_slice(&bytes).unwrap();
+    let restored = &decoded.sessions.first().expect("one session").program_resume;
+    assert_eq!(restored.token(), Some("token-of-the-pane"));
+    assert_eq!(restored.current(), Some(&program));
+
+    let session_bytes = rmp_serde::to_vec_named(&state.sessions).unwrap();
+    let older: Vec<PriorHandoffSession> = rmp_serde::from_slice(&session_bytes).unwrap();
+    assert_eq!(older.first().expect("one session").shell_name, "zsh");
+    // Adding the key asks for no newer handoff version.
+    assert_eq!(handoff_state_version(&state.sessions), handoff_state_version(&[]));
+}
+
 /// The reverse direction of the same upgrade rehearsal: an N-1 receiver must
 /// ignore the key it has never heard of instead of failing the decode.
 #[test]
