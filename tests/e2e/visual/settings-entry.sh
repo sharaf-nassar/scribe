@@ -482,8 +482,9 @@ if [ "$CHANGED" -lt "$SETTINGS_CHANGE_MIN" ]; then
     fail "PHASE 1A FAIL: non-numeric Font size showed no inline error"
 fi
 
+# One past the font-size bound (6-72, `FONT_SIZE_BOUND` in scribe-common).
 send_keys ctrl+a
-type_text "49"
+type_text "73"
 send_keys Return
 if ! assert_font_size 23; then
     fail "PHASE 1A FAIL: out-of-range Font size changed config"
