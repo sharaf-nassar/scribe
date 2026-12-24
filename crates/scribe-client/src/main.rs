@@ -1374,6 +1374,11 @@ struct ForwardedButtons {
     session: Option<SessionId>,
     /// Held buttons, oldest first. Motion reports carry the newest.
     held: Vec<MouseButton>,
+    /// The last cell that session was told about, by a press or by a drag
+    /// report. A release that lands off its pane is reported here. Kept apart
+    /// from the focused pane's motion de-duplication cell, which another
+    /// pane's motion overwrites once the focus has moved.
+    cell: Option<(u16, u16)>,
 }
 
 /// One forwarded button's release, as much as is known about it.
@@ -6373,6 +6378,7 @@ impl TerminalView {
         }
         self.pointer.reported.held.retain(|held| *held != event.button);
         self.pointer.reported.held.push(event.button);
+        self.pointer.reported.cell = Some((col, row));
         self.pointer.report_cell = Some((col, row));
         self.send_pty_bytes("press", bytes);
         true
@@ -6391,8 +6397,9 @@ impl TerminalView {
             return;
         };
         reported.held.remove(index);
-        let last_cell = self.pointer.report_cell;
-        if self.pointer.reported.held.is_empty() {
+        let last_cell = reported.cell;
+        if reported.held.is_empty() {
+            reported.cell = None;
             self.pointer.report_cell = None;
         }
         let release = ForwardedRelease {
@@ -6407,7 +6414,8 @@ impl TerminalView {
     /// End every forwarded press with no release event to go by: the button-up
     /// was never delivered, or the window lost the pointer.
     fn release_forwarded_buttons(&mut self) {
-        let last_cell = self.pointer.report_cell.take();
+        let last_cell = self.pointer.reported.cell.take();
+        self.pointer.report_cell = None;
         for button in std::mem::take(&mut self.pointer.reported.held) {
             let modifiers = gpui::Modifiers::default();
             self.send_forwarded_release(&ForwardedRelease {
@@ -6478,6 +6486,10 @@ impl TerminalView {
             return true;
         }
         self.pointer.report_cell = Some(cell);
+        if held.is_some() {
+            // A drag report to the session that holds the buttons.
+            self.pointer.reported.cell = Some(cell);
+        }
         let bytes = mouse_reporting::encode_mouse_motion(
             cell.0,
             cell.1,
@@ -23733,6 +23745,46 @@ mod tests {
             sent,
             [(pressed_in, b"\x1b[<0;4;3M".to_vec()), (pressed_in, b"\x1b[<0;4;3m".to_vec())]
         );
+    }
+
+    // @lat: [[test#GPUI Client Headless Suites#Grid pointer gestures#A forwarded release goes to the pane that got the press]]
+    #[gpui::test]
+    fn another_panes_motion_does_not_move_a_forwarded_release(cx: &mut gpui::TestAppContext) {
+        let mut backend = suspend_test_backend();
+        let shared = backend.shared.clone();
+        let (window, pressed_in) = mouse_tracking_window(cx, &backend);
+        let other = SessionId::new();
+        with_view(window, cx, |view, view_cx| {
+            // A second pane to the right whose application reports every motion.
+            let beside = Bounds::new(point(px(800.), px(0.)), size(px(800.), px(600.)));
+            view.geometry.pane_bounds.insert(other, Rc::new(std::cell::Cell::new(Some(beside))));
+            let pane = view.pane_for(other).unwrap();
+            pane.with_terminal(|terminal| terminal.feed_output(b"\x1b[?1003h\x1b[?1006h"));
+
+            view.press_grid(&left_press(cell_centre(view, 3, 2)), view_cx);
+            shared.focus.set_focused(Some(other));
+            // Motion over the other pane is reported to it, at its own cells.
+            let in_the_other = point(px(1200.), px(300.));
+            view.move_over_grid(&pointer_move(in_the_other, Some(MouseButton::Left)), view_cx);
+            view.end_grid_gesture(&button_release(MouseButton::Left, in_the_other), view_cx);
+        });
+        let sent: Vec<_> = drain_outbound(&mut backend)
+            .into_iter()
+            .filter_map(|message| match message {
+                ClientMessage::KeyInput { session_id, data, .. } => Some((session_id, data)),
+                _ => None,
+            })
+            .collect();
+        let [(first, press), (second, motion), (third, release)] = sent.as_slice() else {
+            panic!("a press, a motion and a release: {sent:?}");
+        };
+        assert_eq!((*first, press.as_slice()), (pressed_in, b"\x1b[<0;4;3M".as_slice()));
+        // The other pane's motion carries no button: none is held there.
+        assert_eq!(*second, other);
+        assert!(motion.starts_with(b"\x1b[<35;"), "a button-free motion report: {motion:?}");
+        // The release goes back to the first pane at the cell it last heard
+        // of, not at a cell of the other pane's grid.
+        assert_eq!((*third, release.as_slice()), (pressed_in, b"\x1b[<0;4;3m".as_slice()));
     }
 
     // @lat: [[test#GPUI Client Headless Suites#Grid pointer gestures#A lost release ends the gesture on the next bare move]]
