@@ -57,8 +57,51 @@ cargo test -p scribe-client --bin scribe-client rejected_
 cargo test -p scribe-client --bin scribe-client serve_connection_lost_create_ack
 ```
 
-The design rule is recorded in `lat.md/client.md:246-257`; this incident does
-not claim to repair the existing pane/tab completion correlation protocol.
+The design rule is recorded in `lat.md/client.md` under "Launch-only suspend
+protection"; this incident did not repair the pane/tab completion correlation
+protocol itself.
+
+## Follow-up: answers are now paired by name (2026-12)
+
+The underlying cause, an answer that could not say which request it answered,
+has since been removed for local windows. The latch described above is now the
+fallback rather than the rule.
+
+What is correlated by name:
+
+- A local `CreateSession` is answered with the launch id it carried.
+  `SessionCreated.create_launch_id` and `Error.create_launch_id` echo the
+  request's `env_envelope_id` (additive, optional fields; no capability bit).
+- The client keys everything a create queues by that id: the sink's request
+  (tab or pane, the agent action completion, the typed launch origin), the
+  launch binding a cold restart relaunches from, the pane that waits for the
+  session, and during a cold-restart replay the restored tab root.
+- A named refusal retires exactly its request and what it queued, and reports
+  the waiting agent action as failed at once. It does not latch
+  `origin_uncertain`: nothing about arrival order became uncertain.
+- Once a connection has named one answer, nothing on it is paired by arrival
+  order any more (`ConnectionScoped::names_answers`). A frame without a launch
+  id from such a server is an attach acknowledgement or another party's
+  session, not an answer.
+
+What is still positional, and where the latch above still matters:
+
+- Remote windows. The server clears a peer's `env_envelope_id` before the
+  create handler runs ("launch identity is local-only"), so nothing is echoed
+  and a remote window pairs by arrival order exactly as before. Correlating
+  them needs a request token that survives that clearing.
+- An older server, which echoes nothing.
+- The first create of a connection, until its answer shows the server names
+  its answers.
+- `CreateWorkspace` to `WorkspaceInfo`. It is a unit variant, so it cannot
+  carry an id without a non-additive wire change, and the server never
+  refuses it.
+
+In all four an unnamed `Error` still latches `origin_uncertain` and the next
+answer still claims the oldest request, so the rule this document records
+(unknown origin keeps native shell input) is unchanged there. The current
+design is in `lat.md/client.md` under "Create answers are matched by launch
+id" and `lat.md/protocol.md` under "Create answers name their request".
 
 ## Prevention
 
