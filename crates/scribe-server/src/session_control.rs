@@ -28,6 +28,23 @@ pub fn permits_legacy_at(authority: &SharedAuthority, generation: u64) -> bool {
     authority.generation() == generation && authority.permits(None, Instant::now())
 }
 
+/// As [`permits_legacy_at`], for a decision that must fail closed on a lease
+/// that has run out but has not been expired.
+///
+/// A lease ends in two steps. Its time passes, and then the connection that
+/// held it notices and expires it, which is what moves the generation on.
+/// Between the two [`permits_legacy_at`] already answers yes with the
+/// generation unchanged, so work that was queued while the lease was live
+/// goes through as if control had never changed hands. Desktop typing may
+/// resume that early. A decision that must not inherit authority across a
+/// control change may not: here any lease still on record refuses, live or
+/// run out.
+#[must_use]
+pub fn permits_legacy_unbroken_at(authority: &SharedAuthority, generation: u64) -> bool {
+    let authority = authority.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    authority.generation() == generation && authority.lease.is_none()
+}
+
 pub const LEASE_DURATION: Duration = Duration::from_secs(15);
 
 /// Connection IDs are allocated by the authenticated remote admission path.
@@ -385,5 +402,30 @@ mod tests {
         assert!(gate.pending(later).is_none());
         assert_eq!(gate.decide(lapsed, true, later), Err(ControlError::NotHolder));
         assert_eq!(gate.take_request_outcome(tablet, later), Some(false));
+    }
+
+    /// A lease that has run out is not yet a lease that has been expired:
+    /// until its holder's connection expires it the generation stands still.
+    /// A decision that must fail closed refuses for the whole of that gap.
+    #[test]
+    fn a_lease_that_only_ran_out_still_refuses_what_must_fail_closed() {
+        let now = Instant::now();
+        let phone = ConnectionId(1);
+        let authority = SharedAuthority::default();
+        let before = authority.lock().unwrap().generation();
+        assert!(permits_legacy_unbroken_at(&authority, before));
+
+        // Claimed long enough ago that the lease has run out by now.
+        let claimed = now.checked_sub(LEASE_DURATION + Duration::from_secs(1)).unwrap();
+        authority.lock().unwrap().claim(phone, "phone".into(), claimed).unwrap();
+        let during = authority.lock().unwrap().generation();
+        assert!(permits_legacy_at(&authority, during), "desktop typing resumes with the clock");
+        assert!(!permits_legacy_unbroken_at(&authority, during), "the lease is still on record");
+
+        // Expiry moves the generation on, which refuses the old one for good.
+        assert!(authority.lock().unwrap().expire(phone, now));
+        assert!(!permits_legacy_unbroken_at(&authority, during));
+        let after = authority.lock().unwrap().generation();
+        assert!(permits_legacy_unbroken_at(&authority, after));
     }
 }
