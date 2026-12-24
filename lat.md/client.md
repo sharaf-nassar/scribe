@@ -728,6 +728,12 @@ The server tracks every session's directory, but only the shown tab's root sessi
 
 `SessionList` seeds [[client#Client#GPUI Client Spike#Project groups in one region]] before every tab has attached. `Subscribe` replays attached sessions' directories under [[server#Server#Workspaces#CWD Fallback Detection]]. [[crates/scribe-client/src/pane_shell.rs#PaneShell#apply_workspace_info]] applies the server's region root independently of whichever split pane has keyboard focus.
 
+#### A split tab survives snapshot and replay
+
+A snapshot written from the live shell and replayed into a fresh one keeps each tab's split, the tab its region shows, and the pane focused inside a split.
+
+The case pinned is the one a per-region shortcut gets wrong: two tabs in one region, the shown one plain, the hidden one split with its second pane focused. The saved panes must come back in pane order, one root launch per tab.
+
 ### Pane Grid Sizing
 
 The client owns no PTY, so the `cols`x`rows` it publishes *is* the terminal's width, and it must equal the grid the pane paints down to the column.

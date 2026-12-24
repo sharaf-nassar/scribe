@@ -2518,6 +2518,84 @@ mod tests {
     /// while a stacked region cedes the resolved tab-bar height at its top, and
     /// a region shorter than the bar cannot go negative.
     // @lat: [[test#GPUI Client Headless Suites#Lower regions reserve their tab bar]]
+    /// A snapshot written from the live shell and replayed into a fresh one
+    /// keeps each tab's split, the tab its region shows, and the pane focused
+    /// inside a split, also when that is not the split's first pane and the
+    /// tab is not the one shown.
+    // @lat: [[client#GPUI Client Spike#Cold Restart Restore#A split tab survives snapshot and replay]]
+    #[gpui::test]
+    fn a_split_tab_with_a_later_pane_focused_survives_snapshot_and_replay(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        cx.update(|cx| {
+            let (mut shell, mut strip, workspace_id, first_tab) = seeded_shell(cx);
+            let split = split_shown_tab(&mut shell, &mut strip, workspace_id, cx);
+            assert_eq!(shell.tab_focused_session(first_tab), Some(split), "the new pane has focus");
+            let second_tab = SessionId::new();
+            strip.insert_active(TabEntry::new(second_tab, workspace_id, "bash".to_owned()));
+            settle(&mut shell, &strip, cx);
+
+            let binding = |launch_id: &str| LaunchBinding {
+                launch_id: launch_id.to_owned(),
+                kind: LaunchKind::Shell,
+                fallback_cwd: None,
+            };
+            let bindings = HashMap::from([
+                (first_tab, binding("first")),
+                (split, binding("split")),
+                (second_tab, binding("second")),
+            ]);
+            let sources =
+                SnapshotSources { tabs: &strip, bindings: &bindings, prompts: &HashMap::new() };
+            let snapshot = shell.restore_snapshot(WindowId::new(), &sources, cx);
+
+            let [region] = snapshot.workspaces.as_slice() else {
+                panic!("one region is saved: {:?}", snapshot.workspaces)
+            };
+            assert_eq!(region.active_tab_index, 1, "the second tab is the one shown");
+            let [saved_split, saved_plain] = region.tabs.as_slice() else {
+                panic!("both tabs are saved: {:?}", region.tabs)
+            };
+            let PaneSnapshot::Split { first, second, .. } = &saved_split.pane_tree else {
+                panic!("the first tab keeps its split: {:?}", saved_split.pane_tree)
+            };
+            assert!(matches!(&**first, PaneSnapshot::Leaf { launch_id } if launch_id == "first"));
+            assert!(matches!(&**second, PaneSnapshot::Leaf { launch_id } if launch_id == "split"));
+            assert_eq!(saved_split.focused_launch_id, "split");
+            assert!(
+                matches!(&saved_plain.pane_tree, PaneSnapshot::Leaf { launch_id } if launch_id == "second")
+            );
+            assert_eq!(saved_plain.focused_launch_id, "second");
+            let saved: Vec<&str> =
+                snapshot.launches.iter().map(|launch| launch.launch_id.as_str()).collect();
+            assert_eq!(saved, ["first", "split", "second"]);
+
+            let mut replayed = PaneShell::new([0.1, 0.2, 0.3, 1.0], cx);
+            let launches = replayed.adopt_restored(prepare_replay(&snapshot), cx);
+            let [root, later, plain] = launches.as_slice() else {
+                panic!("every saved pane is queued: {launches:?}")
+            };
+            assert_eq!(
+                [&root.launch_id, &later.launch_id, &plain.launch_id],
+                ["first", "split", "second"]
+            );
+            assert_eq!([root.is_tab, later.is_tab, plain.is_tab], [true, false, true]);
+            assert_eq!(
+                replayed.region_shown_session(workspace_id),
+                Some(plain.placeholder_session_id),
+                "the region shows the tab that was shown"
+            );
+            let split_tab = &replayed.tabs[&root.placeholder_session_id];
+            assert_eq!(
+                split_tab.tree.read(cx).all_pane_ids(),
+                [root.pane_id, later.pane_id],
+                "the split comes back in pane order"
+            );
+            assert_eq!(split_tab.focused, later.pane_id, "focus returns to the later pane");
+            assert_eq!(replayed.tabs[&plain.placeholder_session_id].focused, plain.pane_id);
+        });
+    }
+
     #[test]
     fn lower_regions_reserve_their_tab_bar() {
         let tab_bar_height = 80.0;
