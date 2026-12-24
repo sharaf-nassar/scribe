@@ -377,7 +377,7 @@ pin_lane() {
     measure_rail
     [ "$(track_field "$1" 2)" -gt "$A2_TAB_W" ] \
         || fail "clicking track $1's tab left it $(track_field "$1" 2)px wide"
-    xdotool mousemove --sync --window "$WID" 13 17
+    xdotool mousemove --sync --window "$WID" "$BEAD_X" "$BEAD_Y"
     sleep 0.5
 }
 
@@ -719,7 +719,7 @@ drag_issue() {
     local press_x press_y target_x reports_before reports_after
     # A native release ends the hover overlay. Re-enter through the painted bead
     # target before resolving fresh card geometry for every gesture.
-    xdotool mousemove --sync --window "$WID" 13 17
+    xdotool mousemove --sync --window "$WID" "$BEAD_X" "$BEAD_Y"
     sleep 0.5
     position=$(issue_position "$issue") || fail "$issue has no painted card"
     read -r source_lane index <<<"$position"
@@ -741,12 +741,23 @@ drag_issue() {
     reports_after=$(mouse_report_count)
     [ "$reports_after" -eq "$reports_before" ] \
         || fail "$issue drag leaked mouse reports ($reports_before -> $reports_after)"
-    xdotool mousemove --sync --window "$WID" 13 17
+    xdotool mousemove --sync --window "$WID" "$BEAD_X" "$BEAD_Y"
     sleep 0.5
 }
 
+# Where the pill paints its Beads mark, relative to its region's left edge. The
+# project frame around the pill decides that, so it is measured, not assumed.
+for _ in $(seq 1 50); do
+    import -window "$WID" /output/beads-real-badge.png
+    BEAD_CENTER=$(python3 "$IMAGE_ORACLE" badge-center \
+        --shot /output/beads-real-badge.png 2>/dev/null) && break
+    sleep 0.2
+done
+[ -n "$BEAD_CENTER" ] || fail "the titlebar never painted the workspace's Beads mark"
+read -r BEAD_X BEAD_Y <<<"$BEAD_CENTER"
+
 # Hover the rooted workspace's bead and wait for the real board to paint.
-xdotool mousemove --sync --window "$WID" 13 17
+xdotool mousemove --sync --window "$WID" "$BEAD_X" "$BEAD_Y"
 for _ in $(seq 1 30); do
     sleep 0.2
     import -window "$WID" /output/beads-real-board.png
@@ -1019,7 +1030,7 @@ echo 'PASS: real bd detail persisted, editor input stayed local, and write failu
 
 # @lat: [[test#Test Harness#E2E Functional Tests#Real Beads Board Refresh#Card drag writes and pointer isolation]]
 xdotool key --clearmodifiers Escape
-xdotool mousemove --sync --window "$WID" 13 17
+xdotool mousemove --sync --window "$WID" "$BEAD_X" "$BEAD_Y"
 sleep 0.5
 
 # Keep SingleController write authority: type the DEC modes through the client
@@ -1038,7 +1049,7 @@ for _ in $(seq 1 20); do
 done
 [ "$(mouse_report_count)" -ge "$(( CLICK_BEFORE + 2 ))" ] \
     || fail "owner-visible pane click emitted no SGR mouse reports"
-xdotool mousemove --sync --window "$WID" 13 17
+xdotool mousemove --sync --window "$WID" "$BEAD_X" "$BEAD_Y"
 sleep 0.5
 
 CLAIM_BEFORE=$(issue_write_count e2e-ready claim)
@@ -1201,7 +1212,7 @@ assert_drawer_open /output/beads-drawer-returned.png \
 # the expiry timer's own single frame. A cached strip that waits for some
 # later repaint to apply its new inputs leaves the drawer painted here
 # (scribe-sa1d) and nowhere else in this suite.
-xdotool mousemove --sync --window "$WID" 13 17
+xdotool mousemove --sync --window "$WID" "$BEAD_X" "$BEAD_Y"
 sleep 0.6
 assert_drawer_closed /output/beads-drawer-grace-expired.png \
     "the drawer outlived the hover grace with no input left to repaint it"
@@ -1226,7 +1237,7 @@ assert_drawer_closed /output/beads-drawer-escaped.png "Escape left the transient
 # Escape left the pointer on the tab, and hover is edge-triggered: re-issuing a
 # move to the coordinates it already holds produces no event and reopens
 # nothing. Leave the tab first, then enter it again.
-xdotool mousemove --sync --window "$WID" 13 17
+xdotool mousemove --sync --window "$WID" "$BEAD_X" "$BEAD_Y"
 sleep 0.5
 xdotool mousemove --sync --window "$WID" "$BLOCKED_TAB_X" "$TAB_Y"
 sleep 0.6
@@ -1237,7 +1248,7 @@ xdotool mousemove --sync --window "$WID" \
 sleep 0.6
 xdotool click 1
 sleep 0.6
-xdotool mousemove --sync --window "$WID" 13 17
+xdotool mousemove --sync --window "$WID" "$BEAD_X" "$BEAD_Y"
 sleep 0.5
 measure_rail /output/beads-rail-pinned.png
 [ "$(track_field 3 2)" -gt "$A2_TAB_W" ] \
@@ -1286,7 +1297,7 @@ unpin_lane 4
 xdotool mousemove --sync --window "$WID" "$(( WIN_W / 2 ))" "$(( HEIGHT - 80 ))"
 xdotool click 1
 sleep 0.4
-xdotool mousemove --sync --window "$WID" 13 17
+xdotool mousemove --sync --window "$WID" "$BEAD_X" "$BEAD_Y"
 sleep 0.8
 measure_rail /output/beads-rail-restored.png
 [ "$(track_field 3 2)" -eq "$A2_TAB_W" ] && [ "$(track_field 4 2)" -eq "$A2_TAB_W" ] \
@@ -1329,7 +1340,7 @@ PY
 
 xdotool key --clearmodifiers Escape
 sleep 0.3
-xdotool mousemove --sync --window "$WID" 13 17
+xdotool mousemove --sync --window "$WID" "$BEAD_X" "$BEAD_Y"
 sleep 0.5
 measure_rail /output/beads-key-move-lanes.png
 [ "$(issue_position e2e-ready)" = "2 0" ] \
@@ -1391,7 +1402,7 @@ unpin_lane 3
 xdotool mousemove --sync --window "$WID" "$(( WIN_W / 2 ))" "$(( HEIGHT - 80 ))"
 xdotool click 1
 sleep 0.4
-xdotool mousemove --sync --window "$WID" 13 17
+xdotool mousemove --sync --window "$WID" "$BEAD_X" "$BEAD_Y"
 sleep 0.8
 measure_rail /output/beads-key-move-restored.png
 [ "$(track_field 3 2)" -eq "$A2_TAB_W" ] \
@@ -1402,7 +1413,7 @@ echo 'PASS: the keyboard move stepped named targets, dropped through the guarded
 # @lat: [[test#Test Harness#E2E Functional Tests#Real Beads Board Refresh#Board text scale]]
 # The steppers live in the strip's own left control gutter now. Scaling text
 # repaints every track and row without moving the strip the board reserved.
-xdotool mousemove --sync --window "$WID" 13 17
+xdotool mousemove --sync --window "$WID" "$BEAD_X" "$BEAD_Y"
 sleep 0.5
 measure_rail /output/beads-scale-before.png
 SCALE_STRIP_TOP=$STRIP_TOP
@@ -1426,7 +1437,7 @@ for _ in 1 2; do
     xdotool click 1
     sleep 0.4
 done
-xdotool mousemove --sync --window "$WID" 13 17
+xdotool mousemove --sync --window "$WID" "$BEAD_X" "$BEAD_Y"
 sleep 0.5
 measure_rail /output/beads-scale-restored.png
 [ "$STRIP_TOP" -eq "$SCALE_STRIP_TOP" ] \
@@ -1446,7 +1457,7 @@ echo 'PASS: the board text steppers rescaled the rail and restored it without mo
 rm -f /usr/local/bin/bd
 mv /usr/local/bin/bd-real /usr/local/bin/bd
 xdotool key --clearmodifiers Escape
-xdotool mousemove --sync --window "$WID" 13 17
+xdotool mousemove --sync --window "$WID" "$BEAD_X" "$BEAD_Y"
 sleep 0.5
 
 # Five ranks, so the graph is wider than the strip and its wheel travel, edge
@@ -1554,7 +1565,7 @@ wait_for_seeded_card() {
         issue_position "$issue" >/dev/null 2>&1 && return 0
         xdotool mousemove --sync --window "$WID" "$(( WIN_W / 2 ))" "$(( HEIGHT - 80 ))"
         sleep 0.3
-        xdotool mousemove --sync --window "$WID" 13 17
+        xdotool mousemove --sync --window "$WID" "$BEAD_X" "$BEAD_Y"
         sleep 1.7
     done
     fail "$issue never reached the painted board after seeding"
@@ -1814,7 +1825,7 @@ echo 'PASS: a real card click opened the panel and swapped the strip into Flow, 
 # is the oracle for the half that once handed the pane a gesture the board had
 # already handled.
 xdotool key --clearmodifiers Escape
-xdotool mousemove --sync --window "$WID" 13 17
+xdotool mousemove --sync --window "$WID" "$BEAD_X" "$BEAD_Y"
 sleep 0.6
 measure_rail /output/beads-lane-scroll-idle.png
 
@@ -1853,7 +1864,7 @@ lane_scroll_diff() {
 # Captures must not hold a row tooltip open: a scroll changes which row sits
 # beneath the pointer, while this phase compares rows rather than tooltip state.
 capture_lane_scroll() {
-    xdotool mousemove --sync --window "$WID" 13 17
+    xdotool mousemove --sync --window "$WID" "$BEAD_X" "$BEAD_Y"
     sleep 0.4
     import -window "$WID" "$1"
 }
@@ -1902,7 +1913,7 @@ LANE_HOME_DIFF=$(lane_scroll_diff /output/beads-lane-scroll-origin.png \
     || fail "scrolling back did not clamp at the first row (${LANE_HOME_DIFF:-0}px)"
 [ "$(wheel_report_count)" -eq "$LANE_WHEEL_REPORTS_BEFORE" ] \
     || fail "a wheel clamped at a lane's first row leaked wheel reports to the pane"
-xdotool mousemove --sync --window "$WID" 13 17
+xdotool mousemove --sync --window "$WID" "$BEAD_X" "$BEAD_Y"
 sleep 0.5
 echo 'PASS: the wheel travelled one lane, clamped at both of its ends, and the pane behind' \
     'the board received no wheel report at travel or at either clamp'
@@ -2220,7 +2231,7 @@ restart_client() {
 }
 
 toggle_board_pin() {
-    xdotool mousemove --sync --window "$WID" "$(( $1 + 13 ))" 17
+    xdotool mousemove --sync --window "$WID" "$(( $1 + BEAD_X ))" "$BEAD_Y"
     sleep 0.4
     xdotool click 1
     sleep 0.6
@@ -2307,7 +2318,7 @@ for _ in $(seq 1 80); do
     sleep 0.2
 done
 session_exited "$LIVE_SECOND_SESSION" || fail "the liveness phase's second tab never closed"
-xdotool mousemove --sync --window "$WID" 13 17
+xdotool mousemove --sync --window "$WID" "$BEAD_X" "$BEAD_Y"
 sleep 0.8
 
 # @lat: [[test#Test Harness#E2E Functional Tests#Real Beads Board Refresh#Board resize and text scale lifetime]]
@@ -2324,7 +2335,7 @@ sleep 0.8
 # fixture rather than about the contract.
 xdotool key --clearmodifiers Escape
 sleep 0.3
-xdotool mousemove --sync --window "$WID" 13 17
+xdotool mousemove --sync --window "$WID" "$BEAD_X" "$BEAD_Y"
 sleep 0.5
 (
     cd "$PROJECT"
@@ -2610,7 +2621,7 @@ NOT_DETECTED_OFFSET=$(wc -c <"$RECORD")
 set_region_cwd "$SECOND_SESSION" "$HALF" /tmp
 for _ in $(seq 1 40); do
     xdotool mousemove --sync --window "$WID" "$(( HALF / 2 ))" "$(( HEIGHT - 80 ))"
-    xdotool mousemove --sync --window "$WID" "$(( HALF + 13 ))" 17
+    xdotool mousemove --sync --window "$WID" "$(( HALF + BEAD_X ))" "$BEAD_Y"
     not_detected_seen "$SECOND_WORKSPACE" "$NOT_DETECTED_OFFSET" && break
     sleep 0.5
 done
@@ -2643,7 +2654,7 @@ set_region_cwd "$SECOND_SESSION" "$HALF" "$PROJECT"
 for _ in $(seq 1 80); do
     xdotool mousemove --sync --window "$WID" "$(( HALF + 12 ))" "$(( HEIGHT - 80 ))"
     sleep 0.2
-    xdotool mousemove --sync --window "$WID" "$(( HALF + 13 ))" 17
+    xdotool mousemove --sync --window "$WID" "$(( HALF + BEAD_X ))" "$BEAD_Y"
     sleep 0.6
     region_measure "$HALF" "$HALF" /output/beads-restart-ready.png && break
     sleep 0.2
