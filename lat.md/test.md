@@ -6759,7 +6759,7 @@ Queued `RunAction`s drain in arrival order, and an overflow drops the oldest rat
 
 #### A retired link keeps what is the window's
 
-Retiring a link clears the displaced state and the severance reason and nothing else: the peers, the environment and a reserved correlated action survive.
+Retiring a link clears the displaced state and the severance reason and nothing else: the peers and the environment survive. Retiring the actions of an ended remote link empties the automation queue, reserved correlated slots included.
 
 ### GPUI LAN dial
 

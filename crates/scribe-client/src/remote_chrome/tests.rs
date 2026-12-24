@@ -135,10 +135,13 @@ fn a_retired_link_forgets_its_standing_and_keeps_what_is_the_windows() {
     assert_eq!(remote.severed(), None);
     assert!(remote.status_line().is_none());
     assert!(!remote.reclaim());
-    // The machine's peers and the reserved automation slot are not the link's.
+    // The machine's peers are not the link's.
     assert_eq!(remote.peers().len(), 1);
-    assert!(matches!(
-        remote.take_action(),
-        Some(QueuedAction { action: AutomationAction::NewTab, correlation_id: Some(7) })
-    ));
+
+    // A remote link that ended takes its undelivered actions with it: the host
+    // has already failed them to their callers, so none may run after a redial.
+    remote.queue_action(AutomationAction::CloseTab);
+    remote.retire_actions();
+    assert!(remote.take_action().is_none());
+    assert_eq!(remote.peers().len(), 1);
 }

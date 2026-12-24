@@ -123,12 +123,16 @@ impl Recovery {
         self.prompt.lock().ok()?.as_ref().map(|prompt| prompt.overlay.view())
     }
 
-    fn retire(&self, shared: &Shared) {
+    pub(super) fn retire(&self, shared: &Shared) {
         if let Ok(mut bridge) = shared.clipboard.lock() {
             *bridge = super::ClipboardBridge::default();
         }
         if let Ok(mut prompts) = shared.agent_prompt.lock() {
             *prompts = super::AgentPromptSlot::default();
+        }
+        // The host has already failed these to their callers.
+        if let Ok(mut remote) = shared.remote.lock() {
+            remote.retire_actions();
         }
         self.retire_consent.store(true, Ordering::Release);
         shared.generation.bump();

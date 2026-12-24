@@ -397,11 +397,30 @@ async fn a_dropped_stream_rejoins_the_assigned_window_and_a_sever_stops_retries(
             selection: scribe_common::protocol::ClipboardSelection::Clipboard,
             payload: "old".into(),
         });
+        // The host sent an action the foreground had not run when the link
+        // died. The host fails it to its caller on teardown, so it must not
+        // run after the redial.
+        assert!(
+            shared
+                .remote
+                .lock()
+                .unwrap()
+                .queue_correlated_action(7, scribe_common::protocol::AutomationAction::CloseTab)
+        );
+        shared
+            .remote
+            .lock()
+            .unwrap()
+            .queue_action(scribe_common::protocol::AutomationAction::NewTab);
         drop(first);
         while !target.recovery.active() {
             shared.generation.wake.notified().await;
         }
         assert!(sink.key_input(session.session_id, b"lost".to_vec(), false).is_err());
+        assert!(
+            shared.remote.lock().unwrap().take_action().is_none(),
+            "an action the host already reported as failed survived the outage"
+        );
         assert!(shared.clipboard.lock().unwrap().drain_jobs().is_empty());
         assert!(!shared.clipboard.lock().unwrap().gating());
         stale_owner_released(&mut stale, window).await;
