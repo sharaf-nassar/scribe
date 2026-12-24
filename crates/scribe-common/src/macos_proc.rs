@@ -55,8 +55,8 @@ mod imp {
 
     /// Read `pid`'s process start time as `(seconds, microseconds)`.
     ///
-    /// Backs the cross-platform child-identity token in
-    /// [`crate::child_identity`]: the kernel never rewrites a live process's
+    /// Backs the cross-platform child-identity token in scribe-server's
+    /// `child_identity` module: the kernel never rewrites a live process's
     /// start time, so the pair (PID, start time) survives PID reuse.
     pub fn macos_proc_start_time(pid: i32) -> Option<(u64, u64)> {
         use std::mem::MaybeUninit;
