@@ -238,6 +238,11 @@ impl TerminalView {
             return false;
         }
         self.project_revision = Some(metadata.cwd_revision);
+        self.placed_tabs = tabs
+            .entries()
+            .map(|tab| tab.session_id)
+            .filter(|id| metadata.session(*id).is_some_and(|chrome| chrome.cwd.is_some()))
+            .collect();
         let projects: HashMap<_, _> = if self.groups_enabled() {
             tabs.entries()
                 .filter_map(|tab| {
@@ -296,11 +301,17 @@ impl TerminalView {
 
     /// Never let an outgoing project's controls act on the next project
     /// while the server is still acknowledging a selection or directory change.
+    ///
+    /// A tab whose directory has not arrived yet names no project to differ
+    /// from. A new tab is shown before its first report, and usually opens in
+    /// the project already on screen, so the region keeps what it has until
+    /// the directory settles it.
     pub(super) fn project_matches(&self, region: WorkspaceId, cx: &App) -> bool {
         !self.groups_enabled()
             || self.shell.region_shown_session(region).is_none_or(|tab| {
                 self.tab_projects.get(&tab).map(PathBuf::as_path)
                     == self.shell.region_project_root(region, cx)
+                    || !self.placed_tabs.contains(&tab)
             })
     }
 
