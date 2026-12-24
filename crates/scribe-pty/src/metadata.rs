@@ -30,8 +30,6 @@ pub enum MetadataEvent {
     TaskLabelCleared {
         provider: AiProvider,
     },
-    CodexTaskLabelChanged(String),
-    CodexTaskLabelCleared,
     /// A user prompt was submitted in a supported AI coding session.
     PromptReceived {
         provider: AiProvider,
