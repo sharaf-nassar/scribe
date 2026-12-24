@@ -14649,17 +14649,12 @@ async fn publish_cwd_report(
     true
 }
 
-/// Hand an observed session CWD to Git without blocking a Tokio worker.
-///
-/// This runs on a PTY reader for every directory change, so the gate is the
-/// lock-free setting rather than the watcher's own mutex. The two differ only
-/// when the watcher could not start, and then `watch_cwd` declines on the
-/// blocking pool.
 /// Bring Git ref watching into line with the reloaded setting and say whether
 /// that changed anything. Switching it off stops the watcher's worker and
-/// waits for it, and the worker may be inside a `git` subprocess: that wait
-/// belongs on the blocking pool, and never under the live-session registry,
-/// where it would hold up every session being created or closed.
+/// waits for it, for a bounded time, and the worker may be inside a `git`
+/// subprocess: that wait belongs on the blocking pool, and never under the
+/// live-session registry, where it would hold up every session being created
+/// or closed.
 async fn switch_git_ref_watching(
     git_ref_watcher: &Arc<GitRefWatcherControl>,
     enabled: bool,
@@ -14673,6 +14668,12 @@ async fn switch_git_ref_watching(
     )
 }
 
+/// Hand an observed session CWD to Git without blocking a Tokio worker.
+///
+/// This runs on a PTY reader for every directory change, so the gate is the
+/// lock-free setting rather than the watcher's own mutex. The two differ only
+/// when the watcher could not start, and then `watch_cwd` declines on the
+/// blocking pool.
 fn observe_git_repository(git_ref_watcher: &Arc<GitRefWatcherControl>, cwd: &Path) {
     if !crate::github_ci::github_ci_enabled() {
         return;
