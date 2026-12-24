@@ -6,6 +6,7 @@ use std::{collections::HashMap, str::FromStr as _, time::Duration};
 
 use scribe_common::protocol::{LayoutDirection, PaneTreeNode, WorkspaceTreeNode};
 use scribe_common::terminal_images::TerminalScreenKind;
+use scribe_common::workspace_tree::WireTab;
 use scribe_remote_core::{
     layout::{Axis, MAX_WINDOWS, Pane, PaneNode, Window, Workspace, WorkspaceNode},
     session::{MAX_PREVIEWS, Preview, Refusal, Request, Response},
@@ -91,7 +92,11 @@ async fn windows(server: &IpcServerState) -> Vec<Window> {
                 // sessions, one tab each.
                 || {
                     let id = item.sessions.first().and_then(|id| sessions.get(id))?.workspace_id;
-                    workspace(id, tabs_of(&item.sessions, &[], 0, &pane), &labels)
+                    let tabs = item
+                        .sessions
+                        .iter()
+                        .map(|&session_id| WireTab { session_id, pane_tree: None });
+                    workspace(id, tabs_of(tabs, 0, &pane), &labels)
                 },
                 |tree| workspace_node(tree, &labels, &pane),
             )?;
@@ -118,29 +123,27 @@ fn collect_labels(
     }
 }
 
-/// The live tabs among `sessions`, and where the host's active tab landed
-/// among them once ended ones are dropped.
-fn tabs_of(
-    sessions: &[SessionId],
-    pane_trees: &[Option<PaneTreeNode>],
+/// The live tabs among `tabs`, and where the host's active tab landed among
+/// them once ended ones are dropped.
+fn tabs_of<'a>(
+    tabs: impl Iterator<Item = WireTab<'a>>,
     active: usize,
     pane: &impl Fn(SessionId) -> Option<Pane>,
 ) -> (Vec<PaneNode>, usize) {
-    let mut tabs = Vec::with_capacity(sessions.len());
+    let mut live = Vec::new();
     let mut active_tab = 0;
-    for (index, session) in sessions.iter().enumerate() {
-        let tab = pane_trees
-            .get(index)
-            .and_then(Option::as_ref)
-            .map_or_else(|| pane(*session).map(PaneNode::Pane), |tree| pane_node(tree, pane));
-        if let Some(tab) = tab {
+    for (index, tab) in tabs.enumerate() {
+        let node = tab
+            .pane_tree
+            .map_or_else(|| pane(tab.session_id).map(PaneNode::Pane), |tree| pane_node(tree, pane));
+        if let Some(node) = node {
             if index == active {
-                active_tab = tabs.len();
+                active_tab = live.len();
             }
-            tabs.push(tab);
+            live.push(node);
         }
     }
-    (tabs, active_tab)
+    (live, active_tab)
 }
 
 fn workspace(
@@ -160,48 +163,38 @@ fn workspace(
     })
 }
 
+/// The picker's tree for a window: the wire tree's own fold, so a region or
+/// a pane whose sessions all ended is dropped and the split around it closes
+/// up exactly as it does everywhere else the tree is pruned.
 fn workspace_node(
     node: &WorkspaceTreeNode,
     labels: &WorkspaceLabels,
     pane: &impl Fn(SessionId) -> Option<Pane>,
 ) -> Option<WorkspaceNode> {
-    match node {
-        WorkspaceTreeNode::Leaf { workspace_id, session_ids, pane_trees, active_tab_index } => {
-            workspace(
-                *workspace_id,
-                tabs_of(session_ids, pane_trees, *active_tab_index, pane),
-                labels,
-            )
-        }
-        WorkspaceTreeNode::Split { direction, ratio, first, second } => {
-            match (workspace_node(first, labels, pane), workspace_node(second, labels, pane)) {
-                (Some(first), Some(second)) => Some(WorkspaceNode::Split {
-                    axis: axis(*direction),
-                    ratio: *ratio,
-                    first: Box::new(first),
-                    second: Box::new(second),
-                }),
-                (only, None) | (None, only) => only,
-            }
-        }
-    }
+    node.fold(
+        |leaf| {
+            let tabs = tabs_of(leaf.tabs(), leaf.reported_active_index(), pane);
+            workspace(leaf.workspace_id(), tabs, labels)
+        },
+        |direction, ratio, first, second| WorkspaceNode::Split {
+            axis: axis(direction),
+            ratio,
+            first: Box::new(first),
+            second: Box::new(second),
+        },
+    )
 }
 
 fn pane_node(node: &PaneTreeNode, pane: &impl Fn(SessionId) -> Option<Pane>) -> Option<PaneNode> {
-    match node {
-        PaneTreeNode::Leaf { session_id } => pane(*session_id).map(PaneNode::Pane),
-        PaneTreeNode::Split { direction, ratio, first, second } => {
-            match (pane_node(first, pane), pane_node(second, pane)) {
-                (Some(first), Some(second)) => Some(PaneNode::Split {
-                    axis: axis(*direction),
-                    ratio: *ratio,
-                    first: Box::new(first),
-                    second: Box::new(second),
-                }),
-                (only, None) | (None, only) => only,
-            }
-        }
-    }
+    node.fold(
+        |session_id| pane(session_id).map(PaneNode::Pane),
+        |direction, ratio, first, second| PaneNode::Split {
+            axis: axis(direction),
+            ratio,
+            first: Box::new(first),
+            second: Box::new(second),
+        },
+    )
 }
 
 /// The live screen of each named session that is still running. Text only:
