@@ -185,14 +185,15 @@ echo "PHASE 4 PASS: state_cleared dropped the Pi chrome"
 # SIGKILL skips `session_shutdown` entirely, so nothing clears the state from
 # inside Pi. Existing session teardown has to do it: the tab dies with Pi, and
 # the server forgets the session, which is what stops a late event from
-# re-arming a stale Processing indicator.
+# re-arming a stale Processing indicator. The tab's own process is the shell
+# that ran Pi, which exits with Pi's status: 128 + 9 for a SIGKILL.
 pi_hook "$PI_SESSION" state_changed '{"state":"processing"}'
 pi_hook "$PI_SESSION" context_changed '{"fill_percent":61}'
 chrome_wait "$PI_SESSION" "61%" \
     || fail "PHASE 5 FAIL: the pre-death Processing state never armed" "$CHROME"
 DROPS_BEFORE=$(count_unknown_session_drops)
 pkill -KILL -f '/tests/bin/pi' || true
-scribe-test assert-signal "$PI_SESSION" 9 --timeout 10000 \
+scribe-test assert-exit "$PI_SESSION" 137 --timeout 10000 \
     || fail "PHASE 5 FAIL: the tab did not die with the killed Pi process"
 pi_hook "$PI_SESSION" state_changed '{"state":"processing"}'
 DROPPED=0
