@@ -22,6 +22,12 @@ const POLL_INTERVAL: Duration = Duration::from_secs(2);
 /// on a stalled network or FUSE mount, and whoever waits on it gets an error
 /// back instead of a thread that never returns.
 const GIT_DEADLINE: Duration = Duration::from_secs(10);
+/// How long a command killed at its deadline is given to actually end before
+/// its caller stops waiting for it. A kill normally takes effect at once.
+const KILL_GRACE: Duration = Duration::from_millis(500);
+/// How long stopping the watcher waits for its worker. An idle worker ends at
+/// once; one inside `git` ends when that call does.
+const WORKER_STOP_GRACE: Duration = Duration::from_secs(2);
 
 /// The configured remote whose tracking ref moved to a local branch tip.
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -639,6 +645,9 @@ pub struct GitRefWatcher {
     registrations: AtomicU64,
     worker_tx: std::sync::mpsc::Sender<WorkerEvent>,
     worker: Option<JoinHandle<()>>,
+    /// Disconnects when the worker thread ends, however it ends. Behind a
+    /// mutex only because a receiver cannot be shared between threads.
+    worker_done: Mutex<std::sync::mpsc::Receiver<()>>,
 }
 
 /// What entering a discovered repository into the map found.
@@ -694,7 +703,8 @@ impl GitRefWatcherControl {
             std::mem::replace(&mut *running, Self::start(enabled))
         };
         // Stopping a watcher waits for its worker, which may be inside a `git`
-        // subprocess. That wait happens here, with `running` released.
+        // subprocess, for at most `WORKER_STOP_GRACE`. That wait happens here,
+        // with `running` released.
         drop(previous);
         self.changes.send_modify(|generation| *generation = generation.wrapping_add(1));
         true
@@ -779,14 +789,23 @@ impl GitRefWatcher {
         let (push_tx, push_rx) = tokio::sync::broadcast::channel(16);
         let worker_repositories = Arc::clone(&repositories);
         let worker_sender = worker_tx.clone();
+        let (ended, worker_done) = std::sync::mpsc::channel::<()>();
         let worker = std::thread::Builder::new()
             .name(String::from("scribe-git-ref-watcher"))
             .spawn(move || {
+                // Held to the end of the thread, so its drop is the signal.
+                let _ended = ended;
                 worker_loop(&worker_rx, &worker_sender, &worker_repositories, &push_tx);
             })
             .map_err(GitRefWatchError::WorkerSpawn)?;
-        let registrations = AtomicU64::new(0);
-        Ok(Some((Self { repositories, registrations, worker_tx, worker: Some(worker) }, push_rx)))
+        let watcher = Self {
+            repositories,
+            registrations: AtomicU64::new(0),
+            worker_tx,
+            worker: Some(worker),
+            worker_done: Mutex::new(worker_done),
+        };
+        Ok(Some((watcher, push_rx)))
     }
 
     /// Discover and watch the repository containing a session CWD.
@@ -853,12 +872,42 @@ impl Drop for GitRefWatcher {
     fn drop(&mut self) {
         lock_repositories(&self.repositories).clear();
         drop(self.worker_tx.send(WorkerEvent::Stop));
-        if let Some(worker) = self.worker.take()
-            && worker.join().is_err()
-        {
-            warn!("git ref watcher worker panicked during shutdown");
+        let Some(worker) = self.worker.take() else { return };
+        let done = self.worker_done.get_mut().unwrap_or_else(std::sync::PoisonError::into_inner);
+        match join_within(worker, done, WORKER_STOP_GRACE) {
+            WorkerStop::Ended => {}
+            WorkerStop::Panicked => warn!("git ref watcher worker panicked during shutdown"),
+            WorkerStop::LeftRunning => {
+                warn!("git ref watcher worker is still inside git; leaving it to finish alone");
+            }
         }
     }
+}
+
+/// How stopping a worker thread went.
+#[derive(Debug, PartialEq, Eq)]
+enum WorkerStop {
+    Ended,
+    Panicked,
+    /// It had not ended within the grace period and was let go. It holds
+    /// nothing the stop needs: the repository map is already empty, so what
+    /// it is doing comes to nothing, and it ends at its next look for work.
+    LeftRunning,
+}
+
+/// Join `worker` if it ends within `grace`, as `done` disconnecting says it
+/// has; otherwise leave it running. Stopping the watcher runs under a config
+/// reload, which must not wait on a worker inside a `git` that cannot be
+/// killed yet.
+fn join_within(
+    worker: JoinHandle<()>,
+    done: &std::sync::mpsc::Receiver<()>,
+    grace: Duration,
+) -> WorkerStop {
+    if matches!(done.recv_timeout(grace), Err(std::sync::mpsc::RecvTimeoutError::Timeout)) {
+        return WorkerStop::LeftRunning;
+    }
+    if worker.join().is_err() { WorkerStop::Panicked } else { WorkerStop::Ended }
 }
 
 fn lock_repositories(
@@ -1007,7 +1056,7 @@ fn output_within(mut command: Command, limit: Duration) -> std::io::Result<Optio
     let mut child = command.spawn()?;
     let collected = collect_output(&mut child, Instant::now() + limit);
     if !matches!(collected, Ok(Some(_))) {
-        kill_group(&mut child);
+        end_overdue(child, KILL_GRACE);
     }
     collected
 }
@@ -1059,21 +1108,75 @@ fn read_pipe<R: Read + Send + 'static>(
     Ok(receiver)
 }
 
-/// End a command that ran out of time, and reap it.
-fn kill_group(child: &mut Child) {
-    // Only while the child is unreaped is its id certain to still be its own.
-    #[cfg(unix)]
-    if matches!(child.try_wait(), Ok(None))
-        && let Ok(pid) = i32::try_from(child.id())
-        && let Err(error) = nix::sys::signal::kill(
-            nix::unistd::Pid::from_raw(-pid),
-            nix::sys::signal::Signal::SIGKILL,
-        )
-    {
-        debug!(%error, "git process group was already gone");
+/// What ending an overdue command needs of it. The real one is a [`Child`];
+/// a test supplies one that cannot be killed.
+trait Overdue: Send + 'static {
+    /// Kill the command and everything in its process group.
+    fn kill_group(&mut self);
+    /// Whether it has not ended yet. Reaps it when it has.
+    fn still_running(&mut self) -> bool;
+    /// Block until it has ended, and reap it.
+    fn wait_for_end(&mut self);
+}
+
+impl Overdue for Child {
+    fn kill_group(&mut self) {
+        // Only while the child is unreaped is its id certain to still be its own.
+        #[cfg(unix)]
+        if matches!(self.try_wait(), Ok(None))
+            && let Ok(pid) = i32::try_from(self.id())
+            && let Err(error) = nix::sys::signal::kill(
+                nix::unistd::Pid::from_raw(-pid),
+                nix::sys::signal::Signal::SIGKILL,
+            )
+        {
+            debug!(%error, "git process group was already gone");
+        }
+        drop(self.kill());
     }
-    drop(child.kill());
-    drop(child.wait());
+
+    fn still_running(&mut self) -> bool {
+        matches!(self.try_wait(), Ok(None))
+    }
+
+    fn wait_for_end(&mut self) {
+        drop(self.wait());
+    }
+}
+
+/// End a command that ran out of time, without waiting on it for longer than
+/// `grace`.
+///
+/// A kill is not always immediate. A process blocked in a filesystem request
+/// the kernel cannot interrupt (a FUSE mount whose daemon has taken the
+/// request and stopped answering, which is what a dropped network does to
+/// sshfs) stays alive, unkillable, until that request is answered. Waiting
+/// for it here would turn the deadline back into no deadline at all, for the
+/// caller and for whatever is waiting on the caller. So after `grace` the
+/// command is handed to a thread of its own that waits for it to be reaped,
+/// however long that takes; the pipe readers end with it.
+fn end_overdue<C: Overdue>(mut command: C, grace: Duration) {
+    command.kill_group();
+    let deadline = Instant::now() + grace;
+    while command.still_running() {
+        if Instant::now() >= deadline {
+            hand_to_reaper(command);
+            return;
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+}
+
+/// Leave a killed command that has not ended to a thread that does nothing
+/// but wait for it.
+fn hand_to_reaper<C: Overdue>(mut command: C) {
+    let reaper = std::thread::Builder::new()
+        .name(String::from("scribe-git-reaper"))
+        .spawn(move || command.wait_for_end());
+    match reaper {
+        Ok(_detached) => warn!("git did not end when killed; a reaper thread waits for it"),
+        Err(error) => warn!(%error, "git did not end when killed and cannot be waited for"),
+    }
 }
 
 fn git_command() -> Command {
@@ -1122,9 +1225,9 @@ mod tests {
     use std::process::Command;
 
     use super::{
-        DEBOUNCE, GIT_DEADLINE, GitRefWatcher, GitRefWatcherControl, Registered, Repository,
-        WorkerEvent, detect_pushes, git_command, lock_repositories, logical_snapshot,
-        notify_handler, output_within, watch_paths,
+        DEBOUNCE, GIT_DEADLINE, GitRefWatcher, GitRefWatcherControl, Overdue, Registered,
+        Repository, WorkerEvent, WorkerStop, detect_pushes, end_overdue, git_command, join_within,
+        lock_repositories, logical_snapshot, notify_handler, output_within, watch_paths,
     };
 
     struct Fixture {
@@ -1512,6 +1615,85 @@ mod tests {
         broken.repository.worktrees.clear();
         assert!(watcher.install_baseline(&broken).is_err());
         assert_eq!(baseline_outstanding(), None, "a failed registration stayed in the map");
+    }
+
+    /// A command that does not end when it is killed: still running whenever
+    /// it is asked, and its wait returns only when the test lets it.
+    struct Unkillable {
+        killed: std::sync::mpsc::Sender<()>,
+        reaped: std::sync::mpsc::Sender<()>,
+        let_go: std::sync::mpsc::Receiver<()>,
+    }
+
+    impl Overdue for Unkillable {
+        fn kill_group(&mut self) {
+            self.killed.send(()).ok();
+        }
+
+        fn still_running(&mut self) -> bool {
+            true
+        }
+
+        fn wait_for_end(&mut self) {
+            self.let_go.recv().ok();
+            self.reaped.send(()).ok();
+        }
+    }
+
+    /// A process blocked in a filesystem request the kernel cannot interrupt
+    /// does not die when it is killed. Ending it must still return, or the
+    /// deadline bounds nothing: the wait moves to a thread of its own.
+    // @lat: [[test#GitHub CI Tracking#Git ref-state detection#Git has a deadline]]
+    #[test]
+    fn ending_a_command_that_cannot_be_killed_yet_does_not_wait_for_it() {
+        let (killed, was_killed) = std::sync::mpsc::channel();
+        let (reaped, was_reaped) = std::sync::mpsc::channel();
+        let (let_go, held) = std::sync::mpsc::channel();
+        let command = Unkillable { killed, reaped, let_go: held };
+
+        let started = std::time::Instant::now();
+        end_overdue(command, Duration::from_millis(100));
+        assert!(started.elapsed() < Duration::from_secs(5), "ending it waited for it");
+        assert!(was_killed.try_recv().is_ok(), "it was never killed");
+        assert!(was_reaped.try_recv().is_err(), "nothing can have reaped it yet");
+
+        // The request is answered at last: the reaper thread is there to wait.
+        let_go.send(()).expect("the reaper is waiting");
+        assert!(was_reaped.recv_timeout(Duration::from_secs(5)).is_ok(), "nobody reaped it");
+    }
+
+    /// Stopping the watcher joins its worker only if the worker ends in time.
+    // @lat: [[test#GitHub CI Tracking#Git ref-state detection#Git has a deadline]]
+    #[test]
+    fn stopping_does_not_wait_for_a_worker_that_is_stuck() {
+        /// A thread standing in for the worker, and what its end disconnects.
+        fn worker(
+            body: impl FnOnce() + Send + 'static,
+        ) -> (std::thread::JoinHandle<()>, std::sync::mpsc::Receiver<()>) {
+            let (ended, done) = std::sync::mpsc::channel::<()>();
+            let handle = std::thread::spawn(move || {
+                let _ended = ended;
+                body();
+            });
+            (handle, done)
+        }
+
+        let (let_go, held) = std::sync::mpsc::channel::<()>();
+        let (stuck, stuck_done) = worker(move || {
+            held.recv().ok();
+        });
+        let started = std::time::Instant::now();
+        let stopped = join_within(stuck, &stuck_done, Duration::from_millis(100));
+        assert_eq!(stopped, WorkerStop::LeftRunning);
+        assert!(started.elapsed() < Duration::from_secs(5));
+        let_go.send(()).expect("the stuck thread is still there");
+
+        let (prompt, prompt_done) = worker(|| {});
+        assert_eq!(join_within(prompt, &prompt_done, Duration::from_secs(5)), WorkerStop::Ended);
+
+        let (failing, failing_done) = worker(|| panic!("worker panic under test"));
+        let failed = join_within(failing, &failing_done, Duration::from_secs(5));
+        assert_eq!(failed, WorkerStop::Panicked);
     }
 
     /// More than a pipe holds, on both streams at once, and a nonzero status.

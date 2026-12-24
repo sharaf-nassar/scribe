@@ -739,6 +739,8 @@ A command returns its status and both streams however much it prints, and one pa
 
 The second test runs a shell that starts a 60 s `sleep` holding both pipes and waits on it, with a 500 ms deadline: the call returns without output inside ten seconds and the `sleep` is gone, which a kill of the shell alone would not achieve. Linux only, because it reads `/proc`.
 
+`ending_a_command_that_cannot_be_killed_yet_does_not_wait_for_it` gives `end_overdue` a command that stays alive however it is asked and whose wait blocks until the test releases it: the call returns within its grace, and the wait is found on a reaper thread. `stopping_does_not_wait_for_a_worker_that_is_stuck` does the same for the worker join: a stuck thread is left running, a finished one is joined, a panicked one is reported.
+
 #### Loose refs emit pushed head
 
 A real push that advances a loose remote-tracking ref emits the canonical repository root, matching local branch-tip SHA, and configured remote's push URL.
