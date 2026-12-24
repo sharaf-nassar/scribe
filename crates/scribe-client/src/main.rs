@@ -1171,6 +1171,90 @@ const TOAST_TTL: Duration = Duration::from_millis(2600);
 /// Newest toasts win; older ones drop off the top of the stack.
 const MAX_TOASTS: usize = 3;
 
+/// The transient bottom-right toast stack.
+///
+/// Each toast carries an id from a counter that never repeats, and the timer
+/// that takes a toast down removes that id only, so a newer toast can never be
+/// taken down by an older toast's expiry.
+#[derive(Debug, Default)]
+struct Toasts {
+    /// `(id, message)`, newest last, at most [`MAX_TOASTS`].
+    shown: Vec<(u64, String)>,
+    seq: u64,
+}
+
+impl Toasts {
+    /// Add a toast, returning the id its removal timer names.
+    fn push(&mut self, message: String) -> u64 {
+        self.seq += 1;
+        self.shown.push((self.seq, message));
+        if self.shown.len() > MAX_TOASTS {
+            self.shown.remove(0);
+        }
+        self.seq
+    }
+
+    /// Take down the toast `id` names, if it is still up.
+    fn expire(&mut self, id: u64) {
+        self.shown.retain(|(toast_id, _)| *toast_id != id);
+    }
+
+    /// Whether a toast with exactly this message is up.
+    fn is_showing(&self, message: &str) -> bool {
+        self.shown.iter().any(|(_, shown)| shown == message)
+    }
+
+    /// The toasts that are up, oldest first.
+    fn iter(&self) -> std::slice::Iter<'_, (u64, String)> {
+        self.shown.iter()
+    }
+}
+
+/// The `[terminal]` settings the view keeps a derived copy of and that have
+/// no reload-plan flag.
+///
+/// They are cheap to swap, so the view is built with one of these and a
+/// config reload replaces it whole through the same
+/// [`TerminalSettings::from_config`]. A new setting of this kind is a field
+/// and a line there, and it cannot be derived at start-up yet missed on reload.
+struct TerminalSettings {
+    /// Which system-stat segments the status bar shows.
+    stats: StatusBarStatsConfig,
+    /// Warn/danger bands and per-band colours for the AI context-window meter.
+    context_thresholds: AiContextThresholds,
+    /// The `terminal.prompt_bar` config: enabled flag and strip position.
+    prompt_bar: TerminalPromptBarConfig,
+    /// Compiled `terminal.smart_selection` rules. A right-click resolves its
+    /// menu rows against these.
+    smart_selection: CompiledSmartSelection,
+}
+
+impl TerminalSettings {
+    fn from_config(config: &ConfigRuntime) -> Self {
+        let terminal = &config.config().config.terminal;
+        Self {
+            stats: terminal.status_bar_stats.clone(),
+            context_thresholds: terminal.ai_session.context_thresholds.clone(),
+            prompt_bar: terminal.prompt_bar.clone(),
+            smart_selection: compile_smart_selection(&terminal.smart_selection),
+        }
+    }
+}
+
+/// Every palette the view derives from the theme.
+///
+/// [`TerminalView::theme_palettes`] is the one derivation. The constructor
+/// and the theme branch of a config reload both destructure its result field
+/// by field, so a palette added here does not compile until both store it.
+struct ThemePalettes {
+    chrome: ChromeColors,
+    status_colors: StatusBarColors,
+    terminal_colors: GridPalette,
+    scrollbar_style: ScrollbarStyle,
+    prompt_colors: PromptBarColors,
+    highlight_colors: MatchHighlightColors,
+}
+
 /// How often the foreground refreshes the X11 active-window guard. Short enough
 /// that a compositor overlay opening while the user is idle is noticed before
 /// their next keystroke, long enough that the `_NET_ACTIVE_WINDOW` round-trip
@@ -2475,22 +2559,17 @@ struct TerminalView {
     beads_colors: BeadsBoardColors,
     /// Window-exclusive native input owner for one armed Beads passage.
     beads_editor: Entity<BeadsEditor>,
-    /// Which system-stat segments the status bar shows, from config.
-    stats_config: StatusBarStatsConfig,
-    /// Transient bottom-right toast stack: `(id, message)` newest last, capped
-    /// at [`MAX_TOASTS`]. A per-toast timer owns removal.
-    toasts: Vec<(u64, String)>,
-    /// Monotonic toast id source, so a timer only ever removes its own toast.
-    toast_seq: u64,
+    /// The `[terminal]` settings with no reload-plan flag, replaced whole on a
+    /// config reload.
+    settings: TerminalSettings,
+    /// Transient bottom-right toast stack. A per-toast timer owns removal.
+    toasts: Toasts,
     /// Font metrics the terminal grid paints with, rebuilt on a font reload
     /// and on every zoom step.
     font: GridFont,
     /// Live font-scale step from the `zoom_in` / `zoom_out` / `zoom_reset`
     /// chords, folded into [`Self::font`] on top of `appearance.font_size`.
     zoom: ZoomState,
-    /// Compiled `terminal.smart_selection` rules, rebuilt on a config reload.
-    /// A right-click resolves its menu rows against these.
-    smart_selection: CompiledSmartSelection,
     /// Pixel height of the focused pane's split-scroll pin on its last frame.
     split_scroll: SplitScrollState,
     /// The rects paint measured for the grid area and each pane, and the grid
@@ -2500,10 +2579,6 @@ struct TerminalView {
     scrollbars: ScrollbarSurfaces,
     /// Theme-derived prompt-bar palette, resolved once at view creation.
     prompt_colors: PromptBarColors,
-    /// Warn/danger bands and per-band colours for the AI context-window meter.
-    context_thresholds: AiContextThresholds,
-    /// The `terminal.prompt_bar` config: enabled flag and strip position.
-    prompt_bar: TerminalPromptBarConfig,
     /// The window's live pane and workspace split layout. Every pane action
     /// mutates it and the render pass resolves it into the grid area's panes.
     shell: PaneShell,
@@ -3526,8 +3601,14 @@ impl TerminalView {
         let notifications = Self::start_notifications(&shared, &config, window, cx);
         let drivers =
             Self::start_drivers(Arc::clone(&shared.generation), config.signal(), window, cx);
-        let (chrome, status_colors, terminal_colors, scrollbar_style) =
-            Self::theme_palettes(&config, shared.remote_target.is_some());
+        let ThemePalettes {
+            chrome,
+            status_colors,
+            terminal_colors,
+            scrollbar_style,
+            prompt_colors,
+            highlight_colors,
+        } = Self::theme_palettes(&config, shared.remote_target.is_some());
         let opacity = clamp_opacity(config.opacity());
         let beads_colors = BeadsBoardColors::from_theme(
             &config.config().theme.chrome,
@@ -3538,11 +3619,8 @@ impl TerminalView {
             cx.new(|ctx| BeadsEditor::new(Arc::clone(&shared.beads_panels), window, ctx));
         let (zoom, mut font) = Self::opening_font(&config, &seed, shared.remote_target.as_deref());
         font.resolve_family(cx);
-        let stats_config = config.config().config.terminal.status_bar_stats.clone();
+        let settings = TerminalSettings::from_config(&config);
         let terminal = &config.config().config.terminal;
-        let smart_selection = compile_smart_selection(&terminal.smart_selection);
-        let context_thresholds = terminal.ai_session.context_thresholds.clone();
-        let prompt_bar = terminal.prompt_bar.clone();
         let appearance = &config.config().config.appearance;
         let tab_bar_height = window_chrome::tab_bar_height(appearance);
         let status_bar_height = appearance.status_bar_height;
@@ -3562,18 +3640,14 @@ impl TerminalView {
             status_colors,
             beads_colors,
             beads_editor,
-            stats_config,
-            toasts: Vec::new(),
-            toast_seq: 0,
+            settings,
+            toasts: Toasts::default(),
             font,
             zoom,
-            smart_selection,
             split_scroll: SplitScrollState::new(),
             geometry,
             scrollbars: ScrollbarSurfaces::new(scrollbar_style),
-            prompt_colors: PromptBarColors::from(&chrome),
-            context_thresholds,
-            prompt_bar,
+            prompt_colors,
             shell: PaneShell::new(chrome.accent, cx),
             image_cache: Rc::new(RefCell::new(GpuiImageCache::new())),
             pane_content_views: HashMap::new(),
@@ -3616,7 +3690,7 @@ impl TerminalView {
             workspace_drag_probe: DragProbe::from_env(),
             terminal_colors,
             opacity,
-            highlight_colors: MatchHighlightColors::from_chrome(&chrome),
+            highlight_colors,
             settings_window: None,
             command_palette: None,
             find_overlay: None,
@@ -3664,10 +3738,7 @@ impl TerminalView {
     }
 
     /// Tint the continuous ground around remote panes, never the terminal palette.
-    fn theme_palettes(
-        config: &ConfigRuntime,
-        remote: bool,
-    ) -> (ChromeColors, StatusBarColors, GridPalette, ScrollbarStyle) {
+    fn theme_palettes(config: &ConfigRuntime, remote: bool) -> ThemePalettes {
         let theme = &config.config().theme;
         let mut chrome = config.config().chrome;
         if remote {
@@ -3676,12 +3747,14 @@ impl TerminalView {
             chrome.tab_bar_bg = [ground.r, ground.g, ground.b, ground.a];
             chrome.status_bar_bg = chrome.tab_bar_bg;
         }
-        (
+        ThemePalettes {
             chrome,
-            StatusBarColors::from_theme(&chrome, &theme.ansi_colors),
-            GridPalette::from_theme(theme),
-            ScrollbarStyle::from_theme(theme),
-        )
+            status_colors: StatusBarColors::from_theme(&chrome, &theme.ansi_colors),
+            terminal_colors: GridPalette::from_theme(theme),
+            scrollbar_style: ScrollbarStyle::from_theme(theme),
+            prompt_colors: PromptBarColors::from(&chrome),
+            highlight_colors: MatchHighlightColors::from_chrome(&chrome),
+        }
     }
 
     /// Create the spec-011 paste gate and subscribe to its decisions.
@@ -4031,10 +4104,14 @@ impl TerminalView {
             self.config.config().config.appearance.retained_gpu_bases,
         );
         if plan.theme_changed() {
-            (self.chrome, self.status_colors, self.terminal_colors, self.scrollbars.style) =
-                Self::theme_palettes(&self.config, self.shared.remote_target.is_some());
-            self.prompt_colors = PromptBarColors::from(&self.chrome);
-            self.highlight_colors = MatchHighlightColors::from_chrome(&self.chrome);
+            ThemePalettes {
+                chrome: self.chrome,
+                status_colors: self.status_colors,
+                terminal_colors: self.terminal_colors,
+                scrollbar_style: self.scrollbars.style,
+                prompt_colors: self.prompt_colors,
+                highlight_colors: self.highlight_colors,
+            } = Self::theme_palettes(&self.config, self.shared.remote_target.is_some());
             self.rebuild_beads_colors();
             self.push_tab_bar_colors(cx);
             // Open overlays captured the old palette when they were built; drop
@@ -4062,10 +4139,7 @@ impl TerminalView {
         // and have no plan flag.
         let terminal = &self.config.config().config.terminal;
         apply_scrollback_capacity(&self.shared.panes, &self.shared.prompt_marks, terminal);
-        self.stats_config = terminal.status_bar_stats.clone();
-        self.context_thresholds = terminal.ai_session.context_thresholds.clone();
-        self.prompt_bar = terminal.prompt_bar.clone();
-        self.smart_selection = compile_smart_selection(&terminal.smart_selection);
+        self.settings = TerminalSettings::from_config(&self.config);
         if let Ok(mut ai) = self.shared.ai.lock() {
             ai.tracker.reconfigure(terminal.ai_session.ai_states.clone());
         }
@@ -4415,8 +4489,11 @@ impl TerminalView {
                     .tracker
                     .tab_indicator_color(slot.session_id, ansi, terminal)
                     .map(opaque_slot);
-                tab.context_suffix =
-                    tab_context_suffix_for(&ai.tracker, slot.session_id, &self.context_thresholds);
+                tab.context_suffix = tab_context_suffix_for(
+                    &ai.tracker,
+                    slot.session_id,
+                    &self.settings.context_thresholds,
+                );
             }
         }
         self.decorate_projects(&mut data, cx);
@@ -5651,17 +5728,12 @@ impl TerminalView {
     /// never whether it leaves — and each timer removes only its own id, so a
     /// newer toast can never be taken down by an older toast's expiry.
     fn push_toast(&mut self, message: String, cx: &mut Context<Self>) {
-        self.toast_seq += 1;
-        let id = self.toast_seq;
-        self.toasts.push((id, message));
-        if self.toasts.len() > MAX_TOASTS {
-            self.toasts.remove(0);
-        }
+        let id = self.toasts.push(message);
         cx.notify();
         cx.spawn(async move |view, app| {
             app.background_executor().timer(TOAST_TTL).await;
             view.update(app, |view, ctx| {
-                view.toasts.retain(|(toast_id, _)| *toast_id != id);
+                view.toasts.expire(id);
                 ctx.notify();
             })
             .ok();
@@ -5673,7 +5745,7 @@ impl TerminalView {
     /// bottom-right, above panes and dividers. One status node announces the
     /// newest message; the chips themselves stay decorative.
     fn render_toasts(&self) -> Option<gpui::AnyElement> {
-        let newest = self.toasts.last()?.1.clone();
+        let newest = self.toasts.iter().last()?.1.clone();
         let bg = scribe_client::tab_bar::srgba(self.chrome.tab_bar_active_bg);
         let text = scribe_client::tab_bar::srgba(self.chrome.tab_text);
         let border = surface(self.chrome.divider, 1.0);
@@ -6634,7 +6706,7 @@ impl TerminalView {
             .map(|mut parked| std::mem::take(&mut *parked))
             .unwrap_or_default();
         for message in parked {
-            if !self.toasts.iter().any(|(_, shown)| *shown == message) {
+            if !self.toasts.is_showing(&message) {
                 self.push_toast(message, cx);
             }
         }
@@ -7100,7 +7172,7 @@ impl TerminalView {
     }
 
     fn chrome_redraw_interval(&self) -> Option<Duration> {
-        let live_prompt = self.prompt_bar.enabled
+        let live_prompt = self.settings.prompt_bar.enabled
             && self.shared.ai.lock().is_ok_and(|ai| {
                 self.geometry
                     .pane_bounds
@@ -7117,7 +7189,7 @@ impl TerminalView {
         if live_prompt || live_ci {
             return Some(Duration::from_secs(1));
         }
-        let stats = &self.stats_config;
+        let stats = &self.settings.stats;
         (stats.usage.compute.cpu || stats.usage.compute.gpu || stats.usage.memory || stats.network)
             .then_some(Duration::from_secs(2))
     }
@@ -9659,7 +9731,7 @@ impl TerminalView {
         // or they would square off the rounded corner they sit in.
         let radius = px(PANE_CARD_RADIUS - PANE_BORDER_WIDTH);
         let pane = pane.flex().flex_col();
-        if self.prompt_bar.position == PromptBarPosition::Top {
+        if self.settings.prompt_bar.position == PromptBarPosition::Top {
             let strip = strip.map(|strip| {
                 div()
                     .flex_none()
@@ -13624,7 +13696,7 @@ impl TerminalView {
             return Vec::new();
         };
         let Some(candidates) = self.with_focused_grid(|terminal| {
-            terminal.smart_selection_actions(&self.smart_selection, cell)
+            terminal.smart_selection_actions(&self.settings.smart_selection, cell)
         }) else {
             return Vec::new();
         };
@@ -14907,7 +14979,7 @@ impl TerminalView {
                 update_available,
                 update_progress,
                 sys_stats,
-                stats_config: Some(&self.stats_config),
+                stats_config: Some(&self.settings.stats),
                 hover_uri,
                 left_budget_cols,
             },
@@ -15013,7 +15085,7 @@ impl TerminalView {
     /// that always shows the Ok band, while the tab suffix suppresses it (see
     /// [`Self::sync_tab_context_suffix`]).
     fn prompt_model_for(&self, session_id: SessionId) -> Option<prompt_bar::PromptBarModel> {
-        if !self.prompt_bar.enabled {
+        if !self.settings.prompt_bar.enabled {
             return None;
         }
         let ai = self.shared.ai.lock().ok()?;
@@ -15021,7 +15093,7 @@ impl TerminalView {
         let indicator = ai.tracker.context_for(session_id).map(|percent| {
             PromptContextIndicator::from_thresholds(
                 percent,
-                &self.context_thresholds,
+                &self.settings.context_thresholds,
                 self.prompt_colors.text,
             )
         });
@@ -15038,7 +15110,7 @@ impl TerminalView {
     /// PTY grid is sized against a band that is not there.
     fn prompt_bar_metrics(&self) -> prompt_bar::PromptBarMetrics {
         prompt_bar::PromptBarMetrics::resolve(
-            self.prompt_bar.font_size,
+            self.settings.prompt_bar.font_size,
             self.font.size,
             self.font.line_height,
             self.font.cell_width(),
@@ -15134,7 +15206,7 @@ impl TerminalView {
     /// deriving the PTY grid, so the terminal is exactly the rows the strip
     /// leaves visible — the winit client's resize-on-bar-change behaviour.
     fn pane_prompt_bar_height(&self, session_id: SessionId) -> f32 {
-        if !self.prompt_bar.enabled {
+        if !self.settings.prompt_bar.enabled {
             return 0.0;
         }
         let metrics = self.prompt_bar_metrics();
@@ -24455,6 +24527,49 @@ mod tests {
         assert!(matches!(older_sink.claim_pending_create(), Some((PendingCreate::Tab(_), None))));
     }
 
+    #[test]
+    fn a_toast_timer_removes_only_its_own_toast_and_the_stack_stays_capped() {
+        let mut toasts = Toasts::default();
+        let first = toasts.push("one".to_owned());
+        let second = toasts.push("two".to_owned());
+        toasts.expire(first);
+        assert!(!toasts.is_showing("one") && toasts.is_showing("two"));
+
+        for n in 0..MAX_TOASTS {
+            toasts.push(format!("more {n}"));
+        }
+        assert_eq!(toasts.iter().count(), MAX_TOASTS);
+        assert!(!toasts.is_showing("two"), "the oldest toast drops off the top");
+        // The timer of a toast that already dropped off takes nothing down.
+        toasts.expire(second);
+        assert_eq!(toasts.iter().count(), MAX_TOASTS);
+        assert_ne!(toasts.push("again".to_owned()), second, "ids never repeat");
+    }
+
+    #[test]
+    fn terminal_settings_are_one_derivation_of_the_config() {
+        let derive = |edit: fn(&mut scribe_common::config::ScribeConfig)| {
+            let mut config = scribe_common::config::ScribeConfig::default();
+            edit(&mut config);
+            TerminalSettings::from_config(&ConfigRuntime::detached(
+                scribe_client::config::ClientConfig::from_config(config),
+            ))
+        };
+        let defaults = derive(|_| {});
+        let edited = derive(|config| {
+            let terminal = &mut config.terminal;
+            terminal.status_bar_stats.network = !terminal.status_bar_stats.network;
+            terminal.prompt_bar.position = match terminal.prompt_bar.position {
+                PromptBarPosition::Top => PromptBarPosition::Bottom,
+                PromptBarPosition::Bottom => PromptBarPosition::Top,
+            };
+        });
+        assert_ne!(edited.stats.network, defaults.stats.network);
+        assert_ne!(edited.prompt_bar.position, defaults.prompt_bar.position);
+        assert_eq!(edited.context_thresholds, defaults.context_thresholds);
+        assert_eq!(edited.smart_selection.errors, defaults.smart_selection.errors);
+    }
+
     #[gpui::test]
     fn a_parked_server_error_is_raised_as_one_toast(cx: &mut gpui::TestAppContext) {
         let backend = suspend_test_backend();
@@ -25431,8 +25546,14 @@ mod tests {
         let config = ConfigRuntime::detached(scribe_client::config::ClientConfig::from_config(
             scribe_common::config::ScribeConfig::default(),
         ));
-        let (local, _, panes, _) = TerminalView::theme_palettes(&config, false);
-        let (remote, status, remote_panes, _) = TerminalView::theme_palettes(&config, true);
+        let ThemePalettes { chrome: local, terminal_colors: panes, .. } =
+            TerminalView::theme_palettes(&config, false);
+        let ThemePalettes {
+            chrome: remote,
+            status_colors: status,
+            terminal_colors: remote_panes,
+            ..
+        } = TerminalView::theme_palettes(&config, true);
         let local = TabBarColors::from(&local);
         let remote = TabBarColors::from(&remote);
         assert_eq!(local.bg, srgba(ground_tone(panes.background)));
@@ -26290,10 +26411,10 @@ mod tests {
                 probe.0.update(cx, |view, cx| {
                     view.sync_tabs(cx);
                     view.reconcile_panes(cx);
-                    view.stats_config.usage.compute.cpu = false;
-                    view.stats_config.usage.compute.gpu = false;
-                    view.stats_config.usage.memory = false;
-                    view.stats_config.network = false;
+                    view.settings.stats.usage.compute.cpu = false;
+                    view.settings.stats.usage.compute.gpu = false;
+                    view.settings.stats.usage.memory = false;
+                    view.settings.stats.network = false;
                     let pane = view.pane_for(session).unwrap();
                     pane.with_terminal(|terminal| terminal.feed_output(b"before\x1b[?25l"));
                     let signal = Arc::clone(&view.shared.generation);
@@ -26913,10 +27034,10 @@ mod tests {
                     view.geometry
                         .grid_area
                         .set(Some(Bounds::new(point(px(0.), px(0.)), size(px(800.), px(600.)))));
-                    view.stats_config.usage.compute.cpu = false;
-                    view.stats_config.usage.compute.gpu = false;
-                    view.stats_config.usage.memory = false;
-                    view.stats_config.network = false;
+                    view.settings.stats.usage.compute.cpu = false;
+                    view.settings.stats.usage.compute.gpu = false;
+                    view.settings.stats.usage.memory = false;
+                    view.settings.stats.network = false;
                     // TestWindow cannot supply a native handle for the full root render.
                     // Observe its real notify and run the render's deferred-size consumer.
                     cx.observe_self(TerminalView::publish_pane_sizes)
