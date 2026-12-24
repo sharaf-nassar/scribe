@@ -391,3 +391,45 @@ async fn a_copy_goes_to_the_typist_before_last_when_the_last_one_leaves() {
     assert_eq!(laptop.asked().await, Asked::Write);
     assert!(owner.is_left_alone().await, "the controller was picked over a typist");
 }
+
+/// A remote desktop's clipboard, given to a read while the share stood, must
+/// not reach the program once the share has ended. The answer is parked on a
+/// busy PTY when the owning machine stops sharing, which touches no session's
+/// input authority.
+// @lat: [[server#Sessions#Clipboard Gating#Who a request goes to]]
+#[tokio::test]
+async fn a_remotes_parked_answer_is_withheld_once_its_share_has_ended() {
+    let Adopted { fixture, mut program, mut laptop, owner: _owner } = adopted(allowing()).await;
+    let handles_of = |sessions: &HashMap<SessionId, LiveSession>| {
+        let handles = &sessions[&fixture.left_session].handles;
+        (Arc::clone(&handles.pty_write), Arc::clone(&handles.input_authority))
+    };
+    let (pty, authority) = handles_of(&*fixture.server.live_sessions.read().await);
+    for share_ends in [false, true] {
+        program.write_all(READ).await.unwrap();
+        let request_id = next_frame_matching(&mut laptop.client, |frame| match frame {
+            ServerMessage::ClipboardBridgeReadRequest { request_id, .. } => Some(request_id),
+            _ => None,
+        })
+        .await;
+        let busy = pty.lock().await;
+        let payload = Ok("cGVlcg==".to_owned());
+        laptop.sends(ClientMessage::ClipboardBridgeReadReply { request_id, payload }).await;
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        if !share_ends {
+            drop(busy);
+            // The marker that the text does arrive while the share stands.
+            program_reads(&mut program, b"\x1b]52;c;").await;
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+            let mut rest = [0; 64];
+            let len = tokio::io::AsyncReadExt::read(&mut program, &mut rest).await.unwrap();
+            assert!(len > 2, "the answer was withheld from a standing share");
+            continue;
+        }
+        let before = authority.lock().unwrap().generation();
+        reconcile_shares_for_mode_change(&fixture.server, SharingSnapshot::default()).await;
+        assert_eq!(authority.lock().unwrap().generation(), before);
+        drop(busy);
+        expect_empty_clipboard_replies(&mut program, 1).await;
+    }
+}
