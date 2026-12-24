@@ -7522,6 +7522,8 @@ A 600-line synchronized update is replayed through a full 2000-row ring in the o
 
 The same holds for a short frame that leaves the alternate screen and then scrolls 600 rows. An update larger than the whole ring retires the marks it evicted, which pins the fallback: marks are dropped, never misplaced.
 
+The widening is capped. A 2,500-row replay through a full 6,000-row ring is counted exactly; a 3,000-row one fills the ring and retires the mark although its row is still held.
+
 ### A timed-out synchronized update is trimmed and counted
 
 An update that never ends is replayed when it times out. The history is back at the configured size afterwards, with or without scrollback, and the rows it pushed out are counted.

@@ -383,9 +383,24 @@ fn default_scrollback_lines() -> usize {
 /// many rows left. The display ring is therefore this much larger than
 /// `scrollback_lines`, and [`DisplayOnlyTerminal::settle_overflow`] trims it
 /// back after every step that can scroll, which turns each eviction into a
-/// counted trim. Kept under the grid storage's own 1,000-row cache, so that
-/// trim never frees or reallocates a row.
+/// counted trim. Kept under the grid storage's own 1,000-row cache, so the
+/// trim after an ordinary step never frees or reallocates a row.
 const EVICTION_HEADROOM: usize = 512;
+
+/// The most rows the ring is widened by for the one step that replays a
+/// synchronized update ([`DisplayOnlyTerminal::ring_limit_for_step`]).
+///
+/// A replay that scrolls up to `EVICTION_HEADROOM + SYNC_REPLAY_HEADROOM`
+/// rows (2,560) through a full ring is counted exactly, which covers an
+/// agent's full re-render. A larger one fills the ring and retires the marks
+/// instead.
+///
+/// The cap bounds what a program can make the client allocate. The extra
+/// rows exist only during the step: 2,560 rows are about 5 MB at 80 columns
+/// and 12 MB at 200. Alacritty's storage keeps at most 1,000 spare rows, so
+/// a replay that scrolls more than that frees its extra rows at the trim and
+/// allocates them again next time; one that scrolls less reuses them.
+const SYNC_REPLAY_HEADROOM: usize = 2048;
 
 /// How many rows the display ring holds for `scrollback_lines` of scrollback.
 fn ring_capacity(scrollback_lines: usize) -> usize {
@@ -885,9 +900,12 @@ impl DisplayOnlyTerminal {
     /// The parser holds a synchronized update back and replays all of it in
     /// the step that ends it, so that one step can scroll a row per held byte
     /// on top of its own. The ring is widened by the held byte count for that
-    /// step, up to `scrollback + screen` rows: a replay that scrolls more than
-    /// that has pushed every row an anchor could name out of the ring anyway,
-    /// so retiring the anchors is then exact, not a fallback.
+    /// step, up to [`SYNC_REPLAY_HEADROOM`] rows, so what a program can make
+    /// the client allocate stays small. A replay that scrolls more fills the
+    /// ring and takes the [`Self::forget_row_positions`] path: the anchors
+    /// are retired, never misplaced. The widening is also never more than
+    /// `scrollback + screen` rows, past which every row an anchor could name
+    /// is gone anyway.
     ///
     /// On the alternate screen nothing is widened: the primary grid is out of
     /// reach there. A replay that leaves the alternate screen and then scrolls
@@ -900,7 +918,7 @@ impl DisplayOnlyTerminal {
             return ring;
         }
         let every_row = self.scrollback_lines.saturating_add(self.term.screen_lines());
-        let limit = ring.saturating_add(held.min(every_row));
+        let limit = ring.saturating_add(held.min(every_row).min(SYNC_REPLAY_HEADROOM));
         self.term.grid_mut().update_history(limit);
         limit
     }
@@ -2494,6 +2512,30 @@ mod tests {
         terminal.feed_output(update.as_bytes());
         assert_eq!(terminal.history_size(), 8);
         assert_eq!(settled_mark(&mut terminal, &mut marks, session), None);
+    }
+
+    // @lat: [[test#GPUI Terminal Viewport#A synchronized update is counted through a full ring]]
+    #[gpui::test]
+    fn a_replay_past_the_widening_cap_retires_the_marks() {
+        let replay = |lines: usize| {
+            let mut terminal = DisplayOnlyTerminal::with_scrollback(20, 4, 6000);
+            terminal.feed_output(numbered_lines(1, 6100).as_bytes());
+            terminal.feed_output(b"prompt");
+            let mut marks = PromptMarks::new();
+            let session = SessionId::new();
+            marks.record(session, PromptMarkKind::PromptStart, None, terminal.prompt_anchor());
+            let update = format!("\r\n{BEGIN_SYNC}{}{END_SYNC}", numbered_lines(7000, lines - 1));
+            terminal.feed_output(update.as_bytes());
+            assert_eq!(terminal.history_size(), 6000);
+            settled_mark(&mut terminal, &mut marks, session)
+        };
+        // Within the headroom plus the cap the count is exact, and the mark is
+        // still in the ring: 2,500 rows of 6,000 left it behind.
+        assert_eq!(replay(2500).as_deref(), Some("prompt"));
+        // Past it the ring fills. The marked row is still there, but the count
+        // is unknown, so the mark is retired rather than left on a wrong row,
+        // and the ring was never grown past the cap to find out.
+        assert_eq!(replay(3000), None);
     }
 
     // @lat: [[test#GPUI Terminal Viewport#A timed-out synchronized update is trimmed and counted]]
