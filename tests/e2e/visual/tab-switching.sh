@@ -644,9 +644,11 @@ echo "PHASE 3 PASS: plain-tab first replay reclaimed prompt rows ($AI_ATTACH_ROW
 # Crop the current plain titlebar to the same painted-band detector used by
 # tab-width.sh. The two observed session ids are the strip's tab count; dividing
 # the painted width by that count lands phases 4 and 5 in the equal-share tabs.
+# The crop stops at the titlebar: the pane card's outline just below it spans
+# the window, and would read as a strip that wide.
 PLAIN_BAND_SHOT=/output/03-tab-switching-painted-band.png
 convert /output/03-tab-switching-key-next.png \
-    -crop "${TERM_WIDTH}x44+${TERM_X}+${TERM_Y}" +repage "$PLAIN_BAND_SHOT"
+    -crop "${TERM_WIDTH}x${TITLEBAR_HEIGHT}+${TERM_X}+${TERM_Y}" +repage "$PLAIN_BAND_SHOT"
 PAINTED_STRIP_WIDTH=$(band_ink_width "$PLAIN_BAND_SHOT")
 PAINTED_STRIP_WIDTH=${PAINTED_STRIP_WIDTH%.*}
 OBSERVED_TAB_COUNT=$(printf '%s\n' "$SESSION" "$NEW_SESSION" | sort -u | wc -l)
