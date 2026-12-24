@@ -25,13 +25,14 @@
 //! still reach the program during the pause.
 
 use super::{
-    Arc, AtomicBool, ClipboardReplyFormatter, Cow, Mutex, Ordering, SessionId, VecDeque, WriteHalf,
-    clipboard_reply_text,
+    Arc, AtomicBool, ClientSink, ClientWriter, ClipboardReplyFormatter, Cow, Mutex, Ordering,
+    SessionId, SharedWriter, VecDeque, WriteHalf, clipboard_reply_text, lock_sinks,
 };
 use crate::session_control::SharedAuthority;
 use std::future::Future;
 use std::pin::Pin;
-use tokio::io::AsyncWriteExt as _;
+use std::sync::Weak;
+use tokio::io::{AsyncWrite as _, AsyncWriteExt as _};
 use tracing::{debug, warn};
 
 type PtyWriter = Arc<Mutex<WriteHalf<scribe_pty::async_fd::AsyncPtyFd>>>;
@@ -71,12 +72,15 @@ impl PtyReply {
 /// The session's input authority is sampled when the reply is queued. If its
 /// generation has moved by the time the reply is written, a phone took or
 /// gave back control in between and the program is answered with an empty
-/// clipboard instead.
+/// clipboard instead. The same goes for a remote desktop's answer once that
+/// desktop is off the session ([`Self::while_attached`]).
 pub(super) struct ClipboardReply {
     authority: Option<SharedAuthority>,
     generation: Option<u64>,
     formatter: ClipboardReplyFormatter,
     text: String,
+    /// The remote connection the text came from, and the session's sinks.
+    remote: Option<(ClientWriter, Weak<ClientSink>)>,
 }
 
 impl ClipboardReply {
@@ -86,7 +90,31 @@ impl ClipboardReply {
         text: String,
     ) -> Self {
         let generation = authority.as_ref().map(generation_of);
-        Self { authority, generation, formatter, text }
+        Self { authority, generation, formatter, text, remote: None }
+    }
+
+    /// The text came from `from`. If that is a remote desktop, it is written
+    /// only while that connection is attached to the session.
+    ///
+    /// A share that ends (sharing switched off, the owner leaving, the device
+    /// ejected) takes a remote desktop off the session without any change of
+    /// the input authority, and its clipboard must not arrive afterwards. It
+    /// is the rule its queued keys follow. A local window's answer is kept,
+    /// as its queued keys are.
+    pub(super) fn while_attached(mut self, sinks: &ClientWriter, from: &SharedWriter) -> Self {
+        if from.remote_device().is_some() {
+            self.remote = Some((Arc::clone(sinks), Arc::downgrade(from)));
+        }
+        self
+    }
+
+    /// What the program is told, as things stand now.
+    fn decide(&self) -> String {
+        let gone = self.remote.as_ref().is_some_and(|(sinks, from)| {
+            !from.upgrade().is_some_and(|from| lock_sinks(sinks).is_attached(&from))
+        });
+        let text = if gone { "" } else { &self.text };
+        clipboard_reply_text(self.authority.as_ref(), self.generation, &self.formatter, text)
     }
 }
 
@@ -228,8 +256,9 @@ impl PtyReplies {
 ///
 /// Until then the write holds at most the PTY writer and has changed nothing,
 /// so [`PtyReplies::hold`] can drop it and queue the reply again. An OSC 52
-/// answer's content is decided here, with the writer held, and is decided
-/// afresh if the write is taken back and retried.
+/// answer's content is decided here, with the writer held, on every attempt to
+/// start the write: a PTY that takes nothing can keep an answer waiting through
+/// the end of the control or the share it was given under.
 async fn write_reply(
     pty: PtyWriter,
     session_id: SessionId,
@@ -237,22 +266,18 @@ async fn write_reply(
     begun: Arc<AtomicBool>,
 ) {
     let mut writer = pty.lock().await;
-    let bytes = match reply.as_ref() {
-        PtyReply::Bytes(bytes) => Cow::Borrowed(bytes.as_slice()),
-        PtyReply::Clipboard(reply) => Cow::Owned(
-            clipboard_reply_text(
-                reply.authority.as_ref(),
-                reply.generation,
-                &reply.formatter,
-                &reply.text,
-            )
-            .into_bytes(),
-        ),
-    };
     // One `write` first: dropped before it completes it has written nothing.
-    let written = match writer.write(&bytes).await {
-        Ok(0) if !bytes.is_empty() => Err(std::io::ErrorKind::WriteZero.into()),
-        Ok(written) => {
+    let started = std::future::poll_fn(|cx| {
+        let bytes = match reply.as_ref() {
+            PtyReply::Bytes(bytes) => Cow::Borrowed(bytes.as_slice()),
+            PtyReply::Clipboard(reply) => Cow::Owned(reply.decide().into_bytes()),
+        };
+        let started = Pin::new(&mut *writer).poll_write(cx, &bytes);
+        started.map_ok(|written| (written, bytes))
+    });
+    let written = match started.await {
+        Ok((0, bytes)) if !bytes.is_empty() => Err(std::io::ErrorKind::WriteZero.into()),
+        Ok((written, bytes)) => {
             begun.store(true, Ordering::Release);
             writer.write_all(bytes.get(written..).unwrap_or_default()).await
         }
@@ -362,6 +387,32 @@ mod tests {
         let phone = crate::session_control::ConnectionId(7);
         authority.lock().unwrap().claim(phone, "phone".into(), std::time::Instant::now()).unwrap();
         authority.lock().unwrap().revoke();
+        drain(&mut replies).await;
+        assert_eq!(received(&mut program), "<>");
+    }
+
+    /// The answer reached the PTY, which takes nothing, and a control change
+    /// lands while it waits there. It is decided again when the PTY has room.
+    #[tokio::test]
+    async fn a_clipboard_reply_waiting_for_room_on_the_pty_is_decided_again() {
+        use futures_util::FutureExt as _;
+        use tokio::io::AsyncWriteExt as _;
+        let (mut replies, writer, mut program) = queue();
+        let mut filler = writer.lock().await;
+        while filler.write(&[b'x'; 4096]).now_or_never().is_some() {}
+        drop(filler);
+        let authority = crate::session_control::SharedAuthority::default();
+        let formatter: super::ClipboardReplyFormatter = Arc::new(|body| format!("<{body}>"));
+        replies.push(PtyReply::Clipboard(ClipboardReply::new(
+            Some(Arc::clone(&authority)),
+            formatter,
+            "private clipboard".to_owned(),
+        )));
+        assert!(futures_util::poll!(std::pin::pin!(replies.written())).is_pending());
+
+        authority.lock().unwrap().revoke();
+        let before = received(&mut program);
+        assert!(before.bytes().all(|byte| byte == b'x'));
         drain(&mut replies).await;
         assert_eq!(received(&mut program), "<>");
     }

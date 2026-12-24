@@ -12860,7 +12860,8 @@ async fn handle_clipboard_bridge_read_reply(
         .await
         .get(&state.session_id)
         .map(|session| Arc::clone(&session.handles.input_authority));
-    let reply = ClipboardReply::new(authority, formatter, payload.unwrap_or_default());
+    let reply = ClipboardReply::new(authority, formatter, payload.unwrap_or_default())
+        .while_attached(&state.handles.client_writer, from);
     send_pty_reply(state, PtyReply::Clipboard(reply)).await;
 }
 
