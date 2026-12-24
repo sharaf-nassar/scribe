@@ -5390,7 +5390,7 @@ where
             // ahead in line for one of them, so the lanes are polled with it.
             // They are polled first: a continuously readable socket must not
             // starve earlier input.
-            let admission = input_lanes::admit(msg, conn, &context);
+            let admission = input_lanes::admit(msg, conn, &context, inputs.sender());
             tokio::pin!(admission);
             let admitted = tokio::select! {
                 biased;
@@ -8742,6 +8742,7 @@ fn legacy_input_handles(session: &LiveSession, generation: u64) -> LegacyInputHa
         authority: Arc::clone(&session.handles.input_authority),
         handoff: Arc::clone(&session.handles.input_handoff),
         term: Arc::clone(&session.handles.term),
+        tty: Arc::clone(&session.handles.resize_fd),
     }
 }
 

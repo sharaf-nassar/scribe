@@ -13,9 +13,11 @@
 //! what was queued for it.
 //!
 //! A local window's interrupt key clears its session's lane of the typing
-//! that has not started (see [`Sender::Local`]). It still waits behind the
-//! write that has: nothing here reorders bytes within a write, so a Ctrl+C
-//! at a paste the program is not reading follows that paste.
+//! that has not started, when the terminal itself would flush its input for
+//! that key (see [`Sender::Local`] and [`terminal_interrupts`]). It still
+//! waits behind the write that has started: nothing here reorders bytes
+//! within a write, so a Ctrl+C at a paste the program is not reading follows
+//! that paste.
 //!
 //! The connection owns all unstarted writes, so dropping the lanes cancels
 //! them synchronously. A started write finishes on its own (see
@@ -50,6 +52,7 @@ use super::{
 };
 use futures_util::{StreamExt as _, future::BoxFuture, stream::FuturesUnordered};
 use std::io;
+use std::os::fd::OwnedFd;
 use std::task::{Context, Poll, ready};
 use std::time::Duration;
 use tracing::{debug, warn};
@@ -87,13 +90,15 @@ pub(super) enum Sender {
     /// * **Failed write.** Logged; the lane moves on to its next input.
     /// * **Disconnect.** Admitted input gets [`LOCAL_DRAIN_GRACE`] to reach
     ///   its PTY, then what is still queued is discarded.
-    /// * **Interrupt.** A key that is exactly one of the line discipline's
-    ///   default interrupt, quit, suspend or kill bytes discards the keys and
-    ///   pastes waiting in its lane and takes their place, behind the write
-    ///   that is already running. A user who presses Ctrl+C at a pane that is
-    ///   not responding wants what they typed since thrown away, not run
-    ///   later. It is admitted even by a lane that is refusing input, and
-    ///   ends the refusal.
+    /// * **Interrupt.** A key the terminal would answer by flushing its own
+    ///   input queue (see [`terminal_interrupts`]) does the same to the keys
+    ///   and pastes still waiting in its lane, and takes their place behind
+    ///   the write that is already running. The kernel throws away what it
+    ///   holds for a Ctrl+C at a shell; this throws away the rest of what
+    ///   was typed before it, which only has not reached the kernel yet. In
+    ///   a raw-mode program the same byte is ordinary data and discards
+    ///   nothing. An interrupt is admitted even by a lane that is refusing
+    ///   input, and ends the refusal.
     Local,
     /// A desktop on another machine.
     ///
@@ -106,13 +111,24 @@ pub(super) enum Sender {
 
 type Write<'a> = BoxFuture<'a, (SessionId, usize, io::Result<()>)>;
 
+/// What a job carries, for the interrupt rule.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Kind {
+    /// A key or a paste: what an interrupt discards.
+    Typed,
+    /// A key the terminal answers by flushing its input. It discards the
+    /// typing queued before it and is never discarded itself: each one
+    /// pressed reaches the program.
+    Interrupt,
+    /// A focus report, which the user did not type and an interrupt leaves.
+    Focus,
+}
+
 /// One job waiting behind its lane's head. Never polled, so it holds nothing.
 struct Queued<'a> {
     write: Write<'a>,
     paste_bytes: usize,
-    /// A key or a paste, which an interrupt discards. A focus report is not
-    /// something the user typed and stays.
-    typed: bool,
+    kind: Kind,
 }
 
 /// One session's queue behind its running head.
@@ -148,18 +164,31 @@ pub(super) fn is_input(msg: &ClientMessage) -> bool {
     guard(msg).is_ordered_input()
 }
 
-/// Whether `msg` is a key press of one of the bytes a terminal's line
-/// discipline acts on at once by default: interrupt (Ctrl+C), quit (Ctrl+\),
-/// suspend (Ctrl+Z) or kill (Ctrl+U).
+/// Whether the session's terminal would answer the key `data` by flushing its
+/// input queue: the line discipline has signals on (`ISIG`), flushes on them
+/// (`NOFLSH` clear), and `data` is exactly its interrupt, quit or suspend
+/// character as the program has them set now.
 ///
-/// Only a frame that is exactly that byte counts. The same byte inside a
-/// longer frame is part of something else: a paste sent as keys, or a mouse
-/// report.
-fn is_interrupt(msg: &ClientMessage) -> bool {
-    matches!(
-        msg,
-        ClientMessage::KeyInput { data, .. } if matches!(data.as_slice(), [0x03 | 0x1c | 0x1a | 0x15])
-    )
+/// That is asked of the terminal, not assumed. A program in raw mode (an
+/// editor, ssh, a TUI) has `ISIG` off and receives Ctrl+C as a byte like any
+/// other, and a program may bind interrupt to another key. The read is one
+/// `tcgetattr` on the PTY master, which reports the slave's modes, and it is
+/// only made for a frame that is a single control byte. A terminal whose
+/// modes cannot be read interrupts nothing.
+fn terminal_interrupts(data: &[u8], tty: &OwnedFd) -> bool {
+    use rustix::termios::{LocalModes, SpecialCodeIndex};
+
+    // 0x00 and 0xff are how a terminal says a character is disabled.
+    let &[byte] = data else { return false };
+    if !(0x01..=0x1f).contains(&byte) && byte != 0x7f {
+        return false;
+    }
+    let Ok(modes) = rustix::termios::tcgetattr(tty) else { return false };
+    modes.local_modes.contains(LocalModes::ISIG)
+        && !modes.local_modes.contains(LocalModes::NOFLSH)
+        && [SpecialCodeIndex::VINTR, SpecialCodeIndex::VQUIT, SpecialCodeIndex::VSUSP]
+            .into_iter()
+            .any(|index| modes.special_codes[index] == byte)
 }
 
 /// One checked input, ready to queue.
@@ -180,6 +209,7 @@ pub(super) async fn admit<'a>(
     msg: ClientMessage,
     conn: ConnState<'a>,
     context: &ClientDispatchContext<'_>,
+    sender: Sender,
 ) -> Admitted<'a> {
     let window = context.window_id;
     if !connection_may_type(&conn.server.window_shares, window, conn.writer, &msg).await
@@ -188,7 +218,7 @@ pub(super) async fn admit<'a>(
         return [None, None];
     }
     let sessions = &conn.server.live_sessions;
-    let (id, handles, paste_bytes) = match &msg {
+    let (id, handles, paste_bytes, kind) = match &msg {
         ClientMessage::KeyInput { session_id, data, generation, dismisses_attention } => {
             let handles = prepare_key_input(
                 *session_id,
@@ -198,11 +228,14 @@ pub(super) async fn admit<'a>(
                 conn.attached_ids,
             )
             .await;
-            (*session_id, handles, 0)
+            let interrupts = sender == Sender::Local
+                && handles.as_ref().is_some_and(|handles| terminal_interrupts(data, &handles.tty));
+            let kind = if interrupts { Kind::Interrupt } else { Kind::Typed };
+            (*session_id, handles, 0, kind)
         }
         ClientMessage::PasteInput { session_id, text, generation } => {
             let handles = prepare_paste_input(*session_id, text, *generation, context).await;
-            (*session_id, handles, text.len())
+            (*session_id, handles, text.len(), Kind::Typed)
         }
         ClientMessage::FocusChanged { gained, lost } => {
             let lost = admit_focus(*lost, false, conn, context).await;
@@ -210,8 +243,8 @@ pub(super) async fn admit<'a>(
         }
         _ => return [None, None],
     };
-    let input =
-        handles.map(|handles| Input { job: Job { id, window, conn, handles, msg }, paste_bytes });
+    let input = handles
+        .map(|handles| Input { job: Job { id, window, conn, handles, msg, kind }, paste_bytes });
     [input, None]
 }
 
@@ -228,10 +261,16 @@ async fn admit_focus<'a>(
         gained: focused.then_some(id),
         lost: (!focused).then_some(id),
     };
-    Some(Input { job: Job { id, window: context.window_id, conn, handles, msg }, paste_bytes: 0 })
+    let job = Job { id, window: context.window_id, conn, handles, msg, kind: Kind::Focus };
+    Some(Input { job, paste_bytes: 0 })
 }
 
 impl<'a> Pending<'a> {
+    /// Whose input these lanes carry.
+    pub(super) fn sender(&self) -> Sender {
+        self.sender
+    }
+
     pub(super) fn new(sender: Sender) -> Self {
         Self {
             sender,
@@ -269,9 +308,8 @@ impl<'a> Pending<'a> {
     }
 
     fn push(&mut self, job: Job<'a>, paste_bytes: usize) -> Result<(), Full> {
-        let id = job.id;
-        let typed = !matches!(job.msg, ClientMessage::FocusChanged { .. });
-        if self.sender == Sender::Local && is_interrupt(&job.msg) {
+        let (id, kind) = (job.id, job.kind);
+        if kind == Kind::Interrupt {
             self.discard_unstarted_typing(id);
         }
         match self.sender {
@@ -299,7 +337,7 @@ impl<'a> Pending<'a> {
         lane.frames += 1;
         lane.paste_bytes += paste_bytes;
         if running {
-            lane.waiting.push_back(Queued { write, paste_bytes, typed });
+            lane.waiting.push_back(Queued { write, paste_bytes, kind });
         } else {
             self.active.push(write);
         }
@@ -308,17 +346,18 @@ impl<'a> Pending<'a> {
 
     /// Throw away the keys and pastes waiting in `id`'s lane, for an
     /// interrupt that is about to join it. The running head is not touched,
-    /// focus reports keep their order, and a lane that was refusing input
-    /// takes it again.
+    /// earlier interrupts and focus reports keep their order, and a lane that
+    /// was refusing input takes it again.
     fn discard_unstarted_typing(&mut self, id: SessionId) {
         let Some(lane) = self.lanes.get_mut(&id) else { return };
         let (mut frames, mut paste_bytes) = (0usize, 0usize);
         lane.waiting.retain(|queued| {
-            if queued.typed {
+            let discard = queued.kind == Kind::Typed;
+            if discard {
                 frames += 1;
                 paste_bytes += queued.paste_bytes;
             }
-            !queued.typed
+            !discard
         });
         lane.frames -= frames;
         lane.paste_bytes -= paste_bytes;
@@ -402,6 +441,7 @@ struct Job<'a> {
     conn: ConnState<'a>,
     handles: LegacyInputHandles,
     msg: ClientMessage,
+    kind: Kind,
 }
 
 impl Job<'_> {

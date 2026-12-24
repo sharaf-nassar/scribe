@@ -233,44 +233,134 @@ async fn a_local_hangup_does_not_wait_for_a_pane_that_is_not_reading() {
     assert_eq!(program.try_read(&mut [0]).unwrap_err().kind(), std::io::ErrorKind::WouldBlock);
 }
 
-/// Ctrl+C at a pane that is not responding: the user wants what they typed
-/// since thrown away, not run when the program comes back. The interrupt
-/// takes the place of the keys and pastes still waiting in the lane. It does
-/// not overtake the write that had already started.
-#[tokio::test]
-async fn an_interrupt_key_discards_the_typing_queued_behind_a_blocked_write() {
-    let mut fixture = transfer_fixture([None, None]).await;
-    let busy_id = fixture.left_session;
-    let mut busy = program_input(&fixture, busy_id).await;
-    let (writer, term) = {
-        let sessions = fixture.server.live_sessions.read().await;
-        let handles = &sessions[&busy_id].handles;
-        (Arc::clone(&handles.pty_write), Arc::clone(&handles.term))
-    };
-    // The program asked for focus reports, so one can sit in the lane too.
-    let mut parser: vte::ansi::Processor = vte::ansi::Processor::new();
-    parser.advance(&mut *term.lock().await, b"\x1b[?1004h");
+/// Change the left session's terminal modes, as its program would.
+fn set_terminal_modes(
+    fixture: &TransferFixture,
+    change: impl FnOnce(&mut rustix::termios::Termios),
+) {
+    let tty = fixture.slaves.first().unwrap();
+    let mut modes = rustix::termios::tcgetattr(tty).unwrap();
+    change(&mut modes);
+    rustix::termios::tcsetattr(tty, rustix::termios::OptionalActions::Now, &modes).unwrap();
+}
+
+/// The left session with its PTY writer held, so that the first input sent
+/// starts and waits and everything after it queues behind it. Returns what
+/// the program received once the writer is released.
+async fn typed_behind_a_blocked_write(
+    fixture: &mut TransferFixture,
+    frames: &[ClientMessage],
+    expected: &[u8],
+) {
+    let id = fixture.left_session;
+    let mut program = program_input(fixture, id).await;
+    let writer = Arc::clone(&fixture.server.live_sessions.read().await[&id].handles.pty_write);
     let held = writer.lock().await;
-    let (mut client, task) = local_loop(&fixture);
+    let (mut client, task) = local_loop(fixture);
+    for frame in frames {
+        send(&mut client, frame).await;
+    }
+    probe(&mut client, fixture).await;
 
-    send(&mut client, &key(busy_id, b"started;")).await;
-    send(&mut client, &key(busy_id, b"typed")).await;
-    send(&mut client, &ClientMessage::FocusChanged { gained: Some(busy_id), lost: None }).await;
-    send(&mut client, &paste(busy_id, "pasted")).await;
-    send(&mut client, &key(busy_id, b"\x03")).await;
-    send(&mut client, &key(busy_id, b";after;")).await;
-    // The interrupt byte inside a longer frame is ordinary input: it
-    // discards nothing, and here it would have discarded ";after;".
-    send(&mut client, &key(busy_id, b"x\x03y")).await;
-    probe(&mut client, &mut fixture).await;
-
-    // The started write, the focus report in its place, the interrupt, and
-    // what was typed after it.
     drop(held);
-    expect_bytes(&mut busy, b"started;\x1b[I\x03;after;x\x03y").await;
-    assert_eq!(busy.try_read(&mut [0]).unwrap_err().kind(), std::io::ErrorKind::WouldBlock);
+    expect_bytes(&mut program, expected).await;
+    assert_eq!(program.try_read(&mut [0]).unwrap_err().kind(), std::io::ErrorKind::WouldBlock);
     drop(client);
     assert!(matches!(timeout(LIMIT, task).await.unwrap().unwrap(), LoopExit::Disconnected));
+}
+
+/// Ctrl+C at a shell that is not responding: the kernel flushes the input it
+/// holds, and the lane does the same to the keys and pastes that have not
+/// reached the kernel yet. The write that had already started is not
+/// overtaken, and a focus report is not something the user typed.
+#[tokio::test]
+async fn an_interrupt_the_terminal_would_flush_for_discards_the_typing_queued_before_it() {
+    let mut fixture = transfer_fixture([None, None]).await;
+    let id = fixture.left_session;
+    // A fresh PTY is in the mode a shell prompt uses: signals on, Ctrl+C
+    // interrupts. The program asked for focus reports.
+    let term = Arc::clone(&fixture.server.live_sessions.read().await[&id].handles.term);
+    let mut parser: vte::ansi::Processor = vte::ansi::Processor::new();
+    parser.advance(&mut *term.lock().await, b"\x1b[?1004h");
+
+    let frames = [
+        key(id, b"started;"),
+        key(id, b"typed"),
+        ClientMessage::FocusChanged { gained: Some(id), lost: None },
+        paste(id, "pasted"),
+        key(id, b"\x03"),
+        key(id, b";after;"),
+        // Neither of these is the terminal's interrupt: kill-line flushes
+        // nothing in the kernel, and a longer frame is not a key press of it.
+        key(id, b"\x15"),
+        key(id, b"x\x03y"),
+    ];
+    typed_behind_a_blocked_write(&mut fixture, &frames, b"started;\x1b[I\x03;after;\x15x\x03y")
+        .await;
+}
+
+/// In a raw-mode program (an editor, ssh, a TUI) Ctrl+C is a byte like any
+/// other: leaving insert mode in vim must not cost the line typed before it.
+/// The same holds when the program asked the terminal not to flush.
+#[tokio::test]
+async fn a_control_byte_the_terminal_passes_through_discards_nothing() {
+    let raw: fn(&mut rustix::termios::Termios) = rustix::termios::Termios::make_raw;
+    let no_flush: fn(&mut rustix::termios::Termios) =
+        |modes| modes.local_modes |= rustix::termios::LocalModes::NOFLSH;
+    for change in [raw, no_flush] {
+        let mut fixture = transfer_fixture([None, None]).await;
+        let id = fixture.left_session;
+        set_terminal_modes(&fixture, change);
+        let frames = [
+            key(id, b"started;"),
+            key(id, b"typed;"),
+            paste(id, "pasted;"),
+            key(id, b"\x03"),
+            key(id, b"\x1a"),
+            key(id, b";after"),
+        ];
+        typed_behind_a_blocked_write(&mut fixture, &frames, b"started;typed;pasted;\x03\x1a;after")
+            .await;
+    }
+}
+
+/// The interrupt character is the terminal's, not a constant: a program that
+/// rebinds it is honoured, and the default byte is then ordinary input.
+#[tokio::test]
+async fn a_rebound_interrupt_character_is_the_one_that_discards() {
+    let mut fixture = transfer_fixture([None, None]).await;
+    let id = fixture.left_session;
+    set_terminal_modes(&fixture, |modes| {
+        modes.special_codes[rustix::termios::SpecialCodeIndex::VINTR] = 0x18;
+    });
+    let frames = [
+        key(id, b"started;"),
+        key(id, b"typed;"),
+        key(id, b"\x03"),
+        key(id, b"kept;"),
+        key(id, b"gone"),
+        key(id, b"\x18"),
+        key(id, b";after"),
+    ];
+    // Ctrl+C discarded nothing, and was itself typing that Ctrl+X discarded.
+    typed_behind_a_blocked_write(&mut fixture, &frames, b"started;\x18;after").await;
+}
+
+/// Every interrupt pressed reaches the program: a second one discards the
+/// typing between them, never the first.
+#[tokio::test]
+async fn an_interrupt_never_discards_an_earlier_interrupt() {
+    let mut fixture = transfer_fixture([None, None]).await;
+    let id = fixture.left_session;
+    let frames = [
+        key(id, b"started;"),
+        key(id, b"one"),
+        key(id, b"\x03"),
+        key(id, b"two"),
+        key(id, b"\x1c"),
+        key(id, b"\x03"),
+    ];
+    typed_behind_a_blocked_write(&mut fixture, &frames, b"started;\x03\x1c\x03").await;
 }
 
 /// A lane that overflowed refuses input until it empties, but not the
@@ -278,24 +368,11 @@ async fn an_interrupt_key_discards_the_typing_queued_behind_a_blocked_write() {
 #[tokio::test]
 async fn an_interrupt_key_is_taken_by_a_lane_that_is_refusing_input() {
     let mut fixture = transfer_fixture([None, None]).await;
-    let busy_id = fixture.left_session;
-    let mut busy = program_input(&fixture, busy_id).await;
-    let writer = Arc::clone(&fixture.server.live_sessions.read().await[&busy_id].handles.pty_write);
-    let held = writer.lock().await;
-    let (mut client, task) = local_loop(&fixture);
-
-    for _ in 0..1027 {
-        send(&mut client, &key(busy_id, b"k")).await;
-    }
-    send(&mut client, &key(busy_id, b"\x1a")).await;
-    send(&mut client, &key(busy_id, b"next")).await;
-    probe(&mut client, &mut fixture).await;
-
-    drop(held);
-    expect_bytes(&mut busy, b"k\x1anext").await;
-    assert_eq!(busy.try_read(&mut [0]).unwrap_err().kind(), std::io::ErrorKind::WouldBlock);
-    drop(client);
-    assert!(matches!(timeout(LIMIT, task).await.unwrap().unwrap(), LoopExit::Disconnected));
+    let id = fixture.left_session;
+    let mut frames = vec![key(id, b"k"); 1027];
+    frames.extend([key(id, b"\x1a"), key(id, b"next")]);
+    // The refusal's one notice is read past by the probe.
+    typed_behind_a_blocked_write(&mut fixture, &frames, b"k\x1anext").await;
 }
 
 /// Wait, bounded, for something a lane job or a handler is about to do.
