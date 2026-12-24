@@ -658,22 +658,23 @@ A committed definition keeps the pixels that created it, because a scene the ser
 
 [[crates/scribe-server/src/terminal_image_state.rs#SessionTerminal#retain_committed_rgba]]
 runs inside the same transaction that commits a read's mutations. The decoded
-bytes are *shared*, not copied: the decode slot and the retention map hold the
-same `Arc<DecodeBuffer>`, so the bytes keep the one lease the decode already
-paid for and retention costs the session nothing it had not already been
-charged. The lease is released when the last owner drops it, which is what
-makes eviction, delete, erase, scroll-out, reset, and the master switch free
-the pixels without a second accounting path.
+bytes are *shared*, not copied: the read that decoded them and then the
+retention map hold the same `Arc<DecodeBuffer>`, so the bytes keep the one
+lease the decode already paid for and retention costs the session nothing it
+had not already been charged. The lease is released when the last owner drops
+it, which is what makes eviction, delete, erase, scroll-out, reset, and the
+master switch free the pixels without a second accounting path.
 
 The per-protocol decode slots and the Sixel body copy are evidence, not
 retention: nothing in production reads them, and the accounting probes inspect
-them between a framed read and its commit.
-[[crates/scribe-server/src/terminal_image_state.rs#SessionTerminal#release_committed_slots]]
-runs at the end of every mutation commit and drops the Sixel body and any
-decode slot that is by then the only owner of its buffer, so a session whose
-images are gone is charged nothing and no longer reports image resources to the
-master switch. Before that, a slot kept the newest decode of its protocol — up
-to one maximum-size image each — charged after the image itself had been freed.
+them between a framed read and its commit. The decode slots own nothing. Each
+is a weak reference to the newest decode of its protocol, so it reports that
+decode for as long as the read or the retention map keeps it and not a moment
+longer: a session whose images are gone is charged nothing and reports no
+image resources to the master switch. The slots once owned their buffers,
+which kept the newest decode of each protocol — up to one maximum-size image
+each — charged after the image itself had been freed. The Sixel body copy is
+still owned by its slot, and the commit of its read drops it.
 
 Pairing is per image, not per read. A read can transmit several images in one
 uninterrupted write, so the decode slots — which only ever hold the newest
