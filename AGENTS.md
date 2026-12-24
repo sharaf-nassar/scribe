@@ -34,9 +34,8 @@ pre-commit run --all-files   # broader than CI: taplo, RustSec advisories
 ```
 
 - Active hooks: `core.hooksPath=.beads/hooks` → Beads then pre-commit.
-- Ratchets: `just lint-suppressions`, `just reachability`,
-  `just parity-inventory` (working tree), `just parity-gate` (launch
-  threshold, deliberately outside `ready`).
+- Ratchets: `just lint-suppressions`, `just reachability` (library
+  modules the client binary never imports; rustc gates protocol variants).
 - Codegen: editing `.impeccable/mocks/beads-board-directions.html`
   requires `just beads-board-contract-gen` + `just beads-board-contract`
   (not in ready/CI).

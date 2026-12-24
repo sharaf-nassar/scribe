@@ -1,38 +1,20 @@
-# GPUI client reachability baseline.
+# GPUI client module reachability baseline.
 #
-# Generated from the 016 reachability audit
-# (specs/016-gpui-client-rebuild/reachability-audit.md), which found that the
-# crate ships far more implemented-and-unit-tested surface than the running
-# binary can reach. tools/check-reachability.sh re-derives the numbers below
-# from the source on every run and fails when they get worse.
+# tools/check-reachability.sh walks the `scribe-client` binary's import closure
+# and fails when crates/scribe-client/src/lib.rs declares a `pub mod` the
+# binary never reaches. A module that is deliberately not wired yet is recorded
+# here, one per line:
 #
-# `counts` lines are the launch-gate metric. The `-total` numbers track the
-# protocol and the module list; the `-wired` / `-handled` numbers track what the
-# live binary reaches and may only go up.
+#   unwired-module <name>
 #
-# The remaining lines name every surface that exists in the crate but is not on
-# a live path:
+# Adding a line is a deliberate act that needs a bead to justify it; wiring the
+# module up means deleting its line (the check fails on a stale entry). There
+# are none today: every library module is on a live path.
 #
-#   unwired-module            a `pub mod` in lib.rs that main.rs and its binary
-#                             submodules never import
-#   unhandled-server-message  a ServerMessage variant that reaches
-#                             main.rs `dispatch_server_message` only to be
-#                             counted and warned by `unhandled_server_message`
-#   unhandled-layout-action   a LayoutAction variant the key path intercepts and
-#                             hands to `unhandled_layout_action`
-#
-# Wiring one of these up means deleting its line here and bumping the matching
-# count. Adding a line is a deliberate act that needs a bead to justify it.
-
-counts modules-total 79
-counts modules-wired 79
-# 80 and 73 since sharing became two modes: `ControlRequested` and
-# `ControlDenied`, both handled, left the protocol with the take-turns mode.
-# The unhandled set is unchanged at seven.
-counts server-messages-total 79
-counts server-messages-handled 72
-counts layout-actions-total 38
-counts layout-actions-handled 38
+# This file used to carry `counts` lines and the unhandled ServerMessage and
+# LayoutAction variants as well. Those went when rustc took the job over: the
+# dispatchers in main.rs have no wildcard arm, and the messages a window
+# deliberately drops are named in `dispatch_server_message`'s last arm.
 
 # native_window is wired into pre-GPUI startup and service environment import;
 # the fresh-install incident records the native-frame regression and repair.
@@ -44,15 +26,3 @@ counts layout-actions-handled 38
 # paint path the way scribe-lpi2.9 wired beads_flow above.
 
 # scribe-07xb.7 wires workspace_drag into the in-window pill gesture.
-
-# scribe-tn6m.4 wires workspace-move results into the client UI.
-
-# scribe-n72m sends the acknowledgement only on a transient CLI connection.
-
-unhandled-server-message AgentRequestAccepted
-unhandled-server-message AgentResponse
-unhandled-server-message EnvPreflightResult
-unhandled-server-message ReleaseList
-unhandled-server-message TrustedDeviceList
-unhandled-server-message TrustedNetworkList
-unhandled-server-message UpdateCheckResult

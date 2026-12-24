@@ -1,5 +1,15 @@
 # GPUI client parity inventory
 
+> **Frozen record — no longer maintained.** The 016 launch gate this inventory
+> scored reached GO on 2026-07-28 ([`launch-gate-checklist.md`](launch-gate-checklist.md),
+> `scribe-38e.42`) and the legacy client is gone. `tools/check-parity-inventory.sh`
+> and the `just parity-inventory` / `just parity-gate` recipes were retired
+> afterwards, so nothing recounts the tables below and protocol variants added
+> later get no row. The text describes the gate as it ran; several rows still
+> marked `— (unwired …)` have been wired since. For what the client reaches
+> today, read `dispatch_server_message` in `crates/scribe-client/src/main.rs`
+> (rustc refuses an unrouted `ServerMessage`) and `just reachability`.
+
 This committed oracle enumerates the frozen IPC, input, and UI surface the GPUI
 client must preserve before cutover, plus every behaviour requirement in
 [`spec.md`](spec.md)'s requirement register. The message, keybinding and

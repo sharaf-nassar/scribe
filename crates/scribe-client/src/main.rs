@@ -20038,10 +20038,10 @@ fn unroutable_action(action: &str, reason: &str) {
 /// Wire name of a [`ServerMessage`] variant, for the unhandled-message warning.
 ///
 /// The match is deliberately exhaustive and deliberately not shortened with a
-/// `_` arm: it is the compile-time half of the reachability gate. Adding a
-/// protocol variant breaks this build until someone names it, at which point
-/// `tools/check-reachability.sh` requires the variant to be either handled by
-/// [`dispatch_server_message`] or recorded in the unhandled baseline.
+/// `_` arm: together with [`dispatch_server_message`], which has no wildcard
+/// either, it is the reachability gate for inbound messages. Adding a protocol
+/// variant breaks this build until someone names it here and either handles
+/// it in the dispatcher or adds it to the arm of variants a window drops.
 fn server_message_variant(message: &ServerMessage) -> &'static str {
     match message {
         ServerMessage::PtyOutput { .. } => "PtyOutput",

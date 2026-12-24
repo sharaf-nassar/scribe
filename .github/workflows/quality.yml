@@ -46,14 +46,9 @@ jobs:
           tools/check-no-new-lint-suppressions.sh \
             --range "${{ steps.range.outputs.base }}" "${{ steps.range.outputs.head }}"
 
-      - name: Check GPUI client reachability
+      - name: Check GPUI client module reachability
         run: |
           tools/check-reachability.sh \
-            --range "${{ steps.range.outputs.base }}" "${{ steps.range.outputs.head }}"
-
-      - name: Check the 016 parity inventory counts
-        run: |
-          tools/check-parity-inventory.sh \
             --range "${{ steps.range.outputs.base }}" "${{ steps.range.outputs.head }}"
 
       - name: Check A2/A3 contract and coverage ownership
