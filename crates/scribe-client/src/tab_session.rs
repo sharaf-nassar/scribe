@@ -6,7 +6,7 @@
 //!
 //! It deliberately holds no window-wide "active tab". Which region owns the
 //! window's focus belongs to the shell (`PaneShell::focused_workspace_id`), and
-//! the session the window is attached to is `Shared::active_session` — keeping a
+//! the session the window is attached to is `Shared::focus` — keeping a
 //! third copy here is what let a selection name a tab in one region and a pane
 //! in another, so every method that needs a region takes it as an argument
 //! instead. The previous shape was one flat `Vec` plus one cursor, written when

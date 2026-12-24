@@ -7,6 +7,7 @@ mod mirror_window;
 mod pane_shell;
 mod project_tabs;
 mod remote_connection;
+mod session_focus;
 mod session_lifecycle;
 mod sync_frames;
 mod terminal;
@@ -231,6 +232,7 @@ use crate::{
         SnapshotSources, WorkspaceInfo, WorkspaceInfoOutcome,
     },
     remote_connection::LinkEnd,
+    session_focus::{AttachIntent, SessionFocus},
     session_lifecycle::{JumpDirection, PromptMarks},
     sync_frames::present_next_burst,
     terminal::{
@@ -899,8 +901,10 @@ struct Shared {
     attached: Arc<Mutex<HashSet<SessionId>>>,
     generation: Arc<RedrawSignal>,
     /// The session in the focused pane: what keystrokes reach and what the
-    /// status bar, prompt bar, and tab-context suffix describe.
-    active_session: Arc<Mutex<Option<SessionId>>>,
+    /// status bar, prompt bar, and tab-context suffix describe. The view is
+    /// its only writer; the reader posts the session it attached as an intent
+    /// the reconcile pass settles. See [`SessionFocus`].
+    focus: SessionFocus,
     /// The focused pane's live grid, republished by [`TerminalView::publish_pane_sizes`]
     /// whenever the measured layout or the cell metrics move.
     ///
@@ -4519,9 +4523,10 @@ impl TerminalView {
     ///
     /// Every terminal-navigation surface — scrollback, vi/copy mode, the
     /// split-scroll pin, smart selection — acts on the pane the user is in,
-    /// and `active_session` names that pane's session by construction: both
-    /// [`Self::focus_pane_session`] and the reader's attach path re-point it
-    /// on every focus move. Returns `None` when no pane is attached yet.
+    /// and [`SessionFocus`] names that pane's session by construction:
+    /// [`Self::focus_pane_session`] re-points it on every focus move and the
+    /// reconcile pass settles the reader's attach into it. Returns `None`
+    /// when no pane is attached yet.
     fn with_focused_grid<R>(&self, edit: impl FnOnce(&mut DisplayOnlyTerminal) -> R) -> Option<R> {
         self.focused_pane()?.with_terminal(edit)
     }
@@ -4543,7 +4548,7 @@ impl TerminalView {
         if self.render_frames.is_some() {
             return self.render_focused_session;
         }
-        *self.shared.active_session.lock().ok()?
+        self.shared.focus.current()
     }
 
     /// The published render projection for one session's pane.
@@ -5724,10 +5729,8 @@ impl TerminalView {
     fn copy_text_options(&self) -> CopyTextOptions {
         let ai_session_active = self
             .shared
-            .active_session
-            .lock()
-            .ok()
-            .and_then(|guard| *guard)
+            .focus
+            .current()
             .and_then(|session_id| {
                 let ai = self.shared.ai.lock().ok()?;
                 ai.tracker.provider_for_session(session_id)
@@ -5827,8 +5830,7 @@ impl TerminalView {
     /// ungated for the same reason. Bracketed-paste markers are honoured so an
     /// editor that asked for them still sees the drop as pasted text.
     fn handle_dropped_paths(&mut self, paths: &[std::path::PathBuf], cx: &mut Context<Self>) {
-        let Some(session_id) = self.shared.active_session.lock().ok().and_then(|guard| *guard)
-        else {
+        let Some(session_id) = self.shared.focus.current() else {
             tracing::debug!("a file was dropped on a window with no focused pane");
             return;
         };
@@ -5860,7 +5862,7 @@ impl TerminalView {
     /// server's `KeyInput` size limit accepts and wrapped in the DEC 2004
     /// markers when the application asked for them.
     fn deliver_paste(&self, text: &str, bracketed: bool, target: Option<SessionId>) {
-        let active = || self.shared.active_session.lock().ok().and_then(|guard| *guard);
+        let active = || self.shared.focus.current();
         let Some(session_id) = target.or_else(active) else { return };
         match self.sink.atomic_paste(session_id, text) {
             Ok(true) => {
@@ -6560,7 +6562,7 @@ impl TerminalView {
     /// [`WindowLifecycle::focus_change`] collapses them into one gained/lost
     /// pair, dropping the report entirely when nothing actually moved.
     fn report_focus(&mut self) {
-        let session = self.shared.active_session.lock().ok().and_then(|guard| *guard);
+        let session = self.shared.focus.current();
         let Ok(mut lifecycle) = self.shared.lifecycle.lock() else {
             return;
         };
@@ -6578,7 +6580,7 @@ impl TerminalView {
     /// gate, on the thread that owns the window.
     ///
     /// The gate's inputs are refreshed first because all three live outside it:
-    /// the focused pane is the shared `active_session` the reader and the tab
+    /// the focused pane is the shared [`SessionFocus`] the reader and the tab
     /// shortcuts both move, and an update in flight is the shared
     /// [`UpdateState`] — the winit client read `update_available.is_none()` at
     /// exactly this point. Refreshing them before the drain is what makes a
@@ -6595,7 +6597,7 @@ impl TerminalView {
         }
         let bells = std::mem::take(&mut *queued);
         drop(queued);
-        let focused = self.shared.active_session.lock().ok().and_then(|guard| *guard);
+        let focused = self.shared.focus.current();
         let updating = self.shared.update.lock().is_ok_and(|update| update.version().is_some());
         self.bell.update(cx, |controller, ctx| {
             if let Some(session_id) = focused {
@@ -6647,7 +6649,7 @@ impl TerminalView {
             }
             std::mem::take(&mut *queued)
         };
-        let focused_session = self.shared.active_session.lock().ok().and_then(|guard| *guard);
+        let focused_session = self.shared.focus.current();
         let window_focused =
             self.shared.lifecycle.lock().is_ok_and(|lifecycle| lifecycle.window_active());
 
@@ -8021,9 +8023,7 @@ impl TerminalView {
     /// server re-check the pane's working directory, so the status bar follows
     /// the switch instead of keeping the previous tab's chrome.
     fn attach(&mut self, session_id: SessionId, cx: &App) {
-        if let Ok(mut guard) = self.shared.active_session.lock() {
-            *guard = Some(session_id);
-        }
+        self.shared.focus.set_focused(Some(session_id));
         self.stream_session(session_id, cx);
     }
 
@@ -8445,7 +8445,7 @@ impl TerminalView {
         if self.shell.is_server_workspace(focused) {
             return Some(focused);
         }
-        let attached = self.shared.active_session.lock().ok().and_then(|guard| *guard);
+        let attached = self.shared.focus.current();
         let tabs = self.shared.tabs.lock().ok()?;
         attached
             .and_then(|session_id| tabs.workspace_of(session_id))
@@ -8852,7 +8852,7 @@ impl TerminalView {
         }
         // The pane holding the window's attached session keeps focus, so the
         // reader's own reattach and this rebuild agree on the active pane.
-        let active = self.shared.active_session.lock().ok().and_then(|guard| *guard);
+        let active = self.shared.focus.current();
         if let Some(session_id) = active
             && let Some((workspace_id, pane)) = self.shell.pane_for_session(session_id, cx)
         {
@@ -8884,8 +8884,8 @@ impl TerminalView {
     /// Reconcile the pane layout with the sessions the server actually has.
     ///
     /// Runs once per frame because both halves of the truth move on their own
-    /// threads: the reader owns the session list and the focused session, the
-    /// GPUI thread owns the split trees. Three things can be out of step —
+    /// threads: the reader owns the session list, the GPUI thread owns the
+    /// split trees and the focused session. Three things can be out of step —
     /// the root region's workspace ID before the first `SessionList`, a pane
     /// whose session exited, and a freshly created session that has no pane
     /// yet — and each is settled here rather than from the reader, which must
@@ -8959,39 +8959,28 @@ impl TerminalView {
             self.promote_pane_tabs(&retired.promoted_tabs);
             changed |= retired.changed;
         }
-        // An attached region's last tab clears the reader-owned pointer before
-        // this pass collapses that region. Take up the surviving focused pane
-        // now; a still-open active tab is preserved because it may be waiting
-        // for the adoption pass immediately below.
-        let previous_active = self.shared.active_session.lock().ok().and_then(|guard| *guard);
-        let active = active_session_after_pane_reconcile(
-            previous_active,
-            previous_active.is_some_and(|session_id| live.contains(&session_id)),
-            self.shell.focused_session(cx).filter(|session_id| live.contains(session_id)),
-        );
-        if active != previous_active
-            && let Ok(mut guard) = self.shared.active_session.lock()
-        {
-            *guard = active;
-        }
+        // This is where the reader's attach intent becomes the view's focus.
+        // An attached region's last tab posts a clear before this pass
+        // collapses that region. Take up the surviving focused pane now; a
+        // still-open active tab is preserved because it may be waiting for the
+        // adoption pass immediately below.
+        let shell_focus =
+            self.shell.focused_session(cx).filter(|session_id| live.contains(session_id));
+        let active = self.shared.focus.settle(|current| {
+            active_session_after_pane_reconcile(
+                current,
+                current.is_some_and(|session_id| live.contains(&session_id)),
+                shell_focus,
+            )
+        });
         // A replay queues every pane and `active` is the newest `SessionCreated`.
         // Let `fill_pending_panes` pair the FIFO launches and panes instead.
         if let Some(session_id) =
             tab_adoption_candidate(self.restore.replaying, active, &self.shell.assigned_sessions())
         {
-            // A split queued the pane that asked for this session; anything
-            // else (a new tab, a reattach, a refocus after an exit) belongs in
-            // the pane the user is looking at.
-            if let Some(pane) = self.shell.take_pending_for(session_id, cx) {
-                self.adopt_session(pane, session_id, cx);
-                self.follow_session_to_region(pane, session_id, cx);
-                changed = true;
-            } else if let Some((_, pane)) = self.tab_adoption_pane(session_id, cx) {
-                self.adopt_session(pane, session_id, cx);
-                self.follow_session_to_region(pane, session_id, cx);
-                changed = true;
-            }
+            changed |= self.adopt_unplaced_session(session_id, cx);
         }
+        changed |= self.adopt_arrivals(cx);
         if let Ok(tabs) = self.shared.tabs.lock() {
             changed |= self.shell.sync_tabs(&tabs, cx);
         }
@@ -9001,6 +8990,62 @@ impl TerminalView {
             self.publish_pane_sizes(cx);
             self.report_workspace_tree(cx);
         }
+    }
+
+    /// Give a session that has no pane anywhere the pane it belongs in,
+    /// reporting whether one took it.
+    ///
+    /// A split queued the pane that asked for this session; anything else (a
+    /// new tab, a reattach, a refocus after an exit) belongs in its own
+    /// region's focused pane ([`Self::tab_adoption_pane`]).
+    fn adopt_unplaced_session(&mut self, session_id: SessionId, cx: &mut Context<Self>) -> bool {
+        let pane = self
+            .shell
+            .take_pending_for(session_id, cx)
+            .or_else(|| self.tab_adoption_pane(session_id, cx).map(|(_, pane)| pane));
+        let Some(pane) = pane else { return false };
+        self.adopt_session(pane, session_id, cx);
+        self.follow_session_to_region(pane, session_id, cx);
+        true
+    }
+
+    /// Whether the strip still files `session_id` under some workspace.
+    fn has_tab(&self, session_id: SessionId) -> bool {
+        self.shared.tabs.lock().is_ok_and(|tabs| tabs.workspace_of(session_id).is_some())
+    }
+
+    /// Place the sessions the reader attached that this window did not ask
+    /// for: a peer's tab in a shared window, a session another client created.
+    ///
+    /// Each takes a pane like any tab, but it takes the keyboard only when
+    /// that pane is the one the window focuses. Routing it through the
+    /// focused session instead, as the reader once did, sent keystrokes to a
+    /// session in a region the user was not in while the focus ring stayed
+    /// put. A live tab no pane could take yet is filed again for the next
+    /// pass; a replay pairs its own answers and leaves the rest to the strip.
+    fn adopt_arrivals(&mut self, cx: &mut Context<Self>) -> bool {
+        let mut changed = false;
+        for arrival in self.shared.focus.take_arrivals() {
+            let assigned = self.shell.assigned_sessions();
+            if tab_adoption_candidate(self.restore.replaying, Some(arrival), &assigned).is_some() {
+                changed |= self.adopt_arrival(arrival, cx);
+            }
+        }
+        changed
+    }
+
+    /// One arrival of [`Self::adopt_arrivals`], reporting whether a pane took it.
+    fn adopt_arrival(&mut self, session_id: SessionId, cx: &mut Context<Self>) -> bool {
+        if !self.adopt_unplaced_session(session_id, cx) {
+            if self.has_tab(session_id) {
+                self.shared.focus.arrived(session_id);
+            }
+            return false;
+        }
+        if self.shell.focused_session(cx) == Some(session_id) {
+            self.shared.focus.set_focused(Some(session_id));
+        }
+        true
     }
 
     /// Hand each empty pane the session of the tab whose tree it belongs to.
@@ -9599,7 +9644,7 @@ impl TerminalView {
             })
         });
         // Find searches only the focused pane's scrollback
-        // (`send_search_request` targets `shared.active_session`), so the
+        // (`send_search_request` targets `shared.focus`), so the
         // overlay mounts here rather than on the window root: `grid_slot` is
         // the one rect that is both the searched pane's own bounds and
         // already excludes the prompt strip.
@@ -12906,8 +12951,7 @@ impl TerminalView {
         if query.is_empty() {
             return;
         }
-        let Some(session_id) = self.shared.active_session.lock().ok().and_then(|guard| *guard)
-        else {
+        let Some(session_id) = self.shared.focus.current() else {
             tracing::debug!("find query typed with no attached pane; nothing to search");
             return;
         };
@@ -12934,8 +12978,7 @@ impl TerminalView {
     /// Best-effort: the server drops the same snapshot on the session's next
     /// output, so a dropped release costs memory until then and nothing else.
     fn send_search_closed(&self) {
-        let Some(session_id) = self.shared.active_session.lock().ok().and_then(|guard| *guard)
-        else {
+        let Some(session_id) = self.shared.focus.current() else {
             return;
         };
         if let Err(error) = self.sink.search_closed(session_id) {
@@ -13211,10 +13254,8 @@ impl TerminalView {
         let scroll_pin_enabled = terminal_config.scroll.scroll_pin;
         let ai_provider_enabled = self
             .shared
-            .active_session
-            .lock()
-            .ok()
-            .and_then(|guard| *guard)
+            .focus
+            .current()
             .and_then(|session_id| {
                 let ai = self.shared.ai.lock().ok()?;
                 ai.tracker.provider_for_session(session_id)
@@ -13594,13 +13635,11 @@ impl TerminalView {
     /// The `\(path)` / `\(user)` / `\(host)` values a smart-selection action
     /// parameter interpolates against, read from the server-reported chrome.
     fn action_expansion_values(&self) -> ActionExpansionValues {
-        let cwd = self.shared.active_session.lock().ok().and_then(|guard| *guard).and_then(
-            |session_id| {
-                let metadata = self.shared.chrome_metadata.lock().ok()?;
-                let cwd = metadata.session(session_id)?.cwd.as_ref()?;
-                Some(cwd.to_string_lossy().into_owned())
-            },
-        );
+        let cwd = self.shared.focus.current().and_then(|session_id| {
+            let metadata = self.shared.chrome_metadata.lock().ok()?;
+            let cwd = metadata.session(session_id)?.cwd.as_ref()?;
+            Some(cwd.to_string_lossy().into_owned())
+        });
         ActionExpansionValues {
             cwd,
             user: std::env::var("USER").unwrap_or_default(),
@@ -14180,8 +14219,7 @@ impl TerminalView {
         let Some(bytes) = bytes else { return };
 
         tracing::debug!(key = %event.keystroke.key, "encoding a keystroke for the PTY");
-        if let Some(session_id) =
-            self.shared.active_session.lock().ok().and_then(|session| *session)
+        if let Some(session_id) = self.shared.focus.current()
             && let Ok(mut ai) = self.shared.ai.lock()
         {
             ai.tracker.clear_attention_states(session_id);
@@ -14341,7 +14379,7 @@ impl TerminalView {
 
     /// Enqueue already-encoded bytes for the attached pane.
     fn send_key_bytes(&self, bytes: Vec<u8>) {
-        let session_id = self.shared.active_session.lock().ok().and_then(|guard| *guard);
+        let session_id = self.shared.focus.current();
         let Some(session_id) = session_id else {
             return;
         };
@@ -14384,7 +14422,7 @@ impl TerminalView {
             .lock()
             .map(|tabs| tabs.entries().map(|entry| entry.session_id).collect())
             .unwrap_or_default();
-        let focused = self.shared.active_session.lock().ok().and_then(|guard| *guard);
+        let focused = self.shared.focus.current();
         scribe_common::perf_probe::record_sessions(sessions, focused);
     }
 }
@@ -14774,7 +14812,7 @@ impl TerminalView {
         left_budget_cols: usize,
     ) -> status_bar::StatusBarModel {
         let connected = self.shared.connected.load(Ordering::Acquire);
-        let active_session = self.shared.active_session.lock().ok().and_then(|guard| *guard);
+        let active_session = self.shared.focus.current();
         // The tab strip is the only place the window's live session count and
         // the attached pane's workspace are both known, and it is a different
         // lock from the metadata store, so resolve the count and the id (a
@@ -16740,7 +16778,7 @@ fn prepare_window_backend(
         panes: Arc::new(Mutex::new(PaneGrids::new(usize::from(COLUMNS), usize::from(ROWS)))),
         attached: Arc::new(Mutex::new(HashSet::new())),
         generation: Arc::new(RedrawSignal::default()),
-        active_session: Arc::new(Mutex::new(None)),
+        focus: SessionFocus::default(),
         focused_size: Arc::new(Mutex::new(terminal_size)),
         tabs: Arc::new(Mutex::new(TabSessions::new())),
         connected: Arc::new(AtomicBool::new(false)),
@@ -20102,9 +20140,7 @@ fn on_session_exited(
         SessionExitFocus::Preserve => {}
         SessionExitFocus::Refocus(next) => attach_session(ctx, next)?,
         SessionExitFocus::Clear => {
-            if let Ok(mut active) = ctx.shared.active_session.lock() {
-                *active = None;
-            }
+            ctx.shared.focus.post(AttachIntent::Clear);
         }
     }
     if existed && Some(session_id) == attached {
@@ -20348,7 +20384,7 @@ where
         // The focused tab is shared state: the view moves it for `next_tab` /
         // `select_tab_N`, so output gating reads it fresh on every message
         // rather than caching a local `attached`.
-        let attached = ctx.shared.active_session.lock().ok().and_then(|guard| *guard);
+        let attached = ctx.shared.focus.current();
         dispatch_server_message(message, &ctx, &mut registry, attached, first_session_list).await?;
         if is_session_list && first_session_list {
             first_session_list = false;
@@ -20765,7 +20801,7 @@ fn on_session_list(
         seed_ai_chrome_from_session_list(ctx, sessions);
         reattach_visible_sessions(ctx, sessions)?;
     }
-    let attached = ctx.shared.active_session.lock().ok().and_then(|guard| *guard);
+    let attached = ctx.shared.focus.current();
     sync_tab_strip(ctx, sessions, attached)?;
     request_initial_session(ctx, sessions.len(), first_on_connection)
 }
@@ -22123,8 +22159,16 @@ fn open_created_tab(
             report_created_session_completion(completion, session_id);
         }
         // An attach echo claims no create; the session is one this client did
-        // not ask for and has to attach to explicitly.
-        Some(PendingCreate::Pane(_)) | None => attach_session(ctx, session_id)?,
+        // not ask for and has to attach to explicitly. It is filed as an
+        // arrival rather than as the session to type into: the reader cannot
+        // see whether its region is the one the user is in.
+        Some(PendingCreate::Pane(_)) | None => {
+            announce_attach(ctx, session_id)?;
+            if let Ok(mut attached) = ctx.shared.attached.lock() {
+                attached.insert(session_id);
+            }
+            ctx.shared.focus.arrived(session_id);
+        }
     }
     // The tab strip is pixels only; log the insert so a scripted E2E can prove
     // a split's session never reached this path.
@@ -22202,6 +22246,13 @@ fn tab_entry_for(info: &SessionInfo) -> TabEntry {
 /// a subscription for an unattached session, which the shared ordered writer
 /// channel makes impossible by construction.
 fn attach_session(ctx: &ReaderCtx, session_id: SessionId) -> Result<(), String> {
+    announce_attach(ctx, session_id)?;
+    adopt_attached_session(ctx, session_id);
+    Ok(())
+}
+
+/// The wire half of [`attach_session`]: attach, announce the grid, subscribe.
+fn announce_attach(ctx: &ReaderCtx, session_id: SessionId) -> Result<(), String> {
     // Logged because "the client is
     // showing a live pane" is the readiness gate the visual E2E rig waits on
     // before it drives the window; a screenshot cannot tell an unattached
@@ -22244,9 +22295,7 @@ fn attach_session(ctx: &ReaderCtx, session_id: SessionId) -> Result<(), String> 
     } else if let Ok(mut deferred) = ctx.shared.deferred_grids.lock() {
         deferred.push(session_id);
     }
-    ctx.sink.subscribe(vec![session_id]).map_err(|error| error.to_string())?;
-    adopt_attached_session(ctx, session_id);
-    Ok(())
+    ctx.sink.subscribe(vec![session_id]).map_err(|error| error.to_string())
 }
 
 /// Take up a session the server attached on this client's behalf.
@@ -22276,9 +22325,7 @@ fn adopt_attached_session(ctx: &ReaderCtx, session_id: SessionId) {
     if let Ok(mut attached) = ctx.shared.attached.lock() {
         attached.insert(session_id);
     }
-    if let Ok(mut guard) = ctx.shared.active_session.lock() {
-        *guard = Some(session_id);
-    }
+    ctx.shared.focus.post(AttachIntent::Show(session_id));
 }
 
 /// Preserve pane order without requesting another bulk replay over a slow link.
@@ -22441,7 +22488,7 @@ mod tests {
         let mut backend = suspend_test_backend();
         let shared = backend.shared.clone();
         let session = SessionId::new();
-        *shared.active_session.lock().unwrap() = Some(session);
+        shared.focus.post(AttachIntent::Show(session));
         shared.generation.visible.lock().unwrap().insert(session);
         let window = suspend_test_window(cx, &backend);
         window
@@ -22500,7 +22547,7 @@ mod tests {
         let shell = SessionId::new();
         let workspace = WorkspaceId::new();
         shared.tabs.lock().unwrap().insert_active(TabEntry::new(session, workspace, "bash".into()));
-        *shared.active_session.lock().unwrap() = Some(session);
+        shared.focus.post(AttachIntent::Show(session));
         shared.ai_launch_origin.lock().unwrap().insert(session, true);
         let window = suspend_test_window(cx, &backend);
         window.update(cx, |probe, window, cx| probe.0.update(cx, |view, cx| {
@@ -22510,7 +22557,7 @@ mod tests {
                     let pane = view.pane_for(focused).unwrap();
                     pane.with_terminal(|terminal| terminal.feed_output(if kitty { b"\x1b[>3u" } else { b"\x1b[<u" }));
                 }
-                *shared.active_session.lock().unwrap() = Some(session);
+                shared.focus.post(AttachIntent::Show(session));
                 assert_eq!(view.focused_terminal_mode().kitty.report_event_types(), kitty);
                 let before = shared.tabs.lock().unwrap().live_session_ids();
                 let mut event = key_down("z", ctrl);
@@ -22520,7 +22567,7 @@ mod tests {
                 assert!(backend.ipc.out_rx.try_recv().is_none(), "protected press/repeat emitted IPC");
                 assert_eq!(shared.tabs.lock().unwrap().live_session_ids(), before);
                 assert_eq!(view.focused_session(), Some(session));
-                *shared.active_session.lock().unwrap() = Some(shell);
+                shared.focus.post(AttachIntent::Show(shell));
                 view.on_key_up(&KeyUpEvent { keystroke: key_down("z", gpui::Modifiers::default()).keystroke });
                 assert!(backend.ipc.out_rx.try_recv().is_none(), "paired release leaked after focus/modifier change");
                 assert!(!view.swallowed_suspend_z);
@@ -22544,7 +22591,7 @@ mod tests {
             WorkspaceId::new(),
             "bash".into(),
         ));
-        *shared.active_session.lock().unwrap() = Some(session);
+        shared.focus.post(AttachIntent::Show(session));
         let window = suspend_test_window(cx, &backend);
         window.update(cx, |probe, window, cx| probe.0.update(cx, |view, cx| {
             let ctrl = gpui::Modifiers { control: true, ..Default::default() };
@@ -22601,7 +22648,7 @@ mod tests {
             WorkspaceId::new(),
             "bash".into(),
         ));
-        *shared.active_session.lock().unwrap() = Some(session);
+        shared.focus.post(AttachIntent::Show(session));
         session
     }
 
@@ -23895,7 +23942,7 @@ mod tests {
             exchange.workspace,
             "bash".into(),
         ));
-        *exchange.ctx.shared.active_session.lock().unwrap() = Some(session);
+        exchange.ctx.shared.focus.post(AttachIntent::Show(session));
         let window = suspend_test_window(cx, &exchange.backend);
         with_view(window, cx, |view, cx| {
             view.sync_tabs(cx);
@@ -23947,6 +23994,171 @@ mod tests {
         assert!(!waiting);
     }
 
+    /// A window with two regions: the first holds the tabs `hidden` and
+    /// `shown`, the second holds `focused` and has the window's focus.
+    struct TwoRegionFocus {
+        exchange: CreateExchange,
+        window: WindowHandle<SuspendRouterProbe>,
+        runtime: tokio::runtime::Runtime,
+        hidden: SessionId,
+        shown: SessionId,
+        focused: SessionId,
+    }
+
+    impl TwoRegionFocus {
+        fn new(cx: &mut gpui::TestAppContext) -> Self {
+            let runtime =
+                tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+            let mut exchange = CreateExchange::new();
+            let [hidden, shown] = std::array::from_fn(|_| SessionId::new());
+            for session in [hidden, shown] {
+                exchange.ctx.shared.tabs.lock().unwrap().insert_active(TabEntry::new(
+                    session,
+                    exchange.workspace,
+                    "bash".into(),
+                ));
+            }
+            exchange.ctx.shared.focus.post(AttachIntent::Show(shown));
+            let window = suspend_test_window(cx, &exchange.backend);
+            with_view(window, cx, |view, cx| {
+                view.sync_tabs(cx);
+                view.reconcile_panes(cx);
+                view.split_workspace(SplitDirection::Horizontal, cx);
+            });
+            let ids = drain_create_launch_ids(&mut exchange.backend);
+            let [seed] = ids.as_slice() else { panic!("expected the seed's create, got {ids:?}") };
+            runtime.block_on(exchange.dispatch(ServerMessage::WorkspaceInfo {
+                workspace_id: WorkspaceId::new(),
+                name: None,
+                accent_color: "#a78bfa".into(),
+                split_direction: None,
+                project_root: None,
+            }));
+            let focused = runtime.block_on(exchange.answer(Some(seed)));
+            let rig = Self { exchange, window, runtime, hidden, shown, focused };
+            assert_eq!(rig.settle(cx), (Some(focused), Some(focused)), "the new region has focus");
+            rig
+        }
+
+        /// Hand the reader one message the way [`run_reader`] does: with the
+        /// focused session it reads off the shared state for that message.
+        fn receive(&mut self, message: ServerMessage) {
+            let attached = self.exchange.ctx.shared.focus.current();
+            self.runtime
+                .block_on(dispatch_server_message(
+                    message,
+                    &self.exchange.ctx,
+                    &mut self.exchange.registry,
+                    attached,
+                    false,
+                ))
+                .unwrap();
+        }
+
+        fn exit(&mut self, session_id: SessionId) {
+            self.receive(ServerMessage::SessionExited {
+                session_id,
+                exit_code: Some(0),
+                signal: None,
+            });
+        }
+
+        /// A session this window never asked for appears in `workspace_id`.
+        fn arrive(&mut self, workspace_id: WorkspaceId) -> SessionId {
+            let session_id = SessionId::new();
+            self.receive(ServerMessage::SessionCreated {
+                session_id,
+                workspace_id,
+                shell_name: "bash".into(),
+                ai_launch_origin: None,
+                create_launch_id: None,
+            });
+            session_id
+        }
+
+        /// What the reader and a key press see before the next frame.
+        fn typed_into(&self) -> Option<SessionId> {
+            self.exchange.ctx.shared.focus.current()
+        }
+
+        /// Run one reconcile pass; report the session keys reach and the
+        /// session in the pane the shell focuses.
+        fn settle(&self, cx: &mut gpui::TestAppContext) -> (Option<SessionId>, Option<SessionId>) {
+            with_view(self.window, cx, |view, cx| {
+                view.reconcile_panes(cx);
+                (view.focused_session(), view.shell.focused_session(cx))
+            })
+        }
+
+        fn shown_sessions(&self, cx: &mut gpui::TestAppContext) -> HashSet<SessionId> {
+            with_view(self.window, cx, |view, cx| view.shell.shown_sessions(cx))
+        }
+    }
+
+    #[gpui::test]
+    fn a_background_region_exit_leaves_the_focused_session_alone(cx: &mut gpui::TestAppContext) {
+        let mut rig = TwoRegionFocus::new(cx);
+        let (hidden, shown, focused) = (rig.hidden, rig.shown, rig.focused);
+
+        // The unfocused region's shown tab exits and its sibling takes over.
+        rig.exit(shown);
+        assert_eq!(rig.typed_into(), Some(focused), "the reader moved focus for a background exit");
+        assert_eq!(rig.settle(cx), (Some(focused), Some(focused)));
+        assert_eq!(rig.shown_sessions(cx), [hidden, focused].into_iter().collect());
+
+        // Its last tab exits too: the region collapses and focus still holds.
+        rig.exit(hidden);
+        assert_eq!(rig.typed_into(), Some(focused));
+        assert_eq!(rig.settle(cx), (Some(focused), Some(focused)));
+        assert_eq!(rig.shown_sessions(cx), [focused].into_iter().collect());
+        let regions = with_view(rig.window, cx, |view, cx| view.shell.region_count(cx));
+        assert_eq!(regions, 1, "a tabless region collapses");
+    }
+
+    #[gpui::test]
+    fn the_focused_regions_exit_refocuses_and_then_falls_back(cx: &mut gpui::TestAppContext) {
+        let mut rig = TwoRegionFocus::new(cx);
+        let (hidden, shown, focused) = (rig.hidden, rig.shown, rig.focused);
+
+        // The focused region's only tab exits: the reader posts a clear, so a
+        // key pressed before the next frame reaches nothing, and the view then
+        // takes up the pane that survives the region's collapse.
+        rig.exit(focused);
+        assert_eq!(rig.typed_into(), None);
+        assert_eq!(rig.settle(cx), (Some(shown), Some(shown)));
+
+        // Now the focused region's shown tab exits with a sibling behind it:
+        // the reader's attach answers at once and the view settles onto it.
+        rig.exit(shown);
+        assert_eq!(rig.typed_into(), Some(hidden), "the reader sees its own refocus");
+        assert_eq!(rig.settle(cx), (Some(hidden), Some(hidden)));
+        assert_eq!(rig.settle(cx), (Some(hidden), Some(hidden)), "nothing is re-applied");
+    }
+
+    /// The reader used to make every attached session the one typed into. A
+    /// tab another client opened in a region the user was not in then took
+    /// the keystrokes while the focus ring stayed where it was.
+    #[gpui::test]
+    fn a_session_nobody_asked_for_takes_a_pane_but_not_the_keyboard(cx: &mut gpui::TestAppContext) {
+        let mut rig = TwoRegionFocus::new(cx);
+        let (shown, focused) = (rig.shown, rig.focused);
+
+        let elsewhere = rig.arrive(rig.exchange.workspace);
+        assert_eq!(rig.typed_into(), Some(focused), "the reader moved the keyboard");
+        assert_eq!(rig.settle(cx), (Some(focused), Some(focused)));
+        assert_eq!(rig.settle(cx), (Some(focused), Some(focused)), "and it stays put");
+        let on_screen = rig.shown_sessions(cx);
+        assert!(on_screen.contains(&elsewhere), "the arrival got no pane");
+        assert!(!on_screen.contains(&shown), "its region still shows the tab it replaced");
+
+        // In the region the user is in, it takes the focused pane, so it is
+        // what the user now sees and types into.
+        let here = with_view(rig.window, cx, |view, cx| view.shell.focused_workspace_id(cx));
+        let beside = rig.arrive(here);
+        assert_eq!(rig.typed_into(), Some(focused), "not before the view has placed it");
+        assert_eq!(rig.settle(cx), (Some(beside), Some(beside)));
+    }
+
     /// A window showing one tab whose region has been split once in
     /// `direction`, so it has two regions.
     fn two_region_window(
@@ -23960,7 +24172,7 @@ mod tests {
             exchange.workspace,
             "bash".into(),
         ));
-        *exchange.ctx.shared.active_session.lock().unwrap() = Some(session);
+        exchange.ctx.shared.focus.post(AttachIntent::Show(session));
         let window = suspend_test_window(cx, &exchange.backend);
         with_view(window, cx, |view, cx| {
             view.sync_tabs(cx);
@@ -24359,7 +24571,7 @@ mod tests {
             exchange.workspace,
             "bash".into(),
         ));
-        *exchange.ctx.shared.active_session.lock().unwrap() = Some(session);
+        exchange.ctx.shared.focus.post(AttachIntent::Show(session));
         let window = suspend_test_window(cx, &exchange.backend);
         window
             .update(cx, |probe, _, cx| {
@@ -24808,7 +25020,7 @@ mod tests {
         while backend.ipc.out_rx.try_recv().is_some() {}
         window.update(cx, |probe, window, cx| probe.0.update(cx, |view, cx| {
             for (session, protected) in [(created, false), (known, true), (server_ai, true), (server_plain, false)] {
-                *ctx.shared.active_session.lock().unwrap() = Some(session);
+                ctx.shared.focus.post(AttachIntent::Show(session));
                 view.handle_root_key_down(&key_down("z", gpui::Modifiers { control: true, ..Default::default() }), window, cx);
                 let message = backend.ipc.out_rx.try_recv();
                 if protected { assert!(message.is_none()); }
@@ -25955,7 +26167,7 @@ mod tests {
             WorkspaceId::new(),
             "bash".into(),
         ));
-        *backend.shared.active_session.lock().unwrap() = Some(session);
+        backend.shared.focus.post(AttachIntent::Show(session));
         let window = suspend_test_window(cx, &backend);
         window
             .update(cx, |probe, _, cx| {
@@ -26518,7 +26730,7 @@ mod tests {
             WorkspaceId::new(),
             "bash".into(),
         ));
-        *backend.shared.active_session.lock().unwrap() = Some(session);
+        backend.shared.focus.post(AttachIntent::Show(session));
         let window = suspend_test_window(cx, &backend);
         let _observer = window
             .update(cx, |probe, _, cx| {
@@ -26599,7 +26811,7 @@ mod tests {
             WorkspaceId::new(),
             "bash".into(),
         ));
-        *backend.shared.active_session.lock().unwrap() = Some(session);
+        backend.shared.focus.post(AttachIntent::Show(session));
         backend.shared.share.lock().unwrap().apply_roster(ShareState {
             window_id: WindowId::new(),
             participants: Vec::new(),
@@ -27277,7 +27489,7 @@ mod tests {
             set_cwd(id, cwd);
         }
         shared.tabs.lock().unwrap().show(c);
-        *shared.active_session.lock().unwrap() = Some(c);
+        shared.focus.post(AttachIntent::Show(c));
         window
             .update(cx, |probe, _, cx| {
                 probe.0.update(cx, |view, cx| {
@@ -27312,7 +27524,7 @@ mod tests {
                     view.sync_tabs(cx);
                     assert_eq!(order(view), [a, b, c, home]);
                     // Replay can acknowledge another pane after restoring focus.
-                    *shared.active_session.lock().unwrap() = Some(a);
+                    shared.focus.post(AttachIntent::Show(a));
                     assert_eq!(view.ai_tab_cwd(cx), Some("/fork/api".into()));
                     assert_eq!(shared.tabs.lock().unwrap().active_session_in(region), Some(c));
                     assert_eq!(view.shell.region_count(cx), 1);
