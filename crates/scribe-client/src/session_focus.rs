@@ -2,27 +2,22 @@
 //!
 //! Two facts used to share one `Option<SessionId>` behind a mutex: the session
 //! in the focused pane, which only the GPUI thread can know because only it
-//! sees pane focus, and "the reader attached this session and it needs a
-//! pane". Four call sites on two threads wrote that one pointer, so the rule
-//! "the reader never moves focus-derived state" was a convention.
+//! sees pane focus, and "the reader attached this session and wants it shown
+//! and typed into". Four call sites on two threads wrote that one pointer, so
+//! the rule "the reader never moves focus-derived state" was a convention.
 //!
 //! [`SessionFocus`] stores them apart, with one writer each. The view owns
 //! the focused session ([`SessionFocus::set_focused`],
 //! [`SessionFocus::settle`]). The reader can only ask: it posts an
-//! [`AttachIntent`] for a session that should take the keyboard
-//! ([`SessionFocus::post`]), and files a session nobody in this window asked
-//! for as an arrival ([`SessionFocus::arrived`]), which needs a pane and
-//! claims no focus. The view's reconcile pass is the one place either becomes
-//! layout or focus.
+//! [`AttachIntent`] ([`SessionFocus::post`]). The view's reconcile pass is
+//! the one place an intent becomes layout or focus.
 //!
 //! Until that pass runs, [`SessionFocus::current`] answers with the pending
 //! intent. That is deliberate, and it is what the single pointer did: the
 //! reader handles several messages per frame and must see its own earlier
 //! decision (`SessionCreated` then `SessionExited` for the same session has to
 //! refocus, not preserve), and a key pressed in that gap belongs to the tab the
-//! reader just attached rather than to the session that exited. An arrival
-//! never answers: the reader cannot know whether it lands in the region the
-//! user is typing in.
+//! reader just attached rather than to the session that exited.
 
 use std::sync::{Arc, Mutex};
 
@@ -43,8 +38,6 @@ struct State {
     focused: Option<SessionId>,
     /// The reader's newest decision the view has not settled yet.
     pending: Option<AttachIntent>,
-    /// Attached sessions this window did not ask for, not yet given a pane.
-    arrivals: Vec<SessionId>,
 }
 
 impl State {
@@ -85,20 +78,6 @@ impl SessionFocus {
         if let Ok(mut state) = self.0.lock() {
             state.pending = Some(intent);
         }
-    }
-
-    /// Reader only: `session` is attached and streaming, but this window did
-    /// not ask for it, so it needs a pane and must not take the keyboard from
-    /// wherever the user is.
-    pub fn arrived(&self, session: SessionId) {
-        if let Ok(mut state) = self.0.lock() {
-            state.arrivals.push(session);
-        }
-    }
-
-    /// View only: the arrivals filed since the last pass, oldest first.
-    pub fn take_arrivals(&self) -> Vec<SessionId> {
-        self.0.lock().map(|mut state| std::mem::take(&mut state.arrivals)).unwrap_or_default()
     }
 
     /// View only: fold the reader's pending intent into the focus.
@@ -152,18 +131,6 @@ mod tests {
         assert_eq!(focus.current(), Some(clicked));
         // Nothing is left over to re-apply on the next pass.
         assert_eq!(focus.settle(|current| current), Some(clicked));
-    }
-
-    #[test]
-    fn an_arrival_claims_no_focus_and_is_handed_over_once() {
-        let focus = SessionFocus::default();
-        let (typed_into, arrived) = (SessionId::new(), SessionId::new());
-        focus.set_focused(Some(typed_into));
-        focus.arrived(arrived);
-        assert_eq!(focus.current(), Some(typed_into), "an arrival took the keyboard");
-        assert_eq!(focus.settle(|current| current), Some(typed_into));
-        assert_eq!(focus.take_arrivals(), vec![arrived]);
-        assert!(focus.take_arrivals().is_empty());
     }
 
     #[test]

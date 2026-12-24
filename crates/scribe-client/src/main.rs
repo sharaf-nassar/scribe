@@ -9103,7 +9103,6 @@ impl TerminalView {
         ) {
             changed |= self.adopt_unplaced_session(session_id, cx);
         }
-        changed |= self.adopt_arrivals(cx);
         if let Ok(tabs) = self.shared.tabs.lock() {
             changed |= self.shell.sync_tabs(&tabs, cx);
         }
@@ -9129,48 +9128,6 @@ impl TerminalView {
         let Some(pane) = pane else { return false };
         self.adopt_session(pane, session_id, cx);
         self.follow_session_to_region(pane, session_id, cx);
-        true
-    }
-
-    /// Whether the strip still files `session_id` under some workspace.
-    fn has_tab(&self, session_id: SessionId) -> bool {
-        self.shared.tabs.lock().is_ok_and(|tabs| tabs.workspace_of(session_id).is_some())
-    }
-
-    /// Place the sessions the reader attached that this window did not ask
-    /// for: a peer's tab in a shared window, a session another client created.
-    ///
-    /// Each takes a pane like any tab, but it takes the keyboard only when
-    /// that pane is the one the window focuses. Routing it through the
-    /// focused session instead, as the reader once did, sent keystrokes to a
-    /// session in a region the user was not in while the focus ring stayed
-    /// put. A live tab no pane could take yet is filed again for the next
-    /// pass; a replay pairs its own answers and leaves the rest to the strip.
-    /// An arrival that exited before this pass has no tab and is dropped, so
-    /// it can never be handed a pane some other request queued.
-    fn adopt_arrivals(&mut self, cx: &mut Context<Self>) -> bool {
-        let mut changed = false;
-        for arrival in self.shared.focus.take_arrivals() {
-            let assigned = self.shell.assigned_sessions();
-            let unplaced =
-                tab_adoption_candidate(self.restore.is_replaying(), Some(arrival), &assigned);
-            if unplaced.is_some() && self.has_tab(arrival) {
-                changed |= self.adopt_arrival(arrival, cx);
-            }
-        }
-        changed
-    }
-
-    /// One live arrival of [`Self::adopt_arrivals`], reporting whether a pane
-    /// took it.
-    fn adopt_arrival(&mut self, session_id: SessionId, cx: &mut Context<Self>) -> bool {
-        if !self.adopt_unplaced_session(session_id, cx) {
-            self.shared.focus.arrived(session_id);
-            return false;
-        }
-        if self.shell.focused_session(cx) == Some(session_id) {
-            self.shared.focus.set_focused(Some(session_id));
-        }
         true
     }
 
@@ -22358,17 +22315,11 @@ fn open_created_tab(
             adopt_created_session(ctx, session_id)?;
             report_created_session_completion(completion, session_id);
         }
-        // An attach echo claims no create; the session is one this client did
-        // not ask for and has to attach to explicitly. It is filed as an
-        // arrival rather than as the session to type into: the reader cannot
-        // see whether its region is the one the user is in.
-        Some(PendingCreate::Pane(_)) | None => {
-            announce_attach(ctx, session_id)?;
-            if let Ok(mut attached) = ctx.shared.attached.lock() {
-                attached.insert(session_id);
-            }
-            ctx.shared.focus.arrived(session_id);
-        }
+        // Neither a create this window is waiting on nor a session it already
+        // lists. The server sends `SessionCreated` only to the connection that
+        // created or attached the session, so nothing reaches here today; if
+        // something does, the session is attached and shown like any new tab.
+        Some(PendingCreate::Pane(_)) | None => attach_session(ctx, session_id)?,
     }
     // The tab strip is pixels only; log the insert so a scripted E2E can prove
     // a split's session never reached this path.
@@ -22446,13 +22397,6 @@ fn tab_entry_for(info: &SessionInfo) -> TabEntry {
 /// a subscription for an unattached session, which the shared ordered writer
 /// channel makes impossible by construction.
 fn attach_session(ctx: &ReaderCtx, session_id: SessionId) -> Result<(), String> {
-    announce_attach(ctx, session_id)?;
-    adopt_attached_session(ctx, session_id);
-    Ok(())
-}
-
-/// The wire half of [`attach_session`]: attach, announce the grid, subscribe.
-fn announce_attach(ctx: &ReaderCtx, session_id: SessionId) -> Result<(), String> {
     // Logged because "the client is
     // showing a live pane" is the readiness gate the visual E2E rig waits on
     // before it drives the window; a screenshot cannot tell an unattached
@@ -22480,7 +22424,9 @@ fn announce_attach(ctx: &ReaderCtx, session_id: SessionId) -> Result<(), String>
         rows = pane.size.rows,
         "attaching to session"
     );
-    send_reader_attach(ctx, &[pane])
+    send_reader_attach(ctx, &[pane])?;
+    adopt_attached_session(ctx, session_id);
+    Ok(())
 }
 
 /// Take up a session the server attached on this client's behalf.
@@ -24344,35 +24290,16 @@ mod tests {
         });
     }
 
-    /// The reader used to make every attached session the one typed into. A
-    /// tab another client opened in a region the user was not in then took
-    /// the keystrokes while the focus ring stayed where it was.
+    /// No server flow sends a `SessionCreated` this window cannot pair with
+    /// a request or an attach. Should one arrive, it is attached and typed
+    /// into at once, like any tab the reader opens.
     #[gpui::test]
-    fn a_session_nobody_asked_for_takes_a_pane_but_not_the_keyboard(cx: &mut gpui::TestAppContext) {
+    fn an_unclaimed_session_is_attached_and_takes_the_keyboard(cx: &mut gpui::TestAppContext) {
         let mut rig = TwoRegionFocus::new(cx);
-        let (shown, focused) = (rig.shown, rig.focused);
-
-        let elsewhere = rig.arrive(rig.exchange.workspace);
-        assert_eq!(rig.typed_into(), Some(focused), "the reader moved the keyboard");
-        assert_eq!(rig.settle(cx), (Some(focused), Some(focused)));
-        assert_eq!(rig.settle(cx), (Some(focused), Some(focused)), "and it stays put");
-        let on_screen = rig.shown_sessions(cx);
-        assert!(on_screen.contains(&elsewhere), "the arrival got no pane");
-        assert!(!on_screen.contains(&shown), "its region still shows the tab it replaced");
-
-        // In the region the user is in, it takes the focused pane, so it is
-        // what the user now sees and types into.
         let here = with_view(rig.window, cx, |view, cx| view.shell.focused_workspace_id(cx));
-        let beside = rig.arrive(here);
-        assert_eq!(rig.typed_into(), Some(focused), "not before the view has placed it");
-        assert_eq!(rig.settle(cx), (Some(beside), Some(beside)));
-
-        // One that exits before the view has run is never placed at all.
-        let gone = rig.arrive(here);
-        rig.exit(gone);
-        assert_eq!(rig.settle(cx), (Some(beside), Some(beside)));
-        let assigned = with_view(rig.window, cx, |view, _| view.shell.assigned_sessions());
-        assert!(!assigned.contains(&gone), "a dead arrival was handed a pane");
+        let unclaimed = rig.arrive(here);
+        assert_eq!(rig.typed_into(), Some(unclaimed), "the reader's attach answers at once");
+        assert_eq!(rig.settle(cx), (Some(unclaimed), Some(unclaimed)));
     }
 
     /// A window showing one tab whose region has been split once in
