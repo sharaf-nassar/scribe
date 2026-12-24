@@ -380,3 +380,64 @@ async fn a_displaced_controllers_attach_in_flight_resizes_nothing() {
     );
     assert!(more.await.is_err(), "the displaced owner was sent more about the session");
 }
+
+/// A takeover while the displaced controller's exclusive attach is still
+/// queued. An exclusive attach replaces the session's whole sink set, so one
+/// that went ahead after the takeover would throw the new controller's sink
+/// out and put the displaced connection's in its place. The gate refuses it:
+/// the new controller's sink stays and the displaced connection gets none.
+// @lat: [[server#Server#Sessions#Detach and Reattach#An attach is authorized again when its sink goes in]]
+#[tokio::test]
+async fn a_displaced_controllers_queued_attach_leaves_the_new_controllers_sink() {
+    let fixture = transfer_fixture([None, None]).await;
+    let (server, window_id, id) =
+        (fixture.server.clone(), fixture.source_window, fixture.left_session);
+    let order = {
+        let sessions = server.live_sessions.read().await;
+        Arc::clone(&lock_sinks(&sessions[&id].handles.client_writer).replay_order)
+    };
+    let held = Arc::clone(&order).lock_owned().await;
+    let waiting = Arc::strong_count(&order);
+
+    let owner = Arc::clone(&fixture.writer);
+    let attach = tokio::spawn({
+        let server = server.clone();
+        async move {
+            let mut context = ClientDispatchContext {
+                server: &server,
+                writer: &owner,
+                window_id,
+                is_remote: false,
+            };
+            handle_attach_sessions(&[id], &[], &mut context).await;
+        }
+    });
+    timeout(LIMIT, async {
+        while Arc::strong_count(&order) == waiting {
+            tokio::time::sleep(Duration::from_millis(2)).await;
+        }
+    })
+    .await
+    .expect("the attach never reached its replay order");
+    tokio::time::sleep(Duration::from_millis(20)).await;
+
+    // The peer takes the window and is attached to the session.
+    let (peer, _peer_client) = ci_test_writer();
+    let take = HelloClaim {
+        requested_window_id: Some(window_id),
+        intent: ClaimIntent::Takeover,
+        terminal_images: TerminalImageCapabilities::default(),
+        controller: &ControllerIdentity::Remote { device_name: "peer".to_owned() },
+    };
+    assert_eq!(handle_client_hello(take, &server, &peer).await, window_id);
+    attach_sole_sink(&server.live_sessions.read().await[&id], &peer);
+
+    drop(held);
+    timeout(LIMIT, attach).await.expect("the attach never finished").unwrap();
+
+    assert!(
+        session_attached(&server.live_sessions, id, &peer).await,
+        "the controller lost its sink"
+    );
+    assert!(!has_sink(&server, id, &fixture.writer).await, "the displaced connection got a sink");
+}
