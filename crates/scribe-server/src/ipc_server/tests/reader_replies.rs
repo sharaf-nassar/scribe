@@ -461,3 +461,126 @@ async fn only_the_connection_a_clipboard_request_went_to_may_answer_it() {
     .await
     .expect("the host's clipboard never reached the program");
 }
+
+/// A shared-window fixture whose host advertises clipboard gating and whose
+/// left session prompts for clipboard reads.
+async fn prompting_for_reads() -> (TransferFixture, scribe_pty::async_fd::AsyncPtyFd) {
+    let fixture = transfer_fixture([None, None]).await;
+    fixture.writer.queue().set_capability(Cap::ClipboardGating, true);
+    let (_writer, program) = program(&fixture).await;
+    let sessions = fixture.server.live_sessions.read().await;
+    let policy = scribe_common::config::ClipboardPolicyConfig {
+        read_mode: scribe_common::config::ClipboardMode::Prompt,
+        ..scribe_common::config::ClipboardPolicyConfig::default()
+    };
+    let refresh = ClipboardCommand::RefreshPolicy { policy };
+    assert!(sessions[&fixture.left_session].clipboard_command_tx.send(refresh).is_ok());
+    drop(sessions);
+    (fixture, program)
+}
+
+fn clipboard_read_prompted(frame: &ServerMessage) -> Option<scribe_common::protocol::PromptId> {
+    match frame {
+        ServerMessage::ClipboardPromptRequest {
+            request_id,
+            op: scribe_common::protocol::ClipboardOp::Read,
+            ..
+        } => Some(*request_id),
+        _ => None,
+    }
+}
+
+/// Read the program's side until it holds `wanted` OSC 52 replies, and
+/// require every one of them to be empty.
+async fn expect_empty_clipboard_replies(
+    program: &mut scribe_pty::async_fd::AsyncPtyFd,
+    wanted: usize,
+) {
+    const HEAD: &[u8] = b"\x1b]52;c;";
+    let mut told = Vec::new();
+    let heads = |bytes: &[u8]| bytes.windows(HEAD.len()).filter(|window| *window == HEAD).count();
+    timeout(LIMIT, async {
+        // A reply is its head and then a terminator, BEL or ESC \.
+        while heads(&told) < wanted || told.ends_with(HEAD) {
+            let mut chunk = [0u8; 64];
+            let len = program.read(&mut chunk).await.unwrap();
+            told.extend_from_slice(chunk.get(..len).unwrap());
+        }
+    })
+    .await
+    .expect("the program was left waiting for its clipboard reply");
+    for (at, _) in told.windows(HEAD.len()).enumerate().filter(|(_, window)| *window == HEAD) {
+        let after = told.get(at + HEAD.len()).copied();
+        assert!(matches!(after, Some(0x07 | 0x1b)), "a reply carried text: {told:?}");
+    }
+}
+
+/// A prompt is answerable only by the connection it was sent to, so when
+/// that connection goes the prompt has to end with it. It used to stay
+/// pending until the session did: every later read was deferred behind it
+/// and its program left waiting, which for that session was the end of
+/// clipboard reads. Now the prompt, and what was deferred behind it, is
+/// denied, and the next request asks whoever controls the window then.
+// @lat: [[server#Sessions#Clipboard Gating#Only the addressee answers]]
+#[tokio::test]
+async fn a_clipboard_prompt_ends_when_the_connection_it_was_sent_to_leaves() {
+    let (mut fixture, mut program) = prompting_for_reads().await;
+    let mut frames = host_frames(&mut fixture);
+    let (server, window, id) =
+        (fixture.server.clone(), fixture.source_window, fixture.left_session);
+
+    // Two reads: the first raises the prompt, the second waits behind it.
+    program.write_all(b"\x1b]52;c;?\x07\x1b]52;c;?\x07").await.unwrap();
+    frame_within(&mut frames, LIMIT, clipboard_read_prompted).await.expect("the host was asked");
+    assert_eq!(frame_within(&mut frames, SILENCE, clipboard_read_prompted).await, None);
+
+    detach_client_window(window, &server, &fixture.writer, false).await;
+    expect_empty_clipboard_replies(&mut program, 2).await;
+
+    // Another connection takes the unconnected window and attaches.
+    let (next, mut next_client) = ci_test_writer();
+    next.queue().set_capability(Cap::ClipboardGating, true);
+    let claim = HelloClaim {
+        requested_window_id: Some(window),
+        intent: ClaimIntent::Plain,
+        terminal_images: TerminalImageCapabilities::default(),
+        controller: &ControllerIdentity::Local,
+    };
+    assert_eq!(handle_client_hello(claim, &server, &next).await, window);
+    attach_sole_sink(&server.live_sessions.read().await[&id], &next);
+    program.write_all(b"\x1b]52;c;?\x07").await.unwrap();
+    let asked = async {
+        while clipboard_read_prompted(&read_message(&mut next_client).await.unwrap()).is_none() {}
+    };
+    timeout(LIMIT, asked).await.expect("the new controller was not asked");
+}
+
+/// A clipboard read that is allowed when its window has nobody to ask is
+/// answered empty at once, as any headless read is. It used to be parked for
+/// a reply nobody had been asked for.
+// @lat: [[server#Sessions#Clipboard Gating#Only the addressee answers]]
+#[tokio::test]
+async fn a_clipboard_read_with_nobody_to_ask_is_answered_empty() {
+    let (mut fixture, mut program) = prompting_for_reads().await;
+    let mut frames = host_frames(&mut fixture);
+    let server = fixture.server.clone();
+
+    program.write_all(b"\x1b]52;c;?\x07").await.unwrap();
+    let prompt = frame_within(&mut frames, LIMIT, clipboard_read_prompted)
+        .await
+        .expect("the host was asked");
+
+    // The window loses its share between the prompt and the host's answer,
+    // which reaches the reader all the same.
+    server.window_shares.write().await.remove(&fixture.source_window);
+    let allow = ClipboardCommand::PromptResponse {
+        request_id: prompt,
+        decision: scribe_common::protocol::ClipboardDecision::AllowOnce,
+        from: Arc::clone(&fixture.writer),
+    };
+    let sessions = server.live_sessions.read().await;
+    assert!(sessions[&fixture.left_session].clipboard_command_tx.send(allow).is_ok());
+    drop(sessions);
+
+    expect_empty_clipboard_replies(&mut program, 1).await;
+}
