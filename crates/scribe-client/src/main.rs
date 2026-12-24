@@ -23367,6 +23367,7 @@ mod tests {
             workspace_transfer: granted,
             workspace_move: granted,
             tab_transfer: granted,
+            config_fallback: None,
         }
     }
 
@@ -24053,6 +24054,7 @@ mod tests {
                         workspace_transfer: false,
                         workspace_move: false,
                         tab_transfer: false,
+                        config_fallback: None,
                     }).await.unwrap();
                     write_message(&mut server, &ServerMessage::SessionList {
                         sessions, workspaces: vec![], workspace_tree: None,

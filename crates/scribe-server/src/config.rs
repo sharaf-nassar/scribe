@@ -1,4 +1,4 @@
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, PoisonError, RwLock};
 
 use tracing::{error, info, warn};
@@ -163,20 +163,60 @@ struct Applied {
 // @lat: [[server#Configuration#Current config]]
 pub struct CurrentConfig {
     applied: RwLock<Applied>,
+    /// The file this config is loaded from and reloaded from. `None` for a
+    /// config that was handed over already built, and when the platform has
+    /// no config directory: there is then nothing to re-read.
+    source: Option<PathBuf>,
+}
+
+/// Read one config file for the server.
+///
+/// The shared loader answers a missing file with the defaults, which is right
+/// for a file that was never written. A symlink whose target is gone reads as
+/// missing too, but there the user does have a config, somewhere this process
+/// cannot reach, and it may say deny where the defaults say allow. That case
+/// is an unusable file, not an absent one.
+fn read_config_file(path: &Path) -> Result<scribe_common::config::ScribeConfig, ScribeError> {
+    let target_missing =
+        std::fs::metadata(path).is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound);
+    if target_missing && std::fs::symlink_metadata(path).is_ok() {
+        return Err(ScribeError::ConfigError {
+            reason: format!("{} is a symlink to a file that does not exist", path.display()),
+        });
+    }
+    scribe_common::config::load_config_from(path)
 }
 
 impl CurrentConfig {
-    /// Own an already-built config.
+    /// Own an already-built config. There is no file behind it, so
+    /// [`Self::reload`] has nothing to re-read.
     #[must_use]
     pub fn new(config: ScribeConfig) -> Self {
-        Self { applied: RwLock::new(Applied { config: Arc::new(config), fallback_error: None }) }
+        Self {
+            applied: RwLock::new(Applied { config: Arc::new(config), fallback_error: None }),
+            source: None,
+        }
     }
 
     /// Read `config.toml` for a starting server. Never fails: see the type's
     /// own documentation for why a bad file must not stop the server.
     #[must_use]
     pub fn load_at_startup() -> Self {
-        Self::at_startup(scribe_common::config::load_config())
+        Self::load_from(scribe_common::app::current_config_dir().map(|dir| dir.join("config.toml")))
+    }
+
+    /// [`Self::load_at_startup`] for an explicit file, which every later
+    /// [`Self::reload`] reads again. With no file there is nothing to fail on
+    /// and the defaults apply.
+    pub(crate) fn load_from(source: Option<PathBuf>) -> Self {
+        let loaded = source.as_deref().map_or_else(
+            || {
+                info!("no config directory found, using defaults");
+                Ok(scribe_common::config::ScribeConfig::default())
+            },
+            read_config_file,
+        );
+        Self { source, ..Self::at_startup(loaded) }
     }
 
     /// [`Self::load_at_startup`] over an already-attempted load.
@@ -202,6 +242,7 @@ impl CurrentConfig {
                         config: Arc::new(ScribeConfig::fail_closed()),
                         fallback_error: Some(load_error.to_string()),
                     }),
+                    source: None,
                 }
             }
         }
@@ -235,13 +276,16 @@ impl CurrentConfig {
         }
     }
 
-    /// Re-read `config.toml` and make it the applied config.
+    /// Re-read `config.toml` and make it the applied config, returning it.
     ///
     /// On failure the applied config does not change and the error is returned
     /// for the caller to log: the server keeps running on what it last
-    /// applied, which after a failed startup is still the fallback.
-    pub fn reload(&self) -> Result<Arc<ScribeConfig>, ScribeError> {
-        self.replace_with(scribe_common::config::load_config())
+    /// applied, which after a failed startup is still the fallback. `Ok(None)`
+    /// means there is no file to re-read, so nothing changed and there is
+    /// nothing for the caller to apply.
+    pub fn reload(&self) -> Result<Option<Arc<ScribeConfig>>, ScribeError> {
+        let Some(path) = self.source.as_deref() else { return Ok(None) };
+        self.replace_with(read_config_file(path)).map(Some)
     }
 
     /// [`Self::reload`] over an already-attempted load, so the keep-on-failure
@@ -540,6 +584,104 @@ enabled = true
         assert!(current.replace_with(parsed("[terminal\n")).is_err());
         assert!(current.fallback_error().is_none());
         assert!(current.get().images_enabled, "the last applied config stays");
+    }
+
+    /// A scratch directory under the system temp dir, removed on drop.
+    struct ScratchDir(std::path::PathBuf);
+
+    impl ScratchDir {
+        fn new() -> Self {
+            static NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+            let n = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            let dir = std::env::temp_dir()
+                .join(format!("scribe-server-config-test-{}-{n}", std::process::id()));
+            std::fs::create_dir_all(&dir).expect("create scratch dir");
+            Self(dir)
+        }
+
+        fn config_path(&self) -> std::path::PathBuf {
+            self.0.join("config.toml")
+        }
+    }
+
+    impl Drop for ScratchDir {
+        fn drop(&mut self) {
+            drop(std::fs::remove_dir_all(&self.0));
+        }
+    }
+
+    /// Startup against real files. A file that is absent is the defaults; a
+    /// file that is there and loads is applied; and every way a file can be
+    /// there without being usable lands on the fallback instead of failing or
+    /// quietly meaning the defaults.
+    #[test]
+    fn startup_reads_the_real_file_and_never_fails_on_it() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let missing = ScratchDir::new();
+        let absent = CurrentConfig::load_from(Some(missing.config_path()));
+        assert!(absent.fallback_error().is_none(), "an absent file is not a failure");
+        assert_eq!(absent.get().scrollback_lines, ScribeConfig::default().scrollback_lines);
+
+        let valid = ScratchDir::new();
+        std::fs::write(valid.config_path(), "[terminal]\nscrollback_lines = 4242\n").unwrap();
+        let written = CurrentConfig::load_from(Some(valid.config_path()));
+        assert!(written.fallback_error().is_none());
+        assert_eq!(written.get().scrollback_lines, 4242);
+
+        let unparsable = ScratchDir::new();
+        std::fs::write(unparsable.config_path(), "[terminal\nscrollback_lines = \n").unwrap();
+        let broken = CurrentConfig::load_from(Some(unparsable.config_path()));
+        assert_fail_closed(&broken.get());
+        assert!(broken.fallback_error().expect("on the fallback").contains("parse error"));
+
+        let directory = ScratchDir::new();
+        std::fs::create_dir(directory.config_path()).unwrap();
+        let misplaced = CurrentConfig::load_from(Some(directory.config_path()));
+        assert_fail_closed(&misplaced.get());
+        assert!(misplaced.fallback_error().expect("on the fallback").contains("failed to read"));
+
+        let unreadable = ScratchDir::new();
+        std::fs::write(unreadable.config_path(), "[terminal]\nscrollback_lines = 7\n").unwrap();
+        std::fs::set_permissions(unreadable.config_path(), std::fs::Permissions::from_mode(0o000))
+            .unwrap();
+        // Root reads through the mode bits, so there the case cannot be made.
+        if std::fs::read_to_string(unreadable.config_path()).is_err() {
+            let locked = CurrentConfig::load_from(Some(unreadable.config_path()));
+            assert_fail_closed(&locked.get());
+            assert!(locked.fallback_error().is_some());
+        }
+
+        let none = CurrentConfig::load_from(None);
+        assert!(none.fallback_error().is_none(), "no config directory means the defaults");
+        assert!(matches!(none.reload(), Ok(None)), "and nothing to re-read");
+    }
+
+    /// A symlink whose target is gone reads as "not found", which for a plain
+    /// path means the permissive defaults. The user does have a config there,
+    /// just not one this process can reach, so it is an unusable file: the
+    /// fallback at startup, and the last applied config on a reload.
+    #[test]
+    fn a_dangling_symlink_is_an_unusable_file_not_an_absent_one() {
+        let scratch = ScratchDir::new();
+        let target = scratch.0.join("dotfiles-config.toml");
+        std::os::unix::fs::symlink(&target, scratch.config_path()).unwrap();
+
+        let started = CurrentConfig::load_from(Some(scratch.config_path()));
+        assert_fail_closed(&started.get());
+        assert!(started.fallback_error().expect("on the fallback").contains("symlink"));
+
+        // The target appears: the same path now loads, and the fallback ends.
+        std::fs::write(&target, "[terminal]\nscrollback_lines = 321\n").unwrap();
+        let applied = started.reload().expect("the link resolves").expect("there is a file");
+        assert_eq!(applied.scrollback_lines, 321);
+        assert!(started.fallback_error().is_none());
+
+        // The target goes away again: the reload fails and nothing is loosened.
+        std::fs::remove_file(&target).unwrap();
+        assert!(started.reload().is_err());
+        assert_eq!(started.get().scrollback_lines, 321, "the last applied config stays");
+        assert!(started.fallback_error().is_none(), "a failed reload is not a fallback");
     }
 
     #[test]

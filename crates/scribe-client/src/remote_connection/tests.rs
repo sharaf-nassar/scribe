@@ -259,6 +259,7 @@ fn welcome_frame(window: WindowId) -> ServerMessage {
         workspace_transfer: false,
         workspace_move: false,
         tab_transfer: false,
+        config_fallback: None,
     }
 }
 

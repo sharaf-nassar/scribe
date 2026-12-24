@@ -2615,6 +2615,7 @@ mod tests {
                 workspace_transfer: false,
                 workspace_move: false,
                 tab_transfer: false,
+                config_fallback: None,
             },
         )
         .await

@@ -283,3 +283,244 @@ async fn a_connection_made_with_images_off_latches_once_they_are_on() {
     let sharing = *lock_image_sharing(&sessions[&fixture.left_session].handles.image_sharing);
     assert_eq!(sharing.effective(), advertised);
 }
+
+const BROKEN: &str = "[terminal\nscrollback_lines = \n";
+const REPAIRED: &str = "[terminal]\nscrollback_lines = 4242\n";
+
+/// A `config.toml` in its own scratch directory, removed on drop.
+struct ConfigFile(PathBuf);
+
+impl ConfigFile {
+    fn new(content: &str) -> Self {
+        static NEXT: AtomicUsize = AtomicUsize::new(0);
+        let n = NEXT.fetch_add(1, Ordering::Relaxed);
+        let dir = std::env::temp_dir()
+            .join(format!("scribe-server-ipc-config-test-{}-{n}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("create scratch dir");
+        let file = Self(dir);
+        file.write(content);
+        file
+    }
+
+    fn path(&self) -> PathBuf {
+        self.0.join("config.toml")
+    }
+
+    fn write(&self, content: &str) {
+        std::fs::write(self.path(), content).expect("write config.toml");
+    }
+
+    /// The owner a server started against this file would hold.
+    fn loaded(&self) -> crate::config::CurrentConfig {
+        crate::config::CurrentConfig::load_from(Some(self.path()))
+    }
+}
+
+impl Drop for ConfigFile {
+    fn drop(&mut self) {
+        drop(std::fs::remove_dir_all(&self.0));
+    }
+}
+
+/// A full server state running on `config`, over the given window shares.
+fn server_on(config: crate::config::CurrentConfig, shares: WindowShares) -> IpcServerState {
+    IpcServerState {
+        config: Arc::new(config),
+        ..transfer_server_state(
+            Arc::new(RwLock::new(WorkspaceManager::new(Vec::new()))),
+            new_live_session_registry(),
+            shares,
+        )
+    }
+}
+
+fn hello(window_id: WindowId) -> ClientMessage {
+    ClientMessage::Hello {
+        window_id: Some(window_id),
+        clipboard_gating: true,
+        takeover: false,
+        join_window: false,
+        terminal_images: TerminalImageCapabilities::V1,
+        ci_run_bar: false,
+        pi_provider: false,
+        agent_api: false,
+        workspace_transfer: false,
+        workspace_move: false,
+        tab_transfer: false,
+        ai_background_wait: false,
+        lan_approval_dismiss: false,
+        binary_output: false,
+    }
+}
+
+/// Say `Hello` as `controller` on a fresh connection and return what the
+/// `Welcome` says about the config fallback.
+async fn welcome_notice_for(
+    server: &IpcServerState,
+    controller: &ControllerIdentity,
+) -> Option<String> {
+    let (writer, mut client) = ci_test_writer();
+    let attached_ids = Arc::default();
+    let conn = ConnState { server, writer: &writer, attached_ids: &attached_ids };
+    let window = WindowId::new();
+    assert_eq!(claim_hello_window(hello(window), conn, controller, None).await, Some(window));
+    match next_frame(&mut client, "welcome").await {
+        ServerMessage::Welcome { config_fallback, .. } => config_fallback,
+        other => panic!("expected Welcome, got {other:?}"),
+    }
+}
+
+/// While the server is on the fallback, a local request looks at the file
+/// again: a file that is still broken keeps the fallback and updates the
+/// stored reason, a repaired one is applied in full. A remote peer never
+/// makes this machine re-read its file, and once a real config is applied a
+/// retry is not a reload.
+// @lat: [[server#Configuration#Startup fallback]]
+#[tokio::test]
+async fn a_local_request_retries_the_file_on_the_fallback_and_a_peer_never_does() {
+    let _switch = crate::github_ci::SWITCH_TEST_LOCK.lock().await;
+    let file = ConfigFile::new(BROKEN);
+    let server = server_on(file.loaded(), new_window_shares());
+    let first_reason = server.config.fallback_error().expect("started on the fallback");
+
+    file.write("[update]\nchannel = \"nightly\"\n");
+    retry_config_on_fallback(&server, false).await;
+    let second_reason = server.config.fallback_error().expect("still on the fallback");
+    assert_ne!(second_reason, first_reason, "the stored reason follows the file");
+
+    file.write(REPAIRED);
+    retry_config_on_fallback(&server, true).await;
+    assert!(server.config.fallback_error().is_some(), "a peer's request re-reads nothing");
+
+    retry_config_on_fallback(&server, false).await;
+    assert!(server.config.fallback_error().is_none(), "the repaired file ends the fallback");
+    assert_eq!(server.config.get().scrollback_lines, 4242);
+    assert_eq!(
+        server.session_manager.session_defaults().scrollback_lines,
+        4242,
+        "and is applied, not only loaded"
+    );
+
+    file.write("[terminal]\nscrollback_lines = 17\n");
+    retry_config_on_fallback(&server, false).await;
+    assert_eq!(server.config.get().scrollback_lines, 4242, "off the fallback nothing retries");
+}
+
+/// After a handoff a client says `Hello`, lists and attaches; it creates
+/// nothing. So the `Hello` is where it learns the server is on the fallback,
+/// from one sanitized line on its `Welcome`. A peer is told nothing about this
+/// machine's file. And a file repaired while no client was watching is picked
+/// up by that same `Hello`, whose `Welcome` then carries no notice.
+// @lat: [[server#Configuration#Startup fallback]]
+#[tokio::test]
+async fn a_local_hello_is_told_about_the_fallback_and_retries_it() {
+    let _switch = crate::github_ci::SWITCH_TEST_LOCK.lock().await;
+    let file = ConfigFile::new(BROKEN);
+    let server = server_on(file.loaded(), new_window_shares());
+    let reason = server.config.fallback_error().expect("started on the fallback");
+
+    let told = welcome_notice_for(&server, &ControllerIdentity::Local).await;
+    let told = told.expect("a local client is told the config was not applied");
+    assert_eq!(told, config_fallback_reason(&reason));
+    assert!(told.contains("parse error") && !told.contains('\n'), "{told:?}");
+
+    let peer = ControllerIdentity::Remote { device_name: String::from("another-desk") };
+    assert_eq!(welcome_notice_for(&server, &peer).await, None);
+
+    file.write(REPAIRED);
+    assert_eq!(welcome_notice_for(&server, &peer).await, None);
+    assert!(server.config.fallback_error().is_some(), "a peer's Hello re-reads nothing");
+
+    assert_eq!(welcome_notice_for(&server, &ControllerIdentity::Local).await, None);
+    assert!(server.config.fallback_error().is_none(), "the local Hello picked up the repair");
+    assert_eq!(server.config.get().scrollback_lines, 4242);
+}
+
+/// One window with a local client whose output queue rebuilds replays from the
+/// server's own registry, as a real connection's does.
+struct CreatingClient {
+    server: IpcServerState,
+    writer: SharedWriter,
+    attached_ids: AttachedSessionIds,
+    window_id: WindowId,
+    reader: tokio::net::UnixStream,
+}
+
+impl CreatingClient {
+    fn new(config: crate::config::CurrentConfig) -> Self {
+        let live_sessions = new_live_session_registry();
+        let (socket, reader) = unix_stream_pair();
+        let (sink, _drain) = spawn_output_queue(socket, Arc::clone(&live_sessions));
+        let writer: SharedWriter = Arc::new(ClientSink::new(sink));
+        let participant = Participant::local(&writer);
+        let attached_ids = Arc::clone(&participant.attached_ids);
+        let window_id = WindowId::new();
+        let shares: WindowShares = Arc::new(RwLock::new(HashMap::from([(
+            window_id,
+            WindowShare::new_single_controller(participant),
+        )])));
+        let server = IpcServerState {
+            config: Arc::new(config),
+            ..transfer_server_state(
+                Arc::new(RwLock::new(WorkspaceManager::new(Vec::new()))),
+                live_sessions,
+                shares,
+            )
+        };
+        Self { server, writer, attached_ids, window_id, reader }
+    }
+
+    /// Create one `/bin/cat` session and return its id once acknowledged.
+    async fn create(&mut self) -> SessionId {
+        let mut ctx = ClientDispatchContext {
+            server: &self.server,
+            writer: &self.writer,
+            attached_ids: &self.attached_ids,
+            window_id: self.window_id,
+            is_remote: false,
+        };
+        dispatch_message(create_naming(None, "/bin/cat"), &mut ctx).await;
+        next_frame_matching(&mut self.reader, |frame| match frame {
+            ServerMessage::SessionCreated { session_id, .. } => Some(session_id),
+            _ => None,
+        })
+        .await
+    }
+}
+
+/// A session created while the server is on the fallback opens with the
+/// notice, and the client that created it actually receives it: the notice
+/// alone marks the session for the one replay that carries seeded content. A
+/// server running a real config sends a new session no replay at all.
+// @lat: [[server#Configuration#Startup fallback]]
+#[tokio::test]
+async fn a_session_created_on_the_fallback_reaches_its_client_with_the_notice() {
+    let file = ConfigFile::new(BROKEN);
+    let mut on_fallback = CreatingClient::new(file.loaded());
+    let created = on_fallback.create().await;
+    let replay = next_frame_matching(&mut on_fallback.reader, |frame| match frame {
+        ServerMessage::SessionReplay { session_id, replay } if session_id == created => {
+            Some(replay)
+        }
+        _ => None,
+    })
+    .await;
+    let painted = scribe_common::screen_replay::decompress_session_replay(&replay)
+        .expect("the replay inflates");
+    let painted = String::from_utf8_lossy(&painted);
+    assert!(painted.contains("config.toml was not applied"), "{painted:?}");
+    assert!(painted.contains("restricted settings are in effect"), "{painted:?}");
+
+    let healthy = ConfigFile::new(REPAIRED);
+    let mut applied = CreatingClient::new(healthy.loaded());
+    let plain = applied.create().await;
+    let unexpected = tokio::time::timeout(
+        std::time::Duration::from_millis(300),
+        find_frame(&mut applied.reader, |frame| match frame {
+            ServerMessage::SessionReplay { session_id, .. } if session_id == plain => Some(()),
+            _ => None,
+        }),
+    )
+    .await;
+    assert!(unexpected.is_err(), "a session with nothing seeded is sent no replay");
+}

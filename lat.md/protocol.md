@@ -465,6 +465,12 @@ clear one frame shape rather than two teardown paths.
 
 `Welcome.clipboard_gating: bool` advertises the server's OSC 52 gating capability, while `Welcome.agent_api: bool` confirms support for agent prompt and activity frames. Both default to false when absent; see [[protocol#Client Messages#Connection]] and [[protocol#Agent Control Request Family#Negotiation and compatibility]].
 
+#### Config fallback notice
+
+`Welcome.config_fallback: Option<String>` is set only while the server runs on its fail-closed config fallback (see [[server#Configuration#Startup fallback]]): one sanitized line saying why `config.toml` was not applied.
+
+It is additive on the named MessagePack wire, `#[serde(default)]` and left off when absent, so a `Welcome` without it is byte-identical to an older server's and an older client ignores one that carries it. Only a local connection is sent it. There is no frame for "the fallback ended": a `Welcome` that lacks the field says so to a client that reconnects, and a client already connected clears its notice when its own reload of the same file succeeds. The client does not render it yet; `on_welcome` in `crates/scribe-client/src/main.rs` is where it arrives.
+
 #### Beads detail capability defaults safely
 
 `Welcome.beads_detail` advertises support independently from the board snapshot and typed write verbs. The server enables it only for a local owner on an unshared window.

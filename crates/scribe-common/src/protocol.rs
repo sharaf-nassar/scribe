@@ -1717,6 +1717,14 @@ pub enum ServerMessage {
         /// from older servers means unsupported.
         #[serde(default)]
         tab_transfer: bool,
+        /// Set only while the server runs on its fail-closed config fallback
+        /// because `config.toml` could not be applied: one sanitized line
+        /// saying why, for the client to show. Absent from a server running
+        /// the user's config, on remote connections and from an older server.
+        /// A `Welcome` that lacks it is also what tells a reconnecting client
+        /// the fallback has ended.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        config_fallback: Option<String>,
     },
     /// One bounded live terminal-image record at an output boundary.
     TerminalImageLive {
@@ -3057,6 +3065,29 @@ mod tests {
         },
     }
 
+    /// `Welcome` as every build before `config_fallback` declares it.
+    #[derive(Serialize, Deserialize)]
+    #[serde(tag = "type")]
+    enum WelcomeWithoutConfigFallback {
+        Welcome {
+            window_id: WindowId,
+            #[serde(default)]
+            session_controls: bool,
+            other_windows: Vec<WindowId>,
+            clipboard_gating: bool,
+            participant_id: Option<u64>,
+            terminal_images: TerminalImageCapabilities,
+            beads_detail: bool,
+            beads_write: bool,
+            beads_flow: bool,
+            pi_provider: bool,
+            agent_api: bool,
+            workspace_transfer: bool,
+            workspace_move: bool,
+            tab_transfer: bool,
+        },
+    }
+
     #[derive(Serialize, Deserialize)]
     #[serde(tag = "type")]
     enum WelcomeWithoutPiProvider {
@@ -3160,6 +3191,7 @@ mod tests {
             workspace_transfer: false,
             workspace_move: false,
             tab_transfer: false,
+            config_fallback: None,
         };
         let welcome_bytes = rmp_serde::to_vec_named(&welcome).expect("serialize new Welcome");
         let _: WelcomeWithoutPiProvider =
@@ -3280,6 +3312,7 @@ mod tests {
             workspace_move: false,
             tab_transfer: false,
             session_controls: true,
+            config_fallback: None,
         };
         let new_welcome_bytes =
             rmp_serde::to_vec_named(&new_welcome).expect("serialize new Welcome");
@@ -3360,6 +3393,7 @@ mod tests {
             workspace_move: true,
             tab_transfer: false,
             session_controls: true,
+            config_fallback: None,
         };
         let new_welcome_bytes =
             rmp_serde::to_vec_named(&new_welcome).expect("serialize new Welcome");
@@ -3443,11 +3477,74 @@ mod tests {
             workspace_move: true,
             tab_transfer: true,
             session_controls: true,
+            config_fallback: None,
         };
         let new_welcome_bytes =
             rmp_serde::to_vec_named(&new_welcome).expect("serialize new Welcome");
         let _: WelcomeWithoutTabTransfer = rmp_serde::from_slice(&new_welcome_bytes)
             .expect("old server schema decodes new Welcome");
+    }
+
+    /// `Welcome.config_fallback` is additive in both directions: an older
+    /// server's frame decodes with it absent, a frame that carries it decodes
+    /// under the older schema, and a frame without it is byte-identical to
+    /// what an older server sends.
+    // @lat: [[protocol#Server Messages#Connection#Config fallback notice]]
+    #[test]
+    fn welcome_config_fallback_is_additive_in_both_directions() {
+        let window_id = WindowId::new();
+        let old_welcome = WelcomeWithoutConfigFallback::Welcome {
+            window_id,
+            session_controls: true,
+            other_windows: Vec::new(),
+            clipboard_gating: true,
+            participant_id: Some(3),
+            terminal_images: TerminalImageCapabilities::V1,
+            beads_detail: true,
+            beads_write: true,
+            beads_flow: true,
+            pi_provider: true,
+            agent_api: true,
+            workspace_transfer: true,
+            workspace_move: true,
+            tab_transfer: true,
+        };
+        let old_bytes = rmp_serde::to_vec_named(&old_welcome).expect("serialize old Welcome");
+        let decoded: ServerMessage =
+            rmp_serde::from_slice(&old_bytes).expect("current schema decodes old Welcome");
+        assert!(matches!(decoded, ServerMessage::Welcome { config_fallback: None, .. }));
+
+        let current = |config_fallback: Option<String>| ServerMessage::Welcome {
+            window_id,
+            session_controls: true,
+            other_windows: Vec::new(),
+            clipboard_gating: true,
+            participant_id: Some(3),
+            terminal_images: TerminalImageCapabilities::V1,
+            beads_detail: true,
+            beads_write: true,
+            beads_flow: true,
+            pi_provider: true,
+            agent_api: true,
+            workspace_transfer: true,
+            workspace_move: true,
+            tab_transfer: true,
+            config_fallback,
+        };
+        let quiet_bytes = rmp_serde::to_vec_named(&current(None)).expect("serialize Welcome");
+        assert_eq!(quiet_bytes, old_bytes, "an absent notice leaves the old encoding untouched");
+
+        let reason = "config error: config parse error: TOML parse error at line 3, column 9";
+        let notice_bytes = rmp_serde::to_vec_named(&current(Some(reason.to_owned())))
+            .expect("serialize Welcome with a notice");
+        let _: WelcomeWithoutConfigFallback = rmp_serde::from_slice(&notice_bytes)
+            .expect("old client schema decodes a Welcome that carries the notice");
+        let round_trip: ServerMessage =
+            rmp_serde::from_slice(&notice_bytes).expect("current schema decodes the notice");
+        assert!(matches!(
+            round_trip,
+            ServerMessage::Welcome { config_fallback: Some(got), .. } if got == reason
+        ));
     }
 
     // @lat: [[protocol#Client Messages#Workspace transfer]]
@@ -4485,6 +4582,7 @@ mod tests {
             workspace_transfer: false,
             workspace_move: false,
             tab_transfer: false,
+            config_fallback: None,
         };
         let write_bytes = rmp_serde::to_vec_named(&message).expect("serialize write-only Welcome");
         let decoded_write: ServerMessage =
@@ -4536,6 +4634,7 @@ mod tests {
                 workspace_transfer: false,
                 workspace_move: false,
                 tab_transfer: false,
+                config_fallback: None,
             };
             let bytes = rmp_serde::to_vec_named(&message).expect("serialize Welcome");
             let decoded: ServerMessage =
