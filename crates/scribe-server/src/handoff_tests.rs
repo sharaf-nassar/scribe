@@ -1170,6 +1170,131 @@ async fn a_reader_that_cannot_park_in_time_does_not_stall_the_pause() {
     fx.wait_for_commit(base + 15).await;
 }
 
+/// Let every ready task run without letting a frozen clock move. Sleeping
+/// would: with nothing else to do, tokio jumps a paused clock to the next
+/// deadline, and the reader's own deadlines are what these tests hold still.
+async fn run_ready_tasks() {
+    for _ in 0..128 {
+        tokio::task::yield_now().await;
+    }
+}
+
+/// [`run_ready_tasks`] until `done`, for something that needs the PTY to
+/// deliver bytes in between.
+async fn run_tasks_until(what: &str, done: impl Fn() -> bool) {
+    for _ in 0..2_000_000 {
+        if done() {
+            return;
+        }
+        tokio::task::yield_now().await;
+    }
+    panic!("timed out waiting until {what}");
+}
+
+/// A reader whose settle has just ended with `open` read and nothing after
+/// it: the clock is frozen at the moment it starts waiting for the rest of
+/// the sequence, so the test decides what arrives next.
+async fn settled_inside_a_sequence(
+    open: &[u8],
+) -> (LiveReaderFixture, u64, crate::session_exit::ReaderPause) {
+    let fx = LiveReaderFixture::start().await;
+    let base = fx.commit().await;
+    fx.child_writes(open);
+    let read = base + u64::try_from(open.len()).unwrap();
+    fx.wait_for_commit(read).await;
+
+    let pause = crate::session_exit::ReaderPause::request(vec![Arc::clone(&fx.attach.exit_gate)]);
+    tokio::time::pause();
+    run_ready_tasks().await;
+    // Longer than the reader's quiet gap, far shorter than its settle.
+    tokio::time::advance(std::time::Duration::from_millis(6)).await;
+    run_ready_tasks().await;
+    assert!(!fx.attach.exit_gate.is_reader_parked(), "a reader parked inside a sequence");
+    (fx, read, pause)
+}
+
+/// The parser's partial state does not cross a handoff, so a reader that
+/// parks inside a sequence leaves its successor the tail of it to draw as
+/// text. The reader reads to the end of the sequence and not a byte further.
+// @lat: [[server#Server#Handoff#Reader Pause]]
+#[tokio::test]
+async fn a_sequence_the_settle_ended_inside_is_finished_before_the_reader_parks() {
+    let (fx, read, pause) = settled_inside_a_sequence(b"before\x1b[3").await;
+
+    // The rest of the sequence arrives with more output right behind it.
+    fx.child_writes(b"1mAFTER");
+    run_tasks_until("the reader parked", || fx.attach.exit_gate.is_reader_parked()).await;
+    tokio::time::resume();
+
+    assert_eq!(fx.commit().await, read + 2, "only the sequence's last two bytes were read");
+    assert_eq!(fx.read_as_successor(5).await, b"AFTER", "what follows is the successor's");
+    let term = fx.attach.term.lock().await;
+    assert_eq!(visible_rows(&term)[0], "before", "nothing of the sequence was drawn as text");
+    drop(term);
+    drop(pause);
+}
+
+/// A multi-byte character is the same case: its first byte alone is state
+/// only this reader's parser has.
+// @lat: [[server#Server#Handoff#Reader Pause]]
+#[tokio::test]
+async fn a_character_the_settle_ended_inside_is_finished_before_the_reader_parks() {
+    let (fx, read, pause) = settled_inside_a_sequence(b"caf\xc3").await;
+
+    fx.child_writes(b"\xa9 AFTER");
+    run_tasks_until("the reader parked", || fx.attach.exit_gate.is_reader_parked()).await;
+    tokio::time::resume();
+
+    assert_eq!(fx.commit().await, read + 1);
+    assert_eq!(fx.read_as_successor(6).await, b" AFTER");
+    let term = fx.attach.term.lock().await;
+    assert_eq!(visible_rows(&term)[0], "caf\u{e9}");
+    drop(term);
+    drop(pause);
+}
+
+/// The reader does not chase a sequence without end. Inside a string that
+/// keeps coming, an image payload for one, it stops at its byte budget and
+/// parks where it is, which is what every park inside a sequence did before.
+// @lat: [[server#Server#Handoff#Reader Pause]]
+#[tokio::test]
+async fn a_string_longer_than_the_align_budget_is_left_open_and_the_reader_parks() {
+    let (fx, read, pause) = settled_inside_a_sequence(b"\x1b_G").await;
+
+    fx.child_writes(&[b'a'; 5000]);
+    run_tasks_until("the reader parked", || fx.attach.exit_gate.is_reader_parked()).await;
+    tokio::time::resume();
+
+    assert_eq!(fx.commit().await, read + 4096, "the reader read past its byte budget");
+    assert_eq!(fx.read_as_successor(904).await, [b'a'; 904]);
+    drop(pause);
+}
+
+/// Nor does it wait for one: a string its program never terminates costs the
+/// park a bounded moment, far inside what the handoff allows a reader.
+// @lat: [[server#Server#Handoff#Reader Pause]]
+#[tokio::test]
+async fn a_sequence_whose_end_never_arrives_does_not_hold_the_park() {
+    let fx = LiveReaderFixture::start().await;
+    let base = fx.commit().await;
+    let open: &[u8] = b"x\x1b]0;never terminated";
+    let read = base + u64::try_from(open.len()).unwrap();
+    fx.child_writes(open);
+    fx.wait_for_commit(read).await;
+
+    let started = std::time::Instant::now();
+    let pause =
+        ipc_server::pause_pty_readers_for_handoff(&fx.registry, std::time::Duration::from_secs(5))
+            .await;
+    assert!(fx.attach.exit_gate.is_reader_parked(), "the reader must park all the same");
+    assert!(started.elapsed() < std::time::Duration::from_secs(1), "the park waited on the string");
+
+    fx.child_writes(b"later");
+    LiveReaderFixture::let_a_live_reader_run().await;
+    assert_eq!(fx.commit().await, read, "a parked reader read on");
+    drop(pause);
+}
+
 // @lat: [[server#Server#Handoff#Reader Pause]]
 #[tokio::test]
 async fn an_unacknowledged_handoff_resumes_the_readers() {
