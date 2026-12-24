@@ -509,3 +509,76 @@ async fn a_peer_is_never_offered_and_cannot_attach_a_session_no_window_owns() {
         assert_eq!(attached, !is_remote, "remote={is_remote}");
     }
 }
+
+/// A shared window with its owner, a second local client that joined the
+/// share, and a remote guest, all attached to the left session.
+async fn shared_with_a_local_joiner()
+-> (TransferFixture, TransferViewerFixture, SharedWriter, tokio::net::UnixStream) {
+    let fixture = transfer_fixture([None, None]).await;
+    let guest = add_transfer_viewer(&fixture).await;
+    let (joiner, joiner_client) = ci_test_writer();
+    {
+        let mut shares = fixture.server.window_shares.write().await;
+        let share = shares.get_mut(&fixture.source_window).expect("the fixture's share");
+        share.add_participant(Participant::local(&joiner));
+    }
+    attach_alongside(&fixture.server.live_sessions, fixture.left_session, &joiner).await;
+    (fixture, guest, joiner, joiner_client)
+}
+
+/// What a switch back to single control does to a share's members follows
+/// spec 015 FR-017: remote participants are detached with a notice. A second
+/// client of the owning machine that joined the share is not a peer and is
+/// left as it is: still a member, still shown the session, with no new
+/// attach and no typing, since it is not the controller.
+// @lat: [[server#Remote Control#Sharing]]
+#[tokio::test]
+async fn a_switch_to_single_control_detaches_remote_guests_and_leaves_a_local_joiner() {
+    let (fixture, guest, joiner, mut joiner_client) = shared_with_a_local_joiner().await;
+    let (server, window_id, id) =
+        (fixture.server.clone(), fixture.source_window, fixture.left_session);
+
+    reconcile_shares_for_mode_change(&server, SharingSnapshot::default()).await;
+
+    assert!(!has_sink(&server, id, &guest.writer).await, "the remote guest kept its sink");
+    assert!(session_attached(&server.live_sessions, id, &joiner).await);
+    let shares = server.window_shares.read().await;
+    let share = shares.get(&window_id).expect("the share survives its mode change");
+    assert!(share.participant_for_writer(&joiner).is_some(), "the local joiner left the share");
+    assert!(share.participant_for_writer(&guest.writer).is_none());
+    assert!(share.is_controlled_by(&fixture.writer));
+    drop(shares);
+
+    // It attaches nothing new: only the controller attaches now.
+    let other = fixture.right_session;
+    let mut context =
+        ClientDispatchContext { server: &server, writer: &joiner, window_id, is_remote: false };
+    handle_attach_sessions(&[other], &[], &mut context).await;
+    assert!(!has_sink(&server, other, &joiner).await);
+    // And it was not told the window was taken from it.
+    while let Ok(Ok(frame)) =
+        timeout(Duration::from_millis(200), read_message::<ServerMessage, _>(&mut joiner_client))
+            .await
+    {
+        let told = matches!(
+            frame,
+            ServerMessage::WindowTakenOver { .. } | ServerMessage::ShareEnded { .. }
+        );
+        assert!(!told, "a local joiner was detached like a remote guest: {frame:?}");
+    }
+}
+
+/// The owner of a shared window leaving ends the share for its remote guests,
+/// which are told and detached. A local joiner keeps the sinks it has.
+// @lat: [[server#Remote Control#Sharing]]
+#[tokio::test]
+async fn the_owner_leaving_detaches_remote_guests_and_leaves_a_local_joiner() {
+    let (fixture, guest, joiner, _joiner_client) = shared_with_a_local_joiner().await;
+    let (server, window_id, id) =
+        (fixture.server.clone(), fixture.source_window, fixture.left_session);
+
+    detach_client_window(window_id, &server, &fixture.writer, false).await;
+
+    assert!(!has_sink(&server, id, &guest.writer).await, "the remote guest kept its sink");
+    assert!(has_sink(&server, id, &joiner).await, "the local joiner lost its sink");
+}
