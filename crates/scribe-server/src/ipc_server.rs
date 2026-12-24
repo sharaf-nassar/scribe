@@ -11925,7 +11925,10 @@ impl PauseSettle {
 /// one loses them with this process, which is what became of an answer still
 /// in flight at a handoff before there was a queue. A reader that skips the
 /// settle, because it already acknowledged or the handoff stopped waiting
-/// for it, writes nothing on its way to the park either.
+/// for it, writes nothing on its way to the park either. A reader the
+/// handoff stops waiting for while it is inside the settle is woken by that
+/// and goes to the park at once, ahead of any read or write that became
+/// possible at the same moment.
 ///
 /// [`PtyReplies::hold`] runs before the acknowledgement so that a parked
 /// reader does not sit on the PTY writer: keystrokes still reach the program
@@ -11946,8 +11949,12 @@ async fn settle_then_park(state: &mut PtyReaderState, buf: &mut [u8]) -> PtyRead
     if !settle_left.is_zero() {
         let quiet_gap = settle_left.min(PAUSE_SETTLE_QUIET_GAP);
         let read = tokio::select! {
+            biased;
             () = state.cancel.cancelled() => return PtyReadAction::End(ReaderStop::Cancelled),
             () = state.pause.resumed() => return PtyReadAction::Continue,
+            // Given up on mid-settle: back through the check above, which
+            // now skips the settle. Ahead of the arms that read and write.
+            () = state.handles.exit_gate.pause_wait_abandoned() => return PtyReadAction::Continue,
             () = state.replies.written() => return PtyReadAction::Continue,
             read = tokio::time::timeout(quiet_gap, read_pty_bytes(&mut state.pty_read, buf)) => read,
         };
@@ -11987,11 +11994,15 @@ async fn write_replies_until(
 ) -> Option<PtyReadAction> {
     let out_of_time = tokio::time::sleep_until(settle_end);
     tokio::pin!(out_of_time);
-    while !state.replies.is_idle() && !state.handles.exit_gate.is_pause_wait_abandoned() {
+    while !state.replies.is_idle() {
         tokio::select! {
             biased;
             () = state.cancel.cancelled() => return Some(PtyReadAction::End(ReaderStop::Cancelled)),
             () = state.pause.resumed() => return Some(PtyReadAction::Continue),
+            // The handoff has stopped waiting and may be acknowledged at any
+            // moment. Ahead of the write, so that an answer the PTY takes at
+            // the same instant is not sent after it.
+            () = state.handles.exit_gate.pause_wait_abandoned() => break,
             () = &mut out_of_time => break,
             () = state.replies.written() => {}
         }
