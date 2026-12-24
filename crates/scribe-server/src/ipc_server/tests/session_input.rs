@@ -1336,3 +1336,60 @@ async fn await_winsize(phone: &Phone, size: (u16, u16)) {
     .await
     .expect("the resize was never applied");
 }
+
+/// A tablet takes control of a session a phone had at 40x10, and keeps the
+/// size.
+fn tablet_takes_the_size(authority: &crate::session_control::SharedAuthority) {
+    let (now, tablet) = (std::time::Instant::now(), crate::session_control::ConnectionId(7));
+    let mut input = authority.lock().unwrap();
+    let epoch = input.claim(tablet, "tablet".into(), now).unwrap();
+    let current = TerminalSize { cols: 40, rows: 10, ..DESKTOP };
+    input.begin_geometry_override(tablet, epoch, current, now).unwrap();
+}
+
+/// An attach ends a phone's control and then waits for the terminal. Another
+/// device takes control and the size before it gets there. The attach's size
+/// waits for that to end, with or without a grid of its own: without one it is
+/// the desktop size the phone had first replaced.
+// @lat: [[server#Server#Sessions#Detach and Reattach#An attach moves the input generation only to end control]]
+#[tokio::test]
+async fn an_attach_does_not_resize_under_a_phone_that_took_control_again() {
+    let wide = TerminalSize { cols: 140, rows: 50, ..DESKTOP };
+    for (asked, restored) in [(wide, (140, 50)), (TerminalSize::default(), (100, 30))] {
+        let (phone, _) = phone_at_its_own_size().await;
+        let session = phone.fixture.left_session;
+        let (server, authority) = (phone.fixture.server.clone(), phone.authority().await);
+        let images = {
+            let sessions = server.live_sessions.read().await;
+            Arc::clone(&sessions[&session].handles.terminal_images)
+        };
+        let during = phone.generation().await;
+        let busy = images.lock().await;
+        let (host, writer) = (server.clone(), Arc::clone(&phone.fixture.writer));
+        let window_id = phone.fixture.source_window;
+        let attach = tokio::spawn(async move {
+            let mut desktop = ClientDispatchContext {
+                server: &host,
+                writer: &writer,
+                window_id,
+                is_remote: false,
+            };
+            handle_attach_sessions(&[session], &[asked], &mut desktop).await;
+        });
+        while phone.generation().await == during {
+            tokio::time::sleep(std::time::Duration::from_millis(2)).await;
+        }
+        tablet_takes_the_size(&authority);
+        drop(busy);
+        attach.await.unwrap();
+
+        let live = &server.live_sessions;
+        assert!(session_attached(live, session, &phone.fixture.writer).await);
+        assert_eq!(phone.winsize(), (40, 10), "the attach resized under the phone");
+
+        authority.lock().unwrap().revoke();
+        mobile_control::after_control_change(&server, session).await;
+        assert_eq!(phone.winsize(), restored);
+        finish(phone).await;
+    }
+}
