@@ -115,12 +115,13 @@ impl TerminalView {
         self.keys.forwarded.take_release(session, &event.keystroke.key)
     }
 
-    /// Whether the keyboard owner changed since the last call.
+    /// Whether the keyboard owner, or the session it types into, changed
+    /// since the last call.
     ///
-    /// A composition belongs to the owner it started under, so the paint pass
-    /// retires one that outlived it.
+    /// A composition belongs to the owner and the pane it started under, so
+    /// the paint pass retires one that outlived either.
     pub(super) fn keyboard_owner_changed(&mut self) -> bool {
-        let owner = self.keyboard_owner();
+        let owner = (self.keyboard_owner(), self.focused_session());
         let changed = owner != self.keys.preedit_owner;
         self.keys.preedit_owner = owner;
         changed
@@ -204,13 +205,17 @@ impl ForwardedPresses {
 pub struct KeyRouting {
     /// Presses the focused pane's PTY received and is owed a release for.
     pub(super) forwarded: ForwardedPresses,
-    /// The owner under which the composition on screen, if any, was started.
-    preedit_owner: KeyboardOwner,
+    /// The owner and the focused session under which the composition on
+    /// screen, if any, was started.
+    preedit_owner: (KeyboardOwner, Option<SessionId>),
 }
 
 impl Default for KeyRouting {
     fn default() -> Self {
-        Self { forwarded: ForwardedPresses::default(), preedit_owner: KeyboardOwner::Terminal }
+        Self {
+            forwarded: ForwardedPresses::default(),
+            preedit_owner: (KeyboardOwner::Terminal, None),
+        }
     }
 }
 

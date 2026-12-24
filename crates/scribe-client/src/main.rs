@@ -23258,6 +23258,34 @@ mod tests {
         with_view(window, cx, |view, view_cx| view.ime.read(view_cx).is_composing())
     }
 
+    /// A composition belongs to the pane it started in. When the reader
+    /// attaches another session mid-composition the keyboard owner is still
+    /// the terminal, but the composed character would go to the new session
+    /// and the mark would be painted in its pane, so the paint retires it.
+    #[gpui::test]
+    fn a_composition_ends_when_the_focused_session_changes(cx: &mut gpui::TestAppContext) {
+        let backend = suspend_test_backend();
+        focused_test_session(&backend);
+        let window = suspend_test_window(cx, &backend);
+        with_view(window, cx, |view, view_cx| {
+            view.sync_ime(&FrameSnapshot::default(), view_cx);
+        });
+        mark_preedit(window, cx);
+        with_view(window, cx, |view, view_cx| {
+            // The same pane keeps its composition across paints.
+            assert!(view.sync_ime(&FrameSnapshot::default(), view_cx).preedit.is_some());
+        });
+
+        backend.shared.focus.post(AttachIntent::Show(SessionId::new()));
+        with_view(window, cx, |view, view_cx| {
+            assert!(
+                view.sync_ime(&FrameSnapshot::default(), view_cx).preedit.is_none(),
+                "the composition followed the keyboard into another session"
+            );
+        });
+        assert!(!composing(window, cx));
+    }
+
     /// The frame a paint would capture with `session`'s pane focused.
     fn frame_of(view: &TerminalView, session: SessionId) -> FrameSnapshot {
         let frames = view.pane_frame(session).map(|frame| (session, frame)).into_iter().collect();
