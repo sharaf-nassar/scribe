@@ -6868,12 +6868,21 @@ Pins the substitution that makes the overlay authoritative: a box-drawing codepo
 
 The test asserts box-drawing and block codepoints become spaces before shaping while ordinary and Nerd Font codepoints pass through, that a control character is blanked so `shape_line` can never see a newline, and that a row's blank tail is trimmed except where an underline or strikeout must still be drawn.
 
+### Client process modes
+
+The `client_mode::tests` suite pins that one read of the arguments decides what a `scribe-client` process does.
+
+Each argument selects its own [[crates/scribe-client/src/client_mode.rs#ClientMode]], with the launchd slot and the relay's tracked clients parsed into it. Help, version and the first unknown argument win over every mode, and a mode argument whose payload does not parse is an unknown argument. Beside one another the modes keep the order `main` always ran them in: helpers, probes, settings, then the terminal. Only the terminal mode reports that it opens a terminal window.
+
 ### Native window backend selection
 
 The `native_window::tests` suite checks backend selection before GPUI or session
 IPC exists, preserving OS-owned controls without launcher overrides.
 
-Only interactive Wayland terminal launches probe; native Wayland wins
+Only interactive Wayland terminal launches probe, and
+`windowless_helper_modes_never_probe_decorations` pins that the update-restart
+helper and the three launchd and relay one-shots do not, alone or beside a
+terminal flag; native Wayland wins
 without consulting X11; GNOME's missing decoration protocol uses a verified X11
 window manager; neither path available produces an explicit refusal, not missing
 controls. Re-exec preserves the executable and all arguments, removing

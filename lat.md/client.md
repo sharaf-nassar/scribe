@@ -5,6 +5,8 @@ IPC, binary, and session-continuity contracts after the client cutover.
 
 [[crates/scribe-client/src/main.rs#parse_client_args]] handles `--help`, `--version`, and invalid arguments before tracing or GPUI setup, so probes cannot create a window, socket, or session. Valid special modes preserve their existing behavior.
 
+`main` reads the arguments once, into a [[crates/scribe-client/src/client_mode.rs#ClientMode]], and every later step asks that value: the usage exit, the native-frame probe, the launchd and update helpers, the probes, the settings window and the restore fan-out. A mode that reaches the end of `main` without a branch exits with an error instead of opening a terminal. See [[test#GPUI Client Headless Suites#Client process modes]].
+
 The regular client opens GPUI windows over the unchanged local IPC protocol. `--settings` opens the integrated settings window and `--vulkan-probe` verifies hardware or lavapipe before package relaunches.
 
 On Linux, [[crates/scribe-client/src/main.rs#native_window_exit]] runs before
@@ -19,8 +21,10 @@ socket for `systemctl`, so starting a server cannot clear Wayland from the user
 manager or its future shells. The desktop's session identity, launcher files,
 configuration and running server remain unchanged.
 A missing/unresponsive native-frame backend gives a typed startup error within
-the two-second probe deadline instead of a borderless window. Help/version,
-settings, hardware/image probes, native X11 and headless launches do not probe.
+the two-second probe deadline instead of a borderless window. Only the terminal
+mode probes: help/version, settings, hardware/image probes, the windowless
+update-restart and launchd helpers, native X11 and headless launches do not.
+A helper that probed could be stopped by a probe failure before it did its work.
 Settings continues to own its designed client frame. See [[rendering#Chrome Rendering]]
 and [[test#GPUI Client Headless Suites#Native window backend selection]].
 

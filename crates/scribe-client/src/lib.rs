@@ -68,6 +68,7 @@ pub mod box_drawing;
 pub mod button;
 pub mod chrome_metadata;
 pub mod ci_bar;
+pub mod client_mode;
 pub mod clipboard;
 pub mod clipboard_cleanup;
 pub mod color;
