@@ -4724,15 +4724,19 @@ Reclaim is one redial. A displaced connection is no longer the window's, so [[cr
 
 #### A share that ended
 
-When a window is lost because its share ended, the banner gives the reason instead of naming a controller nobody is, and its one action fits: reopen a window the owner left, close one whose sessions are gone.
+When a window is lost because its share ended, the banner gives the reason instead of naming a controller nobody is, and its one action fits: reopen a window the owner left, close one that is gone from the host.
 
 | `ShareEnded` reason | Headline | Enter or click |
 |---|---|---|
 | `OwnerClosed` | Sharing ended — the owner closed the window | Claims the window again; its sessions kept running |
-| `WindowClosed` | Sharing ended — the shared window closed | Closes this window; its sessions ended with it |
+| `WindowClosed` | This window was closed on the owning machine | Closes this window; the host no longer has one under its id |
 | `ModeChangedToSingleController` | Controlled by the owning machine | Takes control back |
 
 [[crates/scribe-client/src/remote_connection.rs#RemoteGate#admit]] treats `ShareEnded` itself as the loss of the window, because hosts from before 2026-12-24 sent nothing after it when their own window closed and the remote went on typing into nothing. The `WindowTakenOver` that follows keeps the reason. The host calls its own client "this machine", which on a remote window's banner is replaced by the name this machine knows the host by.
+
+`WindowClosed` covers a window that was killed and one whose last workspace was moved into another window. The host does not say which, so the banner says nothing of the sessions.
+
+A client built before 2026-12-24 shows the older "Controlled by" banner for all of these. On a killed window its Enter claims an id the host has forgotten, is listed no sessions, and closes, as for a last shell that exited while it was away; nothing is started or left on the host.
 
 A share can also go on without the owning machine's client ([[server#Remote Control#Sharing#When the owning machine's view goes]]). Then only the roster changes, and [[crates/scribe-client/src/share.rs#ShareChrome#apply_roster]] says so with a transient hint.
 

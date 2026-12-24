@@ -14,8 +14,13 @@ const SILENCE: std::time::Duration = std::time::Duration::from_millis(300);
 
 /// Everything `desktop` is sent until it has been sent nothing for a while.
 async fn told(desktop: &mut Controller) -> Vec<ServerMessage> {
+    told_on(&mut desktop.client).await
+}
+
+/// Everything sent down `client` until nothing is for a while.
+async fn told_on(client: &mut tokio::net::UnixStream) -> Vec<ServerMessage> {
     let mut frames = Vec::new();
-    while let Ok(frame) = tokio::time::timeout(SILENCE, read_message(&mut desktop.client)).await {
+    while let Ok(frame) = tokio::time::timeout(SILENCE, read_message(client)).await {
         frames.push(frame.unwrap());
     }
     frames
@@ -305,4 +310,51 @@ async fn the_participant_limit_does_not_keep_the_owning_machine_out() {
         "the limit let one more in"
     );
     assert_eq!(is_in_the_window(&laptop, session).await, (true, true));
+}
+
+/// Moving a window's last workspace into another window closes the emptied one.
+/// A remote desktop in it is told so, as when the window is killed, instead of
+/// the bare `WindowClosed` its client obeys by vanishing. A second client on
+/// this machine, which can see where the workspace went, still gets that.
+// @lat: [[server#Remote Control#Sharing#When the owning machine's view goes]]
+#[tokio::test]
+async fn moving_a_windows_last_workspace_away_tells_the_remotes_in_it() {
+    let fixture = move_fixture(1, [None; 4]).await;
+    let window = fixture.source_window;
+    let session = fixture.sessions[0];
+    let (guest, mut guest_client) = ci_test_writer();
+    let (viewer, mut viewer_client) = ci_test_writer();
+    {
+        let mut shares = fixture.server.window_shares.write().await;
+        let share = shares.get_mut(&window).unwrap();
+        share.mode = scribe_config::SharingMode::FreeForAll;
+        share.control = ControlState::FreeForAll;
+        share.add_participant(remote_peer(&guest));
+        share.add_participant(Participant::local(&viewer));
+    }
+    for writer in [&guest, &viewer] {
+        attach_alongside(&fixture.server.live_sessions, session, writer).await;
+    }
+
+    let command = WorkspaceMoveCommand {
+        move_id: 401,
+        workspace_id: fixture.workspaces[0],
+        target_window_id: fixture.target_window,
+        target_workspace_id: fixture.workspaces[1],
+        operation: WorkspaceMoveOperation::InsertAtEdge {
+            edge: scribe_common::protocol::WorkspaceTreeEdge::Right,
+        },
+    };
+    let mut context = ClientDispatchContext {
+        server: &fixture.server,
+        writer: &fixture.source_writer,
+        window_id: window,
+        is_remote: false,
+    };
+    handle_workspace_move(command, &mut context).await;
+
+    assert!(!fixture.server.window_shares.read().await.contains_key(&window), "it did not close");
+    assert_eq!(standing(&told_on(&mut guest_client).await), ["ended: WindowClosed", "displaced"]);
+    assert_eq!(standing(&told_on(&mut viewer_client).await), ["closed"]);
+    assert!(!has_sink(&fixture.server, session, &guest).await);
 }

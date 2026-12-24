@@ -28,8 +28,11 @@ fn a_window_lost_with_its_share_says_why_and_what_enter_does() {
     assert!(left.hint().contains("still running") && !left.window_is_gone());
 
     let gone = lost(ShareEndReason::WindowClosed);
-    assert!(gone.headline().contains("the shared window closed"), "{}", gone.headline());
-    assert!(gone.hint().contains("close this window") && gone.window_is_gone());
+    assert!(gone.headline().contains("closed on workstation"), "{}", gone.headline());
+    // The host moved its last workspace elsewhere or killed it, and does not
+    // say which: nothing may be claimed about its sessions.
+    assert!(gone.hint().contains("close it here") && !gone.hint().contains("session"));
+    assert!(gone.window_is_gone());
 
     // The owner took sole control: it is there, and can be taken back from.
     let taken = lost(ShareEndReason::ModeChangedToSingleController);

@@ -6286,12 +6286,22 @@ async fn finalize_workspace_move(
     cleanup_rehomed_routes(server, &rehomed, env_rebinds).await;
 
     if source_closed {
-        for (writer, _) in &source_viewers {
-            if !Arc::ptr_eq(writer, context.writer) {
-                send_message(writer, &ServerMessage::WindowClosed { window_id: source_window })
-                    .await;
+        // The commit removed the share. A second client here closes its window
+        // on the frame that names it; a remote desktop is told why it lost
+        // the window instead of having it vanish.
+        let mut remotes = Vec::new();
+        for (writer, is_remote) in source_viewers {
+            if Arc::ptr_eq(&writer, context.writer) {
+                continue;
+            }
+            if is_remote {
+                remotes.push(writer);
+            } else {
+                writer.send(&ServerMessage::WindowClosed { window_id: source_window });
             }
         }
+        let reason = scribe_common::protocol::ShareEndReason::WindowClosed;
+        end_share_for(server, &remotes, (source_window, reason), &ControllerIdentity::Local).await;
     } else {
         ci_replay::refresh_window(server, source_window).await;
         for (writer, is_remote) in &source_viewers {
