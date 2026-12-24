@@ -11,8 +11,10 @@
 //! [`repair_pi_extension_if_enabled`] runs at packaged startup on every
 //! platform and after a settings-window `terminal.pi_integration` enable
 //! transition. Both call sites share resource discovery and script execution,
-//! so Linux can repair installs whose maintainer script lacked a target user
-//! and behavior cannot drift between platforms.
+//! so behavior cannot drift between platforms. On Linux this is the only
+//! installer of the extension: Debian `postinst` no longer runs the script,
+//! because a root-run second reading of `terminal.pi_integration` could only
+//! disagree with the config loader's.
 
 #[cfg(target_os = "macos")]
 use std::path::Path;

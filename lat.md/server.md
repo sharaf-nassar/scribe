@@ -1794,6 +1794,12 @@ notice, never a blocked Scribe or Pi launch. New Pi processes load repaired
 content, while disabling integration leaves the flavor-neutral file installed
 so stable and development packages do not fight over ownership.
 
+Debian `postinst` does not run the script. It used to, behind its own bash scan
+of `config.toml` for `terminal.pi_integration`; that second copy of the
+decision ran as root and could only drift from the config loader's, so the
+startup repair above is the one installer on Linux and the extension appears
+at the first client start after an install rather than during it.
+
 Both Debian flavors ship the source and setup script from
 `crates/scribe-server/Cargo.toml`, and `postinst` installs for a known target
 user or defers safely until that user starts Scribe. The macOS bundle copies the
