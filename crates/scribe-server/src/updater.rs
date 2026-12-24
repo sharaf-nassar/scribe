@@ -10,7 +10,7 @@ use serde::Deserialize;
 use tokio::sync::RwLock;
 use tracing::{error, info, warn};
 
-use scribe_common::config::{UpdateChannel, UpdateConfig};
+use scribe_common::config::{UPDATE_CHECK_INTERVAL_MIN_SECS, UpdateChannel, UpdateConfig};
 use scribe_common::error::ScribeError;
 use scribe_common::protocol::{ServerMessage, UpdateCheckResultState, UpdateProgressState};
 
@@ -264,7 +264,8 @@ pub fn http_client() -> &'static reqwest::Client {
 /// now, so the loop starts immediately and manual checks are responsive even
 /// within the startup grace period, then one per configured interval.
 fn periodic_schedule(config: &UpdateConfig) -> tokio::time::Interval {
-    let check_interval = Duration::from_secs(config.check_interval_secs.max(300));
+    let check_interval =
+        Duration::from_secs(config.check_interval_secs.max(UPDATE_CHECK_INTERVAL_MIN_SECS));
     let first_tick = tokio::time::Instant::now() + INITIAL_DELAY;
     tokio::time::interval_at(first_tick, check_interval)
 }
