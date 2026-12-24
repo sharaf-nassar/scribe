@@ -4376,6 +4376,14 @@ Only the `WindowList` reply naming a remote-only window is injected; the claim, 
 
 Phase 3 minimizes both windows so nothing of Scribe's is active, then names the daemon's window, which holds a real session. The opened window joins the real share and keeps the focus the window manager gives it, yet typed keys produce no `KeyInput` and no `Resize` leaves for that session. Phase 4 requires a restore snapshot with a launch and an index entry for the window. Phase 5 clicks in it and requires the `Resize`, then a `KeyInput`, which also proves the earlier zero counts were not a matcher that could never match.
 
+### Copies in a remote-created window
+
+`tests/e2e/visual/remote-window-clipboard.sh` proves a program's copy lands on the clipboard of the machine the person typing is at. `just e2e-visual-remote-window-clipboard` runs it.
+
+The rig is a real second desktop ([[tests/e2e/visual/remote-desktop-common.bash]]): another `scribe-client` with a home and an X display of its own, so its clipboard, windows and keyboard are its own. It dials the owning machine's LAN listener over the synthetic LAN the entrypoint seeds, goes through mutual TLS and is approved in the owning machine's prompt, and creates the window. The owning machine's client then opens that window by itself, from a real `WindowList`. The one thing the second desktop borrows is its device identity, which it asks "its own" local server for, and in one container that is the same server.
+
+Phase 1 types an OSC 52 `printf` at the remote desktop: its clipboard gets the text, the owning machine's keeps what was seeded, and the wire tap, which records the owning machine's client only, holds no `ClipboardBridgeWrite` or prompt. Phase 2 clicks and types in the owning machine's view and requires the reverse, with exactly one recorded frame. Phase 3 goes back. Before the change to [[server#Sessions#Clipboard Gating#Who a request goes to]] phase 1 failed with the copy on the owning machine's clipboard.
+
 ### Client relaunch handling
 
 The Docker visual relaunch cases cover singleton focus routing, cross-process restore-child recency, and stale-restore refusal against real GPUI windows and the server.
