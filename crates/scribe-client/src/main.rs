@@ -887,9 +887,11 @@ struct ConnectionScoped {
     caps: ConnectionCaps,
     /// Sessions with a server-owned agent activity lease, driving the leading
     /// tab indicator until the server sends its post-dwell clear transition.
-    /// The server sends edges only and replays none on a new connection, so
-    /// a set carried across a redial keeps an indicator lit for a lease whose
-    /// clear this window never saw, until the session exits.
+    /// The server sends edges, so a set carried across a redial keeps an
+    /// indicator lit for a lease whose clear this window never saw, until the
+    /// session exits. Starting empty is right whether or not the new
+    /// connection's server replays its live leases: a replayed edge arrives
+    /// after `SessionList` and relights exactly the tabs still working.
     agent_activity: HashSet<SessionId>,
     /// Latched by the first create answer or refusal on this connection that
     /// names its request (`create_launch_id`). A server that names its
@@ -24447,6 +24449,66 @@ mod tests {
             assert!(!view.build_status_model(None, 0).accessibility_label.contains("config.toml"));
         });
         assert!(shared.config_fallback().is_none());
+    }
+
+    /// Which strip tabs wear the agent-activity glyph, by session.
+    fn agent_lit_tabs(
+        window: WindowHandle<SuspendRouterProbe>,
+        cx: &mut gpui::TestAppContext,
+    ) -> HashMap<SessionId, bool> {
+        with_view(window, cx, |view, cx| {
+            view.sync_tabs(cx);
+            let tabs = view.titlebar.read(cx).tabs();
+            tabs.iter().filter_map(|tab| Some((tab.session_id?, tab.agent_active))).collect()
+        })
+    }
+
+    /// The redial empties the activity set, so the indicator a new connection
+    /// shows is exactly what that connection's server says. A server that
+    /// replays its live leases after `SessionList` relights the tab whose
+    /// agent is still working, and the tab whose clear was sent while this
+    /// window was away stays dark instead of being lit until its session exits.
+    // @lat: [[test#GPUI Client Headless Suites#A redial starts from a clean connection]]
+    #[gpui::test]
+    fn a_replayed_activity_edge_relights_only_the_tab_still_working(cx: &mut gpui::TestAppContext) {
+        let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        let mut backend = suspend_test_backend();
+        let claim = backend.ipc.window_claim().unwrap();
+        let workspace = WorkspaceId::new();
+        let (working, finished) = (SessionId::new(), SessionId::new());
+        let list = || ServerMessage::SessionList {
+            sessions: vec![
+                topology_session(working, workspace),
+                topology_session(finished, workspace),
+            ],
+            workspaces: vec![],
+            workspace_tree: None,
+        };
+        let active = |session_id| ServerMessage::AgentActivity { session_id, active: true };
+        let read = |ipc: &IpcThread, frames: &[ServerMessage]| {
+            runtime.block_on(async {
+                let bytes = framed(frames).await;
+                let watch = remote_connection::LinkWatch::default();
+                run_reader(bytes.as_slice(), reader_ctx(ipc, false), &watch, None).await
+            })
+        };
+        let expected = |working_lit, finished_lit| {
+            HashMap::from([(working, working_lit), (finished, finished_lit)])
+        };
+
+        // Both agents are working when the first connection is lost.
+        let first = [test_welcome(claim), list(), active(working), active(finished)];
+        assert!(read(&backend.ipc, &first).is_err());
+        let window = suspend_test_window(cx, &backend);
+        assert_eq!(agent_lit_tabs(window, cx), expected(true, true));
+
+        // The redial, up to its `Hello`: nothing is lit on the old server's word.
+        runtime.block_on(handshake_of(&mut backend.ipc));
+        assert_eq!(agent_lit_tabs(window, cx), expected(false, false));
+
+        // One lease ended while the window was away; the other is replayed.
+        assert!(read(&backend.ipc, &[test_welcome(claim), list(), active(working)]).is_err());
+        assert_eq!(agent_lit_tabs(window, cx), expected(true, false));
     }
 
     #[test]

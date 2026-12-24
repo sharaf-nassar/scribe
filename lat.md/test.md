@@ -7075,6 +7075,8 @@ One connection is told everything connection-scoped, then the window redials. Th
 
 The test reads a `Welcome` granting all four send-gating capabilities, an agent-activity edge, a `WindowTakenOver` and a correlated action through the real reader. It then runs `serve_connection` up to its `Hello`. The capabilities are all off, the activity set is empty, input waits for the new `Welcome`, and the lost-control banner is gone. The queued action is still there, because the queue is the window's. See [[client#GPUI Client Spike#Session Lifecycle#Connection-scoped state]].
 
+`a_replayed_activity_edge_relights_only_the_tab_still_working` covers what the next connection then says. Two tabs are lit when the stream is lost; after the redial neither is; a `Welcome`, a `SessionList` and one replayed `AgentActivity` edge relight that session's tab alone, so a lease that ended while the window was away is not shown.
+
 ### Reclaim redials with takeover
 
 A displaced window is taken back by one handshake that says so. Every other handshake claims its window plainly and displaces no one.
