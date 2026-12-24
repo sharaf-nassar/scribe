@@ -210,6 +210,17 @@ pub struct ManagedSession {
     /// `start_session` seeds the session's shared flags and its reader's OSC 52
     /// policy from here, so starting a session never opens the config file.
     pub defaults: SessionDefaults,
+    /// The manager's defaults epoch `defaults` was stamped under. A reload
+    /// advances the manager's; `start_session` compares the two once the
+    /// session is registered, so a reload that landed in between is not lost.
+    pub defaults_epoch: u64,
+}
+
+/// The manager's current [`SessionDefaults`] and how many reloads wrote them.
+struct CurrentDefaults {
+    /// Advanced by every [`SessionManager::set_session_defaults`].
+    epoch: u64,
+    defaults: SessionDefaults,
 }
 
 /// What the server config contributes to one session at the moment it is built.
@@ -294,6 +305,8 @@ fn restored_managed_session(
         env_envelope_id: handoff_session.env_envelope_id.clone(),
         image_state: handoff_session.image_state.clone().map(Box::new),
         defaults: parts.defaults,
+        // A fresh manager's epoch: nothing has reloaded since this restore.
+        defaults_epoch: 0,
     }
 }
 
@@ -389,8 +402,9 @@ struct PreparedSessionLaunch {
     /// onto `ManagedSession` so the clean-close path can locate and delete the
     /// envelope without re-deriving the id.
     env_envelope_id: Option<String>,
-    /// The defaults the launch's `Term` was sized from.
+    /// The defaults the launch's `Term` was sized from, and their epoch.
     defaults: SessionDefaults,
+    defaults_epoch: u64,
 }
 
 impl PreparedSessionLaunch {
@@ -465,6 +479,7 @@ impl PreparedSessionLaunch {
             env_envelope_id: self.env_envelope_id,
             image_state: None,
             defaults: self.defaults,
+            defaults_epoch: self.defaults_epoch,
         })
     }
 }
@@ -492,7 +507,7 @@ pub struct SessionManager {
     /// creates under a lowered cap still admits exactly the free slots.
     admission: std::sync::Mutex<()>,
     /// What the server config currently gives a new session.
-    session_defaults: std::sync::RwLock<SessionDefaults>,
+    session_defaults: std::sync::RwLock<CurrentDefaults>,
     /// Whether shell integration env injection is enabled.
     shell_integration_enabled: std::sync::atomic::AtomicBool,
 }
@@ -520,7 +535,7 @@ impl SessionManager {
             slot_total: MAX_SESSIONS,
             create_cap: MAX_SESSIONS,
             admission: std::sync::Mutex::new(()),
-            session_defaults: std::sync::RwLock::new(defaults),
+            session_defaults: std::sync::RwLock::new(CurrentDefaults { epoch: 0, defaults }),
             shell_integration_enabled: std::sync::atomic::AtomicBool::new(true),
         }
     }
@@ -558,14 +573,25 @@ impl SessionManager {
     /// Replace what the next created session starts from. Sessions that
     /// already exist are updated by the reload fan-out, not from here.
     pub fn set_session_defaults(&self, defaults: SessionDefaults) {
-        *self.session_defaults.write().unwrap_or_else(std::sync::PoisonError::into_inner) =
-            defaults;
+        let mut current =
+            self.session_defaults.write().unwrap_or_else(std::sync::PoisonError::into_inner);
+        current.epoch = current.epoch.wrapping_add(1);
+        current.defaults = defaults;
+    }
+
+    /// [`Self::session_defaults`] with the epoch they were written under, read
+    /// together so the pair names one reload.
+    #[must_use]
+    pub fn session_defaults_at_epoch(&self) -> (u64, SessionDefaults) {
+        let current =
+            self.session_defaults.read().unwrap_or_else(std::sync::PoisonError::into_inner);
+        (current.epoch, current.defaults.clone())
     }
 
     /// What the next created session starts from.
     #[must_use]
     pub fn session_defaults(&self) -> SessionDefaults {
-        self.session_defaults.read().unwrap_or_else(std::sync::PoisonError::into_inner).clone()
+        self.session_defaults_at_epoch().1
     }
 
     /// Create a new PTY session in the given workspace.
@@ -658,7 +684,7 @@ impl SessionManager {
         let ai_launch_origin =
             Some(request.ai_launch.is_some() || request.shell_tool == Some(ShellTool::Pi));
         let shell_binary = shell.binary.as_str();
-        let defaults = self.session_defaults();
+        let (defaults_epoch, defaults) = self.session_defaults_at_epoch();
         let ai_provider_hint = request
             .ai_launch
             .as_ref()
@@ -712,6 +738,7 @@ impl SessionManager {
             geometry,
             env_envelope_id: request.env_envelope_id,
             defaults,
+            defaults_epoch,
         }
     }
 
@@ -789,8 +816,15 @@ impl SessionManager {
                 .unwrap_or(usize::MAX),
             ..defaults.clone()
         };
-        let manager = Self::restore_with_defaults(state, fds, restored);
-        manager.set_session_defaults(defaults);
+        let mut manager = Self::restore_with_defaults(state, fds, restored);
+        // Written in place rather than through `set_session_defaults`: this is
+        // not a reload. The restored sessions keep the depth they were stamped
+        // with, so the epoch they were stamped under has to stand.
+        manager
+            .session_defaults
+            .get_mut()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .defaults = defaults;
         manager.set_shell_integration_enabled(cfg.shell_integration_enabled);
         manager
     }
@@ -905,7 +939,7 @@ impl SessionManager {
             slot_total: cap,
             create_cap: cap,
             admission: std::sync::Mutex::new(()),
-            session_defaults: std::sync::RwLock::new(defaults),
+            session_defaults: std::sync::RwLock::new(CurrentDefaults { epoch: 0, defaults }),
             shell_integration_enabled: std::sync::atomic::AtomicBool::new(true),
         }
     }
