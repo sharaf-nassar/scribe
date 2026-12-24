@@ -15496,26 +15496,29 @@ impl TerminalView {
     /// part of the strip layout above because these are effects that leave
     /// the process: the frame runs it right after that layout, and the
     /// lifecycle tick runs it too ([`Self::poll_beads_writes`]), so a queued
-    /// write does not wait for a frame an idle window never draws. Regions
-    /// are retired first on both paths, so nothing is sent for one that is
-    /// gone.
+    /// write does not wait for a frame an idle window never draws.
+    ///
+    /// It sends only for regions the view shows and retires nothing. The
+    /// tick runs between frames, against regions the view has not reconciled
+    /// since, so a workspace it does not know may be one the next frame
+    /// adopts; what is queued for it stays queued, and its board and panel
+    /// stay. Retiring belongs to [`Self::sync_beads_board_strips`], which a
+    /// frame runs after it has reconciled.
     fn flush_beads_outbox(&mut self, cx: &App) {
         let live = self.beads_live_regions(cx);
         let mut panel_copy = None;
         let mut detail_requests = Vec::new();
         let mut issue_writes = Vec::new();
         if let Ok(mut panels) = self.shared.beads_panels.lock() {
-            panels.retain_regions(&live);
             panel_copy = panels.take_copy();
-            detail_requests.extend(std::iter::from_fn(|| panels.take_request()));
-            issue_writes.extend(std::iter::from_fn(|| panels.take_write()));
+            detail_requests.extend(std::iter::from_fn(|| panels.take_request_in(&live)));
+            issue_writes.extend(std::iter::from_fn(|| panels.take_write_in(&live)));
         }
         let mut copied = None;
         let mut graph_requests = Vec::new();
         if let Ok(mut boards) = self.shared.beads_boards.lock() {
-            boards.retain_regions(&live);
             copied = boards.take_copy();
-            graph_requests.extend(std::iter::from_fn(|| boards.take_flow_request()));
+            graph_requests.extend(std::iter::from_fn(|| boards.take_flow_request_in(&live)));
         }
         // A card asked for an id or an epic name; the board itself cannot
         // reach the window's clipboard handle, so the copy lands here.
@@ -24757,7 +24760,7 @@ mod tests {
 
     /// A board or panel only queues; the window sends. The lifecycle tick
     /// drains that queue as well as the frame, so a request does not wait for
-    /// a frame, and neither path sends for a region that is gone.
+    /// a frame, and neither path sends for a region the view does not show.
     #[gpui::test]
     fn the_lifecycle_tick_sends_a_queued_beads_request_without_a_frame(
         cx: &mut gpui::TestAppContext,
@@ -24799,6 +24802,57 @@ mod tests {
         // The frame's own drain finds nothing left to send twice.
         with_view(window, cx, |view, cx| view.flush_beads_outbox(cx));
         assert!(detail_requests(&mut backend).is_empty());
+    }
+
+    /// The tick runs between frames, so the regions it sees are the last
+    /// frame's. A board the server answered for a workspace the view has not
+    /// adopted yet (a restored window, before the frame that folds in the
+    /// server's tree) must survive it, and so must a panel and its queued
+    /// request: only a frame, which reconciles first, may retire them.
+    #[gpui::test]
+    fn the_lifecycle_tick_retires_no_beads_state_for_a_region_it_has_not_seen(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        use scribe_common::protocol::{BeadsBoardState, BeadsIssueQueue};
+        let mut backend = suspend_test_backend();
+        let window = suspend_test_window(cx, &backend);
+        let unseen = WorkspaceId::new();
+        let card = scribe_common::protocol::BeadsBoardItem {
+            id: "scribe-1".to_owned(),
+            title: "an issue".to_owned(),
+            priority: 2,
+            blocker_ids: Vec::new(),
+            parent_epic_name: None,
+            parent_epic_id: None,
+            updated_at: String::new(),
+        };
+        let _ = backend
+            .shared
+            .beads_boards
+            .lock()
+            .unwrap()
+            .update(unseen, BeadsBoardState::Loading { cached: None });
+        {
+            let mut panels = backend.shared.beads_panels.lock().unwrap();
+            panels.set_enabled(true);
+            panels.open(unseen, card, BeadsIssueQueue::Ready);
+        }
+
+        with_view(window, cx, TerminalView::poll_beads_writes);
+        assert!(
+            backend.shared.beads_boards.lock().unwrap().state(unseen).is_some(),
+            "the tick dropped a board the next frame would have shown"
+        );
+        let sent = drain_outbound(&mut backend);
+        assert!(
+            !sent
+                .iter()
+                .any(|message| matches!(message, ClientMessage::RequestBeadsIssueDetail { .. })),
+            "nothing is sent for a region the view does not show: {sent:?}"
+        );
+        let mut panels = backend.shared.beads_panels.lock().unwrap();
+        assert_eq!(panels.workspaces(), vec![unseen], "the tick closed the panel");
+        assert_eq!(panels.take_request(), Some((unseen, "scribe-1".to_owned())));
     }
 
     // @lat: [[test#GPUI IPC Bridge#Named create answers take their own request]]

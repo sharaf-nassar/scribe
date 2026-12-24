@@ -2378,7 +2378,10 @@ carries hover and pin intent, and the view lifts it through
 drain for queued copies, detail and graph requests and tracker writes. It runs
 on the next frame, after the strip layout, and on the 200ms window-lifecycle
 tick, and the copy goes through the surface every other copy in the client
-uses. Blockers are not listed: the lane the row sits in
+uses. The drain sends only for regions the view shows and retires nothing:
+the tick sees the last frame's regions, so what is queued for a workspace it
+does not know stays queued, and only the frame's strip layout, which runs
+after reconciling, drops a region's board and panel state. Blockers are not listed: the lane the row sits in
 already says the issue is blocked, and the line cost more than it carried. The
 board has no
 header of its own, so a stale or failed refresh no longer shows a status line
