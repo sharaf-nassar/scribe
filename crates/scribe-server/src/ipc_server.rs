@@ -1336,6 +1336,38 @@ struct CreateSessionRequest {
     ai_launch: Option<AiLaunchSpec>,
     shell_tool: Option<ShellTool>,
     env_envelope_id: Option<String>,
+    resume_program: Option<Box<scribe_common::protocol::ResumeProgram>>,
+}
+
+impl CreateSessionRequest {
+    /// The request a `CreateSession` frame carries; `None` for any other frame.
+    fn from_message(message: ClientMessage) -> Option<Self> {
+        let ClientMessage::CreateSession {
+            workspace_id,
+            split_direction,
+            cwd,
+            size,
+            command,
+            ai_launch,
+            shell_tool,
+            env_envelope_id,
+            resume_program,
+        } = message
+        else {
+            return None;
+        };
+        Some(Self {
+            workspace_id,
+            split_direction,
+            cwd,
+            size,
+            command,
+            ai_launch,
+            shell_tool,
+            env_envelope_id,
+            resume_program,
+        })
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -1748,6 +1780,8 @@ pub struct LiveSession {
     /// its retained `JoinHandle`, and the CAS that elects the one path allowed
     /// to publish `SessionExited` and unwire this session.
     exit_gate: Arc<SessionExitGate>,
+    /// The pane's Program Resume token and the commands reported with it.
+    program_resume: crate::program_resume::ProgramResumeState,
     /// This session's reservation against the global session cap (spec 017
     /// US7-1), carried over from its [`ManagedSession`]. Never read — the
     /// registry entry owning it *is* the accounting, and its `Drop` returns
@@ -2272,6 +2306,8 @@ struct OutputQueueShared {
     ai_background_wait: AtomicBool,
     /// Whether this connection can deserialize `ServerMessage::LanApprovalDismiss`.
     lan_approval_dismiss: AtomicBool,
+    /// Whether this connection can deserialize `ServerMessage::ResumeProgramChanged`.
+    program_resume: AtomicBool,
 }
 
 /// Pack a capability set into one atomic word: the low bits are feature bits,
@@ -2424,6 +2460,11 @@ impl OutputSink {
 
     /// Downgrade `msg` to what this connection can decode, or `None` to withhold it.
     fn compatible_message<'a>(&self, msg: &'a ServerMessage) -> Option<Cow<'a, ServerMessage>> {
+        if matches!(msg, ServerMessage::ResumeProgramChanged { .. })
+            && !self.0.program_resume.load(Ordering::Relaxed)
+        {
+            return None;
+        }
         let mut msg = self.pi_compatible_message(msg)?;
         if !self.0.ai_background_wait.load(Ordering::Relaxed)
             && matches!(
@@ -2749,6 +2790,7 @@ where
         pi_provider: AtomicBool::new(false),
         ai_background_wait: AtomicBool::new(false),
         lan_approval_dismiss: AtomicBool::new(false),
+        program_resume: AtomicBool::new(false),
     });
     let drain = tokio::spawn(output_queue_drain(Arc::clone(&shared), write_half, live_sessions));
     (OutputSink(shared), drain)
@@ -4918,6 +4960,7 @@ async fn claim_hello_window(
         tab_transfer,
         ai_background_wait,
         lan_approval_dismiss,
+        program_resume,
         binary_output,
         ..
     } = hello
@@ -4936,6 +4979,9 @@ async fn claim_hello_window(
         writer.queue().0.binary_output.store(binary_output, Ordering::Relaxed);
         writer.queue().set_ai_background_wait_capability(ai_background_wait);
         writer.queue().set_lan_approval_dismiss_capability(lan_approval_dismiss);
+        let from_this_machine = matches!(controller, ControllerIdentity::Local);
+        let capable = program_resume && from_this_machine;
+        writer.queue().0.program_resume.store(capable, Ordering::Relaxed);
     }
     let claim = HelloClaim {
         requested_window_id: window_id,
@@ -7032,30 +7078,9 @@ async fn dispatch_session_message(msg: ClientMessage, context: &mut ClientDispat
         return;
     }
     match msg {
-        ClientMessage::CreateSession {
-            workspace_id,
-            split_direction,
-            cwd,
-            size,
-            command,
-            ai_launch,
-            shell_tool,
-            env_envelope_id,
-        } => {
-            handle_create_session(
-                CreateSessionRequest {
-                    workspace_id,
-                    split_direction,
-                    cwd,
-                    size,
-                    command,
-                    ai_launch,
-                    shell_tool,
-                    env_envelope_id,
-                },
-                context,
-            )
-            .await;
+        create @ ClientMessage::CreateSession { .. } => {
+            let Some(request) = CreateSessionRequest::from_message(create) else { return };
+            handle_create_session(request, context).await;
             session_access::notify_desktop_window(context.server, context.window_id).await;
             ci_replay::refresh_window(context.server, context.window_id).await;
         }
@@ -9017,6 +9042,7 @@ async fn handle_create_session(
         send_error(context.writer, "cannot create a session in another window").await;
         return;
     }
+    let resume_requested = request.resume_program.is_some();
     let session_id = match context
         .server
         .session_manager
@@ -9029,6 +9055,7 @@ async fn handle_create_session(
             ai_launch: request.ai_launch,
             shell_tool: request.shell_tool,
             env_envelope_id: request.env_envelope_id,
+            resume_program: request.resume_program,
         })
         .await
     {
@@ -9062,6 +9089,12 @@ async fn handle_create_session(
     let seeded_recovery = seed_recovered_scrollback(&mut session, context).await;
 
     announce_created_session(context, session_id, request.workspace_id, &session).await;
+    if resume_requested && session.program_resume.current().is_none() {
+        // The command was not run, so the pane is a plain shell. Say so, or
+        // the client would keep the record and ask again on every restart.
+        let refused = ServerMessage::ResumeProgramChanged { session_id, program: None };
+        send_message(context.writer, &refused).await;
+    }
 
     // Heap-allocated rather than inlined: `start_session` assembles the whole
     // `LiveSession` on its frame, and this call sits inside the long
@@ -9279,7 +9312,7 @@ async fn start_session(
         slot, pty_fd, resize_fd, child_pid, child_pidfd, child_identity, term, ansi_processor,
         osc_parser, event_rx, shell_name, pty, handoff_snapshot, task_label, title, icon_title, cwd,
         context, ai_state, ai_provider_hint, ai_launch_origin, shell_tool, prompt_state, cell_width, cell_height,
-        env_window_id, env_envelope_id, image_state, cwd_reported, ..
+        env_window_id, env_envelope_id, image_state, cwd_reported, program_resume, ..
     } = session;
     let shared = SharedSessionHandles::new(pty_fd, initial_attachment).await;
     let (terminal_images, terminal_grid_observer) =
@@ -9305,7 +9338,7 @@ async fn start_session(
         scrollback_lines: Arc::clone(&shared.scrollback_lines), has_focus: Arc::clone(&shared.has_focus),
         env_window_id: env_window_id.unwrap_or(window_id), env_envelope_id,
         clipboard_command_tx: shared.clipboard_command_tx,
-        exit_gate: Arc::clone(&shared.exit_gate), _slot: slot,
+        exit_gate: Arc::clone(&shared.exit_gate), program_resume, _slot: slot,
     };
     let ai_provider = register_session(&runtime, session_id, child_pidfd, child_pid, live).await;
     spawn_pty_reader(
@@ -11015,6 +11048,9 @@ async fn handle_list_sessions(
         ai_launch_origin: s.ai_launch_origin,
         shell_tool: s.shell_tool,
         prompt_state: s.prompt_state.clone(),
+        // Local-only, like the launch id: a resume command is this
+        // machine's to keep, and its arguments were never put on screen.
+        resume_program: s.program_resume.current().filter(|_| !is_remote).cloned(),
     };
 
     let infos: Vec<_> = ids
@@ -11155,6 +11191,85 @@ pub(crate) async fn retire_ci_heads(
         let delta = CiRunDelta::Cleared { head_sha };
         ci_replay::publish(workspace_manager, window_shares, &views, &repo_root, delta).await;
     }
+}
+
+/// What the operating system says about a process a Program Resume report
+/// names as its owner, or `None` for one that is gone or belongs to another
+/// user.
+fn resume_owner(pid: u32) -> Option<crate::program_resume::Owner> {
+    // Signal 0 only succeeds for a live process this user may signal.
+    let target = nix::unistd::Pid::from_raw(i32::try_from(pid).ok()?);
+    nix::sys::signal::kill(target, None).ok()?;
+    Some(crate::program_resume::Owner {
+        identity: crate::child_identity::read_child_identity(pid)?,
+        cwd: process_cwd(pid),
+    })
+}
+
+/// Check one Program Resume report against its session's token and tell the
+/// session's clients when the command that brings it back changed.
+// @lat: [[server#Server#Program Resume]]
+async fn handle_program_resume_report(
+    session_id: SessionId,
+    body: &str,
+    live_sessions: &LiveSessionRegistry,
+) {
+    let now = epoch_secs();
+    let changed = live_sessions.write().await.get_mut(&session_id).and_then(|session| {
+        session.program_resume.report(body, now, resume_owner).then(|| {
+            (session.program_resume.current().cloned(), Arc::clone(&session.client_writer))
+        })
+    });
+    if let Some((program, client_writer)) = changed {
+        let message = ServerMessage::ResumeProgramChanged { session_id, program };
+        send_to_client(&client_writer, None, &message);
+    }
+}
+
+/// Drop Program Resume records whose owner exited without sending `clear`,
+/// and tell each affected session's clients.
+///
+/// The owners are looked up with no lock held; the registry is then written
+/// only when some session has a record at all.
+async fn sweep_program_resume(live_sessions: &LiveSessionRegistry) {
+    let owners: Vec<_> = live_sessions
+        .read()
+        .await
+        .values()
+        .flat_map(|session| session.program_resume.owners())
+        .collect();
+    if owners.is_empty() {
+        return;
+    }
+    let alive: HashSet<_> = owners
+        .into_iter()
+        .filter(|(pid, identity)| check_child_identity(*pid, Some(*identity)).may_signal())
+        .collect();
+    let now = std::time::Instant::now();
+    let mut changed = Vec::new();
+    for (session_id, session) in live_sessions.write().await.iter_mut() {
+        let resume = &mut session.program_resume;
+        if !resume.sweep(now, |pid, identity| alive.contains(&(pid, identity))) {
+            continue;
+        }
+        let program = resume.current().cloned();
+        let message = ServerMessage::ResumeProgramChanged { session_id: *session_id, program };
+        changed.push((Arc::clone(&session.client_writer), message));
+    }
+    for (client_writer, message) in changed {
+        send_to_client(&client_writer, None, &message);
+    }
+}
+
+/// Run [`sweep_program_resume`] every two seconds.
+pub fn spawn_program_resume_sweeper(live_sessions: LiveSessionRegistry) {
+    tokio::spawn(async move {
+        let mut tick = tokio::time::interval(std::time::Duration::from_secs(2));
+        loop {
+            tick.tick().await;
+            sweep_program_resume(&live_sessions).await;
+        }
+    });
 }
 
 /// Look every half minute for finished heads to retire.
@@ -13720,6 +13835,9 @@ async fn handle_session_event(
     saw_cwd_change: &mut bool,
 ) {
     match event {
+        SessionEvent::Metadata(MetadataEvent::ProgramResumeReport(body)) => {
+            handle_program_resume_report(state.session_id, &body, &state.live_sessions).await;
+        }
         SessionEvent::Metadata(event) => {
             update_ai_provider_state(state, &event);
             // AiProviderArmed is a server-internal pre-arm signal —
@@ -15134,7 +15252,11 @@ fn convert_metadata_event(
         // before reaching here, so this arm is purely defensive.
         // `AiContextChanged` is patched onto the live `AiProcessState` and
         // re-broadcast as `AiStateChanged` directly from `send_metadata_event`.
-        MetadataEvent::AiProviderArmed { .. } | MetadataEvent::AiContextChanged { .. } => None,
+        // `ProgramResumeReport` is verified against the session's token by
+        // `handle_program_resume_report` and never reaches a client as is.
+        MetadataEvent::AiProviderArmed { .. }
+        | MetadataEvent::AiContextChanged { .. }
+        | MetadataEvent::ProgramResumeReport(_) => None,
         MetadataEvent::Bell => Some((ServerMessage::Bell { session_id }, None)),
         MetadataEvent::PromptMark { kind, click_events, exit_code } => {
             Some((ServerMessage::PromptMark { session_id, kind, click_events, exit_code }, None))
@@ -15204,6 +15326,7 @@ impl LiveSession {
             env_window_id: Some(self.env_window_id),
             env_envelope_id: self.env_envelope_id.clone(),
             image_state: None,
+            program_resume: self.program_resume.clone(),
         };
         (
             handoff,
@@ -15682,6 +15805,7 @@ mod tests {
             pi_provider: AtomicBool::new(false),
             ai_background_wait: AtomicBool::new(false),
             lan_approval_dismiss: AtomicBool::new(false),
+            program_resume: AtomicBool::new(false),
         }))
     }
 
@@ -16026,7 +16150,38 @@ mod tests {
             ai_launch: None,
             shell_tool: None,
             env_envelope_id: Some("launch-42".to_owned()),
+            resume_program: None,
         }));
+    }
+
+    // @lat: [[test#Test Harness#Program Resume#Only capable clients are told]]
+    #[tokio::test]
+    async fn resume_program_changes_reach_only_clients_that_can_decode_them() {
+        let (server, client) = unix_stream_pair();
+        let (_server_read, server_write) = tokio::io::split(server);
+        let (mut client_read, _client_write) = tokio::io::split(client);
+        let writer = test_shared_writer(server_write);
+        let session_id = SessionId::new();
+        let changed = ServerMessage::ResumeProgramChanged { session_id, program: None };
+
+        send_message(&writer, &changed).await;
+        assert!(
+            tokio::time::timeout(
+                std::time::Duration::from_millis(20),
+                read_message::<ServerMessage, _>(&mut client_read),
+            )
+            .await
+            .is_err(),
+            "a client that never advertised program_resume cannot decode the variant"
+        );
+
+        writer.lock().await.queue().0.program_resume.store(true, Ordering::Relaxed);
+        send_message(&writer, &changed).await;
+        let received = read_message::<ServerMessage, _>(&mut client_read).await.expect("frame");
+        assert!(matches!(
+            received,
+            ServerMessage::ResumeProgramChanged { session_id: id, program: None } if id == session_id
+        ));
     }
 
     // @lat: [[test#Test Harness#Pi Provider Compatibility#Local capability negotiation]]
@@ -16078,6 +16233,7 @@ mod tests {
                     ai_launch_origin: None,
                     shell_tool: None,
                     prompt_state: Some(scribe_common::protocol::SessionPromptState::default()),
+                    resume_program: None,
                 }],
                 workspace_tree: None,
                 workspaces: Vec::new(),
@@ -16157,6 +16313,7 @@ mod tests {
                     ai_launch_origin: None,
                     shell_tool: None,
                     prompt_state: None,
+                    resume_program: None,
                 }],
                 workspace_tree: None,
                 workspaces: Vec::new(),
@@ -16254,6 +16411,7 @@ mod tests {
             ai_launch: None,
             shell_tool: None,
             env_envelope_id: Some("launch-42".to_owned()),
+            resume_program: None,
         };
 
         assert!(connection_may_type(&shares, window_id, &local, &create).await);
@@ -16328,6 +16486,7 @@ mod tests {
                     ai_launch: None,
                     shell_tool: None,
                     env_envelope_id: Some(format!("client-launch-{index}")),
+                    resume_program: None,
                 },
                 &mut ctx,
             )
@@ -17816,6 +17975,7 @@ mod tests {
                 env_window_id: None,
                 env_envelope_id: None,
                 image_state: None,
+                program_resume: crate::program_resume::ProgramResumeState::default(),
             }],
             workspaces: vec![],
             workspace_tree: None,
@@ -19765,6 +19925,7 @@ mod tests {
                 env_window_id: Some(window_id),
                 env_envelope_id: envelope.map(str::to_owned),
                 image_state: None,
+                program_resume: crate::program_resume::ProgramResumeState::default(),
             });
             masters.push(pty.master);
             slaves.push(pty.slave);

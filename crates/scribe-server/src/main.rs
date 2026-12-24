@@ -486,6 +486,7 @@ async fn run_server_loop(
         Arc::clone(&live_sessions),
         Arc::clone(&git_ref_watcher),
     );
+    ipc_server::spawn_program_resume_sweeper(Arc::clone(&live_sessions));
     let server_state = ipc_server::IpcServerState {
         session_manager: Arc::clone(&session_manager),
         workspace_manager: Arc::clone(&workspace_manager),

@@ -33,6 +33,7 @@ fn info(session_id: SessionId, workspace_id: WorkspaceId) -> SessionInfo {
         ai_launch_origin: None,
         shell_tool: None,
         prompt_state: None,
+        resume_program: None,
     }
 }
 
@@ -138,6 +139,10 @@ fn session_list_seeds_and_prunes() {
     // The list omits the branch, so the live value survives the reseed.
     assert_eq!(entry.git_branch.as_deref(), Some("feature"));
     assert_eq!(entry.host_label(), Some("laptop"));
+    // The list is the server's word on the resume command too, even when
+    // that word is "none"; before any word the store claims nothing.
+    assert_eq!(entry.resume_program, super::ResumeWord::Said(None));
+    assert_eq!(super::SessionChrome::default().resume_program, super::ResumeWord::Unsaid);
     // A session missing from the authoritative list is dropped entirely.
     assert!(chrome.session(gone).is_none());
     assert_eq!(chrome.workspace_name(workspace_id), Some("app"));

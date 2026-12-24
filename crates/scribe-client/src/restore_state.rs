@@ -20,7 +20,7 @@ use scribe_common::ai_state::AiProvider;
 use scribe_common::app::current_state_dir;
 use scribe_common::ids::{WindowId, WorkspaceId};
 pub use scribe_common::protocol::AiResumeMode;
-use scribe_common::protocol::{LayoutDirection, SessionPromptState, ShellTool};
+use scribe_common::protocol::{LayoutDirection, ResumeProgram, SessionPromptState, ShellTool};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 
@@ -139,6 +139,10 @@ pub struct LaunchRecord {
     /// individually for snapshots that predate it.
     #[serde(flatten)]
     pub prompts: SessionPromptState,
+    /// The command the pane's program asked to be brought back with
+    /// (OSC 7577). When present it is replayed in place of `kind`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resume: Option<ResumeProgram>,
 }
 
 /// Launch type recorded for restore replay.
@@ -168,6 +172,8 @@ pub struct LaunchBinding {
     pub launch_id: String,
     pub kind: LaunchKind,
     pub fallback_cwd: Option<PathBuf>,
+    /// The server's last word on the pane's resume command (OSC 7577).
+    pub resume: Option<ResumeProgram>,
 }
 
 /// Client-side restore store rooted under the current state directory.
@@ -642,6 +648,7 @@ mod tests {
                 cwd: Some(PathBuf::from("/tmp/proj")),
                 kind: LaunchKind::Shell,
                 prompts: SessionPromptState::default(),
+                resume: None,
             }],
         }
     }
@@ -653,11 +660,18 @@ mod tests {
         let store = store_at(&dir);
         let window_id = WindowId::new();
         let workspace_id = WorkspaceId::new();
-        let snapshot = leaf_snapshot(window_id, workspace_id);
+        let mut snapshot = leaf_snapshot(window_id, workspace_id);
+        // An argument is data wherever it goes, the snapshot included.
+        let resume = ResumeProgram {
+            argv: ["pi", "--session", "a \"b\"\\ $(c)", ""].map(String::from).to_vec(),
+            cwd: Some(PathBuf::from("/tmp/proj")),
+        };
+        snapshot.launches[0].resume = Some(resume.clone());
 
         store.save_window(&snapshot).expect("save window snapshot");
         let loaded = store.load_window(window_id).expect("load window snapshot");
 
+        assert_eq!(loaded.launches[0].resume, Some(resume));
         assert_eq!(loaded.window_id, window_id);
         assert_eq!(loaded.focused_workspace_id, workspace_id);
         assert_eq!(loaded.workspaces[0].name.as_deref(), Some("proj"));

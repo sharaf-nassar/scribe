@@ -49,7 +49,7 @@ use scribe_client::beads_panel::{
 };
 use scribe_client::bell::{BellController, BellEvent};
 use scribe_client::button::stop_activation_key;
-use scribe_client::chrome_metadata::{ChromeMetadata, SessionChrome};
+use scribe_client::chrome_metadata::{ChromeMetadata, ResumeWord, SessionChrome};
 use scribe_client::ci_bar::{self, CiBarColors, CiBarModel, CiRunBars};
 use scribe_client::clipboard::{
     self, ArboardClipboard, BridgeJob, ClipboardBackend as _, ClipboardBridge, ClipboardPrompt,
@@ -1559,6 +1559,7 @@ type RetainedSessionMetadata = (
     Option<PathBuf>,
     Option<String>,
     bool,
+    ResumeWord,
 );
 
 fn update_binding_cwd(binding: &mut LaunchBinding, cwd: Option<&Path>) -> bool {
@@ -1567,6 +1568,19 @@ fn update_binding_cwd(binding: &mut LaunchBinding, cwd: Option<&Path>) -> bool {
         return false;
     }
     binding.fallback_cwd = Some(cwd.to_path_buf());
+    true
+}
+
+/// Adopt the server's word on a session's resume command (OSC 7577).
+///
+/// While the server has said nothing the binding is left alone, which is how a
+/// pane replayed from a snapshot keeps its record until its program reports.
+fn update_binding_resume(binding: &mut LaunchBinding, resume: ResumeWord) -> bool {
+    let ResumeWord::Said(resume) = resume else { return false };
+    if binding.resume == resume {
+        return false;
+    }
+    binding.resume = resume;
     true
 }
 
@@ -1583,21 +1597,6 @@ fn update_retained_binding(
 ) -> bool {
     let changed = update_binding_cwd(binding, cwd);
     let Some((provider, retained_conversation_id)) = ai else { return changed };
-    // A provider that never supports resume (Pi) has no conversation to
-    // target, so a retained edge for it must never promote the binding into
-    // a resume: it is always the same fresh launch `new_pi_tab` sends live.
-    if !provider.supports_resume() {
-        if matches!(
-            &binding.kind,
-            LaunchKind::Ai { provider: existing_provider, resume_mode: AiResumeMode::New, conversation_id: None }
-            if *existing_provider == provider
-        ) {
-            return changed;
-        }
-        binding.kind =
-            LaunchKind::Ai { provider, resume_mode: AiResumeMode::New, conversation_id: None };
-        return true;
-    }
     let effective_conversation_id = retained_conversation_id.map(str::to_owned).or_else(|| {
         if let LaunchKind::Ai { conversation_id: existing_conversation_id, .. } = &binding.kind {
             existing_conversation_id.clone()
@@ -1645,24 +1644,22 @@ fn retained_session_binding(
     launch_id: Option<String>,
 ) -> LaunchBinding {
     let kind = if let Some((provider, conversation_id)) = ai {
-        if provider.supports_resume() {
-            LaunchKind::Ai {
-                provider,
-                resume_mode: AiResumeMode::Resume,
-                conversation_id: conversation_id.map(str::to_owned),
-            }
-        } else {
-            // Pi has no conversation to resume, so a server-retained Pi
-            // session always reconstructs as the same fresh launch
-            // `new_pi_tab` sends live — never a targeted or generic resume.
-            LaunchKind::Ai { provider, resume_mode: AiResumeMode::New, conversation_id: None }
+        LaunchKind::Ai {
+            provider,
+            resume_mode: AiResumeMode::Resume,
+            conversation_id: conversation_id.map(str::to_owned),
         }
     } else if let Some(tool) = shell_tool {
         LaunchKind::ShellTool { tool }
     } else {
         LaunchKind::Shell
     };
-    LaunchBinding { launch_id: launch_id.unwrap_or_else(new_launch_id), kind, fallback_cwd: cwd }
+    LaunchBinding {
+        launch_id: launch_id.unwrap_or_else(new_launch_id),
+        kind,
+        fallback_cwd: cwd,
+        resume: None,
+    }
 }
 
 fn retained_ai_ref(
@@ -7092,9 +7089,12 @@ impl TerminalView {
 
     /// Reconcile one live session with its retained launch metadata.
     fn sync_launch_binding(&mut self, session_id: SessionId, retained: RetainedSessionMetadata) {
-        let (ai, shell_tool, cwd, launch_id, cleared) = retained;
+        let (ai, shell_tool, cwd, launch_id, cleared, resume) = retained;
         if let Some(binding) = self.restore.bindings.get_mut(&session_id) {
-            if reconcile_retained_binding(binding, ai.as_ref(), cwd.as_deref(), cleared) {
+            let mut changed =
+                reconcile_retained_binding(binding, ai.as_ref(), cwd.as_deref(), cleared);
+            changed |= update_binding_resume(binding, resume);
+            if changed {
                 self.restore.mark_layout_dirty();
             }
             return;
@@ -7109,6 +7109,7 @@ impl TerminalView {
             )
         });
         reconcile_retained_binding(&mut binding, ai.as_ref(), cwd.as_deref(), cleared);
+        update_binding_resume(&mut binding, resume);
         self.restore.bindings.insert(session_id, binding);
         self.restore.mark_layout_dirty();
     }
@@ -7142,6 +7143,8 @@ impl TerminalView {
                     let shell_tool = metadata.and_then(|session| session.shell_tool);
                     let cwd = metadata.and_then(|session| session.cwd.clone());
                     let launch_id = metadata.and_then(|session| session.launch_id.clone());
+                    let resume =
+                        metadata.map(|session| session.resume_program.clone()).unwrap_or_default();
                     let cleared =
                         ai.as_ref().is_some_and(|ai| ai.binding_cleared.contains(session_id));
                     (
@@ -7152,6 +7155,7 @@ impl TerminalView {
                             cwd,
                             launch_id,
                             cleared,
+                            resume,
                         ),
                     )
                 })
@@ -7292,6 +7296,7 @@ impl TerminalView {
             ai_launch: launch.session_launch.ai_launch.clone(),
             shell_tool: launch.session_launch.shell_tool,
             launch_id: launch.launch_id.clone(),
+            resume_program: launch.session_launch.resume_program.clone(),
         };
         let result = if launch.is_tab {
             self.sink.create_session(session_launch)
@@ -7851,6 +7856,7 @@ impl TerminalView {
             ai_launch: launch.ai_launch,
             shell_tool: launch.shell_tool,
             launch_id,
+            resume_program: None,
         };
         let result = match action_completion {
             Some(completion) => self.sink.create_session_for_action(session_launch, completion),
@@ -7915,7 +7921,12 @@ impl TerminalView {
         } else {
             self.create_tab(
                 self.creating_workspace(cx),
-                SessionLaunchValues { command: None, ai_launch, shell_tool: None },
+                SessionLaunchValues {
+                    command: None,
+                    ai_launch,
+                    shell_tool: None,
+                    resume_program: None,
+                },
                 cwd,
                 None,
             );
@@ -8483,6 +8494,7 @@ impl TerminalView {
             ai_launch: None,
             shell_tool: None,
             launch_id,
+            resume_program: None,
         };
         let result = match (as_pane, action_completion) {
             (true, Some(completion)) => {
@@ -18478,6 +18490,7 @@ where
             ai_background_wait: true,
             lan_approval_dismiss: true,
             binary_output: true,
+            program_resume: true,
         },
     )
     .await
@@ -19914,6 +19927,7 @@ fn server_message_variant(message: &ServerMessage) -> &'static str {
         ServerMessage::SessionReplay { .. } => "SessionReplay",
         ServerMessage::AiStateChanged { .. } | ServerMessage::AiStateCleared { .. } => "AiState",
         ServerMessage::CwdChanged { .. } => "CwdChanged",
+        ServerMessage::ResumeProgramChanged { .. } => "ResumeProgramChanged",
         ServerMessage::SessionContextChanged { .. } => "SessionContextChanged",
         ServerMessage::TitleChanged { .. } => "TitleChanged",
         ServerMessage::IconTitleChanged { .. } => "IconTitleChanged",
@@ -20425,6 +20439,7 @@ async fn dispatch_server_message(
         chrome @ (ServerMessage::TitleChanged { .. }
         | ServerMessage::IconTitleChanged { .. }
         | ServerMessage::CwdChanged { .. }
+        | ServerMessage::ResumeProgramChanged { .. }
         | ServerMessage::GitBranch { .. }
         | ServerMessage::SessionContextChanged { .. }
         | ServerMessage::EnvStatus { .. }
@@ -20804,6 +20819,7 @@ fn request_initial_session(
         ai_launch: None,
         shell_tool: None,
         launch_id,
+        resume_program: None,
     };
     let action_completion = ctx.initial_session.take_action_completion();
     let result = match action_completion.as_ref() {
@@ -21119,6 +21135,9 @@ fn on_chrome_message(ctx: &ReaderCtx, message: ServerMessage) {
         }
         ServerMessage::CwdChanged { session_id, cwd } => {
             update_chrome_metadata(ctx, |store| store.set_cwd(session_id, cwd));
+        }
+        ServerMessage::ResumeProgramChanged { session_id, program } => {
+            update_chrome_metadata(ctx, |store| store.set_resume_program(session_id, program));
         }
         ServerMessage::GitBranch { session_id, branch } => {
             update_chrome_metadata(ctx, |store| store.set_git_branch(session_id, branch));
@@ -22543,6 +22562,7 @@ mod tests {
             }),
             shell_tool: None,
             launch_id: "uncertain-origin-test".into(),
+            resume_program: None,
         }
     }
 
@@ -22811,6 +22831,7 @@ mod tests {
             ai_launch_origin: None,
             shell_tool: None,
             prompt_state: None,
+            resume_program: None,
         }
     }
 
@@ -24263,6 +24284,7 @@ mod tests {
             ai_launch_origin: None,
             shell_tool: None,
             prompt_state: None,
+            resume_program: None,
         }
     }
 
@@ -24755,6 +24777,7 @@ mod tests {
                 latest_prompt_at: Some(1_700_000_000),
                 latest_prompt_finished_at: None,
             }),
+            resume_program: None,
         };
 
         ai.seed_from_session_list(std::slice::from_ref(&info));
@@ -24823,6 +24846,7 @@ mod tests {
             ai_launch_origin: None,
             shell_tool: Some(ShellTool::Pi),
             prompt_state: None,
+            resume_program: None,
         };
         let mut chrome = ChromeMetadata::new();
         chrome.seed_from_session_list(std::slice::from_ref(&info), &[]);
@@ -24898,15 +24922,13 @@ mod tests {
         assert!(matches!(binding.kind, LaunchKind::Shell));
     }
 
-    // @lat: [[client#Client#GPUI Client Spike#Hot Restart Reattach#Retained shell-tool bindings stay structured]]
+    // @lat: [[client#Client#GPUI Client Spike#Hot Restart Reattach#Retained AI bindings stay structured]]
     #[test]
-    fn retained_pi_metadata_never_builds_a_resume_binding() {
+    fn retained_pi_metadata_builds_a_session_file_resume_binding() {
         let cwd = PathBuf::from("/tmp/paperclip");
 
-        // Even a stray conversation id (Pi never reports one) must not leak
-        // into a resume: the typed no-resume capability wins.
         let binding = retained_session_binding(
-            Some((AiProvider::Pi, Some("should-never-resume"))),
+            Some((AiProvider::Pi, Some("/s/session.jsonl"))),
             None,
             Some(cwd.clone()),
             Some("launch-42".to_owned()),
@@ -24918,19 +24940,42 @@ mod tests {
             binding.kind,
             LaunchKind::Ai {
                 provider: AiProvider::Pi,
-                resume_mode: AiResumeMode::New,
-                conversation_id: None,
-            }
+                resume_mode: AiResumeMode::Resume,
+                conversation_id: Some(ref session_file),
+            } if session_file == "/s/session.jsonl"
         ));
+    }
+
+    // @lat: [[client#Client#GPUI Client Spike#Hot Restart Reattach#The server's resume command is adopted]]
+    #[test]
+    fn a_binding_adopts_only_what_the_server_said_about_its_resume_command() {
+        let program =
+            scribe_common::protocol::ResumeProgram { argv: vec!["pi".to_owned()], cwd: None };
+        let mut binding = restore_replay::new_shell_binding(None);
+        binding.resume = Some(program.clone());
+
+        // Silence is not a clear: a pane replayed from a snapshot keeps its
+        // record until the server speaks.
+        assert!(!update_binding_resume(&mut binding, ResumeWord::Unsaid));
+        assert_eq!(binding.resume, Some(program.clone()));
+        assert!(!update_binding_resume(&mut binding, ResumeWord::Said(Some(program.clone()))));
+
+        // The program quit, or the server refused to run the command.
+        assert!(update_binding_resume(&mut binding, ResumeWord::Said(None)));
+        assert_eq!(binding.resume, None);
+        assert!(update_binding_resume(&mut binding, ResumeWord::Said(Some(program.clone()))));
+        assert_eq!(binding.resume, Some(program));
     }
 
     // @lat: [[client#Client#GPUI Client Spike#Hot Restart Reattach#Live AI metadata updates restore]]
     #[test]
-    fn live_pi_metadata_updates_restore_without_ever_becoming_a_resume() {
+    fn live_pi_metadata_promotes_a_fresh_launch_to_its_session_file() {
         let mut binding =
             restore_replay::new_ai_binding(AiProvider::Pi, AiResumeMode::New, None, None);
         let launch_id = binding.launch_id.clone();
 
+        // A Pi that names no session file (no extension, or `--no-session`)
+        // leaves the fresh launch `new_pi_tab` recorded untouched.
         assert!(update_retained_binding(
             &mut binding,
             Some((AiProvider::Pi, None)),
@@ -24947,11 +24992,26 @@ mod tests {
             }
         ));
 
-        // A repeat edge with nothing new to fold in reports no change.
+        // The first edge that names the session file is what a cold restart
+        // reopens, and a later partial edge does not erase it.
+        assert!(update_retained_binding(
+            &mut binding,
+            Some((AiProvider::Pi, Some("/s/session.jsonl"))),
+            Some(Path::new("/tmp/cue")),
+        ));
         assert!(!update_retained_binding(
             &mut binding,
             Some((AiProvider::Pi, None)),
             Some(Path::new("/tmp/cue")),
+        ));
+        assert_eq!(binding.launch_id, launch_id);
+        assert!(matches!(
+            binding.kind,
+            LaunchKind::Ai {
+                provider: AiProvider::Pi,
+                resume_mode: AiResumeMode::Resume,
+                conversation_id: Some(ref session_file),
+            } if session_file == "/s/session.jsonl"
         ));
 
         // Only an explicit provider-exit edge demotes the binding.

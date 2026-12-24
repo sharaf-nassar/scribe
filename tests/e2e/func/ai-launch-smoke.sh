@@ -72,9 +72,9 @@ scribe-test assert-exit "$AI_SESSION" 0 --timeout 5000
 echo "PHASE 1 PASS: AI launch reached claude stub with expected argv, cwd, and envelope id, and the tab exited with it"
 
 # ── Pi launch helpers ────────────────────────────────────────────────────────
-# Pi is launch-only in argv terms — `binary_name()` with no resume flag — so
-# every phase below reads the same stub record: an empty argv block, then the
-# environment the AI tab really started with.
+# A fresh Pi launch is `binary_name()` alone, so phases 2 and 3 read the same
+# stub record: an empty argv block, then the environment the AI tab really
+# started with. Phase 4 is the resume, whose argv names the session file.
 wait_for_pi_record() {
     local attempt=0
     while [ "$attempt" -lt 100 ]; do
@@ -133,8 +133,8 @@ pi_chrome_wait() {
 
 end_pi_tab() {
     local session="$1" phase="$2"
-    # The stub traps SIGTERM and exits 0. Because the launch `exec`s Pi over the
-    # shell, that exit IS the session's exit — quitting Pi closes the tab.
+    # The stub traps SIGTERM and exits 0. The tab's shell exits with Pi's
+    # status, so that 0 is the session's exit: quitting Pi closes the tab.
     pkill -TERM -f '/tests/bin/pi' || true
     scribe-test assert-exit "$session" 0 --timeout 10000 \
         || { echo "$phase FAIL: the tab outlived the Pi process"; exit 1; }
@@ -182,4 +182,29 @@ fi
 end_pi_tab "$PI_SESSION" "PHASE 3"
 echo "PHASE 3 PASS: negotiated AiLaunchSpec { provider: Pi } launched zero-argv pi and reached the peer's AI chrome"
 
-echo "PASS: AI launch smoke covered claude resume argv and both Pi launch representations"
+# ── Phase 4: a Pi resume reopens the session file it names ───────────────────
+# This is the launch a cold restart replays for a pane whose Pi reported its
+# session file. The file must arrive as one argument behind `--session`, with
+# its space and quote intact, or Pi reopens a different conversation.
+PI_SESSION_FILE="/tmp/pi sessions/it's mine.jsonl"
+rm -f "$PI_RECORD"
+PI_RESUMED=$(scribe-test session create \
+    --ai-provider pi \
+    --ai-resume-mode resume \
+    --ai-conversation-id "$PI_SESSION_FILE" \
+    --cwd "$PI_PROJECT_ROOT")
+wait_for_pi_record || { echo "PHASE 4 FAIL: resumed Pi launch never reached the pi stub"; exit 1; }
+printf '%s\n' '--session' "$PI_SESSION_FILE" '--ENV--' > "$EXPECTED"
+sed -n '1,3p' "$PI_RECORD" > "$ACTUAL"
+if ! cmp -s "$EXPECTED" "$ACTUAL"; then
+    echo "PHASE 4 FAIL: pi stub argv did not name the session file"
+    echo "expected:"
+    sed 's/^/  /' "$EXPECTED"
+    echo "actual:"
+    sed 's/^/  /' "$ACTUAL"
+    exit 1
+fi
+end_pi_tab "$PI_RESUMED" "PHASE 4"
+echo "PHASE 4 PASS: a Pi resume launched pi --session with the session file as one argument"
+
+echo "PASS: AI launch smoke covered claude resume argv, both Pi launch representations, and the Pi session resume"

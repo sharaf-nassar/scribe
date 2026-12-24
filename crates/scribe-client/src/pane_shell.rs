@@ -2136,6 +2136,7 @@ mod tests {
                 cwd: Some(root.clone()),
                 kind: LaunchKind::Shell,
                 prompts: scribe_common::protocol::SessionPromptState::default(),
+                resume: None,
             }],
         };
 

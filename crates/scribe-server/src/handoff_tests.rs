@@ -97,6 +97,7 @@ fn make_v5_state(term: &Term<ScribeEventListener>) -> (HandoffState, Vec<OwnedFd
         env_window_id: None,
         env_envelope_id: None,
         image_state: None,
+        program_resume: crate::program_resume::ProgramResumeState::default(),
     };
 
     let state = HandoffState {
@@ -181,6 +182,7 @@ fn make_handoff_state(n: usize) -> (HandoffState, Vec<OwnedFd>, Vec<OwnedFd>) {
             env_window_id: None,
             env_envelope_id: None,
             image_state: None,
+            program_resume: crate::program_resume::ProgramResumeState::default(),
         });
         masters.push(pty.master);
         slaves.push(pty.slave);

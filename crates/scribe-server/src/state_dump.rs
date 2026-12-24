@@ -112,13 +112,18 @@ pub async fn dump_now(
     let Some(path) = dump_path() else {
         return false;
     };
-    let (state, _fds) = handoff::serialize_state(
+    let (mut state, _fds) = handoff::serialize_state(
         live_sessions,
         workspace_manager,
         github_ci_tracker,
         workspace_transfers,
     )
     .await;
+    // A pane's Program Resume token belongs to its live shell and to nothing
+    // on disk; recovery is content-only and never reads it back.
+    for session in &mut state.sessions {
+        session.program_resume = crate::program_resume::ProgramResumeState::default();
+    }
     if state.sessions.is_empty() {
         if DUMPED_LIVE_SESSIONS.load(Ordering::Relaxed) {
             remove_dump_file(&path);
@@ -390,6 +395,7 @@ mod tests {
             env_window_id: None,
             env_envelope_id: envelope_id.map(str::to_owned),
             image_state: None,
+            program_resume: crate::program_resume::ProgramResumeState::default(),
         }
     }
 

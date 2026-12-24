@@ -51,7 +51,8 @@ use scribe_common::{
     ids::{SessionId, WindowId, WorkspaceId},
     protocol::{
         AiLaunchSpec, AutomationAction, BeadsIssueWrite, BeadsIssueWriteGuards, ClientMessage,
-        ClipboardDecision, PromptId, PromptMarkKind, ShellTool, TerminalSize, WorkspaceTreeNode,
+        ClipboardDecision, PromptId, PromptMarkKind, ResumeProgram, ShellTool, TerminalSize,
+        WorkspaceTreeNode,
     },
     terminal_images::{TerminalImageLiveMessage, TerminalImageReplayMessage, TerminalImageUpdate},
 };
@@ -1217,6 +1218,8 @@ pub struct SessionLaunch {
     /// Launch-only tool intent, built by the server into the same plain-tab
     /// shell argv an AI launch gets, without any AI provider tracking.
     pub shell_tool: Option<ShellTool>,
+    /// A program's own resume command (OSC 7577), replayed on a cold restart.
+    pub resume_program: Option<ResumeProgram>,
     /// The launch's `LaunchRecord.launch_id`, sent as the env-envelope id the
     /// server keys this session's persisted environment by. Every create path
     /// mints one: without it the session can never write an envelope.
@@ -1550,6 +1553,7 @@ impl IpcSink {
             ai_launch: launch.ai_launch,
             shell_tool: launch.shell_tool,
             env_envelope_id: Some(launch.launch_id),
+            resume_program: launch.resume_program.map(Box::new),
         });
         if result.is_err() {
             pending.requests.pop_back();
@@ -2248,6 +2252,7 @@ mod tests {
             ai_launch: None,
             shell_tool: None,
             launch_id: "launch".to_owned(),
+            resume_program: None,
         }
     }
 

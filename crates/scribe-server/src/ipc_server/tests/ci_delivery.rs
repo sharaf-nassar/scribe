@@ -16,6 +16,7 @@ fn hello(window_id: WindowId) -> ClientMessage {
         ai_background_wait: false,
         lan_approval_dismiss: false,
         binary_output: false,
+        program_resume: false,
     }
 }
 

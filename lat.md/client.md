@@ -280,7 +280,7 @@ Old peers can lose metadata across downgrade. A fresh client cannot protect unkn
 
 [[crates/scribe-client/src/main.rs#TerminalView#create_pi_tab|create_pi_tab]] applies the shared project-root-default AI CWD, then sends a fresh `AiLaunchSpec { provider: Pi }` when the server advertised Pi support. Otherwise [[crates/scribe-common/src/protocol.rs#pi_launch_metadata]] returns the legacy `ShellTool::Pi` shape and [[crates/scribe-client/src/main.rs#TerminalView#create_shell_tool_tab|create_shell_tool_tab]] uses the same CWD. In both cases the server owns a zero-argument `pi` command in shell command position, followed by shell-specific exit-status preservation. See [[test#Test Harness#Pi Provider Compatibility#End-to-end Pi recipes]].
 
-Each connection advertises `Hello.pi_provider = true`, resets its cached server capability before reconnect, and latches `Welcome.pi_provider`. Once Pi state arrives, the ordinary AI tracker renders it and AI metadata outranks retained shell-tool identity; an older server or downgraded session list still reconstructs `ShellTool::Pi`. Pi has no resume arguments, so promotion never adds a Pi resume CLI mode.
+Each connection advertises `Hello.pi_provider = true`, resets its cached server capability before reconnect, and latches `Welcome.pi_provider`. Once Pi state arrives, the ordinary AI tracker renders it and AI metadata outranks retained shell-tool identity; an older server or downgraded session list still reconstructs `ShellTool::Pi`. Pi has no resume shortcut, but a state edge that names its session file promotes the binding to a targeted resume like any other provider's.
 
 It also advertises `Hello.ai_background_wait = true`, so the server sends `WaitingForBackground` rather than its `Processing` downgrade.
 
@@ -466,15 +466,25 @@ A `SessionInfo` carrying retained prompt history, an AI state, and a provider hi
 
 A retained provider, conversation id, and CWD build an AI resume binding, so the next cold restart sends structured targeted resume intent instead of launching the pane as a shell.
 
+Pi is no exception: its conversation id is the session file its extension reports ([[server#Server#Hook Channel#Pi Extension Adapter#Session file for cold restart]]), and a retained one builds the same `Resume` binding.
+
 #### Retained shell-tool bindings stay structured
 
 Warm reconstruction recovers typed Pi identity from `SessionList` instead of guessing from the running process, including the compatibility shape sent to an old client.
 
-A fresh client process has no requested-binding queue for a server-retained Pi session. [[crates/scribe-client/src/chrome_metadata.rs#SessionChrome]] retains both AI metadata and `SessionInfo.shell_tool` beside the launch id and CWD, and [[crates/scribe-client/src/main.rs#retained_session_binding]] chooses AI metadata first, then `ShellTool`, then a plain shell. A capable connection therefore preserves structured Pi state when present; an incapable or pre-Pi peer receives `ShellTool::Pi` and still writes a legacy-readable `LaunchKind::ShellTool` snapshot instead of silently converting Pi to bash. On a capable cold replay, [[crates/scribe-client/src/restore_replay.rs#promote_pi_replay_launches]] upgrades that legacy record to `ReplayCommand::AiFresh`, retaining launch identity and CWD while sending `AiResumeMode::New` with no conversation id. See [[test#Test Harness#Pi Provider Compatibility#Fresh restore from legacy records]].
+A fresh client process has no requested-binding queue for a server-retained Pi session. [[crates/scribe-client/src/chrome_metadata.rs#SessionChrome]] retains both AI metadata and `SessionInfo.shell_tool` beside the launch id and CWD, and [[crates/scribe-client/src/main.rs#retained_session_binding]] chooses AI metadata first, then `ShellTool`, then a plain shell. A capable connection therefore preserves structured Pi state when present; an incapable or pre-Pi peer receives `ShellTool::Pi` and still writes a `LaunchKind::ShellTool` snapshot instead of silently converting Pi to bash. On a capable cold replay, [[crates/scribe-client/src/restore_replay.rs#promote_pi_replay_launches]] upgrades that legacy record to `ReplayCommand::AiFresh`, retaining launch identity and CWD while sending `AiResumeMode::New`, because a legacy record carries no session file. A structured Pi binding is written as `LaunchKind::Ai` with its session file, which a client older than the Pi provider cannot read back. See [[test#Test Harness#Pi Provider Compatibility#Fresh restore from legacy records]].
+
+#### The server's resume command is adopted
+
+A binding takes the server's word on its session's [[server#Server#Program Resume|resume command]], and treats silence as no word at all.
+
+[[crates/scribe-client/src/chrome_metadata.rs#ResumeWord]] is `Unsaid` until a `ResumeProgramChanged` or a `SessionList` says something, then `Said` with the command or an explicit none. [[crates/scribe-client/src/main.rs#update_binding_resume]] folds only a spoken value into the binding. That is how a pane replayed from a snapshot keeps the record it was replayed with until its program reports again, while a quit program or a refused command clears it.
 
 #### Live AI metadata updates restore
 
 A live AI state edge promotes or updates the persisted binding without replacing its launch id, a partial edge that omits the conversation id preserves the last targeted resume id, and only an explicit provider-clear edge demotes it to a shell.
+
+A fresh Pi launch stays `New` until an edge names its session file, then becomes a `Resume` of that file. A Pi that never names one (no extension, or `--no-session`) restarts fresh.
 
 #### Codex reattach defers its grid
 
@@ -560,6 +570,8 @@ A claim whose stamp an older client's index rewrite dropped is re-stamped "now" 
 
 Serialising a rebuilt window with `snapshot_window_restore` reproduces the original window, focused workspace, tabs, focused launch id, and launch records, and the result is replayable.
 
+A Pi binding keeps its session file through the write and replays as a `Resume` naming it: the file is the only thing that tells the restarted Pi which session to reopen.
+
 #### Prompt state survives the snapshot round trip
 
 A saved `LaunchRecord` carrying prompt text, count, and both epoch timestamps replays into `PaneRestore.prompts` as `SystemTime` values and re-serialises back to the same epoch seconds, so a restored prompt bar keeps its rows and its elapsed timer.
@@ -601,6 +613,16 @@ Its one caller is the reconnect path described under [[client#Client#GPUI Client
 #### Restore child never fans out
 
 `is_restore_child` detects the `--restore-child` flag so a fanned-out child passes count 0 to `spawn_restore_children` and never spawns further windows.
+
+#### A program's own resume command replays alone
+
+A launch record that carries a program's own resume command (OSC 7577) replays that command and nothing else.
+
+[[crates/scribe-client/src/restore_replay.rs#replay_command_from_record]] returns `ReplayCommand::Program` whenever `LaunchRecord.resume` is set, ahead of the record's `kind`, and the `CreateSession` it becomes carries only `resume_program`. The command holds the flags the program was started with; an AI launch rebuilt from `kind` would bring a Pi started as `pi -t read,grep` back with every tool.
+
+The replayed pane's binding is a plain shell that keeps the record. The provider's first hook event promotes it to an AI binding again, as it does for a provider typed into a shell. If the server refuses the command instead, it says so, the record is dropped, and what remains is the plain shell the pane really is, not an AI launch waiting to run without its flags on the next restart.
+
+The record is persisted as `resume = { argv = [...], cwd = "..." }` on the launch record, in the same owner-only snapshot that already holds prompt text.
 
 #### Structured AI replay
 

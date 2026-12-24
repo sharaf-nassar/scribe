@@ -192,7 +192,10 @@ chrome_wait "$PI_SESSION" "61%" \
     || fail "PHASE 5 FAIL: the pre-death Processing state never armed" "$CHROME"
 DROPS_BEFORE=$(count_unknown_session_drops)
 pkill -KILL -f '/tests/bin/pi' || true
-scribe-test assert-signal "$PI_SESSION" 9 --timeout 10000 \
+# Pi runs in the tab's shell, which then exits with Pi's status. The session's
+# child is that shell, so a SIGKILLed Pi surfaces as the shell's exit code
+# 128 + 9, not as a signal on the session itself.
+scribe-test assert-exit "$PI_SESSION" 137 --timeout 10000 \
     || fail "PHASE 5 FAIL: the tab did not die with the killed Pi process"
 pi_hook "$PI_SESSION" state_changed '{"state":"processing"}'
 DROPPED=0

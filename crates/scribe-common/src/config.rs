@@ -1010,6 +1010,49 @@ pub struct TerminalEnvPersistenceConfig {
     pub enabled: bool,
 }
 
+/// Program Resume Protocol (OSC 7577) policy.
+///
+/// A resume command is one a program in the pane asked for, run later without
+/// the user typing it, so only commands a rule names are run.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProgramResumeConfig {
+    /// Hand new panes an `OSC7577_TOKEN` and accept reports made with it.
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+    /// Commands resumed after a restart. A rule matches a command with the
+    /// same number of arguments, each equal to the rule's or covered by `*`,
+    /// which stands for exactly one argument.
+    #[serde(default = "default_program_resume_trust")]
+    pub trust: Vec<Vec<String>>,
+    /// Keep the protocol on for a server running as root. Off by default: a
+    /// program that kept the token but has fewer rights would otherwise have
+    /// its command run with root's.
+    #[serde(default)]
+    pub allow_root: bool,
+}
+
+impl Default for ProgramResumeConfig {
+    fn default() -> Self {
+        Self { enabled: true, trust: default_program_resume_trust(), allow_root: false }
+    }
+}
+
+impl ProgramResumeConfig {
+    /// Whether a rule names `argv`.
+    #[must_use]
+    pub fn trusts(&self, argv: &[String]) -> bool {
+        self.trust.iter().any(|rule| {
+            rule.len() == argv.len()
+                && rule.iter().zip(argv).all(|(pattern, arg)| pattern == "*" || pattern == arg)
+        })
+    }
+}
+
+/// What a Pi started without flags reports: `pi --session <id>`.
+fn default_program_resume_trust() -> Vec<Vec<String>> {
+    vec![vec!["pi".to_owned(), "--session".to_owned(), "*".to_owned()]]
+}
+
 /// Per-axis OSC 52 clipboard policy mode (spec 010 E1).
 ///
 /// Used by both `read_mode` and `write_mode` of [`ClipboardPolicyConfig`];
@@ -1157,6 +1200,10 @@ pub struct TerminalConfig {
     /// retaining image data without touching the text pipeline.
     #[serde(default)]
     pub images: TerminalImagesConfig,
+    /// Program Resume Protocol (OSC 7577) policy, stored under the
+    /// `terminal.program_resume` TOML sub-table.
+    #[serde(default)]
+    pub program_resume: ProgramResumeConfig,
 }
 
 impl Default for TerminalConfig {
@@ -1176,6 +1223,7 @@ impl Default for TerminalConfig {
             clipboard_policy: ClipboardPolicyConfig::default(),
             paste_confirmation: false,
             images: TerminalImagesConfig::default(),
+            program_resume: ProgramResumeConfig::default(),
         }
     }
 }
@@ -2585,6 +2633,37 @@ mod tests {
         explicit.terminal.ai_integration.pi = AiIntegrationToggle::new(false);
         let written = toml::to_string_pretty(&explicit).expect("config serializes");
         assert!(written.contains("pi_integration = false"));
+    }
+
+    // @lat: [[test#Test Harness#Program Resume#Only a trusted command is resumed]]
+    #[test]
+    fn program_resume_trusts_a_plain_pi_by_default_and_user_rules_exactly() {
+        let argv = |args: &[&str]| args.iter().map(|&arg| arg.to_owned()).collect::<Vec<_>>();
+        let default = ScribeConfig::default().terminal.program_resume;
+        assert!(default.enabled);
+        assert!(default.trusts(&argv(&["pi", "--session", "0199-abc"])));
+        // One `*` is one argument: no flag rides in behind the session id.
+        assert!(!default.trusts(&argv(&["pi", "--session", "0199-abc", "--no-extensions"])));
+        assert!(!default.trusts(&argv(&["pi", "--session"])));
+        assert!(!default.trusts(&argv(&["/tmp/pi", "--session", "0199-abc"])));
+        assert!(!default.trusts(&[]));
+
+        // Naming the table keeps the defaults a key does not mention.
+        let parsed: ScribeConfig = toml::from_str("[terminal.program_resume]\nenabled = false\n")
+            .expect("program resume toggle parses");
+        assert!(!parsed.terminal.program_resume.enabled);
+        assert_eq!(parsed.terminal.program_resume.trust, default.trust);
+
+        // A user list replaces the default rather than adding to it.
+        let ruled: ScribeConfig = toml::from_str(
+            "[terminal.program_resume]\ntrust = [[\"pi\", \"--session\", \"*\", \"-t\", \"read,grep\"]]\n",
+        )
+        .expect("program resume rules parse");
+        let ruled = ruled.terminal.program_resume;
+        assert!(ruled.enabled);
+        assert!(ruled.trusts(&argv(&["pi", "--session", "0199", "-t", "read,grep"])));
+        assert!(!ruled.trusts(&argv(&["pi", "--session", "0199", "-t", "bash"])));
+        assert!(!ruled.trusts(&argv(&["pi", "--session", "0199"])));
     }
 
     // @lat: [[test#GitHub CI Opt-in#Config parsing]]

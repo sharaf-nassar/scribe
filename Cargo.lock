@@ -6162,6 +6162,7 @@ version = "0.0.0-dev"
 dependencies = [
  "alacritty_terminal 0.26.0-rc1",
  "ammonia",
+ "base64",
  "chacha20poly1305",
  "cursor-icon",
  "dirs",

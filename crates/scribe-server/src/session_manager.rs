@@ -18,10 +18,11 @@ use vte::Parser as VteParser;
 use vte::ansi::Processor as AnsiProcessor;
 
 use scribe_common::ai_state::{AiProcessState, AiProvider};
+use scribe_common::config::ProgramResumeConfig;
 use scribe_common::error::ScribeError;
 use scribe_common::ids::{SessionId, WindowId, WorkspaceId};
 use scribe_common::protocol::{
-    AiLaunchSpec, AiResumeMode, SessionContext, ShellTool, TerminalSize,
+    AiLaunchSpec, AiResumeMode, ResumeProgram, SessionContext, ShellTool, TerminalSize,
 };
 use scribe_common::screen::{
     CellFlags as ScreenCellFlags, CursorStyle as ScreenCursorStyle, DecPrivateMode, ScreenCell,
@@ -32,6 +33,7 @@ use scribe_pty::async_fd::AsyncPtyFd;
 use scribe_pty::event_listener::{ScribeEventListener, SessionEvent};
 
 use crate::handoff::{HandoffSession, HandoffState};
+use crate::program_resume::{ProgramResumeState, new_token};
 use crate::pty_guard::PtyGuard;
 use crate::shell_integration::{self, ShellKind};
 
@@ -228,6 +230,8 @@ pub struct ManagedSession {
     /// image state.
     // @lat: [[terminal-images#Terminal Images#Image State Across Handoff]]
     pub image_state: Option<Box<crate::terminal_image_handoff::SessionImageHandoff>>,
+    /// The pane's Program Resume token and the commands reported with it.
+    pub program_resume: ProgramResumeState,
 }
 
 /// The per-session values [`SessionManager::restore_from_handoff`] builds
@@ -293,6 +297,7 @@ fn restored_managed_session(
         env_window_id: handoff_session.env_window_id,
         env_envelope_id: handoff_session.env_envelope_id.clone(),
         image_state: handoff_session.image_state.clone().map(Box::new),
+        program_resume: handoff_session.program_resume.clone(),
     }
 }
 
@@ -345,11 +350,20 @@ pub struct SessionLaunchRequest {
     /// session creation and for handoff-restored sessions (env stays on the
     /// existing PTY across handoff).
     pub env_envelope_id: Option<String>,
+    /// A program's own resume command (OSC 7577) to run in place of every
+    /// other launch intent, if `terminal.program_resume` trusts it.
+    pub resume_program: Option<Box<ResumeProgram>>,
 }
 
 impl SessionLaunchRequest {
     fn normalize(mut self) -> Self {
-        if self.ai_launch.is_some() {
+        if self.resume_program.is_some() {
+            // The program said how it comes back. Starting it any other way
+            // could bring it back without the restrictions it was run with.
+            self.ai_launch = None;
+            self.shell_tool = None;
+            self.command = None;
+        } else if self.ai_launch.is_some() {
             self.shell_tool = None;
             self.command = None;
         } else if self.shell_tool.is_some() {
@@ -375,6 +389,7 @@ struct PreparedSessionLaunch {
     /// onto `ManagedSession` so the clean-close path can locate and delete the
     /// envelope without re-deriving the id.
     env_envelope_id: Option<String>,
+    program_resume: ProgramResumeState,
 }
 
 impl PreparedSessionLaunch {
@@ -440,6 +455,7 @@ impl PreparedSessionLaunch {
             env_window_id: None,
             env_envelope_id: self.env_envelope_id,
             image_state: None,
+            program_resume: self.program_resume,
         })
     }
 }
@@ -536,6 +552,7 @@ impl SessionManager {
                 restore_file: restore_env_file.as_deref(),
                 persistence_enabled: env_persistence,
                 integration_enabled,
+                resume_policy: &program_resume_policy(),
             },
         );
         let pty = launch.spawn_pty()?;
@@ -567,6 +584,10 @@ impl SessionManager {
         shell: &ResolvedShell,
         env: EnvLaunchContext<'_>,
     ) -> PreparedSessionLaunch {
+        let program_resume = new_program_resume(session_id, &request, shell, env.resume_policy);
+        let resume = program_resume.current();
+        let resume_args = resume.and_then(|launched| resume_exec_args(shell.kind, launched));
+        let resume_cwd = resume.and_then(|launched| launched.cwd.clone());
         let ai_launch_origin =
             Some(request.ai_launch.is_some() || request.shell_tool == Some(ShellTool::Pi));
         let shell_binary = shell.binary.as_str();
@@ -575,7 +596,10 @@ impl SessionManager {
             .ai_launch
             .as_ref()
             .map(|launch| launch.provider)
-            .or_else(|| command_ai_provider_hint(request.command.as_deref()));
+            .or_else(|| command_ai_provider_hint(request.command.as_deref()))
+            .or_else(|| {
+                command_ai_provider_hint(resume.and_then(|launched| launched.argv.get(..1)))
+            });
         let (event_tx, event_rx) = mpsc::unbounded_channel();
         let event_listener = ScribeEventListener::new(session_id, event_tx);
         let term_config = build_term_config(scrollback_lines);
@@ -597,7 +621,10 @@ impl SessionManager {
             integration_script.as_deref(),
             exec_command.as_deref(),
         )
-        .map(|(program, args)| alacritty_terminal::tty::Shell::new(program, args));
+        .map(|(binary, mut args)| {
+            args.extend(resume_args.into_iter().flatten());
+            alacritty_terminal::tty::Shell::new(binary, args)
+        });
         let kitty_window_id = codex_kitty_window_id(
             request.ai_launch.as_ref(),
             crate::terminal_image_sharing::images_master_enabled(),
@@ -605,10 +632,11 @@ impl SessionManager {
         let pty_options = build_pty_options(PtyOptionsBuild {
             session_id,
             shell: pty_shell,
-            cwd: request.cwd,
+            cwd: resume_cwd.or(request.cwd),
             shell_kind: shell.kind,
             env,
             kitty_window_id,
+            resume_token: program_resume.token(),
         });
 
         PreparedSessionLaunch {
@@ -623,6 +651,7 @@ impl SessionManager {
             pty_options,
             geometry,
             env_envelope_id: request.env_envelope_id,
+            program_resume,
         }
     }
 
@@ -824,6 +853,8 @@ struct EnvLaunchContext<'a> {
     restore_file: Option<&'a std::path::Path>,
     persistence_enabled: bool,
     integration_enabled: bool,
+    /// `terminal.program_resume`, read once for the spawn.
+    resume_policy: &'a ProgramResumeConfig,
 }
 
 /// Inputs to [`build_pty_options`]. Grouped into a struct so the call site
@@ -836,6 +867,7 @@ struct PtyOptionsBuild<'a> {
     shell_kind: ShellKind,
     env: EnvLaunchContext<'a>,
     kitty_window_id: bool,
+    resume_token: Option<&'a str>,
 }
 
 fn build_pty_options(opts: PtyOptionsBuild<'_>) -> PtyOptions {
@@ -844,8 +876,9 @@ fn build_pty_options(opts: PtyOptionsBuild<'_>) -> PtyOptions {
         shell,
         cwd,
         shell_kind,
-        env: EnvLaunchContext { restore_file, persistence_enabled, integration_enabled },
+        env: EnvLaunchContext { restore_file, persistence_enabled, integration_enabled, .. },
         kitty_window_id,
+        resume_token,
     } = opts;
     let mut env = HashMap::from([
         ("TERM".to_owned(), "xterm-256color".to_owned()),
@@ -881,6 +914,13 @@ fn build_pty_options(opts: PtyOptionsBuild<'_>) -> PtyOptions {
     if let Some(helper) = shell_integration::find_hook_helper() {
         env.insert("SCRIBE_HOOK_HELPER".to_owned(), helper.to_string_lossy().into_owned());
     }
+
+    // Always set, and empty without a token: a pane must never inherit the
+    // token of a terminal this server was itself started in.
+    env.insert(
+        crate::program_resume::TOKEN_ENV.to_owned(),
+        resume_token.unwrap_or_default().to_owned(),
+    );
 
     // Codex checks `KITTY_WINDOW_ID` instead of probing. Keep that
     // compatibility marker out of ordinary PTYs, where applications such as
@@ -1192,6 +1232,63 @@ fn tool_exec_args(kind: ShellKind, exec: &str) -> Vec<String> {
     }
 }
 
+/// What a spawn does about Program Resume: whether the pane gets a token, and
+/// whether the command a cold-restart replay asked for is run.
+fn new_program_resume(
+    session_id: SessionId,
+    request: &SessionLaunchRequest,
+    shell: &ResolvedShell,
+    policy: &ProgramResumeConfig,
+) -> ProgramResumeState {
+    // Whether the user's own shell can be handed a command as data. A pane
+    // running a custom command is still resumed through that shell.
+    let resume_shell = match request.command {
+        Some(_) => shell_integration::detect_shell(&shell_binary_str(None)),
+        None => shell.kind,
+    };
+    let supported = policy.enabled && resume_exec(resume_shell).is_some();
+    let launched = request.resume_program.as_deref().cloned().filter(|program| {
+        let runnable = supported
+            && policy.trusts(&program.argv)
+            && program.cwd.as_deref().is_none_or(Path::is_dir);
+        if !runnable {
+            info!(%session_id, "resume command not run; starting a plain shell");
+        }
+        runnable
+    });
+    ProgramResumeState::new(supported.then(new_token), launched)
+}
+
+/// The fixed command text that runs a resume command handed to the shell as
+/// positional data, and the `$0` that has to precede that data, or `None` for
+/// a shell that cannot take a command as data.
+///
+/// The text never contains any part of the command: an argument such as
+/// `$(reboot)` stays text. Each form runs the program found on `PATH`, not a
+/// function, alias, or builtin of the same name, and ends the tab with it.
+fn resume_exec(kind: ShellKind) -> Option<(&'static str, Option<&'static str>)> {
+    match kind {
+        ShellKind::Bash => Some(("\\exec \"$@\"", Some("scribe-resume"))),
+        // zsh's `exec` would run a function or builtin; `command` does not.
+        ShellKind::Zsh => Some(("\\command \"$@\"; \\exit $?", Some("scribe-resume"))),
+        ShellKind::Fish => Some(("command $argv; exit $status", None)),
+        // shortcut: Nushell and PowerShell take no arguments behind `-c`, and
+        // an unrecognised shell's syntax is a guess that would close the tab
+        // if wrong; resume through a first-prompt hook in the integration
+        // scripts if these are wanted.
+        ShellKind::Nushell | ShellKind::PowerShell | ShellKind::Unknown => None,
+    }
+}
+
+/// Trailing argv that runs `program` after shell startup.
+fn resume_exec_args(kind: ShellKind, program: &ResumeProgram) -> Option<Vec<String>> {
+    let (exec, name) = resume_exec(kind)?;
+    let mut args = tool_exec_args(kind, exec);
+    args.extend(name.map(str::to_owned));
+    args.extend(program.argv.iter().cloned());
+    Some(args)
+}
+
 /// Run a command through the shell, then terminate with its status.
 ///
 /// Pi must occupy command position so shell functions and aliases loaded by
@@ -1208,7 +1305,10 @@ fn shell_command_with_exit(kind: ShellKind, command: &str) -> String {
 
 fn ai_exec_command(kind: ShellKind, launch: &AiLaunchSpec) -> String {
     let mut command = launch.provider.binary_name().to_owned();
-    if launch.provider != AiProvider::Pi && launch.resume_mode == AiResumeMode::Resume {
+    // Pi's resume flag takes the session file as its value, so a Pi resume
+    // that names none is a fresh launch rather than a dangling `--session`.
+    let resumable = launch.provider != AiProvider::Pi || launch.conversation_id.is_some();
+    if resumable && launch.resume_mode == AiResumeMode::Resume {
         for arg in launch.provider.resume_args() {
             command.push(' ');
             command.push_str(arg);
@@ -1491,6 +1591,7 @@ mod tests_session_cap {
                 env_window_id: None,
                 env_envelope_id: None,
                 image_state: None,
+                program_resume: crate::program_resume::ProgramResumeState::default(),
             });
             masters.push(pty.master);
             slaves.push(pty.slave);
@@ -1661,10 +1762,11 @@ mod tests {
     use scribe_common::ids::{SessionId, WindowId, WorkspaceId};
 
     use super::{
-        AiLaunchSpec, AiProvider, AiResumeMode, EnvLaunchContext, PtyOptionsBuild,
-        SessionLaunchRequest, ShellTool, build_launch_shell, build_pty_options, build_shell,
-        codex_kitty_window_id, command_ai_provider_hint, launch_exec_command, macos_bundle_bin_dir,
-        path_with_macos_baseline, path_with_macos_bundle_bin,
+        AiLaunchSpec, AiProvider, AiResumeMode, EnvLaunchContext, ProgramResumeConfig,
+        PtyOptionsBuild, ResumeProgram, SessionLaunchRequest, ShellTool, build_launch_shell,
+        build_pty_options, build_shell, codex_kitty_window_id, command_ai_provider_hint,
+        launch_exec_command, macos_bundle_bin_dir, path_with_macos_baseline,
+        path_with_macos_bundle_bin, resume_exec_args,
     };
     use crate::shell_integration::ShellKind;
 
@@ -1709,6 +1811,7 @@ mod tests {
                 ai_launch,
                 shell_tool,
                 env_envelope_id: None,
+                resume_program: None,
             }
             .normalize();
             let prepared = manager.prepare_session_launch(
@@ -1719,6 +1822,7 @@ mod tests {
                     restore_file: None,
                     persistence_enabled: false,
                     integration_enabled: false,
+                    resume_policy: &ProgramResumeConfig::default(),
                 },
             );
             assert_eq!(prepared.ai_launch_origin, Some(expected));
@@ -1797,8 +1901,10 @@ mod tests {
                 restore_file: None,
                 persistence_enabled: false,
                 integration_enabled: false,
+                resume_policy: &ProgramResumeConfig::default(),
             },
             kitty_window_id,
+            resume_token: None,
         })
         .env
     }
@@ -1925,26 +2031,39 @@ mod tests {
 
     // @lat: [[server#Server#Sessions#Session Creation#AI tabs are plain tabs that run through their shell]]
     #[test]
-    fn ai_argv_for_pi_uses_shell_resolution_with_no_resume_args() {
+    fn ai_argv_for_pi_resumes_only_a_named_session_file() {
         // Pi runs in command position so shell functions and aliases from the
-        // normal startup path resolve. The shell exits with Pi's status, and a
-        // malformed resume launch cannot add arguments to Pi.
+        // normal startup path resolve, and the shell exits with Pi's status.
         let launch = AiLaunchSpec {
             provider: AiProvider::Pi,
             resume_mode: AiResumeMode::New,
             conversation_id: None,
         };
-        let malformed_resume = AiLaunchSpec {
+        let resume = AiLaunchSpec {
             resume_mode: AiResumeMode::Resume,
-            conversation_id: Some(String::from("must-not-reach-pi")),
+            conversation_id: Some(String::from("/s/it's mine.jsonl")),
             ..launch.clone()
         };
+        let resume_without_session =
+            AiLaunchSpec { resume_mode: AiResumeMode::Resume, ..launch.clone() };
         assert_eq!(
             ai_argv(ShellKind::Bash, Some("/s/scribe.bash"), &launch),
             ["--rcfile", "/s/scribe.bash", "-ic", "pi; exit $?"]
         );
+        // A cold restart reopens the session file the pane was running.
         assert_eq!(
-            ai_argv(ShellKind::Bash, Some("/s/scribe.bash"), &malformed_resume),
+            ai_argv(ShellKind::Bash, Some("/s/scribe.bash"), &resume),
+            [
+                "--rcfile",
+                "/s/scribe.bash",
+                "-ic",
+                "pi --session '/s/it'\"'\"'s mine.jsonl'; exit $?"
+            ]
+        );
+        // `--session` needs its value, so a resume that names no file is a
+        // fresh launch instead of an argv Pi would reject.
+        assert_eq!(
+            ai_argv(ShellKind::Bash, Some("/s/scribe.bash"), &resume_without_session),
             ["--rcfile", "/s/scribe.bash", "-ic", "pi; exit $?"]
         );
         let zsh = ai_argv(ShellKind::Zsh, None, &launch);
@@ -2008,6 +2127,7 @@ mod tests {
             ai_launch: None,
             shell_tool: Some(ShellTool::Pi),
             env_envelope_id: None,
+            resume_program: None,
         }
         .normalize();
         assert!(tool.command.is_none());
@@ -2026,11 +2146,129 @@ mod tests {
             }),
             shell_tool: Some(ShellTool::Pi),
             env_envelope_id: None,
+            resume_program: None,
         }
         .normalize();
         assert!(ai.command.is_none());
         assert!(ai.shell_tool.is_none());
         assert!(ai.ai_launch.is_some());
+    }
+
+    fn resume(argv: &[&str], cwd: Option<&str>) -> ResumeProgram {
+        ResumeProgram {
+            argv: argv.iter().map(|&arg| arg.to_owned()).collect(),
+            cwd: cwd.map(PathBuf::from),
+        }
+    }
+
+    // @lat: [[test#Test Harness#Program Resume#A resume command reaches the shell as data]]
+    #[test]
+    fn resume_argv_hands_the_command_to_the_shell_as_data() {
+        let hostile = resume(&["pi", "$(reboot)", "a; b", ""], None);
+        // The command text is fixed; the arguments follow it untouched.
+        assert_eq!(
+            resume_exec_args(ShellKind::Bash, &hostile).expect("bash"),
+            ["-ic", "\\exec \"$@\"", "scribe-resume", "pi", "$(reboot)", "a; b", ""]
+        );
+        // Zsh and fish keep the restore-delta preamble an exec tab relies on.
+        let zsh = resume_exec_args(ShellKind::Zsh, &hostile).expect("zsh");
+        assert!(zsh[1].contains("SCRIBE_RESTORE_ENV_DELTA_FILE"), "{}", zsh[1]);
+        assert!(zsh[1].ends_with("\\command \"$@\"; \\exit $?"), "{}", zsh[1]);
+        assert_eq!(zsh[2..], ["scribe-resume", "pi", "$(reboot)", "a; b", ""]);
+        let fish = resume_exec_args(ShellKind::Fish, &hostile).expect("fish");
+        assert!(fish[1].ends_with("command $argv; exit $status"), "{}", fish[1]);
+        assert_eq!(fish[2..], ["pi", "$(reboot)", "a; b", ""]);
+        // No proven way to pass data behind `-c`, so these are never asked to.
+        assert_eq!(resume_exec_args(ShellKind::Nushell, &hostile), None);
+        assert_eq!(resume_exec_args(ShellKind::PowerShell, &hostile), None);
+        assert_eq!(resume_exec_args(ShellKind::Unknown, &hostile), None);
+    }
+
+    // @lat: [[test#Test Harness#Program Resume#Only a trusted command is resumed]]
+    #[test]
+    fn a_resume_command_runs_only_when_policy_trusts_it() {
+        let manager = super::SessionManager::default();
+        let bash = super::ResolvedShell { binary: "/bin/bash".into(), kind: ShellKind::Bash };
+        let nushell = super::ResolvedShell { binary: "/bin/nu".into(), kind: ShellKind::Nushell };
+        let policy = ProgramResumeConfig::default();
+        let off = ProgramResumeConfig { enabled: false, ..policy.clone() };
+        let prepare = |shell: &super::ResolvedShell,
+                       rules: &ProgramResumeConfig,
+                       program: Option<ResumeProgram>| {
+            let request = SessionLaunchRequest {
+                workspace_id: WorkspaceId::new(),
+                window_id: WindowId::new(),
+                cwd: None,
+                size: None,
+                command: None,
+                // A resume command replaces every other intent, trusted or not.
+                ai_launch: Some(AiLaunchSpec {
+                    provider: AiProvider::Pi,
+                    resume_mode: AiResumeMode::Resume,
+                    conversation_id: Some("/s/session.jsonl".into()),
+                }),
+                shell_tool: None,
+                env_envelope_id: None,
+                resume_program: program.map(Box::new),
+            }
+            .normalize();
+            let env = EnvLaunchContext {
+                restore_file: None,
+                persistence_enabled: false,
+                integration_enabled: false,
+                resume_policy: rules,
+            };
+            manager.prepare_session_launch(SessionId::new(), request, shell, env)
+        };
+        let token = |launch: &super::PreparedSessionLaunch| {
+            launch.pty_options.env.get(crate::program_resume::TOKEN_ENV).cloned()
+        };
+
+        // What a plain Pi reports is trusted out of the box, and runs in the
+        // directory the report named.
+        let pi = resume(&["pi", "--session", "0199-abc"], Some("/"));
+        let launch = prepare(&bash, &policy, Some(pi.clone()));
+        assert_eq!(launch.program_resume.current(), Some(&pi));
+        assert_eq!(launch.ai_provider_hint, Some(AiProvider::Pi));
+        assert_eq!(launch.ai_launch_origin, Some(false));
+        assert_eq!(launch.pty_options.working_directory.as_deref(), Some(Path::new("/")));
+        assert_eq!(token(&launch).map(|token| token.len()), Some(64));
+
+        // Extra flags, another program, a missing directory, a disabled
+        // policy: each starts a plain shell, never the AI launch beside it.
+        let refused = [
+            (&bash, &policy, resume(&["pi", "--session", "0199-abc", "-e", "/tmp/x.ts"], None)),
+            (&bash, &policy, resume(&["sh", "-c", "id"], None)),
+            (&bash, &policy, resume(&["pi", "--session", "0199-abc"], Some("/no/such/dir"))),
+            (&bash, &off, pi.clone()),
+            (&nushell, &policy, pi),
+        ];
+        for (shell, rules, program) in refused {
+            let plain = prepare(shell, rules, Some(program.clone()));
+            assert_eq!(plain.program_resume.current(), None, "{:?}", program.argv);
+            assert_eq!(plain.ai_provider_hint, None);
+            assert_eq!(plain.ai_launch_origin, Some(false));
+        }
+
+        // A pane gets a token only where a report could later be honoured, and
+        // an empty one otherwise so it cannot inherit this server's own.
+        assert_eq!(token(&prepare(&bash, &policy, None)).map(|token| token.len()), Some(64));
+        assert_eq!(token(&prepare(&bash, &off, None)).as_deref(), Some(""));
+        assert_eq!(token(&prepare(&nushell, &policy, None)).as_deref(), Some(""));
+        assert_ne!(token(&prepare(&bash, &policy, None)), token(&prepare(&bash, &policy, None)));
+
+        // A user rule extends the trust, one `*` per argument.
+        let ruled = ProgramResumeConfig {
+            trust: vec![["nvim", "-S", "*"].map(String::from).to_vec()],
+            ..policy
+        };
+        let nvim = resume(&["nvim", "-S", "/s/session.vim"], None);
+        assert_eq!(
+            prepare(&bash, &ruled, Some(nvim.clone())).program_resume.current(),
+            Some(&nvim)
+        );
+        let longer = resume(&["nvim", "-S", "/s/session.vim", "+q"], None);
+        assert_eq!(prepare(&bash, &ruled, Some(longer)).program_resume.current(), None);
     }
 
     #[test]
@@ -2224,6 +2462,18 @@ mod tests {
 // it. This step is intentionally skipped for handoff-restored sessions: per
 // R3.5, handoff preserves the PTY's process so env stays intact.
 // ---------------------------------------------------------------------------
+
+/// The Program Resume policy for one spawn: off when the config cannot be
+/// read, and off for a server running as root unless the user opted in,
+/// because its resumed commands would run with root's rights.
+fn program_resume_policy() -> ProgramResumeConfig {
+    let policy = scribe_common::config::load_config().map_or_else(
+        |_| ProgramResumeConfig { enabled: false, ..ProgramResumeConfig::default() },
+        |config| config.terminal.program_resume,
+    );
+    let refused_as_root = rustix::process::geteuid().is_root() && !policy.allow_root;
+    ProgramResumeConfig { enabled: policy.enabled && !refused_as_root, ..policy }
+}
 
 /// Read `terminal.env_persistence.enabled` once for a spawn.
 ///
@@ -2724,6 +2974,76 @@ mod tests_apply_shells {
         let probes = run_driver(shell, args, &dir, "driver.sh", &driver);
         std::fs::remove_dir_all(&dir).expect("clean scratch dir");
         assert_probes_restored(shell, &probes);
+    }
+
+    /// Runs the resume argv under the real shell with a startup file that
+    /// shadows the program with a function and aliases the words the fixed
+    /// command text is built from. String assertions cannot show that the
+    /// program on `PATH` still runs and receives every argument untouched.
+    fn run_resume_case(shell: &str, kind: ShellKind, rc_file: &str, rc_env: &str) {
+        if !interpreter_available(shell) {
+            return;
+        }
+        let dir = scratch_dir(&format!("resume-{shell}"));
+        let out = dir.join("argv.txt");
+        let program = dir.join("bin/resumed");
+        std::fs::create_dir_all(dir.join("bin")).expect("bin dir");
+        std::fs::write(
+            &program,
+            "#!/bin/sh\nfor a in \"$@\"; do printf '[%s]' \"$a\"; done > \"$OUT\"\n",
+        )
+        .expect("write program");
+        std::fs::set_permissions(&program, std::os::unix::fs::PermissionsExt::from_mode(0o755))
+            .expect("chmod program");
+        let rc = dir.join(rc_file);
+        std::fs::create_dir_all(rc.parent().expect("rc dir")).expect("rc dir");
+        let shadow = if kind == ShellKind::Fish {
+            "function resumed; echo shadowed; end\n"
+        } else {
+            "resumed() { echo shadowed; }\nalias exec='echo aliased'\nalias command='echo aliased'\nalias exit='echo aliased'\n"
+        };
+        std::fs::write(&rc, shadow).expect("write rc");
+
+        let resume = super::ResumeProgram {
+            argv: ["resumed", "$(touch pwned)", "a; b", "", "it's"].map(String::from).to_vec(),
+            cwd: None,
+        };
+        let mut command = Command::new(shell);
+        if kind == ShellKind::Bash {
+            command.arg("--rcfile").arg(&rc);
+        }
+        command
+            .args(super::resume_exec_args(kind, &resume).expect("resume argv"))
+            .current_dir(&dir)
+            .env("PATH", format!("{}:/usr/bin:/bin", dir.join("bin").display()))
+            .env("HOME", &dir)
+            .env("XDG_CONFIG_HOME", dir.join(".config"))
+            .env(rc_env, rc.parent().expect("rc dir"))
+            .env("OUT", &out)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped());
+        scrub_desktop_env(&mut command);
+        let result = command.output().expect("run shell");
+        let recorded = std::fs::read_to_string(&out).unwrap_or_default();
+        let injected = dir.join("pwned").exists();
+        std::fs::remove_dir_all(&dir).expect("clean scratch dir");
+        assert_eq!(
+            recorded,
+            "[$(touch pwned)][a; b][][it's]",
+            "{shell}: {}",
+            String::from_utf8_lossy(&result.stderr)
+        );
+        assert!(!injected, "{shell} evaluated an argument as shell source");
+        assert!(result.status.success(), "{shell} did not exit with the program's status");
+    }
+
+    // @lat: [[test#Test Harness#Program Resume#A resume command reaches the shell as data]]
+    #[test]
+    fn real_shells_run_the_resumed_program_with_its_arguments_untouched() {
+        run_resume_case("bash", ShellKind::Bash, "bashrc", "SCRIBE_UNUSED");
+        run_resume_case("zsh", ShellKind::Zsh, ".zshrc", "ZDOTDIR");
+        run_resume_case("fish", ShellKind::Fish, ".config/fish/config.fish", "SCRIBE_UNUSED");
     }
 
     #[test]

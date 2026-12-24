@@ -289,6 +289,12 @@ pub struct HandoffSession {
     /// Absent on older senders: preserve their known CWD rather than probing the outer shell.
     #[serde(default)]
     pub cwd_reported: Option<bool>,
+    /// The pane's Program Resume token and records, appended like the fields
+    /// above so older positional layouts keep their places. `#[serde(default)]`: a
+    /// sender that predates the field hands over a pane that was given no
+    /// token, and an older receiver simply stops believing its reports.
+    #[serde(default)]
+    pub program_resume: crate::program_resume::ProgramResumeState,
 }
 
 fn default_shell_name() -> String {

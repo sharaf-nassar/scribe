@@ -240,6 +240,7 @@ fn insert_local_fixtures(
             ai_background_wait: false,
             lan_approval_dismiss: false,
             binary_output: false,
+            program_resume: false,
         },
     )?;
     insert_named(

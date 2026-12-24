@@ -29,8 +29,8 @@ counts modules-wired 80
 # 80 and 73 since sharing became two modes: `ControlRequested` and
 # `ControlDenied`, both handled, left the protocol with the take-turns mode.
 # The unhandled set is unchanged at seven.
-counts server-messages-total 79
-counts server-messages-handled 72
+counts server-messages-total 80
+counts server-messages-handled 73
 counts layout-actions-total 38
 counts layout-actions-handled 38
 

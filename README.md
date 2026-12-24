@@ -282,6 +282,35 @@ Windows return to their monitor and size, to their maximized, minimized, or full
 </details>
 
 <details>
+<summary><b>Program resume.</b> A program can tell Scribe how to bring it back, and trusted ones come back.</summary>
+
+Scribe implements the terminal side of the [Program Resume Protocol (OSC 7577)](https://www.superlogical.com/rex/docs/build/program-resume). Each pane gets its own `OSC7577_TOKEN`. A program that knows it, Pi for one, reports the command that resumes it, and after a cold restart Scribe runs that command in the pane instead of starting the program fresh.
+
+A reported command is run later without you typing it, so two checks apply. A report is believed only when it is signed with the pane's token, which text printed by `cat` or a remote host over `ssh` cannot do. A believed command is run only when a rule in `terminal.program_resume.trust` names it. The default rule covers what a Pi started without flags reports:
+
+```toml
+[terminal.program_resume]
+enabled = true
+trust = [
+  ["pi", "--session", "*"],
+]
+```
+
+A rule matches a command with the same number of arguments, each equal to the rule's or covered by `*`, which stands for exactly one argument. Add a rule for every flag combination you start a program with, in the order you type the flags, and keep the default rule when you add your own, because your list replaces it:
+
+```toml
+trust = [
+  ["pi", "--session", "*"],
+  ["pi", "--session", "*", "-t", "read,grep,find,ls"],
+  ["pi", "--agent-dir", "/home/you/.pi/work/agent", "--session", "*"],
+]
+```
+
+A command no rule names comes back as a plain shell, not as the program without its flags: a Pi started with a read-only tool list never returns with every tool. The command runs through your shell after its startup files, each argument is passed as data and never as shell text, and the tab closes when the program exits. Bash, zsh, and fish are supported; panes running any other shell get no token. A server running as root keeps the protocol off unless `allow_root = true`.
+
+</details>
+
+<details>
 <summary><b>Environment persistence.</b> Opt-in restore of the variables you exported in each shell.</summary>
 
 With `terminal.env_persistence.enabled` on, Scribe records the variables a shell exports and applies them again when that terminal is restored after a cold restart. The recorded values are encrypted on disk with a key in the OS keystore. Turning the setting on first checks that the keystore is reachable. The toggle lives on Settings → Environment and is off by default.
@@ -341,10 +370,13 @@ collisions it does not own.
 
 Pi sessions started after installation load the extension automatically. After
 repairing the file or re-enabling the setting, open a new Pi tab. An already
-running Pi process does not reload extensions. Pi is launch-only. Scribe starts
-it in the focused workspace's project root when available, cold restore starts
-a fresh Pi process, and there is no resume action, conversation target, or
-resume argument.
+running Pi process does not reload extensions. Scribe starts Pi in the focused
+workspace's project root when available. A cold restore reopens the session each Pi pane was running. A current Pi
+reports its own resume command, flags included, and Scribe runs it when a
+[program resume](#sessions-that-survive) rule trusts it. For a Pi that reports
+none, the extension names the session file and the restore is
+`pi --session <file>` without the flags it was started with. A Pi started
+with `--no-session` restarts fresh. There is no Pi resume shortcut.
 
 Disabling Pi integration hides and ignores Pi state but deliberately leaves the
 flavor-neutral extension file installed. To roll back completely, set
