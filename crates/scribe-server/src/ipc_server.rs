@@ -543,6 +543,13 @@ pub struct WindowShare {
     /// Snapshot of `participant_limit`; `None` = unlimited (FR-018). Enforced at
     /// the join by T011.
     pub participant_limit: Option<u32>,
+    /// Whether the share goes on for its remote participants when the owning
+    /// machine's client leaves it. True for one a remote desktop started: the
+    /// owning machine only opened a view of a window that was in use without
+    /// it, so its leaving puts the window back as it was. False for one the
+    /// owning machine started, and once it quits Scribe, which ends every
+    /// share. See [`WindowShare::outlives_owner`].
+    started_by_remote: bool,
 }
 
 impl WindowShare {
@@ -562,6 +569,7 @@ impl WindowShare {
             }
             scribe_config::SharingMode::FreeForAll => ControlState::FreeForAll,
         };
+        let started_by_remote = participant.transport == ParticipantTransport::Remote;
         let mut participants = HashMap::with_capacity(1);
         participants.insert(participant.id, participant);
         Self {
@@ -571,6 +579,7 @@ impl WindowShare {
             mode,
             control_acquisition,
             participant_limit,
+            started_by_remote,
         }
     }
 
@@ -708,14 +717,25 @@ impl WindowShare {
             .min_by_key(|p| p.id)
     }
 
+    /// Whether the share goes on when the owning machine's client leaves it:
+    /// a remote desktop started it and one is still in it. Asked only of a
+    /// shared window, where the owner is a local participant.
+    fn outlives_owner(&self) -> bool {
+        self.mode == scribe_config::SharingMode::FreeForAll
+            && self.started_by_remote
+            && self.remote_participant_count() > 0
+    }
+
     /// Whether `writer`'s departure ends the whole share: the `LegacyExclusive`
-    /// writer in `SingleController`, or the local owner in a shared window. A
-    /// remote participant leaving only removes itself (feature 015 T019).
+    /// writer in `SingleController`, or the local owner in a shared window it
+    /// does not go on without ([`WindowShare::outlives_owner`]). A remote
+    /// participant leaving only removes itself (feature 015 T019).
     fn is_owner_connection(&self, writer: &SharedWriter) -> bool {
         match &self.control {
             ControlState::LegacyExclusive { writer: w } => Arc::ptr_eq(w, writer),
             ControlState::FreeForAll => {
-                self.local_participant().is_some_and(|p| Arc::ptr_eq(&p.writer, writer))
+                !self.outlives_owner()
+                    && self.local_participant().is_some_and(|p| Arc::ptr_eq(&p.writer, writer))
             }
         }
     }
@@ -3135,7 +3155,9 @@ enum ClaimResolution {
     LostControl { window_id: WindowId },
     /// Feature 015 (T010): a non-takeover claim of a still-connected window while
     /// sharing is enabled — register additively rather than lost-control.
-    AdditiveJoin { window_id: WindowId },
+    /// `other_windows` is empty for a joiner, and what an adopt would list for
+    /// the owning machine coming back to its window.
+    AdditiveJoin { window_id: WindowId, other_windows: Vec<WindowId> },
 }
 
 /// How a claim should treat a target window that is already connected
@@ -3154,6 +3176,11 @@ enum ClaimMode {
     /// one window's panes at once, which is the whole point of a shared mode; the
     /// remote half is feature 015's original tailnet join.
     ShareJoin,
+    /// A plain local claim naming a shared window only remote desktops are in:
+    /// the owning machine coming back to a share that went on without it
+    /// ([`WindowShare::outlives_owner`]). It joins, as it did the first time,
+    /// and is told of its other windows as any returning client is.
+    OwnerReturn,
     /// Remote auto-reconnect (sharing off) — lost-control rather than a silent
     /// seize.
     RemoteReconnect,
@@ -3220,19 +3247,24 @@ fn resolve_window_claim<V>(
     if let Some(window_id) = hello_window_id
         && connected.contains_key(&window_id)
     {
+        // What an adopt of this window would list: the other still-unconnected
+        // session windows.
+        let other_windows = || {
+            windows_in_stable_order(windows_with_sessions)
+                .into_iter()
+                .filter(|wid| *wid != window_id && !connected.contains_key(wid))
+                .collect()
+        };
         match mode {
             ClaimMode::Takeover => {
                 // Explicit takeover: swap the connected window's writer.
-                // `other_windows` mirrors an adopt of this window — the other
-                // still-unconnected session windows.
-                let other_windows = windows_in_stable_order(windows_with_sessions)
-                    .into_iter()
-                    .filter(|wid| *wid != window_id && !connected.contains_key(wid))
-                    .collect();
-                return ClaimResolution::Takeover { window_id, other_windows };
+                return ClaimResolution::Takeover { window_id, other_windows: other_windows() };
             }
             ClaimMode::ShareJoin => {
-                return ClaimResolution::AdditiveJoin { window_id };
+                return ClaimResolution::AdditiveJoin { window_id, other_windows: Vec::new() };
+            }
+            ClaimMode::OwnerReturn => {
+                return ClaimResolution::AdditiveJoin { window_id, other_windows: other_windows() };
             }
             ClaimMode::RemoteReconnect => return ClaimResolution::LostControl { window_id },
             // Local, no takeover, sharing off: fall through to the unchanged
@@ -3289,6 +3321,14 @@ async fn resolve_and_register_claim(
     // blocking log writer never stalls a concurrent claim/detach/list.
     let (outcome, displaced_controller) = {
         let mut shares = window_shares.write().await;
+        let left_running = claim
+            .requested_window_id
+            .and_then(|window_id| shares.get(&window_id))
+            .is_some_and(|share| share.outlives_owner() && share.local_participant().is_none());
+        let mode = match mode {
+            ClaimMode::LocalPlain if left_running => ClaimMode::OwnerReturn,
+            mode => mode,
+        };
         match resolve_window_claim(claim.requested_window_id, mode, all_windows, &shares) {
             ClaimResolution::Assign { assigned, other_windows } => {
                 // A fresh share adopts the current mode so the owner's window (and a
@@ -3322,8 +3362,8 @@ async fn resolve_and_register_claim(
                 let displaced_controller = previous.and_then(|s| s.controller_identity().cloned());
                 (ClaimOutcome::Owned { window_id, other_windows, displaced }, displaced_controller)
             }
-            ClaimResolution::AdditiveJoin { window_id } => {
-                register_additive_join(&mut shares, window_id, claim, writer)
+            ClaimResolution::AdditiveJoin { window_id, other_windows } => {
+                register_additive_join(&mut shares, (window_id, other_windows), claim, writer)
             }
             ClaimResolution::LostControl { window_id } => {
                 let current = shares
@@ -3354,7 +3394,7 @@ async fn resolve_and_register_claim(
 /// client why nothing answers. It lands as lost-control instead.
 fn register_additive_join(
     shares: &mut HashMap<WindowId, WindowShare>,
-    window_id: WindowId,
+    (window_id, other_windows): (WindowId, Vec<WindowId>),
     claim: &HelloClaim<'_>,
     writer: &SharedWriter,
 ) -> (ClaimOutcome, Option<ControllerIdentity>) {
@@ -3362,10 +3402,7 @@ fn register_additive_join(
         // Window vanished between resolve and register; treat as a fresh claim.
         let participant = Participant::from_claim(claim, writer);
         shares.insert(window_id, WindowShare::new_single_controller(participant));
-        return (
-            ClaimOutcome::Owned { window_id, other_windows: Vec::new(), displaced: Vec::new() },
-            None,
-        );
+        return (ClaimOutcome::Owned { window_id, other_windows, displaced: Vec::new() }, None);
     };
     if matches!(share.mode, scribe_config::SharingMode::SingleController) {
         let current = share.controller_identity().cloned().unwrap_or(ControllerIdentity::Local);
@@ -3385,7 +3422,7 @@ fn register_additive_join(
         ControllerIdentity::Remote { .. } => "remote",
     };
     info!(%window_id, locality, "participant joined share additively");
-    (ClaimOutcome::Owned { window_id, other_windows: Vec::new(), displaced: Vec::new() }, None)
+    (ClaimOutcome::Owned { window_id, other_windows, displaced: Vec::new() }, None)
 }
 
 /// Trace a resolved control transition (feature-013 T027). Fires for every claim
@@ -3795,8 +3832,10 @@ struct WindowDetach {
 /// Resolve a connection's departure from `window_id`'s share under the caller's
 /// write lock (feature 015). The share is torn down only when its OWNER leaves (the
 /// `LegacyExclusive` writer in `SingleController`, or the local owner in a shared
-/// window); a stale takeover-displaced client is not the owner, so the share is left
-/// intact (FR-014); a remote participant leaving only removes itself.
+/// window), and not then when a remote desktop started it and is still there
+/// ([`WindowShare::outlives_owner`]). A stale takeover-displaced client is not the
+/// owner, so the share is left intact (FR-014); a remote participant leaving only
+/// removes itself.
 fn resolve_window_detach(
     shares: &mut HashMap<WindowId, WindowShare>,
     window_id: WindowId,
@@ -3899,30 +3938,11 @@ async fn detach_client_window(
     if let Some(identity) = &detach.left_identity {
         audit_membership_event(window_id, if severed { "eject" } else { "leave" }, identity);
     }
-    // Feature 015 (T032, deviation #2): notify each remote participant that the
-    // owner ended the share.
-    //
-    // The share is gone with its owner, so these connections no longer belong
-    // to the window, and from here on what they ask about it is refused
-    // ([`Guard::PeerMember`]). `ShareEnded` alone is a notice: a desktop goes
-    // on asking and waits for answers. `WindowTakenOver` is the frame it acts
-    // on, as after a takeover or a switch back to single control: it stops
-    // asking, shows who holds the window and offers to claim it. `ShareEnded`
-    // goes first because a displaced desktop reads nothing after the other.
-    // Their sinks go too, since a displaced desktop expects no more output.
+    // Feature 015 (T032, deviation #2): the share is gone with its owner, so
+    // its remote participants are out of the window.
     let holder = detach.released_controller.as_ref().unwrap_or(&ControllerIdentity::Local);
-    for remote in &detach.owner_close_remotes {
-        send_message(
-            remote,
-            &ServerMessage::ShareEnded {
-                window_id,
-                reason: scribe_common::protocol::ShareEndReason::OwnerClosed,
-            },
-        )
-        .await;
-        send_message(remote, &holder.window_taken_over()).await;
-        detach_sessions(&server.live_sessions, remote).await;
-    }
+    let reason = scribe_common::protocol::ShareEndReason::OwnerClosed;
+    end_share_for(server, &detach.owner_close_remotes, (window_id, reason), holder).await;
     // Feature 015 (T019/T022/T014): a participant leaving a still-running share
     // regrows the min-of-viewports grid and re-broadcasts the roster to the
     // remaining participants.
@@ -3943,6 +3963,31 @@ async fn detach_client_window(
     info!(%window_id, still_owned, "client connection closed; window released if still owned");
     if last_client_disconnected {
         schedule_settings_shutdown_if_no_clients(Arc::clone(&server.window_shares));
+    }
+}
+
+/// Tell remote desktops whose share of `window_id` ended, and which are out of
+/// its share already, why it did and that the window is not theirs, and take
+/// their sinks out.
+///
+/// From here on what they ask about the window is refused
+/// ([`Guard::PeerMember`]). `ShareEnded` alone is a notice: a desktop goes on
+/// asking and waits for answers. `WindowTakenOver` is the frame it acts on, as
+/// after a takeover: it stops asking and offers to claim the window again.
+/// `ShareEnded` goes first because a displaced desktop reads nothing after the
+/// other. Their sinks go too, since a displaced desktop expects no more output,
+/// and so does the feed of a tab mirror one of them had open.
+async fn end_share_for(
+    server: &IpcServerState,
+    remotes: &[SharedWriter],
+    (window_id, reason): (WindowId, scribe_common::protocol::ShareEndReason),
+    holder: &ControllerIdentity,
+) {
+    for remote in remotes {
+        remote.send(&ServerMessage::ShareEnded { window_id, reason });
+        remote.send(&holder.window_taken_over());
+        detach_sessions(&server.live_sessions, remote).await;
+        crate::mirror_stream::viewer_disconnected(server, remote).await;
     }
 }
 
@@ -7305,6 +7350,17 @@ async fn handle_close_session(
         return;
     }
 
+    // Closing a window's last session closes the window: its client asks for
+    // that as soon as the exit reaches it, too late to tell anyone else.
+    let closing = {
+        let wm = workspace_manager.read().await;
+        wm.window_for_session(session_id)
+            .filter(|&window| wm.sessions_for_window(window) == [session_id])
+    };
+    if let Some(window) = closing {
+        put_remotes_out(server, window, writer).await;
+    }
+
     // Clear the ephemeral agent binding while the session remains in the
     // registry, so its local owner receives the clear before SessionExited.
     set_focused_issue(session_id, None, live_sessions, window_shares).await;
@@ -7406,6 +7462,29 @@ async fn handle_close_session(
     }
 }
 
+/// Put every remote desktop but `closer` out of `window_id`, which `closer` is
+/// closing, and tell each that it was closed.
+///
+/// Before the window's sessions end, not after. A remote used to be sent one
+/// `SessionExited` per session and nothing else, and a remote window closes
+/// itself when its last session exits, so it vanished without a word. It is
+/// also only while they are registered that the sessions' sinks are taken out.
+async fn put_remotes_out(server: &IpcServerState, window_id: WindowId, closer: &SharedWriter) {
+    let out: Vec<_> = {
+        let mut shares = server.window_shares.write().await;
+        let Some(share) = shares.get_mut(&window_id) else { return };
+        share
+            .participants
+            .extract_if(|_, p| {
+                p.transport == ParticipantTransport::Remote && !Arc::ptr_eq(&p.writer, closer)
+            })
+            .map(|(_, participant)| participant.writer)
+            .collect()
+    };
+    let reason = scribe_common::protocol::ShareEndReason::WindowClosed;
+    end_share_for(server, &out, (window_id, reason), &ControllerIdentity::Local).await;
+}
+
 /// Close a window: destroy every session it owns and remove the window from
 /// the workspace manager so it won't be resurrected on the next client launch.
 ///
@@ -7431,6 +7510,8 @@ async fn handle_close_window(window_id: WindowId, context: &ClientDispatchContex
     // registry guard below, so this never inverts the documented lock order.
     let session_ids = context.server.workspace_manager.read().await.sessions_for_window(window_id);
     info!(%window_id, count = session_ids.len(), "closing window — destroying sessions");
+
+    put_remotes_out(context.server, window_id, context.writer).await;
 
     // Session removal below drops the registry field, but emitting the clear
     // first prevents an attached owner from holding a stale live-agent halo.
@@ -8339,22 +8420,10 @@ async fn handle_list_sessions(
     queue.enqueue(&ServerMessage::SessionList { sessions: infos, workspace_tree, workspaces });
 }
 
-/// Snapshot the controller writer of every connected window's share — the fan-out
-/// target for server-wide broadcasts (`QuitRequested` and updater notices). In
-/// `SingleController` mode each share has one participant, so
-/// this is byte-identical to iterating the pre-015 `connected_clients` values.
-pub async fn connected_window_writers(window_shares: &WindowShares) -> Vec<SharedWriter> {
-    window_shares
-        .read()
-        .await
-        .values()
-        .filter_map(|share| share.controller_writer().cloned())
-        .collect()
-}
-
 /// Snapshot each window's owning-machine participant: the audience for
-/// updater notices, which describe this machine's install. A peer controlling
-/// a window would read them as its own and act on the wrong machine.
+/// `QuitRequested` and for updater notices, which are about this machine's app.
+/// A peer controlling a window would read them as its own and act on the wrong
+/// machine.
 pub async fn connected_local_window_writers(window_shares: &WindowShares) -> Vec<SharedWriter> {
     window_shares
         .read()
@@ -8714,22 +8783,10 @@ async fn reconcile_shares_for_mode_change(server: &IpcServerState, snapshot: Sha
     };
     for action in actions {
         let window_id = action.window_id;
-        for writer in &action.detached {
-            // `ShareEnded` first, as when the owner leaves: a displaced
-            // desktop reads nothing after `WindowTakenOver`, so the notice
-            // that tears its roster down has to arrive ahead of it.
-            send_message(
-                writer,
-                &ServerMessage::ShareEnded {
-                    window_id,
-                    reason: scribe_common::protocol::ShareEndReason::ModeChangedToSingleController,
-                },
-            )
-            .await;
-            // The owning machine ("this machine") is now the sole controller.
-            send_message(writer, &ControllerIdentity::Local.window_taken_over()).await;
-            detach_sessions(&server.live_sessions, writer).await;
-        }
+        // The owning machine ("this machine") is now the sole controller.
+        let reason = scribe_common::protocol::ShareEndReason::ModeChangedToSingleController;
+        let holder = &ControllerIdentity::Local;
+        end_share_for(server, &action.detached, (window_id, reason), holder).await;
         broadcast_share_roster(server, window_id, true).await;
         audit_membership_event(window_id, "mode-change", &ControllerIdentity::Local);
     }
@@ -8786,6 +8843,8 @@ fn apply_mode_change_to_share(
             if let Some(owner) = share.local_participant() {
                 share.control = ControlState::LegacyExclusive { writer: Arc::clone(&owner.writer) };
             }
+            // It is the owning machine's window from here on.
+            share.started_by_remote = false;
             // Detached remotes get ShareEnded instead of the final roster.
         }
     }
@@ -9294,7 +9353,14 @@ async fn apply_env_persistence_transition(
     }
 }
 
-/// Broadcast `QuitRequested` to all connected clients, including the sender.
+/// Broadcast `QuitRequested` to this machine's connected clients, including the
+/// sender.
+///
+/// Quitting is about this machine's app. A remote desktop alone in a window is
+/// not asked to exit with it: its sessions go on, and so does it. One that
+/// shares a window with a client that is quitting loses it when that client
+/// goes, whoever started the share, and is told so then
+/// ([`detach_client_window`]).
 ///
 /// Deliberately no env-envelope sweep here. A quit ends the clients while
 /// every session keeps running on this server, and each window's cold-restart
@@ -9308,8 +9374,13 @@ async fn apply_env_persistence_transition(
 /// new tabs mint a fresh launch id and read no envelope.
 async fn handle_quit_all(sender_window_id: WindowId, window_shares: &WindowShares) {
     info!(%sender_window_id, "QuitAll requested — broadcasting QuitRequested");
+    for share in window_shares.write().await.values_mut() {
+        if share.local_participant().is_some() {
+            share.started_by_remote = false;
+        }
+    }
     let quit_msg = ServerMessage::QuitRequested;
-    for writer in connected_window_writers(window_shares).await {
+    for writer in connected_local_window_writers(window_shares).await {
         send_message(&writer, &quit_msg).await;
     }
 }
@@ -14091,6 +14162,7 @@ mod tests {
     mod session_graphics;
     mod session_input;
     mod session_observer;
+    mod share_endings;
 
     use super::*;
     // Names the tests below reach through `super::*` that this file itself no
@@ -18610,7 +18682,7 @@ mod tests {
                     &ControllerIdentity::Local,
                     mode,
                 ),
-                ClaimResolution::AdditiveJoin { window_id } if window_id == window
+                ClaimResolution::AdditiveJoin { window_id, .. } if window_id == window
             ),
             "{mode:?} must admit a local additive join"
         );
@@ -18661,7 +18733,7 @@ mod tests {
         for intent in [ClaimIntent::Plain, ClaimIntent::Takeover] {
             assert!(matches!(
                 claim(intent, &remote, share),
-                ClaimResolution::AdditiveJoin { window_id } if window_id == window
+                ClaimResolution::AdditiveJoin { window_id, .. } if window_id == window
             ));
         }
         // The owning machine can always take its own window back.

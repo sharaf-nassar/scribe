@@ -3,6 +3,8 @@
 //! Verifies the banner headline copy and the Enter-only reclaim gate that keeps
 //! every other key suppressed while the frozen frame is shown.
 
+use scribe_common::protocol::ShareEndReason;
+
 use super::{LostControlState, ReclaimKey};
 
 // @lat: [[test#GPUI Client Headless Suites#GPUI lost control banner]]
@@ -10,7 +12,30 @@ use super::{LostControlState, ReclaimKey};
 fn headline_names_the_controller() {
     let state = LostControlState::new("workstation".to_owned());
     assert_eq!(state.headline(), "Controlled by workstation");
-    assert!(!LostControlState::hint().is_empty());
+    assert!(!state.hint().is_empty());
+}
+
+/// Nobody controls a window its owner closed or left, so the banner must not
+/// name a controller, and what Enter does depends on whether there is still a
+/// window to come back to.
+// @lat: [[test#GPUI Client Headless Suites#GPUI lost control banner]]
+#[test]
+fn a_window_lost_with_its_share_says_why_and_what_enter_does() {
+    let lost = |reason| LostControlState::after_share("workstation".to_owned(), Some(reason));
+
+    let left = lost(ShareEndReason::OwnerClosed);
+    assert!(left.headline().contains("the owner closed the window"), "{}", left.headline());
+    assert!(left.hint().contains("still running") && !left.window_is_gone());
+
+    let gone = lost(ShareEndReason::WindowClosed);
+    assert!(gone.headline().contains("the shared window closed"), "{}", gone.headline());
+    assert!(gone.hint().contains("close this window") && gone.window_is_gone());
+
+    // The owner took sole control: it is there, and can be taken back from.
+    let taken = lost(ShareEndReason::ModeChangedToSingleController);
+    assert_eq!(taken.headline(), "Controlled by workstation");
+    assert_eq!(taken.hint(), LostControlState::new("x".to_owned()).hint());
+    assert!(!taken.window_is_gone());
 }
 
 // @lat: [[test#GPUI Client Headless Suites#GPUI lost control banner]]

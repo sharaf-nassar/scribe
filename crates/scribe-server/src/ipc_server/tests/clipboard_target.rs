@@ -18,7 +18,7 @@ use scribe_common::protocol::ClipboardDecision;
 impl Controller {
     /// Claim the fixture's window as `who` with `intent` and attach its left
     /// session, both through the frames' own handlers.
-    async fn joins(
+    pub(super) async fn joins(
         fixture: &TransferFixture,
         who: ControllerIdentity,
         intent: ClaimIntent,
@@ -45,7 +45,7 @@ impl Controller {
         joined
     }
 
-    async fn sends(&self, msg: ClientMessage) {
+    pub(super) async fn sends(&self, msg: ClientMessage) {
         let mut context = ClientDispatchContext {
             server: &self.server,
             writer: &self.writer,
@@ -55,7 +55,7 @@ impl Controller {
         dispatch_message(msg, &mut context).await;
     }
 
-    async fn types(&self, session_id: SessionId) {
+    pub(super) async fn types(&self, session_id: SessionId) {
         let data = b"x".to_vec();
         self.sends(ClientMessage::KeyInput {
             session_id,
@@ -70,14 +70,14 @@ impl Controller {
 /// The left session of a window `laptop` created and typed in, which the
 /// owning machine's client then opened without anyone using it, and the
 /// session's program.
-struct Adopted {
-    fixture: TransferFixture,
-    program: scribe_pty::async_fd::AsyncPtyFd,
-    laptop: Controller,
-    owner: Controller,
+pub(super) struct Adopted {
+    pub(super) fixture: TransferFixture,
+    pub(super) program: scribe_pty::async_fd::AsyncPtyFd,
+    pub(super) laptop: Controller,
+    pub(super) owner: Controller,
 }
 
-fn remote() -> ControllerIdentity {
+pub(super) fn remote() -> ControllerIdentity {
     ControllerIdentity::Remote { device_name: "laptop".to_owned() }
 }
 
@@ -92,7 +92,7 @@ async fn unheld_window(policy: ClipboardPolicyConfig) -> TransferFixture {
     fixture
 }
 
-fn adopted(
+pub(super) fn adopted(
     policy: ClipboardPolicyConfig,
 ) -> std::pin::Pin<Box<dyn Future<Output = Adopted> + Send>> {
     Box::pin(async move {
@@ -105,7 +105,7 @@ fn adopted(
     })
 }
 
-fn allowing() -> ClipboardPolicyConfig {
+pub(super) fn allowing() -> ClipboardPolicyConfig {
     ClipboardPolicyConfig {
         read_mode: ClipboardMode::Allow,
         write_mode: ClipboardMode::Allow,
@@ -134,7 +134,7 @@ async fn a_copy_goes_to_whoever_is_driving_the_session() {
 }
 
 /// Read the program's input until it has been sent `needle`.
-async fn program_reads(program: &mut scribe_pty::async_fd::AsyncPtyFd, needle: &[u8]) {
+pub(super) async fn program_reads(program: &mut scribe_pty::async_fd::AsyncPtyFd, needle: &[u8]) {
     use tokio::io::AsyncReadExt as _;
     let mut seen = Vec::new();
     tokio::time::timeout(std::time::Duration::from_secs(3), async {
