@@ -2333,6 +2333,8 @@ While this machine shares, another machine's claim joins however it asks. Only t
 
 [[crates/scribe-server/src/ipc_server.rs#claim_mode_for]] resolves a remote `Hello` carrying `takeover` as a join when the mode is share. The client sends `takeover` from the displaced banner's reclaim, and the one banner a sharing host raises is the refusal of a share already at its participant limit: without this rule that joiner's Enter would have taken the window from everyone in it. Under take control the same claim is the takeover it says it is.
 
+The owning machine taking its window back always leaves a single-controller share, even while the config says share. [[crates/scribe-server/src/ipc_server.rs#register_additive_join]] refuses a join into such a share as lost-control. It used to add the joiner: the remote was welcomed with a participant id, but a single-controller share's only member is its controller, so every membership check disowned it and its client waited on answers that never came. The banner is the honest state; the remote gets back in once the share is rebuilt in the sharing mode, by the owner's window reconnecting or a mode change. Its own reclaim resolves to a join again and is refused the same way.
+
 #### Local Additive Join
 
 A share belongs to the window, not to the transport a participant reached it over: with sharing on, a *local* second process that explicitly names a connected window and sets join intent attaches additively, exactly as a remote peer does.

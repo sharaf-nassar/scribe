@@ -5091,6 +5091,14 @@ async fn resolve_and_register_claim(
 /// `window_shares` write lock. Enforces `participant_limit` on REMOTE participants
 /// only (the local owner is exempt, FR-007/FR-018): a full share is left
 /// undisturbed and the joiner gets the current controller's lost-control notice.
+///
+/// A share that is single-controller takes no second participant, whatever the
+/// config says now. One exists under a sharing config after the owning machine
+/// took its window back: a takeover always leaves a single-controller share.
+/// Its one member is its controller ([`share_connection_is_attached`]), so a
+/// joiner added to it would be welcomed with a participant id and then
+/// disowned by every check that asks the share, with no notice to tell its
+/// client why nothing answers. It lands as lost-control instead.
 fn register_additive_join(
     shares: &mut HashMap<WindowId, WindowShare>,
     window_id: WindowId,
@@ -5106,6 +5114,11 @@ fn register_additive_join(
             None,
         );
     };
+    if matches!(share.mode, scribe_config::SharingMode::SingleController) {
+        let current = share.controller_identity().cloned().unwrap_or(ControllerIdentity::Local);
+        info!(%window_id, "additive join refused: the window is held by a single controller");
+        return (ClaimOutcome::LostControl { window_id, controller: current }, None);
+    }
     if let Some(limit) = share.participant_limit
         && share.remote_participant_count() >= limit as usize
     {
@@ -19930,6 +19943,56 @@ mod tests {
             claim(ClaimIntent::Takeover, &ControllerIdentity::Local, share),
             ClaimResolution::Takeover { window_id, .. } if window_id == window
         ));
+    }
+
+    /// Sharing is on. The owning machine takes its window back, which always
+    /// leaves a single-controller share, and the remote it displaced dials
+    /// again. The config makes that claim a join, but the share has one
+    /// member, its controller: adding the remote welcomed a connection that
+    /// every membership check then refused, with nothing to tell its client.
+    // @lat: [[test#Test Harness#A Peer Without Its Window]]
+    #[tokio::test]
+    async fn a_remote_rejoining_a_window_the_owner_took_back_lands_as_lost_control() {
+        let window = WindowId::new();
+        let (owner, _owner_client) = ci_test_writer();
+        let (guest, _guest_client) = ci_test_writer();
+        let shares = new_window_shares();
+        let mut guest_share = WindowShare::new_single_controller(remote_peer(&guest));
+        guest_share.mode = scribe_config::SharingMode::FreeForAll;
+        guest_share.control = ControlState::FreeForAll;
+        shares.write().await.insert(window, guest_share);
+        let sharing = SharingSnapshot {
+            mode: scribe_config::SharingMode::FreeForAll,
+            ..SharingSnapshot::default()
+        };
+        let attached_ids = AttachedSessionIds::default();
+        let remote = ControllerIdentity::Remote { device_name: "peer".to_owned() };
+        let claim = |intent, controller| HelloClaim {
+            requested_window_id: Some(window),
+            intent,
+            terminal_images: TerminalImageCapabilities::default(),
+            attached_ids: &attached_ids,
+            controller,
+        };
+        let windows = HashSet::from([window]);
+
+        let reclaim = claim(ClaimIntent::Takeover, &ControllerIdentity::Local);
+        let took = resolve_and_register_claim(&shares, &reclaim, &windows, &owner, sharing).await;
+        assert!(matches!(took, ClaimOutcome::Owned { displaced, .. } if displaced.len() == 1));
+
+        for intent in [ClaimIntent::Plain, ClaimIntent::Takeover] {
+            let rejoin = claim(intent, &remote);
+            let landed =
+                resolve_and_register_claim(&shares, &rejoin, &windows, &guest, sharing).await;
+            assert!(matches!(
+                landed,
+                ClaimOutcome::LostControl { window_id, controller: ControllerIdentity::Local }
+                    if window_id == window
+            ));
+        }
+        assert_eq!(shares.read().await.get(&window).map(|share| share.participants.len()), Some(1));
+        assert!(connection_may_attach(&shares, window, &guest).await.is_none());
+        assert!(connection_may_attach(&shares, window, &owner).await.is_some());
     }
 
     // @lat: [[server#Sessions#PTY Reader Task]]

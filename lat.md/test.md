@@ -279,6 +279,8 @@ A remote desktop that no longer belongs to its window is not told about the wind
 
 `a_peer_that_lost_its_window_is_told_nothing_about_it` in `crates/scribe-server/src/ipc_server.rs` dispatches `ListSessions`, `Subscribe`, `RequestSnapshot`, `RequestBeadsBoard` and `CreateWorkspace` as a remote connection that holds the window id and a stale attached set but is not in the share, and reads no frame back; the same five from the connection the share names produce the session list, the board and a new workspace. The guard table's pinned name lists in `message_policy.rs` carry the same five in the membership class.
 
+`a_remote_rejoining_a_window_the_owner_took_back_lands_as_lost_control` covers the one way a welcomed peer was not a member: under a sharing config the owner takes the window back, and the displaced remote's next claim, plain or takeover, is lost-control and adds nobody to the share.
+
 ## Mobile Connection Trust
 
 The portable client must verify a saved host key before sending session data, on either route, and invalidate failed streams without retrying requests.
