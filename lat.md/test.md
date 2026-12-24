@@ -7796,6 +7796,12 @@ A file with every bounded value far above its range loads with each at its maxim
 
 The values the runtime acts on as given come through unchanged: a 60 s pulse, a 9000 s timeout, a year-long update interval, ports 80 and 443, a participant limit of 500. The two runtime floors apply: a 1 s update interval loads as 300 s and a negative state timeout as zero. A default config is unchanged by the clamp, and an unset prompt-bar size stays unset.
 
+### An empty table equals the default
+
+Every config struct parsed from an empty table equals its `Default`, and a bare table header in the file changes nothing.
+
+A missing table takes a struct's `Default`; a present table with a key missing takes that key's serde default. The first test parses each of the 29 structs from nothing and compares it, field for field through `Debug`, with `Default::default()`. The second parses a whole config from each table header alone, nested ones included, and compares it with the default config. Together they prove the two sources of a default agree for every field.
+
 ## GPUI Settings Window
 
 Unit tests for the GPUI settings window that replaces the deleted `scribe-settings` GTK/wry app, proving the current page model routes controls correctly and that a second launch hands off focus rather than opening a duplicate. See .
