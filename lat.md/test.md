@@ -7942,6 +7942,22 @@ A geometry record written by the settings window reads back unchanged, with or w
 
 The record a close produces from a resized window is whole logical pixels and passes the same fit check the next open applies. A window whose platform hides its origin records the size alone. A legacy file carrying `open = true` and both coordinates parses to the same geometry.
 
+### Server actions run off the UI thread
+
+The pieces of a settings server action that decide what may start and what a reply means are plain values, tested without a window.
+
+#### One action of a kind at a time
+
+While a trust refresh is in flight, a second refresh, Trust it, Remove and Revoke are each refused and handed the running action's pending line.
+
+The update check and the keystore probe still start, being different kinds, and the manual keystore check is refused while the gated toggle's probe runs. Finishing a kind frees it. Action keys that complete locally claim nothing.
+
+#### A failed trust read is no state at all
+
+A trust refresh that loses either the LAN-environment reply or the trusted-network reply produces no state, rather than one that reads "addable and not trusted".
+
+With both replies it is loaded and offers Trust it only while the network is addable and not yet trusted; a never-loaded state offers nothing.
+
 ## Terminal Image Release Gate
 
 The release gate assembles `test-output/terminal-images/release-manifest.json`, the machine-readable counterpart of the human Evidence Index, mapping every specification criterion id to its evidence without copying specification prose.

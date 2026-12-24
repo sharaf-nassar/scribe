@@ -645,6 +645,18 @@ Both sides of the comparison are folded by [[crates/scribe-client/src/settings/w
 
 Rows are labelled by [[crates/scribe-client/src/settings/model.rs#keybinding_label]] in the same sentence case the rest of the pages use (`New Claude resume tab`), where the page previously showed the raw action name with its underscores swapped for spaces. Search also matches a row's combos, so the page answers "what is on Ctrl+Shift?" as well as "what runs the palette?".
 
+### Server actions run on a worker
+
+Every server round trip the settings window makes is blocking socket I/O, so none of them runs on the GPUI thread, which also paints every terminal window of the process.
+
+[[crates/scribe-client/src/settings/window.rs#SettingsWindow#run_server_action]] paints the action's pending line in the status bar, hands the blocking exchange to a thread through [[crates/scribe-client/src/settings/window.rs#SettingsWindow#spawn_server_work]], and applies the result on the GPUI thread when it arrives. The worker takes no window state. A window closed in the meantime drops the result, so a gated edit is never written for a window that is gone.
+
+[[crates/scribe-client/src/settings/window/server_actions.rs#ActionsInFlight]] admits one action per [[crates/scribe-client/src/settings/window/server_actions.rs#ServerActionKind]] at a time: every trust action (they read and replace the same state), the keystore probe (the gated toggle and the manual check), and the update check. A click that would start a second one of a kind is refused and re-shows the pending line of the one that is running. Kinds are independent of each other, so a slow update check does not hold up the Remote page.
+
+A completion re-checks what its click assumed. The gated env-persistence edit is written only if the toggle is still off. "Trust it" checks addability at the click, and nothing can change the trust state between that check and the worker's request, because only a trust action's completion writes it.
+
+The manual update check waits up to 30 s, above the 20 s the server allows its own request, so the server's answer arrives first. The other round trips keep their 3 s bound.
+
 ### Environment preflight
 
 The environment page pairs the `terminal.env_persistence.enabled` toggle with a manual "Check keystore availability" action; both reach .
