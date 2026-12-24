@@ -194,17 +194,31 @@ pub struct SnapshotSources<'a> {
     pub prompts: &'a HashMap<SessionId, PromptBarData>,
 }
 
+/// What one strip tab owns: its pane split tree, the region that tree
+/// belongs to, and the pane focused inside it.
+///
+/// The three are one record because they have one lifetime. They used to be
+/// three maps keyed by the tab, which every site that opens, re-keys or drops
+/// a tab had to update together.
+struct TabPanes {
+    /// The tab's pane split tree, anchored by the tab's session.
+    tree: Entity<PaneTree>,
+    /// The workspace the tree belongs to.
+    region: WorkspaceId,
+    /// The focused pane in the tree, so switching tabs restores its own pane
+    /// focus rather than inheriting the tab it replaced.
+    focused: PaneId,
+}
+
 /// The per-tab tables a whole-shell rebuild assembles before installing them.
 ///
 /// Both rebuild paths — the cold-restart replay and the hot-reconnect tree
-/// adoption — fill exactly these four, so they travel as one value rather than
-/// as four parallel locals threaded through two nested loops.
+/// adoption — fill exactly these two, so they travel as one value rather than
+/// as parallel locals threaded through two nested loops.
 #[derive(Default)]
 struct TabTrees {
-    trees: HashMap<SessionId, Entity<PaneTree>>,
-    tab_regions: HashMap<SessionId, WorkspaceId>,
+    tabs: HashMap<SessionId, TabPanes>,
     shown_tabs: HashMap<WorkspaceId, SessionId>,
-    focused: HashMap<SessionId, PaneId>,
 }
 
 impl TabTrees {
@@ -215,9 +229,7 @@ impl TabTrees {
         tree: Entity<PaneTree>,
         focused_pane: PaneId,
     ) {
-        self.tab_regions.insert(tab, workspace_id);
-        self.focused.insert(tab, focused_pane);
-        self.trees.insert(tab, tree);
+        self.tabs.insert(tab, TabPanes { tree, region: workspace_id, focused: focused_pane });
     }
 
     /// Mark `tab` as the tree `workspace_id`'s region renders.
@@ -295,15 +307,11 @@ pub struct BoardReservation {
 pub struct PaneShell {
     /// Window-level split into workspace regions.
     workspace: Entity<WorkspaceTree>,
-    /// One pane split tree per strip tab, anchored by that tab's session.
-    trees: HashMap<SessionId, Entity<PaneTree>>,
-    /// The workspace each tab tree belongs to.
-    tab_regions: HashMap<SessionId, WorkspaceId>,
+    /// What each strip tab owns — its pane split tree, region and focused
+    /// pane — keyed by the tab's session.
+    tabs: HashMap<SessionId, TabPanes>,
     /// The tab each region is currently rendering.
     shown_tabs: HashMap<WorkspaceId, SessionId>,
-    /// The focused pane in each tab tree, so switching tabs restores its own
-    /// pane focus rather than inheriting the tab it replaced.
-    focused: HashMap<SessionId, PaneId>,
     /// A region that has not received its first strip-tab session yet.
     pending_regions: HashMap<WorkspaceId, Entity<PaneTree>>,
     /// Restored tab roots waiting for their FIFO `CreateSession` answers.
@@ -369,10 +377,8 @@ impl PaneShell {
         let tree = cx.new(|_| PaneTree::new());
         Self {
             workspace,
-            trees: HashMap::new(),
-            tab_regions: HashMap::new(),
+            tabs: HashMap::new(),
             shown_tabs: HashMap::new(),
-            focused: HashMap::new(),
             pending_regions: HashMap::from([(workspace_id, tree)]),
             pending_tab_roots: HashMap::new(),
             sessions: HashMap::new(),
@@ -491,9 +497,9 @@ impl PaneShell {
         if let Some(roots) = self.pending_tab_roots.remove(&old_id) {
             self.pending_tab_roots.insert(new_id, roots);
         }
-        for workspace_id in self.tab_regions.values_mut() {
-            if *workspace_id == old_id {
-                *workspace_id = new_id;
+        for panes in self.tabs.values_mut() {
+            if panes.region == old_id {
+                panes.region = new_id;
             }
         }
         self.server_workspaces.remove(&old_id);
@@ -587,7 +593,7 @@ impl PaneShell {
             .tabs()
             .iter()
             .map(|tab| {
-                let tree = self.trees.get(&tab.session_id)?;
+                let tree = self.tab_tree(tab.session_id)?;
                 pane_node_to_wire(tree.read(cx).tree().root(), &self.sessions)
             })
             .collect()
@@ -867,13 +873,15 @@ impl PaneShell {
                 changed |= self.ensure_tab_tree(region.workspace_id, tab.session_id, cx);
             }
             if let Some(active) = region.active_session()
-                && self.tab_regions.get(&active) == Some(&region.workspace_id)
+                && self.tab_region(active) == Some(region.workspace_id)
                 && self.shown_tabs.insert(region.workspace_id, active) != Some(active)
             {
                 changed = true;
             }
         }
-        self.shown_tabs.retain(|workspace_id, tab| self.tab_regions.get(tab) == Some(workspace_id));
+        self.shown_tabs.retain(|workspace_id, tab| {
+            self.tabs.get(tab).is_some_and(|panes| panes.region == *workspace_id)
+        });
         changed |= self.drop_closed_tab_trees(tabs, cx);
         changed
     }
@@ -893,7 +901,7 @@ impl PaneShell {
             .copied()
             .collect();
         let stale: Vec<SessionId> = self
-            .trees
+            .tabs
             .keys()
             .copied()
             .filter(|tab| {
@@ -903,11 +911,9 @@ impl PaneShell {
             })
             .collect();
         for tab in &stale {
-            self.trees.remove(tab);
-            self.focused.remove(tab);
-            self.tab_regions.remove(tab);
+            self.tabs.remove(tab);
         }
-        self.shown_tabs.retain(|_, tab| self.tab_regions.contains_key(tab));
+        self.shown_tabs.retain(|_, tab| self.tabs.contains_key(tab));
         !stale.is_empty()
     }
 
@@ -941,12 +947,12 @@ impl PaneShell {
 
     /// The focused pane of `workspace_id`'s active tab.
     pub fn region_focused_pane(&self, workspace_id: WorkspaceId) -> Option<PaneId> {
-        self.shown_tabs.get(&workspace_id).and_then(|tab| self.focused.get(tab)).copied()
+        self.shown_tabs.get(&workspace_id).and_then(|tab| self.tab_focused_pane(*tab))
     }
 
     /// The session in `tab`'s focused pane, shown or dormant.
     pub fn tab_focused_session(&self, tab: SessionId) -> Option<SessionId> {
-        self.focused.get(&tab).and_then(|pane| self.sessions.get(pane)).copied()
+        self.tab_focused_pane(tab).and_then(|pane| self.sessions.get(&pane)).copied()
     }
 
     /// The session the focused pane is showing.
@@ -973,7 +979,7 @@ impl PaneShell {
         let pane =
             self.sessions.iter().find_map(|(pane, sid)| (*sid == session_id).then_some(*pane))?;
         let tab = self.tab_for_pane(pane, cx)?;
-        let workspace = self.tab_regions.get(&tab).copied()?;
+        let workspace = self.tab_region(tab)?;
         (self.shown_tabs.get(&workspace) == Some(&tab)).then_some((workspace, pane))
     }
 
@@ -991,10 +997,10 @@ impl PaneShell {
                 })
             && let Some(tree) = self.pending_regions.remove(&workspace_id)
         {
-            self.trees.insert(session_id, tree);
-            self.tab_regions.insert(session_id, workspace_id);
+            // A tab that somehow already had a tree keeps the focus it had.
+            let focused = self.tab_focused_pane(session_id).unwrap_or(pane);
+            self.tabs.insert(session_id, TabPanes { tree, region: workspace_id, focused });
             self.shown_tabs.insert(workspace_id, session_id);
-            self.focused.entry(session_id).or_insert(pane);
         }
         // A restored tab whose own root was refused is taken over by the
         // first session placed in it; the view makes that session its tab.
@@ -1011,7 +1017,7 @@ impl PaneShell {
     pub fn focus_pane(&mut self, workspace_id: WorkspaceId, pane: PaneId, cx: &mut App) {
         if let Some(tab) = self.tab_for_pane(pane, cx) {
             self.shown_tabs.insert(workspace_id, tab);
-            self.focused.insert(tab, pane);
+            self.focus_tab_pane(tab, pane);
         }
         if self.focused_workspace_id(cx) != workspace_id {
             self.workspace.update(cx, |tree, ctx| tree.set_focused_workspace(workspace_id, ctx));
@@ -1166,15 +1172,15 @@ impl PaneShell {
         retired: &mut RefusedLaunch,
         cx: &mut App,
     ) {
-        let Some(tree) = self.trees.get(&tab).cloned() else { return };
+        let Some(tree) = self.tab_tree(tab).cloned() else { return };
         if was_restored_root {
             self.forget_restored_root(tab);
         }
         if tree.read(cx).all_pane_ids().len() > 1 {
             let next = tree.read(cx).next_pane(pane);
             tree.update(cx, |panes, ctx| panes.close(pane, ctx));
-            if self.focused.get(&tab) == Some(&pane) {
-                self.focused.insert(tab, next);
+            if self.tab_focused_pane(tab) == Some(pane) {
+                self.focus_tab_pane(tab, next);
             }
             if was_restored_root {
                 self.orphaned_tab_roots.insert(tab);
@@ -1199,18 +1205,17 @@ impl PaneShell {
     /// Drop a restored tab whose only launch was refused, and collapse its
     /// region when that was the region's only tab.
     fn drop_refused_tab(&mut self, tab: SessionId, retired: &mut RefusedLaunch, cx: &mut App) {
-        self.trees.remove(&tab);
-        self.focused.remove(&tab);
+        let removed = self.tabs.remove(&tab);
         retired.changed = true;
-        let Some(workspace_id) = self.tab_regions.remove(&tab) else { return };
+        let Some(workspace_id) = removed.map(|panes| panes.region) else { return };
         let sibling = self
             .pending_tab_roots
             .get(&workspace_id)
             .and_then(|roots| roots.front().copied())
             .or_else(|| {
-                self.tab_regions
+                self.tabs
                     .iter()
-                    .find_map(|(other, region)| (*region == workspace_id).then_some(*other))
+                    .find_map(|(other, panes)| (panes.region == workspace_id).then_some(*other))
             });
         if self.shown_tabs.get(&workspace_id) == Some(&tab) {
             match sibling {
@@ -1261,11 +1266,11 @@ impl PaneShell {
     ) -> Option<PaneId> {
         let workspace_id = self.focused_workspace_id(cx);
         let tab = *self.shown_tabs.get(&workspace_id)?;
-        let focused = *self.focused.get(&tab)?;
-        let tree = self.trees.get(&tab)?.clone();
+        let focused = self.tab_focused_pane(tab)?;
+        let tree = self.tab_tree(tab)?.clone();
         let new_pane =
             tree.update(cx, |pane_tree, ctx| pane_tree.split(focused, direction, ctx))?;
-        self.focused.insert(tab, new_pane);
+        self.focus_tab_pane(tab, new_pane);
         self.pending.push_back(new_pane);
         Some(new_pane)
     }
@@ -1274,13 +1279,13 @@ impl PaneShell {
     pub fn close_focused_pane(&mut self, cx: &mut App) -> ClosedPane {
         let Some(focused) = self.focused_pane(cx) else { return ClosedPane::LastPane };
         let Some(tab) = self.tab_for_pane(focused, cx) else { return ClosedPane::LastPane };
-        let Some(tree) = self.trees.get(&tab).cloned() else { return ClosedPane::LastPane };
+        let Some(tree) = self.tab_tree(tab).cloned() else { return ClosedPane::LastPane };
         if tree.read(cx).all_pane_ids().len() <= 1 {
             return ClosedPane::LastPane;
         }
         let next = tree.read(cx).next_pane(focused);
         tree.update(cx, |panes, ctx| panes.close(focused, ctx));
-        self.focused.insert(tab, next);
+        self.focus_tab_pane(tab, next);
         ClosedPane::Removed {
             sessions: self.sessions.remove(&focused).into_iter().collect(),
             closed_region: None,
@@ -1296,13 +1301,13 @@ impl PaneShell {
     pub fn focus_next_pane(&mut self, cx: &mut App) -> Option<PaneId> {
         let workspace_id = self.focused_workspace_id(cx);
         let tab = *self.shown_tabs.get(&workspace_id)?;
-        let focused = *self.focused.get(&tab)?;
-        let tree = self.trees.get(&tab)?;
+        let focused = self.tab_focused_pane(tab)?;
+        let tree = self.tab_tree(tab)?;
         let next = tree.read(cx).next_pane(focused);
         if next == focused {
             return None;
         }
-        self.focused.insert(tab, next);
+        self.focus_tab_pane(tab, next);
         Some(next)
     }
 
@@ -1316,16 +1321,16 @@ impl PaneShell {
     ) -> Option<PaneId> {
         let workspace_id = self.focused_workspace_id(cx);
         let tab = *self.shown_tabs.get(&workspace_id)?;
-        let focused = *self.focused.get(&tab)?;
+        let focused = self.tab_focused_pane(tab)?;
         let region = self.region_rect(workspace_id, viewport, tab_bar_height, cx)?;
-        let tree = self.trees.get(&tab)?;
+        let tree = self.tab_tree(tab)?;
         let pane_tree = tree.read(cx);
         let rects = pane_tree.compute_rects(region);
         let next = pane_tree.find_pane_in_direction(focused, direction, &rects)?;
         if next == focused {
             return None;
         }
-        self.focused.insert(tab, next);
+        self.focus_tab_pane(tab, next);
         Some(next)
     }
 
@@ -1356,26 +1361,26 @@ impl PaneShell {
     /// [`PaneShell::assign_session`] so the caller can stream it and hand it any
     /// restored prompt history.
     fn ensure_tab_tree(&mut self, workspace_id: WorkspaceId, tab: SessionId, cx: &mut App) -> bool {
-        if self.trees.contains_key(&tab) {
+        if self.tabs.contains_key(&tab) {
             return false;
         }
-        let tree = self
+        // A restored tree keeps the pane focus it was saved with; its region is
+        // the one the strip files the tab under now.
+        let restored = self
             .take_restored_root(workspace_id, tab)
-            .and_then(|placeholder| {
-                self.tab_regions.remove(&placeholder);
-                let focus = self.focused.remove(&placeholder);
-                let tree = self.trees.remove(&placeholder)?;
-                if let Some(focus) = focus {
-                    self.focused.insert(tab, focus);
-                }
-                Some(tree)
-            })
-            .or_else(|| self.pending_regions.remove(&workspace_id))
-            .unwrap_or_else(|| cx.new(|_| PaneTree::new()));
-        let root = tree.read(cx).initial_pane_id();
-        self.focused.entry(tab).or_insert(root);
-        self.tab_regions.insert(tab, workspace_id);
-        self.trees.insert(tab, tree);
+            .and_then(|placeholder| self.tabs.remove(&placeholder));
+        let panes = restored.map_or_else(
+            || {
+                let tree = self
+                    .pending_regions
+                    .remove(&workspace_id)
+                    .unwrap_or_else(|| cx.new(|_| PaneTree::new()));
+                let focused = tree.read(cx).initial_pane_id();
+                TabPanes { tree, region: workspace_id, focused }
+            },
+            |restored| TabPanes { region: workspace_id, ..restored },
+        );
+        self.tabs.insert(tab, panes);
         true
     }
 
@@ -1409,22 +1414,14 @@ impl PaneShell {
 
     /// Install the per-tab tables a whole-shell rebuild assembled.
     fn install_tab_trees(&mut self, tab_trees: TabTrees) {
-        self.trees = tab_trees.trees;
-        self.tab_regions = tab_trees.tab_regions;
+        self.tabs = tab_trees.tabs;
         self.shown_tabs = tab_trees.shown_tabs;
-        self.focused = tab_trees.focused;
     }
 
     /// Move a tab's tree, focus, and region from `old` onto `new`.
     fn rekey_tab(&mut self, old: SessionId, new: SessionId) {
-        if let Some(tree) = self.trees.remove(&old) {
-            self.trees.insert(new, tree);
-        }
-        if let Some(focus) = self.focused.remove(&old) {
-            self.focused.insert(new, focus);
-        }
-        if let Some(workspace_id) = self.tab_regions.remove(&old) {
-            self.tab_regions.insert(new, workspace_id);
+        if let Some(panes) = self.tabs.remove(&old) {
+            self.tabs.insert(new, panes);
         }
         for tab in self.shown_tabs.values_mut() {
             if *tab == old {
@@ -1434,14 +1431,35 @@ impl PaneShell {
     }
 
     fn tab_for_pane(&self, pane: PaneId, cx: &App) -> Option<SessionId> {
-        self.trees
-            .iter()
-            .find_map(|(tab, tree)| tree.read(cx).all_pane_ids().contains(&pane).then_some(*tab))
+        self.tabs.iter().find_map(|(tab, panes)| {
+            panes.tree.read(cx).all_pane_ids().contains(&pane).then_some(*tab)
+        })
+    }
+
+    /// The pane split tree `tab` owns.
+    fn tab_tree(&self, tab: SessionId) -> Option<&Entity<PaneTree>> {
+        self.tabs.get(&tab).map(|panes| &panes.tree)
+    }
+
+    /// The workspace `tab`'s tree belongs to.
+    fn tab_region(&self, tab: SessionId) -> Option<WorkspaceId> {
+        self.tabs.get(&tab).map(|panes| panes.region)
+    }
+
+    /// The pane focused inside `tab`'s tree.
+    fn tab_focused_pane(&self, tab: SessionId) -> Option<PaneId> {
+        self.tabs.get(&tab).map(|panes| panes.focused)
+    }
+
+    /// Move `tab`'s pane focus. A tab that owns no tree has none to move.
+    fn focus_tab_pane(&mut self, tab: SessionId, pane: PaneId) {
+        if let Some(panes) = self.tabs.get_mut(&tab) {
+            panes.focused = pane;
+        }
     }
 
     fn tree_sessions(&self, tab: SessionId, cx: &App) -> Vec<SessionId> {
-        self.trees
-            .get(&tab)
+        self.tab_tree(tab)
             .into_iter()
             .flat_map(|tree| tree.read(cx).all_pane_ids())
             .filter_map(|pane| self.sessions.get(&pane).copied())
@@ -1504,14 +1522,14 @@ impl PaneShell {
         cx: &mut App,
     ) {
         let Some(tab) = self.tab_for_pane(pane, cx) else { return };
-        let workspace_id = self.tab_regions.get(&tab).copied();
+        let workspace_id = self.tab_region(tab);
         let exited = self.sessions.remove(&pane);
-        let Some(tree) = self.trees.get(&tab).cloned() else { return };
+        let Some(tree) = self.tab_tree(tab).cloned() else { return };
         if tree.read(cx).all_pane_ids().len() > 1 {
             let next = tree.read(cx).next_pane(pane);
             tree.update(cx, |panes, ctx| panes.close(pane, ctx));
-            if self.focused.get(&tab) == Some(&pane) {
-                self.focused.insert(tab, next);
+            if self.tab_focused_pane(tab) == Some(pane) {
+                self.focus_tab_pane(tab, next);
             }
         }
         // A tab is keyed by the session it was opened with. When that session
@@ -1532,11 +1550,9 @@ impl PaneShell {
         if workspaces_with_tabs.contains(&workspace_id) || !self.tree_sessions(tab, cx).is_empty() {
             return;
         }
-        self.trees.remove(&tab);
-        self.focused.remove(&tab);
-        self.tab_regions.remove(&tab);
+        self.tabs.remove(&tab);
         self.shown_tabs.remove(&workspace_id);
-        if self.tab_regions.values().any(|region| *region == workspace_id)
+        if self.tabs.values().any(|panes| panes.region == workspace_id)
             || self.workspace.read(cx).layout().workspace_count() <= 1
         {
             return;
@@ -1558,8 +1574,7 @@ impl PaneShell {
         self.shown_tabs
             .iter()
             .flat_map(|(workspace_id, tab)| {
-                self.trees
-                    .get(tab)
+                self.tab_tree(*tab)
                     .into_iter()
                     .flat_map(|tree| tree.read(cx).all_pane_ids())
                     .filter(|pane| {
@@ -1603,8 +1618,8 @@ impl PaneShell {
                 self.board_strip(workspace_id),
             );
             let Some(tab) = self.shown_tabs.get(&workspace_id) else { continue };
-            let Some(tree) = self.trees.get(tab) else { continue };
-            let focused_pane = self.focused.get(tab).copied();
+            let Some(panes) = self.tabs.get(tab) else { continue };
+            let (tree, focused_pane) = (&panes.tree, Some(panes.focused));
             for (pane_id, rect, edges) in tree.read(cx).compute_rects(region) {
                 out.push(PanePlacement {
                     workspace_id,
@@ -1638,7 +1653,7 @@ impl PaneShell {
                 );
                 self.shown_tabs
                     .get(&workspace_id)
-                    .and_then(|tab| self.trees.get(tab))
+                    .and_then(|tab| self.tab_tree(*tab))
                     .into_iter()
                     .flat_map(move |tree| {
                         divider::collect_dividers(tree.read(cx).tree().root(), region)
@@ -1701,7 +1716,7 @@ impl PaneShell {
         cx: &mut App,
     ) -> bool {
         let Some(tab) = self.tab_for_pane(first, cx) else { return false };
-        let Some(tree) = self.trees.get(&tab).cloned() else { return false };
+        let Some(tree) = self.tab_tree(tab).cloned() else { return false };
         tree.update(cx, |pane_tree, ctx| pane_tree.set_ratio(first, second, ratio, ctx))
     }
 
@@ -1710,8 +1725,8 @@ impl PaneShell {
     /// and the titlebar equalize icon.
     pub fn equalize_all(&mut self, cx: &mut App) {
         self.workspace.update(cx, WorkspaceTree::equalize_ratios);
-        for tree in self.trees.values() {
-            tree.update(cx, PaneTree::equalize);
+        for panes in self.tabs.values() {
+            panes.tree.update(cx, PaneTree::equalize);
         }
     }
 
@@ -1719,7 +1734,7 @@ impl PaneShell {
     pub fn pane_count(&self, cx: &App) -> usize {
         self.shown_tabs
             .values()
-            .filter_map(|tab| self.trees.get(tab))
+            .filter_map(|tab| self.tab_tree(*tab))
             .map(|tree| tree.read(cx).all_pane_ids().len())
             .sum()
     }
@@ -1728,7 +1743,7 @@ impl PaneShell {
     pub fn focused_region_pane_count(&self, cx: &App) -> usize {
         self.shown_tabs
             .get(&self.focused_workspace_id(cx))
-            .and_then(|tab| self.trees.get(tab))
+            .and_then(|tab| self.tab_tree(*tab))
             .map_or(0, |tree| tree.read(cx).all_pane_ids().len())
     }
 
@@ -1825,13 +1840,12 @@ impl PaneShell {
     ) {
         let (workspace_id, tab) = (entry.workspace_id, entry.session_id);
         let SnapshotTarget { layout, panes } = target;
-        let Some(tree) = self.trees.get(&tab) else { return };
+        let Some(tree) = self.tab_tree(tab) else { return };
         let Some(wire) = pane_node_to_wire(tree.read(cx).tree().root(), &self.sessions) else {
             return;
         };
         let Some(pairs) = layout.add_tab_with_pane_tree(workspace_id, tab, &wire) else { return };
-        let focused_session =
-            self.focused.get(&tab).and_then(|pane| self.sessions.get(pane)).copied();
+        let focused_session = self.tab_focused_session(tab);
         let mut focused_pane = None;
         for (session_id, pane_id) in pairs {
             if Some(session_id) == focused_session {
@@ -1980,7 +1994,7 @@ impl PaneShell {
                 tab_trees.shown_tabs.extend(shown.then_some((*workspace_id, *tab)));
             }
         }
-        if tab_trees.trees.is_empty() {
+        if tab_trees.tabs.is_empty() {
             return Vec::new();
         }
         // Keep each surviving region's previous project until its inventory
@@ -2012,7 +2026,7 @@ impl PaneShell {
 
     /// The region containing `pane`, or `None` once the pane has been closed.
     fn region_of(&self, pane: PaneId, cx: &App) -> Option<WorkspaceId> {
-        self.tab_for_pane(pane, cx).and_then(|tab| self.tab_regions.get(&tab).copied())
+        self.tab_for_pane(pane, cx).and_then(|tab| self.tab_region(tab))
     }
 
     /// The content rect `workspace_id` occupies inside `viewport`, minus a
