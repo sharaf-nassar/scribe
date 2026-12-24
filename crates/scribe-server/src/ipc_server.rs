@@ -849,6 +849,14 @@ struct ClientDispatchContext<'a> {
     is_remote: bool,
 }
 
+impl ClientDispatchContext<'_> {
+    /// The connection's window and whether it is a remote one: what an
+    /// ownership check asks of the sender ([`session_owned_by_window`]).
+    fn origin(&self) -> (WindowId, bool) {
+        (self.window_id, self.is_remote)
+    }
+}
+
 /// The borrowed per-connection state threaded through the establish + message
 /// read paths. Bundled into one `Copy` handle so both stay under Clippy's
 /// argument threshold (mirrors [`StartSessionIds`]).
@@ -1465,14 +1473,16 @@ pub struct AttachAuthority {
     is_remote: bool,
 }
 
-/// Whether a connection of `window_id` may attach a session that `owner`
-/// owns, by ownership alone.
+/// Whether a connection of `window_id` may attach, mirror, re-file or
+/// otherwise name a session that `owner` owns, by ownership alone.
 ///
 /// A session belongs to the window the workspace manager maps it to, and
-/// only that window's connections attach it. A session it maps to no window
+/// only that window's connections reach it. A session it maps to no window
 /// is an orphan: one restored by a handoff that had no window to give it. The
-/// owning machine's own clients may adopt those, which is how they come back
-/// into a window at all. A remote peer may not: an orphan came out of some
+/// owning machine's own clients may adopt those: a local connection that
+/// attaches one makes it a session of its own window
+/// ([`AttachAuthority::adopt_orphans`]), and until one does any local
+/// connection may name it. A remote peer may not: an orphan came out of some
 /// window of this machine that the peer had no part in, and being reachable
 /// from any window is exactly what would let a session leave the window it
 /// was shared through.
@@ -1551,6 +1561,48 @@ impl AttachAuthority {
         lock_sinks(client_writer).begin_attach(writer, writer.queue(), additive);
         true
     }
+
+    /// Finish an attach of sessions no window owned: make each a session of
+    /// this connection's window, and mark the connection attached to it.
+    ///
+    /// Attaching used to leave an orphan unmapped. It then stayed attachable
+    /// from every other local window; the tree its adopter reported was
+    /// refused, because a reported tree may only name the window's own
+    /// sessions, so its layout was not kept; and once the window had any
+    /// session of its own the orphan was no longer listed to it and was lost
+    /// to its next connection. Only a local connection gets here
+    /// ([`window_may_attach`]).
+    ///
+    /// The caller still holds its share guard, so the connection is still a
+    /// member of its window; the workspace manager is write-locked for the
+    /// pass, after the caller released its read guard. Ownership is asked
+    /// again under it: of two local windows adopting the same orphan at
+    /// once, the first to get here owns it and the other loses its sink.
+    async fn adopt_orphans(
+        &self,
+        shares: &HashMap<WindowId, WindowShare>,
+        orphans: Vec<(SessionId, &LiveSession)>,
+        writer: &SharedWriter,
+    ) {
+        let mut workspaces = self.workspace_manager.write().await;
+        for (session_id, session) in orphans {
+            if !self.permits(shares, &workspaces, session_id, writer) {
+                detach_one_session(session, session_id, writer);
+                continue;
+            }
+            let mut sinks = lock_sinks(&session.handles.client_writer);
+            if !sinks.contains(writer) {
+                // Another attach replaced this one's sink; that one adopts.
+                continue;
+            }
+            if workspaces.window_for_session(session_id).is_none() {
+                crate::state_dump::mark_dirty();
+                workspaces.assign_session_to_window(self.window_id, session_id);
+                info!(%session_id, window_id = %self.window_id, "adopted a session no window owned");
+            }
+            sinks.admit(writer);
+        }
+    }
 }
 
 /// Mark `writer`'s connection attached to each of `session_ids`, the last step
@@ -1562,7 +1614,8 @@ impl AttachAuthority {
 /// The three registries are read-locked in the server's order (live sessions,
 /// window shares, workspace manager) across the whole pass. A session that
 /// has left the registry, or whose sink another connection's attach replaced
-/// while this one finished, is skipped.
+/// while this one finished, is skipped. A session no window owns is not
+/// admitted here but adopted afterwards ([`AttachAuthority::adopt_orphans`]).
 async fn admit_attached_sessions(
     authority: &AttachAuthority,
     live_sessions: &LiveSessionRegistry,
@@ -1572,9 +1625,14 @@ async fn admit_attached_sessions(
     let sessions = live_sessions.read().await;
     let shares = authority.window_shares.read().await;
     let workspaces = authority.workspace_manager.read().await;
+    let mut orphans = Vec::new();
     for session_id in session_ids {
         let Some(session) = sessions.get(&session_id) else { continue };
         if authority.permits(&shares, &workspaces, session_id, writer) {
+            if workspaces.window_for_session(session_id).is_none() {
+                orphans.push((session_id, session));
+                continue;
+            }
             lock_sinks(&session.handles.client_writer).admit(writer);
         } else {
             warn!(
@@ -1584,6 +1642,10 @@ async fn admit_attached_sessions(
             );
             detach_one_session(session, session_id, writer);
         }
+    }
+    drop(workspaces);
+    if !orphans.is_empty() {
+        authority.adopt_orphans(&shares, orphans, writer).await;
     }
 }
 
@@ -6098,7 +6160,7 @@ async fn dispatch_mirror_message(msg: ClientMessage, context: &ClientDispatchCon
             return;
         }
     };
-    if session_owned_by_window(&context.server.workspace_manager, session_id, context.window_id)
+    if session_owned_by_window(&context.server.workspace_manager, session_id, context.origin())
         .await
     {
         crate::mirror_stream::handle_viewer(msg, context.server, context.writer).await;
@@ -6252,16 +6314,18 @@ fn reclone_clipboard_command(cmd: &ClipboardCommand) -> ClipboardCommand {
 /// attachment is a record on the session, kept in step by each path that
 /// moves one, while this asks the workspace manager, the authority on
 /// ownership, every time. It is also the only check for the frames that name
-/// a session without attaching to it (a tab mirror, `MoveSession`). An
-/// unmapped session stays permitted — legacy no-window flows never enter the
-/// mapping.
+/// a session without attaching to it (a tab mirror, `MoveSession`). A
+/// session no window owns is open to a local connection and to no remote one
+/// ([`window_may_attach`]): through these frames a peer could otherwise
+/// become an orphan's mirror viewer, or re-file it into a workspace whose
+/// window the next restore would then hand it to.
 async fn session_owned_by_window(
     workspace_manager: &Arc<RwLock<WorkspaceManager>>,
     session_id: SessionId,
-    window_id: WindowId,
+    (window_id, is_remote): (WindowId, bool),
 ) -> bool {
     let owner = workspace_manager.read().await.window_for_session(session_id);
-    owner.is_none_or(|owning_window| owning_window == window_id)
+    window_may_attach(owner, window_id, is_remote)
 }
 
 async fn owned_session_ids(
@@ -6273,9 +6337,8 @@ async fn owned_session_ids(
         .iter()
         .copied()
         .filter(|session_id| {
-            workspaces
-                .window_for_session(*session_id)
-                .is_none_or(|owner| owner == context.window_id)
+            let owner = workspaces.window_for_session(*session_id);
+            window_may_attach(owner, context.window_id, context.is_remote)
         })
         .collect()
 }
@@ -6285,7 +6348,7 @@ async fn owned_session_id(
     session_id: Option<SessionId>,
 ) -> Option<SessionId> {
     let session_id = session_id?;
-    session_owned_by_window(&context.server.workspace_manager, session_id, context.window_id)
+    session_owned_by_window(&context.server.workspace_manager, session_id, context.origin())
         .await
         .then_some(session_id)
 }
@@ -6300,7 +6363,7 @@ async fn session_message_is_authorized(
         Guard::Input { session_id, generation } => (session_id, Some(generation)),
     };
     let allowed =
-        session_owned_by_window(&context.server.workspace_manager, session_id, context.window_id)
+        session_owned_by_window(&context.server.workspace_manager, session_id, context.origin())
             .await;
     if !allowed {
         debug!(
@@ -6474,7 +6537,7 @@ async fn handle_move_session(
     context: &ClientDispatchContext<'_>,
 ) {
     let server = context.server;
-    if !session_owned_by_window(&server.workspace_manager, session_id, context.window_id).await {
+    if !session_owned_by_window(&server.workspace_manager, session_id, context.origin()).await {
         return;
     }
     // SessionList and handoff must see the same membership as the region tree.
@@ -6517,7 +6580,7 @@ async fn handle_request_snapshot_message(
     session_id: SessionId,
     context: &ClientDispatchContext<'_>,
 ) {
-    if session_owned_by_window(&context.server.workspace_manager, session_id, context.window_id)
+    if session_owned_by_window(&context.server.workspace_manager, session_id, context.origin())
         .await
     {
         handle_request_snapshot(session_id, context.writer, &context.server.live_sessions).await;
@@ -16244,7 +16307,10 @@ mod tests {
         );
         let mut context =
             ClientDispatchContext { server: &server, writer: &peer, window_id, is_remote: true };
+        // A session of the peer's own window: one no window owns is refused
+        // to a peer whether or not it holds its window.
         let session_id = SessionId::new();
+        server.workspace_manager.write().await.assign_session_to_window(window_id, session_id);
         let viewport = ClientMessage::MirrorViewport { session_id, size: TerminalSize::default() };
 
         dispatch_message(viewport.clone(), &mut context).await;
@@ -22828,7 +22894,7 @@ mod tests {
             session_owned_by_window(
                 &fixture.server.workspace_manager,
                 fixture.left_session,
-                fixture.source_window,
+                (fixture.source_window, true),
             )
             .await
         );
@@ -22837,18 +22903,15 @@ mod tests {
             !session_owned_by_window(
                 &fixture.server.workspace_manager,
                 fixture.left_session,
-                other_window,
+                (other_window, false),
             )
             .await
         );
-        assert!(
-            session_owned_by_window(
-                &fixture.server.workspace_manager,
-                SessionId::new(),
-                other_window,
-            )
-            .await
-        );
+        // A session no window owns: a local connection's, never a peer's.
+        let unmapped = SessionId::new();
+        let workspaces = &fixture.server.workspace_manager;
+        assert!(session_owned_by_window(workspaces, unmapped, (other_window, false)).await);
+        assert!(!session_owned_by_window(workspaces, unmapped, (other_window, true)).await);
     }
 
     // @lat: [[server#Workspace Transfer#Viewer severance and authoritative ownership]]

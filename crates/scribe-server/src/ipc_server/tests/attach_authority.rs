@@ -510,6 +510,115 @@ async fn a_peer_is_never_offered_and_cannot_attach_a_session_no_window_owns() {
     }
 }
 
+/// A server holding one running session that no window owns, filed under a
+/// workspace, with a second workspace to move it to.
+async fn server_with_an_orphan() -> (IpcServerState, SessionId, [WorkspaceId; 2], Vec<OwnedFd>) {
+    let (elsewhere, _elsewhere_client) = ci_test_writer();
+    let (id, live_sessions, slaves) = live_session_with_sink(80, 24, &elsewhere).await;
+    let workspaces = [WorkspaceId::new(), WorkspaceId::new()];
+    let mut manager = WorkspaceManager::new(Vec::new());
+    manager.add_session(workspaces[0], id, None);
+    manager.add_session(workspaces[1], SessionId::new(), None);
+    let server =
+        transfer_server_state(Arc::new(RwLock::new(manager)), live_sessions, new_window_shares());
+    (server, id, workspaces, slaves)
+}
+
+/// A connection that alone controls a new window of `server`.
+async fn sole_controller_of_a_new_window(
+    server: &IpcServerState,
+    is_remote: bool,
+) -> (WindowId, SharedWriter, tokio::net::UnixStream) {
+    let (writer, client) = ci_test_writer();
+    let window_id = WindowId::new();
+    let participant = if is_remote { remote_peer(&writer) } else { Participant::local(&writer) };
+    let share = WindowShare::new_single_controller(participant);
+    server.window_shares.write().await.insert(window_id, share);
+    (window_id, writer, client)
+}
+
+/// The workspace `server` files `session` under.
+async fn filed_under(server: &IpcServerState, session: SessionId) -> Option<WorkspaceId> {
+    let (workspaces, ..) = server.workspace_manager.read().await.serialize_for_handoff();
+    workspaces.iter().find(|workspace| workspace.session_ids.contains(&session)).map(|w| w.id)
+}
+
+/// The frames that name a session without attaching to it ask the same
+/// ownership question as an attach. A peer naming a session no window owns
+/// used to be taken as its owner: `MirrorViewport` made it the session's
+/// mirror viewer, and `MoveSession` let it re-file the session into any
+/// workspace, from which the next restore would hand the session to that
+/// workspace's window. Both are refused for a peer and still work locally.
+#[tokio::test]
+async fn a_peer_can_neither_mirror_nor_refile_a_session_no_window_owns() {
+    let (server, id, [filed, other], _slaves) = server_with_an_orphan().await;
+    let mirror_feed = |frame: &ServerMessage| matches!(frame, ServerMessage::MirrorFeed { .. });
+    let viewport = ClientMessage::MirrorViewport { session_id: id, size: TerminalSize::default() };
+    let refile = ClientMessage::MoveSession { session_id: id, target_workspace: other };
+
+    let (window_id, peer, mut peer_client) = sole_controller_of_a_new_window(&server, true).await;
+    let mut as_peer =
+        ClientDispatchContext { server: &server, writer: &peer, window_id, is_remote: true };
+    dispatch_message(viewport.clone(), &mut as_peer).await;
+    dispatch_message(refile.clone(), &mut as_peer).await;
+    send_error(&peer, "sent after both refusals").await;
+    let first = next_frame(&mut peer_client, "the marker").await;
+    assert!(matches!(first, ServerMessage::Error { .. }), "the peer was answered: {first:?}");
+    assert_eq!(filed_under(&server, id).await, Some(filed), "a peer re-filed an orphan");
+
+    let (local_window, local, mut local_client) =
+        sole_controller_of_a_new_window(&server, false).await;
+    let mut as_local = ClientDispatchContext {
+        server: &server,
+        writer: &local,
+        window_id: local_window,
+        is_remote: false,
+    };
+    dispatch_message(viewport, &mut as_local).await;
+    let feed = next_frame(&mut local_client, "the mirror's feed state").await;
+    assert!(mirror_feed(&feed), "{feed:?}");
+    dispatch_message(refile, &mut as_local).await;
+    assert_eq!(filed_under(&server, id).await, Some(other));
+}
+
+/// A local connection that attaches a session no window owns makes it a
+/// session of its window. It used to stay unmapped: still attachable from
+/// every other local window, and the tree its adopter reported was refused,
+/// since a reported tree may only name the window's own sessions, so the
+/// adopter's layout was not kept across a restart.
+#[tokio::test]
+async fn a_local_attach_of_a_session_no_window_owns_makes_it_the_windows() {
+    let (server, id, [filed, _], _slaves) = server_with_an_orphan().await;
+    let (window_id, adopter, _client) = sole_controller_of_a_new_window(&server, false).await;
+    let mut context =
+        ClientDispatchContext { server: &server, writer: &adopter, window_id, is_remote: false };
+
+    handle_attach_sessions(&[id], &[], &mut context).await;
+
+    assert!(session_attached(&server.live_sessions, id, &adopter).await);
+    let owner = server.workspace_manager.read().await.window_for_session(id);
+    assert_eq!(owner, Some(window_id), "the adopted session still belongs to no window");
+
+    // Its window's tree may name it now, and is kept.
+    let tree = transfer_leaf(filed, vec![id]);
+    let report = ClientMessage::ReportWorkspaceTree { tree: tree.clone() };
+    dispatch_message(report, &mut context).await;
+    assert_eq!(server.workspace_manager.read().await.window_tree(window_id), Some(&tree));
+
+    // And it is no other window's to attach.
+    let (other_window, other, _other_client) =
+        sole_controller_of_a_new_window(&server, false).await;
+    let mut elsewhere = ClientDispatchContext {
+        server: &server,
+        writer: &other,
+        window_id: other_window,
+        is_remote: false,
+    };
+    handle_attach_sessions(&[id], &[], &mut elsewhere).await;
+    assert!(!has_sink(&server, id, &other).await, "a second window attached an adopted session");
+    assert!(session_attached(&server.live_sessions, id, &adopter).await);
+}
+
 /// A shared window with its owner, a second local client that joined the
 /// share, and a remote guest, all attached to the left session.
 async fn shared_with_a_local_joiner()

@@ -38,7 +38,7 @@ pub(super) async fn desktop_may_control(
     if !super::session_owned_by_window(
         &context.server.workspace_manager,
         session_id,
-        context.window_id,
+        context.origin(),
     )
     .await
     {
