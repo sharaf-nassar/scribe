@@ -550,3 +550,54 @@ async fn a_trusted_network_request_makes_the_server_re_read_its_config() {
     handle_transient_remove_trusted_network(&server, String::from("no-such-network")).await;
     assert_eq!(server.config.get().scrollback_lines, 4242);
 }
+
+/// Just short of, and just past, the moment an empty `config.toml` is looked
+/// at again.
+const BEFORE_SETTLE: std::time::Duration =
+    EMPTY_CONFIG_SETTLE.saturating_sub(std::time::Duration::from_millis(10));
+const PAST_SETTLE: std::time::Duration = std::time::Duration::from_millis(20);
+
+/// A reload that finds `config.toml` empty keeps the config in force and
+/// looks again a moment later. The save it caught writes the file and asks
+/// for a reload of its own in the meantime, so the second look finds it has
+/// been overtaken and the defaults are never applied, not even briefly.
+// @lat: [[server#Configuration#Current config]]
+#[tokio::test(start_paused = true)]
+async fn a_reload_that_catches_a_save_mid_write_never_runs_on_the_defaults() {
+    let _switch = crate::github_ci::SWITCH_TEST_LOCK.lock().await;
+    let file = ConfigFile::new(REPAIRED);
+    let server = server_on(file.loaded(), new_window_shares());
+
+    file.write("");
+    handle_config_reloaded(&server).await;
+    assert_eq!(server.config.get().scrollback_lines, 4242, "the empty file was applied");
+
+    file.write("[terminal]\nscrollback_lines = 77\n");
+    handle_config_reloaded(&server).await;
+    assert_eq!(server.config.get().scrollback_lines, 77);
+
+    tokio::time::sleep(EMPTY_CONFIG_SETTLE + PAST_SETTLE).await;
+    assert_eq!(server.config.get().scrollback_lines, 77, "the overtaken second look acted");
+}
+
+/// A file that is still empty when the server looks again was emptied on
+/// purpose, and is applied as what it is: the defaults. Until then the old
+/// config stays; afterwards nothing of it is left in force.
+// @lat: [[server#Configuration#Current config]]
+#[tokio::test(start_paused = true)]
+async fn a_config_file_left_empty_is_applied_as_the_defaults_after_a_moment() {
+    let _switch = crate::github_ci::SWITCH_TEST_LOCK.lock().await;
+    let file = ConfigFile::new(REPAIRED);
+    let server = server_on(file.loaded(), new_window_shares());
+    let default_depth = crate::config::ScribeConfig::default().scrollback_lines;
+    assert_ne!(default_depth, 4242);
+
+    file.write("");
+    handle_config_reloaded(&server).await;
+    tokio::time::sleep(BEFORE_SETTLE).await;
+    assert_eq!(server.config.get().scrollback_lines, 4242, "applied before the second look");
+
+    tokio::time::sleep(PAST_SETTLE).await;
+    assert_eq!(server.config.get().scrollback_lines, default_depth);
+    assert!(server.config.fallback_error().is_none());
+}
