@@ -79,6 +79,39 @@ jobs:
       - name: Check formatting
         run: cargo fmt --all -- --check
 
+  hygiene:
+    name: Dependencies and secrets
+    runs-on: ubuntu-22.04
+    timeout-minutes: 15
+
+    steps:
+      # Full history: the secret scan reads every commit that leads to HEAD.
+      - uses: actions/checkout@v6
+        with:
+          fetch-depth: 0
+
+      - uses: dtolnay/rust-toolchain@1.95.0
+
+      - name: Install cargo-deny, cargo-machete and gitleaks
+        run: |
+          bash dist/ci/install-tool.sh cargo-deny
+          bash dist/ci/install-tool.sh cargo-machete
+          bash dist/ci/install-tool.sh gitleaks
+
+      # Not `cargo deny check`: that also reads the RustSec database, where an
+      # advisory published overnight fails a pull request that changed no
+      # dependency. Advisories run on a schedule in advisories.yml instead.
+      - name: Dependency bans, licenses and sources
+        run: cargo deny --locked check bans licenses sources
+
+      - name: Unused dependencies
+        run: cargo machete
+
+      # `--log-opts=HEAD` keeps the scan to this ref's own history; the default
+      # walks every fetched branch, so someone else's branch could fail this one.
+      - name: Secret scan
+        run: gitleaks git --redact --no-banner --log-opts=HEAD .
+
   rust:
     name: Clippy and unit tests (${{ matrix.platform }})
     strategy:

@@ -29,8 +29,8 @@ just build / just build-release / just check
 just clippy   # cargo clippy --workspace --all-targets --all-features -- -D warnings (CI)
 just test     # cargo test --workspace (CI, Ubuntu + macOS)
 just ready    # ratchets + fmt + clippy + test — NOTE: runs mutating cargo fmt
-pre-commit run --all-files   # broader than CI: gitleaks, taplo, cargo deny,
-                             # cargo machete, staged ratchets
+pre-commit run --all-files   # broader than CI: taplo, RustSec advisories
+                             # (CI checks those weekly), staged ratchets
 ```
 
 - Active hooks: `core.hooksPath=.beads/hooks` → Beads then pre-commit.
