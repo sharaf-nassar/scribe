@@ -368,7 +368,8 @@ builds; the viewer test keeps the injected path. Going back from the session
 must not open a further connection, which the fixture's exact count checks.
 Because typing now raises the real keyboard on a phone, the soak's memory
 figures include the 64 MB of window buffers Android adds the first time any
-keyboard appears; `apps/mobile/README.md` records how that was isolated. A
+keyboard appears; `apps/mobile/MEASUREMENTS.md` records how that was isolated,
+with every dated figure these runs produced. A
 timed-out wait reports the text on screen, since the app blocks screenshots.
 
 `--latency` sets `SCRIBE_MOBILE_ECHO`, which makes the fixture echo every input

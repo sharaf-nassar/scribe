@@ -4007,7 +4007,8 @@ is not a `Failure` is a fault in the app, such as generated bridge code
 older than its Rust: the link is given up in sight of the user and not
 redialled, and the fault is reported through `FlutterError`, where the loop
 once stopped silently under a screen that still looked live. What may be pasted is likewise decided once, by
-[[apps/mobile/rust/src/api/simple.rs#paste_problem]]. The numbers a frame
+[[apps/mobile/rust/src/api/simple.rs#paste_problem]]: plain text of at most
+4000 bytes. The numbers a frame
 does carry (style bits, underline kinds, the default background, the image
 placeholder glyph) are named in `apps/mobile/lib/cells.dart`, and a test
 holds each to the Rust source it comes from. An agent's state arrives as an
@@ -4126,7 +4127,10 @@ only the local text size. A phone allowed to type can explicitly choose
 [[protocol#Mobile Display Frames]]). Vertical drags then send wheel notches at
 the touched cell, accounting for pan and text size. Flings send nothing and
 only one notch may be in flight. Losing input permission or leaving the
-application's mouse mode turns forwarding off. Copy is user-initiated; terminal content is not
+application's mouse mode turns forwarding off. The choice is in the session
+menu, which then offers `Scroll on this phone only` to pan locally again; it
+is how a fullscreen application such as Pi shows its earlier messages, and it
+scrolls them on the computer too. Copy is user-initiated; terminal content is not
 stored on disk. Android screen capture is disabled. iOS execution is deferred.
 
 Take/release controls apply to the selected session. Under request-and-grant
