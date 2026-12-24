@@ -167,18 +167,18 @@ use scribe_client::zoom::ZoomState;
 use scribe_client::{
     smart_selection::CompiledSmartSelection,
     tab_bar::{
-        GroupBadge, TabBarColors, TabData, TabShown, accent_tab_tone, context_suffix, flash_blend,
-        px_units, reorder_target_index, workspace_pill_label,
+        GroupBadge, TabBarColors, TabData, TabShown, accent_tab_tone, context_suffix, px_units,
+        reorder_target_index, workspace_pill_label,
     },
     tab_drop_motion::{GapSlot, TabDropMotion, TabDropTarget},
     tab_session::{TabAddress, TabEntry, TabSessions, WorkspaceTabs},
     titlebar::{
-        GHOST_LIFT, StandaloneBadge, TAB_DRAG_ANIMATION_MS, TAB_MAX_WIDTH, TAB_MIN_WIDTH,
-        TAB_RUN_INSET, TAB_WIDTH, TabActivationSource, TabDrag, TabDragGhost, TitlebarDropPreview,
-        TitlebarEvent, TitlebarView, TitlebarWorkspaceDragSource, agent_active_glyph,
-        beads_graph_icon, drag_placeholder, drop_gap, focus_mark, magnifier_icon, narrowed_slot,
-        new_window_chip, open_tab_edge, project_header, project_range, tab_device_glyph,
-        tab_foreground, tab_min_width, tab_surface, workspace_pill_dot,
+        DropGaps, GHOST_LIFT, StandaloneBadge, StripSlot, TAB_DRAG_ANIMATION_MS, TAB_MAX_WIDTH,
+        TAB_MIN_WIDTH, TAB_RUN_INSET, TAB_WIDTH, TabActivationSource, TabCellState, TabContent,
+        TabDrag, TabDragGhost, TitlebarDropPreview, TitlebarEvent, TitlebarView,
+        TitlebarWorkspaceDragSource, magnifier_icon, narrowed_slot, new_window_chip, open_tab_edge,
+        project_pill, project_pill_beads, project_pill_label, project_range, strip_slots, tab_cell,
+        tab_foreground, tab_hover_tone,
     },
 };
 use scribe_common::agent::{
@@ -11761,11 +11761,23 @@ impl TerminalView {
         self.region_chrome.drag = None;
     }
 
-    #[allow(clippy::too_many_lines, reason = "one region bar owns its complete interaction tree")]
-    #[allow(
-        clippy::excessive_nesting,
-        reason = "GPUI declarative element listeners nest by design"
-    )]
+    /// Keep a region tab drag tracking the cursor while it is over its own bar.
+    ///
+    /// Same rule as the titlebar: the slot freezes once the pointer leaves
+    /// this bar, so a ghost aimed at another section does not keep shuffling
+    /// the bar it left.
+    fn track_region_drag(
+        &mut self,
+        event: &DragMoveEvent<RegionTabDrag>,
+        _: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(drag) = self.region_chrome.drag else { return };
+        if self.point_in_workspace_tab_bar(event.event.position, drag.workspace_id, cx) {
+            self.update_region_drag(f32::from(event.event.position.x), cx);
+        }
+    }
+
     fn render_region_bar(
         &self,
         (workspace_id, rect): (WorkspaceId, Rect),
@@ -11788,21 +11800,7 @@ impl TerminalView {
             .bg(colors.bg)
             // Every move while a region tab drag is active, so the drag keeps
             // tracking the cursor after it leaves this bar's band.
-            .on_drag_move(cx.listener(
-                |view, event: &DragMoveEvent<RegionTabDrag>, _win, ctx| {
-                    // Same rule as the titlebar: the slot freezes once the
-                    // pointer leaves this bar, so a ghost aimed at another
-                    // section does not keep shuffling the bar it left.
-                    let Some(drag) = view.region_chrome.drag else { return };
-                    if view.point_in_workspace_tab_bar(
-                        event.event.position,
-                        drag.workspace_id,
-                        ctx,
-                    ) {
-                        view.update_region_drag(f32::from(event.event.position.x), ctx);
-                    }
-                },
-            ))
+            .on_drag_move(cx.listener(Self::track_region_drag))
             .on_mouse_up(
                 MouseButton::Left,
                 cx.listener(|view, _: &MouseUpEvent, _win, _ctx| view.end_region_drag()),
@@ -11818,105 +11816,35 @@ impl TerminalView {
             // reserved strip never flashes terminal background.
             return row.into_any_element();
         };
-        let header = |badge: &GroupBadge,
-                      first_session: Option<SessionId>,
-                      index: usize,
-                      header_cx: &mut Context<Self>| {
-            let label = div()
-                .id(ElementId::from(format!("region-badge-{workspace_id}-{index}")))
-                .role(gpui::Role::Button)
-                .aria_label(badge.accessible_label())
-                .min_w(px(0.0))
-                .truncate()
-                .flex()
-                .items_center()
-                .px_2()
-                .h_full()
-                .text_color(colors.active_text)
-                .text_xs()
-                .cursor_grab()
-                .on_mouse_down(
-                    MouseButton::Left,
-                    header_cx.listener(move |view, event: &MouseDownEvent, _win, ctx| {
-                        // GPUI must also receive the press to arm `on_drag`.
-                        view.arm_workspace_drag(
-                            workspace_id,
-                            first_session.map(|id| (id, event.position)),
-                            ctx,
-                        );
-                    }),
-                )
-                .on_drag(WorkspaceDragMarker, |_, _, _, app| app.new(|_| EmptyWorkspaceDragGhost))
-                .on_click(header_cx.listener(move |view, _, _window, ctx| {
-                    if let Some(session_id) = first_session {
-                        view.select_session_tab(session_id, ctx);
-                    } else {
-                        view.focus_workspace_region(workspace_id, ctx);
-                    }
-                }))
-                .hover(|style| style.rounded(px(4.0)).bg(colors.gradient_top))
-                .child(div().truncate().child(badge.label.clone()));
-            let mut pill = project_header(badge.accent, index != 0);
-            if badge.beads {
-                pill = pill.child(
-                    div()
-                        .id(ElementId::from(format!("region-beads-{workspace_id}")))
-                        .role(gpui::Role::Button)
-                        .aria_label(format!("Open {} Beads board", badge.label))
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .w(px(26.0))
-                        .h_full()
-                        .cursor_pointer()
-                        .hover(|style| style.bg(colors.gradient_top))
-                        .on_hover(header_cx.listener(move |view, hovered: &bool, _window, ctx| {
-                            let refresh =
-                                view.shared.beads_boards.lock().is_ok_and(|mut boards| {
-                                    boards.hover(workspace_id, HoverSource::Bead, *hovered);
-                                    boards.needs_refresh(workspace_id, BEADS_HOVER_REFRESH_AGE)
-                                });
-                            if *hovered && refresh {
-                                request_beads_board_or_log(
-                                    &view.sink,
-                                    workspace_id,
-                                    "region hover refresh",
-                                );
-                            }
-                            ctx.notify();
-                        }))
-                        .on_mouse_down(MouseButton::Left, |_, _window, ctx| {
-                            ctx.stop_propagation();
-                        })
-                        .on_click(header_cx.listener(move |view, _, _window, ctx| {
-                            let refresh =
-                                view.shared.beads_boards.lock().is_ok_and(|mut boards| {
-                                    boards.toggle_pin(workspace_id);
-                                    boards.needs_refresh(workspace_id, BEADS_HOVER_REFRESH_AGE)
-                                });
-                            if refresh {
-                                request_beads_board_or_log(
-                                    &view.sink,
-                                    workspace_id,
-                                    "region pin refresh",
-                                );
-                            }
-                            ctx.notify();
-                        }))
-                        // The workspace's own accent, so a Beads pill still
-                        // carries its identity color where the dot would sit.
-                        .child(beads_graph_icon(badge.accent)),
-                );
-            } else {
-                pill = pill.child(workspace_pill_dot(badge.accent));
-            }
-            pill.child(label).into_any_element()
-        };
         if bar.tabs.is_empty()
             && let Some(badge) = &bar.badge
         {
-            row = row.child(header(badge, None, 0, cx));
+            let slot = RegionTabSlot { workspace_id, index: 0 };
+            row = row.child(Self::region_badge(badge, None, slot, colors, cx));
         }
+        let (cells, active) = self.region_bar_cells(bar, rect.height, colors, cx);
+        if let Some(&(first, _)) = bar.tabs.first() {
+            row = row.track_scroll(&self.painted_tabs.strip_scroll(
+                first,
+                active,
+                (cells.len(), rect.width),
+                window,
+            ));
+        }
+        row.children(cells).into_any_element()
+    }
+
+    /// One lower bar's run of cells, in the order every strip lowers a run
+    /// ([`strip_slots`]), and the cell its scroll keeps in view: the bar's
+    /// shown tab.
+    fn region_bar_cells(
+        &self,
+        bar: &RegionBarData,
+        height: f32,
+        colors: &TabBarColors,
+        cx: &mut Context<Self>,
+    ) -> (Vec<gpui::AnyElement>, Option<(SessionId, usize)>) {
+        let workspace_id = bar.workspace_id;
         // A tab's ghost is the tab at the width it painted, so it sits where
         // it was grabbed, and a gap is one painted tab wide.
         let painted = &self.painted_tabs;
@@ -11924,19 +11852,34 @@ impl TerminalView {
         let dragged = self.region_chrome.drag.map(|drag| drag.session_id);
         let now = Instant::now();
         let motion = &self.tab_drop_motion;
-        let full_gap = drop_gap_width(painted.slot_width(&sessions));
-        let gap = |slot: GapSlot| {
-            let open = motion.gap(slot, now);
-            (open > 0.0).then(|| drop_gap(full_gap * open, colors, painted, slot))
+        let gaps = DropGaps {
+            motion,
+            painted,
+            colors,
+            full: drop_gap_width(painted.slot_width(&sessions)),
+            now,
         };
+        let run = bar
+            .tabs
+            .iter()
+            .enumerate()
+            .map(|(index, (session_id, tab))| (index, Some(*session_id), tab.badge.is_some()));
         let mut cells: Vec<gpui::AnyElement> = Vec::new();
         let mut active = None;
-        for (index, &(session_id, ref tab)) in bar.tabs.iter().enumerate() {
-            cells.extend(gap(GapSlot::BeforeGroup(session_id)));
-            if let Some(badge) = &tab.badge {
-                cells.push(header(badge, tab.group_target, index, cx));
-            }
-            cells.extend(gap(GapSlot::Before(session_id)));
+        for strip_slot in strip_slots(run, Some(GapSlot::Empty(workspace_id))) {
+            let index = match strip_slot {
+                StripSlot::Gap(gap) => {
+                    cells.extend(gaps.at(gap));
+                    continue;
+                }
+                StripSlot::Badge(index) => {
+                    let slot = RegionTabSlot { workspace_id, index };
+                    cells.extend(Self::region_group_badge(&bar.tabs, slot, colors, cx));
+                    continue;
+                }
+                StripSlot::Tab(index) => index,
+            };
+            let Some(&(session_id, ref tab)) = bar.tabs.get(index) else { continue };
             if tab.is_active() {
                 active = Some((session_id, cells.len()));
             }
@@ -11945,7 +11888,7 @@ impl TerminalView {
                 title: String::new(),
                 colors: *colors,
                 width: painted.tab(session_id).map_or(TAB_WIDTH, |span| span.1),
-                height: rect.height,
+                height,
                 grab: std::rc::Rc::default(),
             };
             let open = motion.slot(session_id, now);
@@ -11957,19 +11900,96 @@ impl TerminalView {
                 cx,
             ));
         }
-        cells.extend(gap(bar
-            .tabs
-            .last()
-            .map_or(GapSlot::Empty(workspace_id), |&(last, _)| GapSlot::After(last))));
-        if let Some(&first) = sessions.first() {
-            row = row.track_scroll(&painted.strip_scroll(
-                first,
-                active,
-                (cells.len(), rect.width),
-                window,
-            ));
-        }
-        row.children(cells).into_any_element()
+        (cells, active)
+    }
+
+    /// The project pill heading the tab at `slot`, when that tab heads a group.
+    fn region_group_badge(
+        tabs: &[(SessionId, TabData)],
+        slot: RegionTabSlot,
+        colors: &TabBarColors,
+        cx: &mut Context<Self>,
+    ) -> Option<gpui::AnyElement> {
+        let (_, tab) = tabs.get(slot.index)?;
+        let badge = tab.badge.as_ref()?;
+        Some(Self::region_badge(badge, tab.group_target, slot, colors, cx))
+    }
+
+    /// One lower bar's project pill: the shared [`project_pill`] with this
+    /// bar's session-keyed wiring. `slot.index` is the tab it heads; a pill
+    /// that is not the bar's first is inset from the group before it.
+    ///
+    /// A press arms the workspace drag, a click returns to `first_session`
+    /// (the group's last shown tab) or, in a bar with no tabs, focuses the
+    /// empty region.
+    fn region_badge(
+        badge: &GroupBadge,
+        first_session: Option<SessionId>,
+        slot: RegionTabSlot,
+        colors: &TabBarColors,
+        cx: &mut Context<Self>,
+    ) -> gpui::AnyElement {
+        let RegionTabSlot { workspace_id, index } = slot;
+        let label = project_pill_label(
+            ElementId::from(format!("region-badge-{workspace_id}-{index}")),
+            badge,
+            colors,
+        )
+        .on_mouse_down(
+            MouseButton::Left,
+            cx.listener(move |view, event: &MouseDownEvent, _win, ctx| {
+                // GPUI must also receive the press to arm `on_drag`.
+                view.arm_workspace_drag(
+                    workspace_id,
+                    first_session.map(|id| (id, event.position)),
+                    ctx,
+                );
+            }),
+        )
+        .on_drag(WorkspaceDragMarker, |_, _, _, app| app.new(|_| EmptyWorkspaceDragGhost))
+        .on_click(cx.listener(move |view, _, _window, ctx| {
+            if let Some(session_id) = first_session {
+                view.select_session_tab(session_id, ctx);
+            } else {
+                view.focus_workspace_region(workspace_id, ctx);
+            }
+        }));
+        let beads = badge.beads.then(|| Self::region_beads_button(badge, workspace_id, colors, cx));
+        project_pill(badge, index != 0, beads, label)
+    }
+
+    /// A lower pill's Beads button: hover previews the workspace's board and
+    /// a click pins it, each refreshing a board that has gone stale.
+    fn region_beads_button(
+        badge: &GroupBadge,
+        workspace_id: WorkspaceId,
+        colors: &TabBarColors,
+        cx: &mut Context<Self>,
+    ) -> gpui::Stateful<gpui::Div> {
+        project_pill_beads(ElementId::from(format!("region-beads-{workspace_id}")), badge, colors)
+            .on_hover(cx.listener(move |view, hovered: &bool, _window, ctx| {
+                let refresh = view.shared.beads_boards.lock().is_ok_and(|mut boards| {
+                    boards.hover(workspace_id, HoverSource::Bead, *hovered);
+                    boards.needs_refresh(workspace_id, BEADS_HOVER_REFRESH_AGE)
+                });
+                if *hovered && refresh {
+                    request_beads_board_or_log(&view.sink, workspace_id, "region hover refresh");
+                }
+                ctx.notify();
+            }))
+            .on_mouse_down(MouseButton::Left, |_, _window, ctx| {
+                ctx.stop_propagation();
+            })
+            .on_click(cx.listener(move |view, _, _window, ctx| {
+                let refresh = view.shared.beads_boards.lock().is_ok_and(|mut boards| {
+                    boards.toggle_pin(workspace_id);
+                    boards.needs_refresh(workspace_id, BEADS_HOVER_REFRESH_AGE)
+                });
+                if refresh {
+                    request_beads_board_or_log(&view.sink, workspace_id, "region pin refresh");
+                }
+                ctx.notify();
+            }))
     }
 
     /// Press, drag and click wiring for one region bar tab.
@@ -12083,78 +12103,34 @@ impl TerminalView {
             return Some(narrowed_slot(ghost.width * open, in_hand.then_some(&ghost.colors)));
         }
         ghost.title.clone_from(&tab.title);
-        let colors = &ghost.colors;
+        // Copied out: the ghost moves into the drag listener below.
+        let colors = ghost.colors;
         let separator = !tab.group_end && slot.index + 1 < tabs.len();
-        let base_bg = if tab.is_active() { colors.active_bg } else { colors.bg };
-        let bg = flash_blend(base_bg, colors.accent, tab.tab_flash);
-        let fg = tab_foreground(tab, colors);
-        let mark = tab.is_focused().then(|| focus_mark(tab.group_accent.unwrap_or(colors.accent)));
-        let hover_bg = gpui::Rgba {
-            r: (colors.bg.r + 0.04).min(1.0),
-            g: (colors.bg.g + 0.04).min(1.0),
-            b: (colors.bg.b + 0.04).min(1.0),
-            a: colors.bg.a,
-        };
-        // Same as the titlebar: the flexed label truncates at the real edge,
-        // so a fixed column budget only cuts the title short of its own slot.
-        let display = tab.title.clone();
-        let agent_glyph = tab.agent_active.then(|| agent_active_glyph(colors.accent));
-        let device =
-            tab.device.as_ref().map(|device| tab_device_glyph(device, colors.accent, colors.text));
-        let ai_dot = tab
-            .ai_indicator
-            .map(|color| div().size(px(6.0)).rounded_full().bg(color).mr_2().into_any_element());
-        let suffix = tab.context_suffix.as_ref().map(|suffix| {
-            div().text_color(suffix.color).child(suffix.text.clone()).into_any_element()
-        });
+        let fg = tab_foreground(tab, &colors);
+        let hover_bg = tab_hover_tone(&colors);
         let hover_group = format!("region-tab-{session_id}");
         let mirror = Self::region_tab_mirror(session_id, &tab.title, (fg, &hover_group), cx);
         let close = tab.is_focused().then(|| Self::region_tab_close(session_id, fg, cx));
-        let element = div()
-            .id(ElementId::from(format!("region-tab-{session_id}")))
-            .group(hover_group)
-            .role(gpui::Role::Tab)
-            .aria_label(scribe_client::titlebar::tab_accessible_label(tab))
-            .aria_selected(tab.is_active())
-            .relative()
-            .flex()
-            .items_center()
-            .flex_grow(1.0)
-            .flex_shrink_1()
-            .flex_basis(px(TAB_WIDTH))
-            .min_w(px(tab_min_width(tab)))
-            .max_w(px(TAB_MAX_WIDTH))
-            .overflow_hidden()
-            .h_full()
-            .px_2()
-            .text_color(fg)
-            .text_xs()
-            .when(separator, |this| this.border_r_1().border_color(colors.separator))
-            .cursor_pointer()
-            .when(!tab.is_active(), |this| this.hover(move |s| s.bg(hover_bg)))
-            // The same raised card the titlebar's open tab wears, edged like
-            // the pane card it bridges into; flash rides the same card.
-            .children(tab_surface(tab, colors,
-                (!in_hand && (tab.is_active() || tab.tab_flash.is_some())).then_some(bg)))
-            // The ghost in hand is the tab; its slot stays as an empty recess.
-            .children(in_hand.then(|| drag_placeholder(colors)))
-            .child(painted.tab_probe(session_id))
-            .map(|tab| Self::region_tab_interactions(tab, session_id, slot, ghost, cx))
-            .when(!in_hand, |tab| {
-                tab.children(mark)
-                    .children(device)
-                    .children(agent_glyph)
-                    .children(ai_dot)
-                    // `truncate`, as in the titlebar: without it a title that
-                    // outgrows the flexed slot once the AI dot appears wraps
-                    // onto a second line inside the fixed-height tab and the
-                    // visible text rides up.
-                    .child(div().flex_1().truncate().child(display))
-                    .children(suffix)
-                    .child(mirror)
-                    .children(close)
-            })
-            .into_any_element();
+        let content =
+            TabContent::for_tab(tab, &colors).with_controls(Some(mirror.into_any_element()), close);
+        // The same cell the titlebar's tab is: the raised card of the open
+        // tab, edged like the pane card it bridges into, with the flash riding
+        // the same card, and an empty recess while the ghost in hand is the
+        // tab. Hover is a style here, where the titlebar tracks it as state.
+        let element = tab_cell(
+            ElementId::from(format!("region-tab-{session_id}")),
+            tab,
+            &colors,
+            TabCellState { in_hand, hovered: false },
+        )
+        .group(hover_group)
+        .when(separator, |this| this.border_r_1().border_color(colors.separator))
+        .cursor_pointer()
+        .when(!tab.is_active(), |this| this.hover(move |s| s.bg(hover_bg)))
+        .child(painted.tab_probe(session_id))
+        .map(|tab| Self::region_tab_interactions(tab, session_id, slot, ghost, cx))
+        .when(!in_hand, |tab| content.attach(tab))
+        .into_any_element();
         Some(element)
     }
 
