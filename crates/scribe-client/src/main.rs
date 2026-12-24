@@ -15901,9 +15901,9 @@ impl TerminalView {
                     .cloned()
                     .unwrap_or_default(),
                 flow_band,
-                // Read here, under the guard this pass already holds. The
-                // strip painting inside it cannot take the same non-reentrant
-                // lock for itself.
+                // Read here, under the guard this iteration holds. The strip
+                // paints later from its cache, and only an input handed to
+                // the diff can invalidate that cache.
                 flow: boards.flow_snapshot(workspace_id),
             };
             let resizing = boards.resizing() == Some(workspace_id);
@@ -15927,7 +15927,8 @@ impl TerminalView {
     /// The live editor stays out of the diff on purpose — every editor
     /// mutation path forces its own uncached frame via `window.refresh()`,
     /// so this diff only carries the panel's owned data: layer content,
-    /// notices, geometry, palette, scale, and the write gate.
+    /// notices, unfolded pick row and comments, geometry, palette, scale,
+    /// and the write gate.
     fn sync_panel_view(
         &mut self,
         inputs: PanelLayerInputs,
@@ -15971,6 +15972,7 @@ impl TerminalView {
                             workspace_id,
                             panels.visible(workspace_id).cloned(),
                             panels.active_notice(workspace_id).cloned(),
+                            panels.disclosure(workspace_id),
                         )
                     })
                     .collect::<Vec<_>>();
@@ -15982,7 +15984,7 @@ impl TerminalView {
         let viewport = self.pane_viewport();
         let animations = AnimationSettings::from_config(&self.config.config().config);
         let mut out = Vec::with_capacity(layers.len());
-        for (workspace_id, panel, notice) in layers {
+        for (workspace_id, panel, notice, disclosure) in layers {
             let Some(region) = self.shell.workspace_rect(workspace_id, viewport, cx) else {
                 continue;
             };
@@ -16003,6 +16005,7 @@ impl TerminalView {
                 animations,
                 panel,
                 notice,
+                disclosure,
             };
             let (layer, changed) = self.sync_panel_view(inputs, cx);
             // Same full-band wrapper as the board strips: definite bounds
