@@ -337,3 +337,127 @@ async fn an_attach_that_resizes_nothing_does_not_change_the_cells_a_query_is_ans
     let reported = rustix::termios::tcgetwinsize(fixture.slaves.first().unwrap()).unwrap();
     assert_eq!((reported.ws_ypixel, reported.ws_xpixel), (540, 900), "the same as TIOCGWINSZ");
 }
+
+/// The host's frames, read by one task so that a wait which times out never
+/// abandons a frame half read.
+fn host_frames(
+    fixture: &mut TransferFixture,
+) -> tokio::sync::mpsc::UnboundedReceiver<ServerMessage> {
+    let (closed, _) = tokio::io::split(unix_stream_pair().0);
+    let mut read = std::mem::replace(&mut fixture.client_read, closed);
+    let (tx, frames) = tokio::sync::mpsc::unbounded_channel();
+    tokio::spawn(async move {
+        while let Ok(frame) = read_message::<ServerMessage, _>(&mut read).await {
+            if tx.send(frame).is_err() {
+                break;
+            }
+        }
+    });
+    frames
+}
+
+/// The next frame `wanted` picks out, if one arrives within `wait`.
+async fn frame_within<T>(
+    frames: &mut tokio::sync::mpsc::UnboundedReceiver<ServerMessage>,
+    wait: Duration,
+    wanted: impl Fn(&ServerMessage) -> Option<T>,
+) -> Option<T> {
+    let deadline = tokio::time::Instant::now() + wait;
+    while let Ok(Some(frame)) = tokio::time::timeout_at(deadline, frames.recv()).await {
+        if let Some(found) = wanted(&frame) {
+            return Some(found);
+        }
+    }
+    None
+}
+
+fn clipboard_read_asked(frame: &ServerMessage) -> Option<scribe_common::protocol::PromptId> {
+    match frame {
+        ServerMessage::ClipboardBridgeReadRequest { request_id, .. } => Some(*request_id),
+        _ => None,
+    }
+}
+
+/// An OSC 52 prompt and the clipboard read behind it are each sent to one
+/// connection, the host of a shared window, and only that connection's answer
+/// is taken. Any connection attached to the session can send the answering
+/// frames, and a prompt id is a counter anyone can guess. A guest who could
+/// approve the host's prompt would have the host's clipboard handed to a
+/// program the guest is watching; one who could answer the read would choose
+/// what the program is told the clipboard holds.
+// @lat: [[server#Sessions#Clipboard Gating]]
+#[tokio::test]
+async fn only_the_connection_a_clipboard_request_went_to_may_answer_it() {
+    use scribe_common::protocol::{ClipboardDecision, ClipboardOp};
+
+    let mut fixture = transfer_fixture([None, None]).await;
+    let guest = add_transfer_viewer(&fixture).await;
+    fixture.writer.queue().set_capability(Cap::ClipboardGating, true);
+    let (_writer, mut program) = program(&fixture).await;
+    let mut frames = host_frames(&mut fixture);
+    let server = fixture.server.clone();
+    let window_id = fixture.source_window;
+    let mut host = ClientDispatchContext {
+        server: &server,
+        writer: &fixture.writer,
+        window_id,
+        is_remote: false,
+    };
+    let mut peer = ClientDispatchContext {
+        server: &server,
+        writer: &guest.writer,
+        window_id,
+        is_remote: true,
+    };
+    {
+        let sessions = server.live_sessions.read().await;
+        let policy = scribe_common::config::ClipboardPolicyConfig {
+            read_mode: scribe_common::config::ClipboardMode::Prompt,
+            ..scribe_common::config::ClipboardPolicyConfig::default()
+        };
+        let refresh = ClipboardCommand::RefreshPolicy { policy };
+        assert!(sessions[&fixture.left_session].clipboard_command_tx.send(refresh).is_ok());
+    }
+
+    // The program asks for the clipboard, and the host is asked whether it may.
+    program.write_all(b"\x1b]52;c;?\x07").await.unwrap();
+    let prompt = frame_within(&mut frames, LIMIT, |frame| match frame {
+        ServerMessage::ClipboardPromptRequest { request_id, op: ClipboardOp::Read, .. } => {
+            Some(*request_id)
+        }
+        _ => None,
+    })
+    .await
+    .expect("the host was never asked");
+
+    // The guest approves it, for good. Nothing is read, and the prompt is
+    // still the host's to answer.
+    let approve =
+        |decision| ClientMessage::ClipboardPromptResponse { request_id: prompt, decision };
+    dispatch_message(approve(ClipboardDecision::AlwaysAllow), &mut peer).await;
+    assert_eq!(frame_within(&mut frames, SILENCE, clipboard_read_asked).await, None);
+    dispatch_message(approve(ClipboardDecision::AllowOnce), &mut host).await;
+    let read = frame_within(&mut frames, LIMIT, clipboard_read_asked)
+        .await
+        .expect("the host's own answer was not taken");
+
+    // The guest supplies the clipboard. The program is told nothing, and the
+    // read is still the host's to answer.
+    let supply = |text: &str| ClientMessage::ClipboardBridgeReadReply {
+        request_id: read,
+        payload: Ok(text.to_owned()),
+    };
+    dispatch_message(supply("planted"), &mut peer).await;
+    assert!(program_hears_nothing(&mut program).await, "the guest's text reached the program");
+    dispatch_message(supply("mine"), &mut host).await;
+    let mut told = Vec::new();
+    timeout(LIMIT, async {
+        while !told.windows(8).any(|window| window == b"bWluZQ==") {
+            let mut chunk = [0u8; 64];
+            let len = program.read(&mut chunk).await.unwrap();
+            told.extend_from_slice(chunk.get(..len).unwrap());
+        }
+    })
+    .await
+    .expect("the host's clipboard never reached the program");
+}
