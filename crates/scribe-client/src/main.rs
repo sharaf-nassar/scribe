@@ -9378,8 +9378,22 @@ impl TerminalView {
         if !self.shell.has_pending() {
             tracing::info!("cold-restart replay filled every restored pane");
             self.restore.finish_replay();
+            changed |= self.show_restored_active_tabs(cx);
         }
         changed
+    }
+
+    /// Put each replayed region back on the tab its snapshot had active.
+    ///
+    /// Every answer of a replay opens its tab on top of the last, so the strip
+    /// ends on the last tab of each region whatever the snapshot recorded. The
+    /// layout is synced here rather than a frame later so the same pass
+    /// settles the keyboard onto the tab that is now on screen.
+    fn show_restored_active_tabs(&mut self, cx: &mut Context<Self>) -> bool {
+        let active = self.shell.take_restored_active_tabs();
+        let Ok(mut tabs) = self.shared.tabs.lock() else { return false };
+        let shown = active.into_iter().filter(|tab| tabs.show(*tab).is_some()).count();
+        shown > 0 && self.shell.sync_tabs(&tabs, cx)
     }
 
     /// Fold every parked `WorkspaceInfo` onto the region it names.
@@ -24914,6 +24928,30 @@ mod tests {
             assert_eq!(ime.placement.map(|cursor| cursor.col), Some(3));
             assert_eq!(view.pane_frame(shown).map(|live| live.cursor.col), Some(0));
         });
+    }
+
+    /// A replay's answers arrive in snapshot order and each one opens its tab
+    /// on top, so the last tab ended up shown whatever the snapshot said. The
+    /// region comes back on the tab it had active, with the keyboard there.
+    #[gpui::test]
+    fn a_replayed_region_shows_the_tab_its_snapshot_had_active(cx: &mut gpui::TestAppContext) {
+        let mut rig = ReplayRig::replaying(cx, &[&["first"], &["second"], &["third"]]);
+        let first = rig.answer("first");
+        let _second = rig.answer("second");
+        let third = rig.answer("third");
+        assert_eq!(rig.exchange.ctx.shared.focus.current(), Some(third), "the newest answer");
+        let region = rig.exchange.workspace;
+        let (shown, typed_into, focused_pane) = rig.settled(cx, |view, view_cx| {
+            (
+                view.shell.region_shown_session(region),
+                view.focused_session(),
+                view.shell.focused_session(view_cx),
+            )
+        });
+        assert_eq!(shown, Some(first), "the region shows the last tab answered");
+        assert_eq!((typed_into, focused_pane), (Some(first), Some(first)));
+        let strip = rig.exchange.ctx.shared.tabs.lock().unwrap().active_session_in(region);
+        assert_eq!(strip, Some(first), "the strip highlights another tab");
     }
 
     /// One region holding the tabs `first` and `second`, both placed, with
