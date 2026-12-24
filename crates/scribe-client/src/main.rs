@@ -891,6 +891,15 @@ struct ConnectionScoped {
     /// a set carried across a redial keeps an indicator lit for a lease whose
     /// clear this window never saw, until the session exits.
     agent_activity: HashSet<SessionId>,
+    /// Latched by the first create answer or refusal on this connection that
+    /// names its request (`create_launch_id`). A server that names its
+    /// answers names all of them, so from then on a session it reports
+    /// without a launch id is not one of this window's answers (an attach
+    /// acknowledgement, a peer's session in a shared window, a session moved
+    /// in from another window) and nothing may be paired with it by arrival
+    /// order. Until then, and on every connection to a server that names
+    /// nothing, arrival order is all there is.
+    names_answers: bool,
 }
 
 /// Shared handles for the IPC thread and foreground GPUI view.
@@ -1056,6 +1065,20 @@ impl Shared {
     /// has, and for a store a panic poisoned.
     fn caps(&self) -> ConnectionCaps {
         self.connection.lock().map(|connection| connection.caps).unwrap_or_default()
+    }
+
+    /// Whether this connection's server has named a create answer, so that
+    /// pairing by arrival order is over for it; see
+    /// [`ConnectionScoped::names_answers`].
+    fn names_answers(&self) -> bool {
+        self.connection.lock().is_ok_and(|connection| connection.names_answers)
+    }
+
+    /// Latch [`ConnectionScoped::names_answers`].
+    fn note_named_answer(&self) {
+        if let Ok(mut connection) = self.connection.lock() {
+            connection.names_answers = true;
+        }
     }
 }
 
@@ -1770,13 +1793,23 @@ fn retained_session_binding(
 /// queued under it, wherever it sits, and nothing when this window queued none
 /// for it (a reattach, a session another client made). So a request that was
 /// refused or never answered leaves an inert binding behind instead of handing
-/// its launch to the next session. With no reported id — an older server's
-/// answer — arrival order is all there is.
+/// its launch to the next session.
+///
+/// With no reported id, `in_arrival_order` decides. Against a server that has
+/// named nothing, arrival order is all there is and the session takes the
+/// oldest binding. Against one that names its answers
+/// ([`ConnectionScoped::names_answers`]) a session without an id is not one of
+/// this window's answers and takes none: popping for it handed an in-flight
+/// create's binding to a peer's session, and the create's own session then
+/// rebuilt a second binding under the same launch id.
 fn take_requested_binding(
     requested: &mut VecDeque<LaunchBinding>,
     launch_id: Option<&str>,
+    in_arrival_order: bool,
 ) -> Option<LaunchBinding> {
-    let Some(launch_id) = launch_id else { return requested.pop_front() };
+    let Some(launch_id) = launch_id else {
+        return if in_arrival_order { requested.pop_front() } else { None };
+    };
     let index = requested.iter().position(|binding| binding.launch_id == launch_id)?;
     requested.remove(index)
 }
@@ -7177,7 +7210,7 @@ impl TerminalView {
             return;
         }
         for launch_id in &refused {
-            drop(take_requested_binding(&mut self.restore.requested, Some(launch_id)));
+            drop(take_requested_binding(&mut self.restore.requested, Some(launch_id), false));
         }
         // The first shell's binding waits in its own slot until a session is live.
         if let Ok(mut initial) = self.shared.initial_session.binding.lock()
@@ -7241,7 +7274,7 @@ impl TerminalView {
             })
             .collect();
         drop(metadata);
-        self.shell.set_launch_reports(launches);
+        self.shell.set_launch_reports(launches, self.shared.names_answers());
     }
 
     /// Reconcile one live session with its retained launch metadata.
@@ -7254,7 +7287,11 @@ impl TerminalView {
             return;
         }
 
-        let requested = take_requested_binding(&mut self.restore.requested, launch_id.as_deref());
+        let requested = take_requested_binding(
+            &mut self.restore.requested,
+            launch_id.as_deref(),
+            !self.shared.names_answers(),
+        );
         let mut binding = requested.unwrap_or_else(|| {
             retained_session_binding(
                 retained_ai_ref(ai.as_ref()),
@@ -7431,7 +7468,7 @@ impl TerminalView {
     /// `None` is a request that queued none (a remote window's).
     fn forget_requested_binding(&mut self, launch_id: Option<&str>) {
         if let Some(launch_id) = launch_id {
-            drop(take_requested_binding(&mut self.restore.requested, Some(launch_id)));
+            drop(take_requested_binding(&mut self.restore.requested, Some(launch_id), false));
         }
     }
 
@@ -21163,7 +21200,10 @@ fn on_workspace_move_result(ctx: &ReaderCtx, move_id: u64, result: WorkspaceMove
 /// of anything.
 fn on_server_error(ctx: &ReaderCtx, message: &str, create_launch_id: Option<&str>) {
     match create_launch_id {
-        Some(launch_id) => fail_refused_create(ctx, launch_id),
+        Some(launch_id) => {
+            ctx.shared.note_named_answer();
+            fail_refused_create(ctx, launch_id);
+        }
         None => ctx.sink.invalidate_pending_create_origin(),
     }
     log_window_status(&ctx.shared.generation, message);
@@ -22112,8 +22152,13 @@ fn open_created_tab(
     let pending = match create_launch_id {
         // Only a genuine create answer is named, so it claims its request even
         // when a `SessionList` put the session in the strip first.
-        Some(launch_id) => ctx.sink.claim_named_create(launch_id),
-        None if existing => None,
+        Some(launch_id) => {
+            ctx.shared.note_named_answer();
+            ctx.sink.claim_named_create(launch_id)
+        }
+        // An attach echo, or an unnamed frame from a server that names its
+        // answers: not an answer to anything this window asked for.
+        None if existing || ctx.shared.names_answers() => None,
         None => ctx.sink.claim_pending_create(),
     };
     if let Some(origin) =
@@ -23657,6 +23702,93 @@ mod tests {
         });
         assert_eq!(tab, vec![session, split], "the split's session went to the dead region");
         assert!(!waiting);
+    }
+
+    // @lat: [[test#GPUI IPC Bridge#Named create answers take their own request]]
+    #[tokio::test]
+    async fn an_unnamed_frame_from_a_naming_server_claims_no_request() {
+        let mut exchange = CreateExchange::new();
+        let sink = exchange.ctx.sink.clone();
+        sink.create_session(exchange.launch("first")).unwrap();
+        exchange.answer(Some("first")).await;
+        assert!(exchange.ctx.shared.names_answers());
+
+        // A split is in flight when a `SessionCreated` that names nothing
+        // arrives for a session the strip does not hold: the acknowledgement
+        // of an attach to a session since removed, or a peer's session.
+        sink.create_pane_session_for_action(exchange.launch("split"), sink.action_completion(51))
+            .unwrap();
+        let stranger = exchange.answer(None).await;
+        let split = exchange.answer(Some("split")).await;
+
+        assert!(exchange.is_strip_tab(stranger), "the stranger took the split's request");
+        assert!(exchange.is_pane(split), "the split became a tab");
+        assert_eq!(exchange.completions(), vec![(51, AgentActionOutcome::Completed, Some(split))]);
+    }
+
+    // @lat: [[test#GPUI IPC Bridge#Named create answers take their own request]]
+    #[tokio::test]
+    async fn arrival_order_returns_with_a_connection_that_has_named_nothing() {
+        let mut exchange = CreateExchange::new();
+        let sink = exchange.ctx.sink.clone();
+        sink.create_session(exchange.launch("first")).unwrap();
+        exchange.answer(Some("first")).await;
+        assert!(exchange.ctx.shared.names_answers());
+
+        // The redial may land on an older server, which names nothing.
+        begin_connection(&exchange.backend.ipc);
+        assert!(!exchange.ctx.shared.names_answers());
+        sink.create_pane_session(exchange.launch("split")).unwrap();
+        let split = exchange.answer(None).await;
+        assert!(exchange.is_pane(split));
+        assert!(sink.claim_pending_create().is_none());
+    }
+
+    // @lat: [[test#GPUI IPC Bridge#Named create answers take their own request]]
+    #[gpui::test]
+    fn a_peer_session_does_not_take_the_binding_of_a_create_in_flight(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        let mut exchange = CreateExchange::new();
+        let workspace = exchange.workspace;
+        let window = suspend_test_window(cx, &exchange.backend);
+        let ask = |view: &mut TerminalView, launch: SessionLaunchValues| {
+            assert!(view.create_tab(Some(workspace), launch, None, None));
+        };
+
+        // One answered create is how this window learns the server names them.
+        with_view(window, cx, |view, _| ask(view, SessionLaunchValues::default()));
+        let first_launch = drain_create_launch_ids(&mut exchange.backend).remove(0);
+        let first = runtime.block_on(exchange.answer(Some(&first_launch)));
+        // The owner asks for a Pi tab. Before its answer, a session a peer
+        // made in this shared window is listed, with no launch id.
+        with_view(window, cx, |view, _| {
+            view.sync_launch_bindings();
+            let pi = SessionLaunchValues {
+                shell_tool: Some(ShellTool::Pi),
+                ..SessionLaunchValues::default()
+            };
+            ask(view, pi);
+        });
+        let own_launch = drain_create_launch_ids(&mut exchange.backend).remove(0);
+        let peer = SessionId::new();
+        let listed = [topology_session(first, workspace), topology_session(peer, workspace)];
+        on_session_list(&exchange.ctx, &mut exchange.registry, &listed, &[], false).unwrap();
+        with_view(window, cx, |view, _| view.sync_launch_bindings());
+        let own = runtime.block_on(exchange.answer(Some(&own_launch)));
+
+        let (peer_binding, own_binding) = with_view(window, cx, |view, _| {
+            view.sync_launch_bindings();
+            (view.restore.bindings[&peer].clone(), view.restore.bindings[&own].clone())
+        });
+        assert_ne!(peer_binding.launch_id, own_launch, "two sessions share one launch id");
+        assert!(
+            matches!(peer_binding.kind, LaunchKind::Shell),
+            "a cold restart would relaunch the owner's Pi tab in the peer's pane"
+        );
+        assert_eq!(own_binding.launch_id, own_launch);
+        assert!(matches!(own_binding.kind, LaunchKind::ShellTool { tool: ShellTool::Pi }));
     }
 
     /// The launch ids of the `CreateSession` frames queued so far, in order.
