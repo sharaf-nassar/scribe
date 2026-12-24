@@ -730,6 +730,8 @@ stop_client_processes() { echo "stop_client_processes $*" >> "$upgrade_calls"; }
 launch_user_binary() { echo "launch_user_binary $*" >> "$upgrade_calls"; }
 
 # upgrade_case_begin NEW_SERVER_SCRIPT_BODY
+# The body runs as `scribe-server --upgrade`; "$STATUS" names the status file
+# a real successor writes `<phase> <pid>` to.
 upgrade_case_begin() {
     upgrade_case_dir="$(mktemp -d)"
     upgrade_calls="$upgrade_case_dir/calls"
@@ -757,8 +759,9 @@ upgrade_case_begin() {
     WORKSPACE_NOTES_CLEANUP_SAFE=0
     WORKSPACE_NOTES_CLEANUP_BLOCK_REASON=""
     HOT_RELOAD_READY_TIMEOUT_SECS=3
+    HOT_RELOAD_RESTORE_TIMEOUT_SECS=2
 
-    printf '#!/bin/sh\n%s\n' "$1" > "$SERVER_BIN_PATH"
+    printf '#!/bin/sh\nSTATUS=%q\n%s\n' "$STATE_DIR/upgrade-status" "$1" > "$SERVER_BIN_PATH"
     chmod +x "$SERVER_BIN_PATH"
     # A client recorded by preinst whose binary differs from the installed one.
     printf 'client\n' > "$CLIENT_BIN_PATH"
@@ -778,6 +781,7 @@ upgrade_case_begin() {
 # failure through the empty SERVER_READY.
 upgrade_case_run() {
     SERVER_READY="" SERVER_COLD_RESTARTED="" SERVER_RESTART_DEFERRED="" UPGRADE_PID=""
+    SERVER_STILL_RESTORING=""
     WORKSPACE_NOTES_CLEANUP_SAFE=0
     (
         set -e
@@ -786,6 +790,7 @@ upgrade_case_run() {
             printf 'SERVER_READY=%q\n' "$SERVER_READY"
             printf 'SERVER_COLD_RESTARTED=%q\n' "$SERVER_COLD_RESTARTED"
             printf 'SERVER_RESTART_DEFERRED=%q\n' "$SERVER_RESTART_DEFERRED"
+            printf 'SERVER_STILL_RESTORING=%q\n' "$SERVER_STILL_RESTORING"
             printf 'UPGRADE_PID=%q\n' "${UPGRADE_PID:-}"
             printf 'WORKSPACE_NOTES_CLEANUP_SAFE=%q\n' "$WORKSPACE_NOTES_CLEANUP_SAFE"
         } > "$upgrade_case_dir/result"
@@ -835,7 +840,9 @@ fi
 upgrade_case_end
 
 # A successor that reports readiness retires the captured predecessor, records
-# the runtime generation and is never signalled or cold-restarted over.
+# the runtime generation and is never signalled or cold-restarted over. This
+# one is a binary that predates the status file: its readiness log line is the
+# only signal it gives, and the installer still has to accept it.
 upgrade_case_begin 'echo "IPC server listening"; exec sleep 60'
 upgrade_case_run
 if [ "$SERVER_READY" != "1" ] || ! upgrade_case_said "hot-reloaded successfully"; then
@@ -852,13 +859,14 @@ elif [ "$WORKSPACE_NOTES_CLEANUP_SAFE" != "1" ] || [ -e "$STATE_DIR/upgrade-clie
 elif ! upgrade_case_called "launch_user_binary $CLIENT_BIN_PATH"; then
     upgrade_case_fail "a changed client was not relaunched after a successful hot-reload"
 else
-    echo "PASS: ready successor retires the predecessor and relaunches the client"
+    echo "PASS: ready successor without a status file is accepted on its log line"
 fi
 upgrade_case_end
 
-# A handoff that fails while the old server still serves, under the in-app
-# updater's defer flag, must not restart anything: it stops the dead-end
-# successor, leaves the old server and its clients alone and asks for consent.
+# A successor that has not taken the sessions over within the window is the
+# one case that may be stopped: the old server still serves every session.
+# Under the in-app updater's defer flag nothing else is restarted either: the
+# old server and its clients are left alone and the restart waits for consent.
 upgrade_case_begin 'exec sleep 60'
 : > "$DEFER_COLD_RESTART_FLAG"
 upgrade_case_run
@@ -876,7 +884,7 @@ elif upgrade_case_called "stop_client_processes" || upgrade_case_called "launch_
 elif [ -e "$SERVER_RUNTIME_GENERATION_FILE" ] || [ "$WORKSPACE_NOTES_CLEANUP_SAFE" = "1" ]; then
     upgrade_case_fail "a deferred cold restart recorded the new runtime generation or opened the cleanup gate"
 else
-    echo "PASS: failed handoff with a live old server defers the cold restart"
+    echo "PASS: successor that never took over is stopped and the cold restart is deferred"
 fi
 upgrade_case_end
 
@@ -894,6 +902,127 @@ elif ! upgrade_case_called "launch_user_binary $CLIENT_BIN_PATH"; then
     upgrade_case_fail "a cold restart did not relaunch the client"
 else
     echo "PASS: failed handoff with no old server cold-restarts and relaunches the client"
+fi
+upgrade_case_end
+
+# The typed status file alone carries a hot-reload: this successor logs
+# nothing, as a real one does under RUST_LOG=warn, and must still be seen
+# taking over and then serving.
+upgrade_case_begin 'printf "committed %s\n" "$$" > "$STATUS"; sleep 1
+printf "ready %s\n" "$$" > "$STATUS"; exec sleep 60'
+upgrade_case_run
+if [ "$SERVER_READY" != "1" ] || [ "$SERVER_STILL_RESTORING" != "0" ] || \
+   ! upgrade_case_said "hot-reloaded successfully"; then
+    upgrade_case_fail "a successor that reported ready only through the status file was not accepted"
+elif ! kill -0 "$UPGRADE_PID" 2>/dev/null || upgrade_case_called "cold_restart_server"; then
+    upgrade_case_fail "a successor that reported ready through the status file was stopped"
+elif ! upgrade_case_called "retire 50 fixture-record" || \
+     ! upgrade_case_called "launch_user_binary $CLIENT_BIN_PATH"; then
+    upgrade_case_fail "a status-file hot-reload skipped predecessor retirement or the client relaunch"
+else
+    echo "PASS: successor is accepted on the status file with nothing in its log"
+fi
+upgrade_case_end
+
+# A successor that took the sessions over and is still restoring them when
+# every wait has run out owns all the PTYs. It must not be signalled, must not
+# be cold-restarted over, and no client is stopped for a relaunch; the old
+# server it replaced is still retired, since that is what may be blocking it.
+upgrade_case_begin 'printf "committed %s\n" "$$" > "$STATUS"; exec sleep 60'
+upgrade_case_run
+if ! kill -0 "$UPGRADE_PID" 2>/dev/null; then
+    upgrade_case_fail "a committed successor that was slow to restore was killed"
+elif upgrade_case_called "cold_restart_server"; then
+    upgrade_case_fail "a committed successor that was slow to restore was cold-restarted over"
+elif [ "$SERVER_STILL_RESTORING" != "1" ] || [ "$SERVER_READY" != "0" ] || \
+     [ "$SERVER_COLD_RESTARTED" != "0" ] || [ "$SERVER_RESTART_DEFERRED" != "0" ]; then
+    upgrade_case_fail "a committed successor that was slow to restore was not reported as still restoring"
+elif upgrade_case_said "hot-reloaded successfully" || \
+     ! upgrade_case_said "It was left running (PID ${UPGRADE_PID})"; then
+    upgrade_case_fail "a still-restoring successor was reported as a finished hot-reload"
+elif upgrade_case_called "stop_client_processes" || upgrade_case_called "launch_user_binary" || \
+     ! upgrade_case_said "Skipping client relaunch until the server finishes restoring sessions."; then
+    upgrade_case_fail "a client was relaunched against a server that is still restoring"
+elif ! upgrade_case_called "systemctl stop scribe-server" || \
+     ! upgrade_case_called "retire 50 fixture-record"; then
+    upgrade_case_fail "a committed handoff did not retire the predecessor it replaced"
+elif [ "$(cat "$SERVER_RUNTIME_GENERATION_FILE" 2>/dev/null)" != "fixture-generation" ]; then
+    upgrade_case_fail "a committed handoff did not record the runtime generation"
+elif [ -e "$RESTART_REQUIRED_FLAG" ]; then
+    upgrade_case_fail "a committed handoff asked for a cold restart"
+else
+    echo "PASS: committed successor that is still restoring is left running and reported"
+fi
+upgrade_case_end
+
+# The same outcome for a binary that predates the status file: its
+# "handoff received" line is logged after the ACK, so it too marks a successor
+# that must not be stopped.
+upgrade_case_begin 'echo "handoff received — reconstructing sessions"; exec sleep 60'
+upgrade_case_run
+if ! kill -0 "$UPGRADE_PID" 2>/dev/null || upgrade_case_called "cold_restart_server"; then
+    upgrade_case_fail "a successor whose log shows a received handoff was stopped or cold-restarted over"
+elif [ "$SERVER_STILL_RESTORING" != "1" ]; then
+    upgrade_case_fail "a successor whose log shows a received handoff was not reported as still restoring"
+else
+    echo "PASS: successor without a status file is left running once its log shows the handoff"
+fi
+upgrade_case_end
+
+# A status file that names another process is a leftover, not this successor's
+# word: it must neither count as ready nor shield a successor from being
+# stopped when it never took over.
+upgrade_case_begin 'printf "ready 1\n" > "$STATUS"; exec sleep 60'
+: > "$DEFER_COLD_RESTART_FLAG"
+upgrade_case_run
+if [ "$SERVER_RESTART_DEFERRED" != "1" ] || upgrade_case_said "hot-reloaded successfully" || \
+   upgrade_case_called "retire"; then
+    upgrade_case_fail "a status file naming another process was taken as this successor's readiness"
+elif kill -0 "$UPGRADE_PID" 2>/dev/null; then
+    upgrade_case_fail "a status file naming another process kept an uncommitted successor running"
+else
+    echo "PASS: status file naming another process is ignored"
+fi
+upgrade_case_end
+
+# A successor that took over and then died has lost the sessions already, and
+# the old server exited on its ACK: there is nothing left to protect, so the
+# cold restart that brings a server back runs without a prompt.
+upgrade_case_begin 'printf "committed %s\n" "$$" > "$STATUS"; exit 1'
+upgrade_case_stop_old_server
+upgrade_case_run
+if [ "$SERVER_COLD_RESTARTED" != "1" ] || ! upgrade_case_called "cold_restart_server" || \
+   [ "$SERVER_STILL_RESTORING" != "0" ]; then
+    upgrade_case_fail "a successor that died after taking over was not replaced by a cold restart"
+else
+    echo "PASS: successor that died after taking over is replaced by a cold restart"
+fi
+upgrade_case_end
+
+# The last look before the one signal this script sends a successor: a
+# handoff that committed after the wait gave up must turn the stop into a
+# refusal, and only a successor with nothing to its name is stopped.
+upgrade_case_begin 'exit 0'
+UPGRADE_LOG="$STATE_DIR/upgrade.log"
+: > "$UPGRADE_LOG"
+sleep 60 &
+UPGRADE_PID=$!
+printf 'committed %s\n' "$UPGRADE_PID" > "$STATE_DIR/upgrade-status"
+if stop_uncommitted_upgrade_server; then
+    upgrade_case_fail "a successor that committed at the last moment was stopped"
+elif ! kill -0 "$UPGRADE_PID" 2>/dev/null; then
+    upgrade_case_fail "a successor that committed at the last moment was signalled"
+else
+    mv "$STATE_DIR/upgrade-status" "$STATE_DIR/status-target"
+    ln -s "$STATE_DIR/status-target" "$STATE_DIR/upgrade-status"
+    if [ -n "$(upgrade_successor_phase)" ]; then
+        upgrade_case_fail "a symlinked status file was followed by the root-run installer"
+    elif ! stop_uncommitted_upgrade_server || { sleep 0.2; kill -0 "$UPGRADE_PID" 2>/dev/null; }; then
+        upgrade_case_fail "a successor that never took over was left running"
+    else
+        wait "$UPGRADE_PID" 2>/dev/null
+        echo "PASS: only a successor that never took over is ever signalled"
+    fi
 fi
 upgrade_case_end
 

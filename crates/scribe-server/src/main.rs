@@ -105,8 +105,9 @@ fn main() -> Result<(), ScribeError> {
     // redirects it to a state-dir `upgrade.log`, while the macOS LaunchAgents
     // send stdout and stderr to `/dev/null`.
     // Mirror tracing into a file under the state dir so the successor's logs
-    // survive; stdout stays active because the postinst watchdog greps it for
-    // "IPC server listening".
+    // survive; stdout stays active because the postinst watchdog falls back
+    // to grepping it for "IPC server listening" when it finds no
+    // `upgrade-status` file.
     let log_file = if upgrade_mode { open_server_log_file() } else { None };
     let (file, log_path) = match log_file {
         Some((file, path)) => (Some(file), Some(path)),
@@ -563,10 +564,12 @@ async fn run_server_loop(
     // tailscaled cannot delay local serving; the server is never restarted.
     tokio::spawn(ipc_server::remote_supervisor(Arc::clone(&remote_control), server_state.clone()));
 
-    // Debian postinst treats this exact line as successful hot-reload. Emit it
-    // only after handoff restoration and session activation have succeeded,
-    // immediately before the already-bound listener starts accepting. Normal
-    // startup reaches the same readiness point through this shared path.
+    // Readiness is reported only after handoff restoration and session
+    // activation have succeeded, immediately before the already-bound listener
+    // starts accepting. Normal startup reaches the same point through this
+    // shared path. Debian postinst reads it from the `upgrade-status` file,
+    // which does not depend on the log level; the exact log line below is its
+    // fallback when that file could not be written, so keep the wording.
     if let Some(slot) = launchd_slot
         && let Err(error) =
             macos_launchd::record_active_slot(scribe_common::app::current_identity(), slot)
@@ -579,6 +582,7 @@ async fn run_server_loop(
     {
         warn!(%error, slot = slot.name(), "failed to start inactive launchd cleanup");
     }
+    updater::post_upgrade::record_serving_after_handoff();
     info!("IPC server listening");
 
     // Every arm but the handoff one means "shut down": checkpoint, stop the

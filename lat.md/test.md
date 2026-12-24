@@ -2388,6 +2388,18 @@ handoff under the updater's defer flag must stop only the successor and leave
 the old server and its clients untouched; and the same failure with no old
 server left must cold-restart without asking.
 
+Six more cases pin the three hot-reload outcomes of
+[[server#Server#Handoff#Installer status file]]. A successor that logs nothing
+must be accepted on the status file alone. One that writes `committed` and
+never `ready` must still be alive after both waits, with no cold restart, no
+client stopped, the predecessor retired and a degraded report naming its PID;
+the same holds for a binary without a status file once its log shows
+`handoff received`. A status file naming another PID must neither count as
+ready nor shield an uncommitted successor. A successor that dies after
+committing is replaced by a cold restart. `stop_uncommitted_upgrade_server`
+must refuse a successor whose commit landed late, ignore a symlinked status
+file, and stop only a successor with nothing to its name.
+
 ## AI Hook Helper
 
 Focused transport tests pin the short-lived helper's delivery contract without requiring an AI provider process.
@@ -3439,7 +3451,7 @@ In every script the `scribe-test` daemon is the client stand-in: `daemon stop` i
 
 `tests/e2e/func/attach-lossless.sh` covers detach/reattach with output *in flight*, which is the only condition the snapshot/install window is visible under. It backgrounds a 6,000-line burst in the session, cycles `daemon stop` / `daemon start` / `session attach` across three rounds, then lets each round drain and closes on `replay assert-matches`. Because the replayed view is the last replay plus every `PtyOutput` byte after it, a chunk lost in the attach window shifts it against the server's screen permanently and a duplicated flush shifts it the other way — neither survives the comparison, while `RequestSnapshot` alone stays green for both. This stronger case subsumes the retired idle reconnect smoke.
 
-`tests/e2e/func/hot-reload.sh` covers server `--upgrade` under a live client: it snapshots a session, stops the daemon, runs  (fd handoff to the new server), then reconnects and asserts the session, its background job, and its on-screen scrollback all survived the graceful handoff.
+`tests/e2e/func/hot-reload.sh` covers server `--upgrade` under a live client: it snapshots a session, stops the daemon, runs  (fd handoff to the new server), then reconnects and asserts the session, its background job, and its on-screen scrollback all survived the graceful handoff. Between the two it requires the successor's `upgrade-status` file to read `ready` with the new server's PID, which is the only check that sees across the contract between the server binary and Debian `postinst` (see [[server#Server#Handoff#Installer status file]]).
 
 `tests/e2e/func/handoff-truecolor.sh` covers the same `--upgrade` with a screen the replay decoder used to choke on. It paints 60 rows of per-cell 24-bit fg/bg — every cell forcing its own SGR run — and asserts the truecolor cell count is unchanged across the handoff, so a decode that failed and left [[server#Server#Handoff#Session Replay Encoding|restore_from_handoff]] with no legacy snapshot to fall back on shows up as a blank grid rather than passing quietly. The regression proof lives in the Rust round-trip tests, which size the fixture against the retired bound directly; this script is the end-to-end confirmation on a disposable server.
 
@@ -5288,6 +5300,20 @@ Only `update-*` directories are reaped. Any that exist at startup are orphaned b
 ### Sockets are never reaped
 
 The reaper leaves `server.sock`, `handoff.sock`, and lock files alone — deleting a live socket would strand every connected client.
+
+### The status file names the phase and the owning process
+
+[[crates/scribe-server/src/updater/post_upgrade.rs#write_upgrade_status]] writes exactly `<phase> <pid>` and a later phase replaces the earlier one.
+
+Debian `postinst` parses that line with `read -r phase pid`, so the words and the field order are a compatibility surface (see [[server#Server#Handoff#Installer status file]]).
+
+### A status update leaves nothing but the status file
+
+A leftover from a previous upgrade is replaced, the temp file is renamed away, and the `update-*` staging reaper never claims the status file.
+
+### An unwritable runtime dir is an error, not a panic
+
+The write returns the I/O error so the caller can log it and carry on: the status only informs the installer and must never fail the handoff it describes.
 
 ## GPUI OSC 52 Clipboard Bridge
 

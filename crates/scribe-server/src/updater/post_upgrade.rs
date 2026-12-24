@@ -15,6 +15,7 @@
 
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 /// How long after an upgrade a reconnecting client still gets the completion.
@@ -95,9 +96,116 @@ pub fn reap_orphaned_stages(runtime_dir: &Path) {
     }
 }
 
+/// Name of the file in the runtime dir through which an `--upgrade` server
+/// tells its installer how far the takeover got.
+///
+/// Must not start with `update-`: [`orphaned_stage_dirs`] claims that prefix.
+pub const UPGRADE_STATUS_FILE: &str = "upgrade-status";
+
+/// How far an `--upgrade` server has got, as the Debian `postinst` reads it.
+///
+/// The installer used to infer both facts from one `info!` line, so a log
+/// level above `info`, a reworded message, or a restore slower than its
+/// watchdog all read as "the handoff failed" and it killed the process that
+/// held every PTY. The file says the same things independently of logging.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum UpgradePhase {
+    /// The ACK is sent. The old server exits on it, so from here this process
+    /// is the only owner of every handed-off session: stopping it loses them.
+    Committed,
+    /// Sessions are restored and the accept loop is about to start.
+    Ready,
+}
+
+impl UpgradePhase {
+    /// The word `postinst` matches. Renaming one breaks every installed
+    /// package's upgrade path, so these are a compatibility surface.
+    const fn word(self) -> &'static str {
+        match self {
+            Self::Committed => "committed",
+            Self::Ready => "ready",
+        }
+    }
+}
+
+/// Set once this process has acknowledged a handoff.
+static HANDOFF_COMMITTED: AtomicBool = AtomicBool::new(false);
+
+/// Publishes that this process acknowledged the handoff and owns its sessions.
+///
+/// Called at the ACK itself, not once the caller has the result back: a
+/// blocking wait for the singleton lock sits between the two, and an installer
+/// that saw no commit during that wait would stop the session owner.
+pub fn record_handoff_committed() {
+    HANDOFF_COMMITTED.store(true, Ordering::Release);
+    publish_upgrade_phase(UpgradePhase::Committed);
+}
+
+/// Publishes that the server which took over a handoff is about to serve.
+/// A no-op for a process that never acknowledged one.
+pub fn record_serving_after_handoff() {
+    if HANDOFF_COMMITTED.load(Ordering::Acquire) {
+        publish_upgrade_phase(UpgradePhase::Ready);
+    }
+}
+
+/// Best-effort: the status only informs the installer, so failing to write it
+/// must never fail the handoff it describes.
+fn publish_upgrade_phase(phase: UpgradePhase) {
+    let socket = scribe_common::socket::server_socket_path();
+    let Some(runtime_dir) = socket.parent() else {
+        return;
+    };
+    if let Err(error) = write_upgrade_status(runtime_dir, phase, std::process::id()) {
+        tracing::warn!(%error, phase = phase.word(), "could not publish the upgrade status file");
+    }
+}
+
+/// Replaces `<runtime_dir>/upgrade-status` with `<phase> <pid>\n`.
+///
+/// Written beside the target and renamed over it, so a reader polling the
+/// path sees the previous phase or this one and never a partial line.
+pub fn write_upgrade_status(
+    runtime_dir: &Path,
+    phase: UpgradePhase,
+    pid: u32,
+) -> std::io::Result<()> {
+    let path = runtime_dir.join(UPGRADE_STATUS_FILE);
+    let temporary = runtime_dir.join(format!(".{UPGRADE_STATUS_FILE}.{pid}.tmp"));
+    let result = std::fs::write(&temporary, format!("{} {pid}\n", phase.word()))
+        .and_then(|()| std::fs::rename(&temporary, &path));
+    if result.is_err() {
+        drop(std::fs::remove_file(&temporary));
+    }
+    result
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A fresh directory standing in for the runtime dir, removed on drop.
+    struct RuntimeDir(PathBuf);
+
+    impl RuntimeDir {
+        fn new(tag: &str) -> Self {
+            let dir = std::env::temp_dir()
+                .join(format!("scribe-upgrade-status-{tag}-{}", std::process::id()));
+            drop(std::fs::remove_dir_all(&dir));
+            std::fs::create_dir_all(&dir).unwrap();
+            Self(dir)
+        }
+
+        fn status(&self) -> String {
+            std::fs::read_to_string(self.0.join(UPGRADE_STATUS_FILE)).unwrap()
+        }
+    }
+
+    impl Drop for RuntimeDir {
+        fn drop(&mut self) {
+            drop(std::fs::remove_dir_all(&self.0));
+        }
+    }
 
     // @lat: [[test#Test Harness#Post-upgrade announcement#Announces to a client reconnecting after the handoff]]
     #[test]
@@ -160,6 +268,54 @@ mod tests {
         assert!(
             orphaned_stage_dirs(&entries).is_empty(),
             "reaping a live socket would strand every connected client"
+        );
+    }
+
+    // @lat: [[test#Test Harness#Post-upgrade announcement#The status file names the phase and the owning process]]
+    #[test]
+    fn the_status_file_names_the_phase_and_the_owning_process() {
+        let dir = RuntimeDir::new("phases");
+
+        write_upgrade_status(&dir.0, UpgradePhase::Committed, 4242).unwrap();
+        assert_eq!(dir.status(), "committed 4242\n", "postinst reads exactly `<phase> <pid>`");
+
+        write_upgrade_status(&dir.0, UpgradePhase::Ready, 4242).unwrap();
+        assert_eq!(
+            dir.status(),
+            "ready 4242\n",
+            "readiness replaces the commit, it does not append to it"
+        );
+    }
+
+    // @lat: [[test#Test Harness#Post-upgrade announcement#A status update leaves nothing but the status file]]
+    #[test]
+    fn a_status_update_leaves_nothing_but_the_status_file() {
+        let dir = RuntimeDir::new("replace");
+        // A previous upgrade's leftover must be replaced, not merged with.
+        std::fs::write(dir.0.join(UPGRADE_STATUS_FILE), "ready 1\n").unwrap();
+
+        write_upgrade_status(&dir.0, UpgradePhase::Committed, 7).unwrap();
+
+        let names: Vec<_> = std::fs::read_dir(&dir.0)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+            .collect();
+        assert_eq!(names, vec![UPGRADE_STATUS_FILE.to_owned()], "the temp file was renamed away");
+        assert_eq!(dir.status(), "committed 7\n");
+        assert!(
+            orphaned_stage_dirs(&[dir.0.join(UPGRADE_STATUS_FILE)]).is_empty(),
+            "the staging reaper must never claim the status file"
+        );
+    }
+
+    // @lat: [[test#Test Harness#Post-upgrade announcement#An unwritable runtime dir is an error, not a panic]]
+    #[test]
+    fn an_unwritable_runtime_dir_is_an_error_not_a_panic() {
+        let dir = RuntimeDir::new("missing");
+
+        assert!(
+            write_upgrade_status(&dir.0.join("gone"), UpgradePhase::Ready, 7).is_err(),
+            "the caller logs this and carries on with the handoff"
         );
     }
 }
