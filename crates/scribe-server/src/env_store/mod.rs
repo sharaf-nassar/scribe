@@ -178,6 +178,11 @@ struct EnvStoreInner {
     /// [`EnvStoreState::drop_scheduler`] terminate the task.
     schedulers: HashMap<SessionId, Scheduler>,
     next_scheduler: u64,
+    /// The window a workspace transfer last moved a session to, kept only
+    /// while the session has no scheduler. A write that comes back to find
+    /// its scheduler gone asks this whether the session has returned to the
+    /// window the write was for.
+    rehomed: HashMap<SessionId, WindowId>,
 }
 
 impl EnvStoreInner {
@@ -193,6 +198,7 @@ impl EnvStoreInner {
         let had_delta = self.deltas.remove(&session).is_some();
         let had_status = self.statuses.remove(&session).is_some();
         let had_scheduler = self.schedulers.remove(&session).is_some();
+        self.rehomed.remove(&session);
         tracing::debug!(
             target: "scribe_server::env_store",
             session_id = ?session,
@@ -218,6 +224,12 @@ enum AfterWrite {
     /// feature switched off and on again). That one has been asked to write
     /// again, so the newest delta is what ends up on disk.
     Replaced,
+    /// Dropped by a move to another window, and the session has since been
+    /// moved back to the window this write was for without changing its
+    /// environment, so nothing took the scheduler's place. The envelope is
+    /// the session's again and must stand; it is written once more, because
+    /// what just landed may be older than the copy the move back staged.
+    Returned,
 }
 
 impl EnvStoreState {
@@ -463,6 +475,22 @@ impl EnvStoreState {
         let mut guard = self.inner.lock().await;
         // Dropping the Sender closes the channel.
         guard.schedulers.remove(&session);
+        guard.rehomed.remove(&session);
+    }
+
+    /// A workspace transfer moved `session` to `window`. Its persist task
+    /// captured the old window at spawn, so the scheduler is dropped and the
+    /// next delta is written at the new coordinates (baseline and working
+    /// delta are kept). Where the session went is remembered until it has a
+    /// scheduler again: a write still in flight for the window it left is
+    /// taken back when it lands, unless the session is back at that window
+    /// by then.
+    pub async fn rehome_session(&self, session: SessionId, window: WindowId) {
+        let mut guard = self.inner.lock().await;
+        guard.schedulers.remove(&session);
+        if guard.baselines.contains_key(&session) {
+            guard.rehomed.insert(session, window);
+        }
     }
 
     /// Seed the cached `terminal.env_persistence.enabled` value at server
@@ -500,6 +528,7 @@ impl EnvStoreState {
         let (tx, rx) = mpsc::unbounded_channel::<Tick>();
         let scheduler = guard.next_scheduler;
         guard.next_scheduler = scheduler.wrapping_add(1);
+        guard.rehomed.remove(&session);
         guard.schedulers.insert(session, Scheduler { id: scheduler, window_id, tx: tx.clone() });
         // Drop the guard before spawning so the spawned task cannot
         // deadlock against us if it races to acquire the lock during early
@@ -523,8 +552,33 @@ impl EnvStoreState {
     /// `target`'s task is still the session's scheduler afterwards; when it
     /// is not, the status is left alone and the task must stop.
     async fn persist(&self, target: &PersistTarget) -> bool {
-        // If the delta vanished between tick and fire (baseline re-recorded,
-        // session forgotten), there is nothing to write.
+        let Some((mut verdict, mut landed)) = self.write_current(target).await else {
+            return true;
+        };
+        if verdict == AfterWrite::Returned {
+            let Some((second, rewritten)) = self.write_current(target).await else {
+                return false;
+            };
+            verdict = second;
+            landed |= rewritten;
+        }
+        match verdict {
+            AfterWrite::Current => true,
+            AfterWrite::Replaced | AfterWrite::Returned => false,
+            AfterWrite::Dropped => {
+                if landed {
+                    self.withdraw(target).await;
+                }
+                false
+            }
+        }
+    }
+
+    /// Write the session's current delta at `target` and say where that left
+    /// the task and whether the write landed. `None` when there is no delta:
+    /// it vanished between tick and fire (baseline re-recorded, session
+    /// forgotten), so there is nothing to write.
+    async fn write_current(&self, target: &PersistTarget) -> Option<(AfterWrite, bool)> {
         let Some(delta) = self.current_delta(target.session).await else {
             tracing::debug!(
                 target: "scribe_server::env_store",
@@ -532,26 +586,18 @@ impl EnvStoreState {
                 launch_id = %target.launch_id,
                 "persist tick fired but no delta present; skipping write"
             );
-            return true;
+            return None;
         };
         let written = self.envelopes.write(target.window_id, &target.launch_id, &delta).await;
         let status = match &written {
             Ok(()) => EnvStatusState::Active,
             Err(error) => EnvStatusState::Degraded { reason: error.to_string() },
         };
-        match self.after_write(target, status).await {
-            AfterWrite::Current => {
-                log_persist_outcome(target, &delta, written.as_ref().err());
-                true
-            }
-            AfterWrite::Replaced => false,
-            AfterWrite::Dropped => {
-                if written.is_ok() {
-                    self.withdraw(target).await;
-                }
-                false
-            }
+        let verdict = self.after_write(target, status).await;
+        if verdict == AfterWrite::Current {
+            log_persist_outcome(target, &delta, written.as_ref().err());
         }
+        Some((verdict, written.is_ok()))
     }
 
     /// Under one lock-hold: if `target`'s task is still the session's
@@ -567,6 +613,9 @@ impl EnvStoreState {
                 // scheduler's; have it write the current delta again.
                 _ = scheduler.tx.send(Tick::Changed);
                 return AfterWrite::Replaced;
+            }
+            None if guard.rehomed.get(&target.session) == Some(&target.window_id) => {
+                return AfterWrite::Returned;
             }
             Some(_) | None => return AfterWrite::Dropped,
         }
@@ -1105,8 +1154,8 @@ mod tests_lifecycle {
         rig.export("TOKEN", "secret").await;
         tokio::time::sleep(PERSIST_DEBOUNCE * 2).await;
 
-        rig.state.drop_scheduler(rig.session).await;
         let moved_to = WindowId::new();
+        rig.state.rehome_session(rig.session, moved_to).await;
         rig.envelopes.writes_allowed.add_permits(8);
         settle().await;
         assert_eq!(rig.saved("TOKEN"), None, "the window the session left kept an envelope");
@@ -1115,6 +1164,31 @@ mod tests_lifecycle {
         tokio::time::sleep(PERSIST_DEBOUNCE * 2).await;
         let at_new_window = rig.envelopes.envelope(moved_to, LAUNCH).expect("written again");
         assert_eq!(at_new_window.added.get("TOKEN").map(String::as_str), Some("secret"));
+    }
+
+    /// The workspace moves to another window and back while a write for the
+    /// first window is stuck in the keystore, and the environment does not
+    /// change in between, so no scheduler exists when the write lands. The
+    /// envelope is at coordinates the session owns again: deleting it would
+    /// leave the session with nothing to restore from until its next export.
+    // @lat: [[test#Test Harness#Env Store Session Lifecycle]]
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
+    async fn a_write_that_outlives_a_move_away_and_back_keeps_the_envelope() {
+        let rig = Rig::new(0).await;
+        rig.export("TOKEN", "secret").await;
+        tokio::time::sleep(PERSIST_DEBOUNCE * 2).await;
+        assert_eq!(rig.envelopes.writes_started(), 1, "the write is in flight");
+
+        rig.state.rehome_session(rig.session, WindowId::new()).await;
+        rig.state.rehome_session(rig.session, rig.window).await;
+        rig.envelopes.writes_allowed.add_permits(8);
+        settle().await;
+
+        assert_eq!(rig.saved("TOKEN").as_deref(), Some("secret"));
+        assert_eq!(*rig.envelopes.deletes.lock().unwrap(), 0, "the session's envelope was deleted");
+        assert_eq!(rig.envelopes.writes_started(), 2, "the current delta is written over it");
+        assert!(rig.task_ended());
+        assert!(rig.state.has_baseline(rig.session).await);
     }
 
     /// Persistence switched off and on again while a write was in flight:
