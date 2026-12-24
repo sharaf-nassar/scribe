@@ -263,6 +263,12 @@ The `tests_lifecycle` module of `crates/scribe-server/src/env_store/mod.rs` driv
 
 Not covered: the real state directory and keystore under these races, and the 30 s timer itself.
 
+## Agent Activity After Reconnect
+
+A window that asks for its session list is told which of its sessions an agent is acting on, not only on the next edge.
+
+`a_session_list_is_followed_by_the_agent_activity_already_under_way` in `crates/scribe-server/src/ipc_server.rs` takes a lease on one of two sessions, reads its first edge, dispatches `ListSessions` as a reconnecting client does, and reads the list followed by the same active edge again and nothing for the idle session.
+
 ## Mobile Connection Trust
 
 The portable client must verify a saved host key before sending session data, on either route, and invalidate failed streams without retrying requests.

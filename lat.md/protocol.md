@@ -63,7 +63,7 @@ Five additive exchanges connect a one-shot caller to the long-lived GPUI client 
 
 `ServerMessage::AgentPromptDismiss { prompt_id }` withdraws a prompt that can no longer be answered. It is broadcast to every capable local window rather than tracked per window, so a client ignores an id it never showed; the receiving client drops a parked prompt or closes the displayed dialog without sending a decision.
 
-`ServerMessage::AgentActivity { session_id, active }` carries server-owned lease edges for tab visibility. `ServerMessage::RunActionCorrelated` carries an action and correlation id; after foreground execution the target client sends `ClientMessage::ActionCompleted` with `Completed` or `Failed` plus an optional created session id. Existing `RunAction` and `ActionDispatched` semantics remain unchanged.
+`ServerMessage::AgentActivity { session_id, active }` carries server-owned lease edges for tab visibility; the active edge of a lease still held is sent again after each `SessionList`, so a reconnected window does not wait for the next one ([[server#Server#Agent API#Activity leases]]). `ServerMessage::RunActionCorrelated` carries an action and correlation id; after foreground execution the target client sends `ClientMessage::ActionCompleted` with `Completed` or `Failed` plus an optional created session id. Existing `RunAction` and `ActionDispatched` semantics remain unchanged.
 
 ### Negotiation and compatibility
 
