@@ -8078,6 +8078,8 @@ One table states where an out-of-range value lands for each key the write path b
 
 An unknown key under each prefix, a value of the wrong shape, and a keybinding action the config has no field for are refused and leave the config byte-identical.
 
+An edit refused because `config.toml` does not load is reported with the one-line summary of the error: its first line, with nothing the file quoted and no line breaks.
+
 ### Leaving a page
 
 Tests that build a real settings window on GPUI's headless test platform and drive the page-change and Escape paths. They stay off every path that writes the config or starts a server action.
