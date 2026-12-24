@@ -206,6 +206,28 @@ pub async fn handle_viewer(msg: ClientMessage, server: &IpcServerState, writer: 
     notify.send().await;
 }
 
+/// `session_id` is no longer its viewer's to watch, if `lost` says so of that
+/// viewer: the session moved to another window, or the viewer lost its own.
+/// The connection may live on, so its mirror is told to render for itself.
+pub async fn viewer_lost_session(
+    server: &IpcServerState,
+    session_id: SessionId,
+    lost: impl Fn(&SharedWriter) -> bool,
+) {
+    let notify = {
+        let mut streams = server.mirror_streams.lock().await;
+        let Some(entry) = streams.get_mut(&session_id) else { return };
+        let Some((viewer, _)) = entry.viewer.take_if(|(viewer, _)| lost(viewer)) else { return };
+        let stream = entry.stop_for_stream(session_id);
+        if entry.is_empty() {
+            streams.remove(&session_id);
+        }
+        let ended = ServerMessage::MirrorFeed { session_id, available: false };
+        Notify { stream, viewer: Some((viewer, ended)) }
+    };
+    notify.send().await;
+}
+
 /// A window's connection ended: close every mirror it was viewing, so their
 /// streams stop rendering frames nobody receives.
 pub async fn viewer_disconnected(server: &IpcServerState, writer: &SharedWriter) {

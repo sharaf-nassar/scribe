@@ -505,3 +505,90 @@ async fn the_owning_machine_comes_back_to_its_own_window_once_it_is_shared() {
     assert_eq!(is_in_the_window(&back, fixture.left_session).await, (true, true));
     assert_eq!(standing(&told(&mut taker).await), ["roster of 2"]);
 }
+
+/// A remote loses the window while its request to open a tab mirror is being
+/// handled. The sweep that ends its mirrors finds none yet, and the viewer
+/// went in behind it. Here the request is held at the mirror registry until
+/// the remote is out of the share.
+// @lat: [[server#Remote Control#Sharing#When the owning machine's view goes]]
+#[tokio::test]
+async fn a_mirror_opened_while_the_window_is_lost_does_not_stay() {
+    let Adopted { fixture, program: _program, laptop, owner: _owner } = adopted(allowing()).await;
+    let server = fixture.server.clone();
+    let mirrors = server.mirror_streams.lock().await;
+    let open = {
+        let (server, writer, window_id) =
+            (server.clone(), Arc::clone(&laptop.writer), laptop.window_id);
+        let session_id = fixture.left_session;
+        tokio::spawn(async move {
+            let mut context = ClientDispatchContext {
+                server: &server,
+                writer: &writer,
+                window_id,
+                is_remote: true,
+            };
+            let size = TerminalSize { cols: 80, rows: 24, ..TerminalSize::default() };
+            dispatch_message(ClientMessage::MirrorViewport { session_id, size }, &mut context)
+                .await;
+        })
+    };
+    tokio::time::sleep(SILENCE).await;
+    let mut shares = server.window_shares.write().await;
+    shares.get_mut(&laptop.window_id).unwrap().remove_participant_by_writer(&laptop.writer);
+    drop(shares);
+    drop(mirrors);
+    open.await.unwrap();
+
+    assert!(server.mirror_streams.lock().await.is_empty(), "the feed outlived the window");
+}
+
+/// A tab that moves to another window takes its mirror away from the
+/// participants of the window it left, who may no longer watch it.
+// @lat: [[server#Remote Control#Sharing#When the owning machine's view goes]]
+#[tokio::test]
+async fn a_mirror_of_a_tab_that_moved_away_ends() {
+    let fixture = move_fixture(2, [None; 4]).await;
+    let window = fixture.source_window;
+    let session_id = fixture.sessions[0];
+    let (guest, mut guest_client) = ci_test_writer();
+    {
+        let mut shares = fixture.server.window_shares.write().await;
+        let share = shares.get_mut(&window).unwrap();
+        share.mode = scribe_config::SharingMode::FreeForAll;
+        share.control = ControlState::FreeForAll;
+        share.add_participant(remote_peer(&guest));
+    }
+    let context = |writer, is_remote| ClientDispatchContext {
+        server: &fixture.server,
+        writer,
+        window_id: window,
+        is_remote,
+    };
+    let size = TerminalSize { cols: 80, rows: 24, ..TerminalSize::default() };
+    let open = ClientMessage::MirrorViewport { session_id, size };
+    dispatch_message(open, &mut context(&guest, true)).await;
+    assert!(!fixture.server.mirror_streams.lock().await.is_empty(), "no mirror was opened");
+    told_on(&mut guest_client).await;
+
+    let command = WorkspaceMoveCommand {
+        move_id: 402,
+        workspace_id: fixture.workspaces[0],
+        target_window_id: fixture.target_window,
+        target_workspace_id: fixture.workspaces[2],
+        operation: WorkspaceMoveOperation::Swap,
+    };
+    handle_workspace_move(command, &mut context(&fixture.source_writer, false)).await;
+
+    assert!(
+        fixture.server.workspace_manager.read().await.window_for_session(session_id)
+            == Some(fixture.target_window),
+        "the tab did not move"
+    );
+    assert!(fixture.server.mirror_streams.lock().await.is_empty(), "the feed outlived the move");
+    assert!(
+        told_on(&mut guest_client)
+            .await
+            .iter()
+            .any(|frame| { matches!(frame, ServerMessage::MirrorFeed { available: false, .. }) })
+    );
+}
