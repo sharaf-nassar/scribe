@@ -50,6 +50,7 @@ use scribe_client::workspace_tree::WorkspaceTree;
 use scribe_common::{
     ids::{SessionId, WindowId, WorkspaceId},
     protocol::{LayoutDirection, PaneTreeNode, WorkspaceTreeError, WorkspaceTreeNode},
+    workspace_tree::WorkspaceLeaf,
 };
 
 /// Accent used when a region's slot cannot be read back out of the layout,
@@ -1927,8 +1928,7 @@ impl PaneShell {
         cx: &mut App,
     ) -> Vec<SessionId> {
         let Some(pruned) = prune_workspace_node(tree, live) else { return Vec::new() };
-        let mut leaves = Vec::new();
-        wire_leaf_display_tabs(&pruned, &mut leaves);
+        let leaves = wire_leaf_display_tabs(&pruned);
         let mut tab_trees = TabTrees::default();
         let mut sessions = HashMap::new();
         let mut visible = Vec::new();
@@ -2030,15 +2030,6 @@ fn pane_node_to_wire(
     }
 }
 
-/// The session of the first leaf of a serialized pane tree, which is the tab's
-/// own identity on the wire.
-fn first_session(node: &PaneTreeNode) -> SessionId {
-    match node {
-        PaneTreeNode::Leaf { session_id } => *session_id,
-        PaneTreeNode::Split { first, .. } => first_session(first),
-    }
-}
-
 /// Lower a client split direction onto its protocol twin.
 const fn wire_direction(direction: SplitDirection) -> LayoutDirection {
     match direction {
@@ -2069,13 +2060,8 @@ fn region_tab_payload(
         return RegionTabs { session_ids: Vec::new(), pane_trees: Vec::new(), active_tab_index: 0 };
     };
     let session_ids: Vec<SessionId> = region.tabs().iter().map(|tab| tab.session_id).collect();
-    let pane_trees = trees
-        .into_iter()
-        .map(|tree| match tree {
-            Some(PaneTreeNode::Split { .. }) => tree,
-            Some(PaneTreeNode::Leaf { .. }) | None => None,
-        })
-        .collect();
+    let pane_trees =
+        trees.into_iter().map(|tree| tree.and_then(PaneTreeNode::into_stored)).collect();
     let active_tab_index = region
         .active_session()
         .and_then(|active| session_ids.iter().position(|session_id| *session_id == active))
@@ -2089,28 +2075,7 @@ fn region_tab_payload(
 /// is the only record of how the user arranged their tabs.
 #[must_use]
 pub fn wire_tree_tab_order(node: &WorkspaceTreeNode) -> Vec<SessionId> {
-    let mut out = Vec::new();
-    collect_wire_tab_order(node, &mut out);
-    out
-}
-
-fn collect_wire_tab_order(node: &WorkspaceTreeNode, out: &mut Vec<SessionId>) {
-    match node {
-        WorkspaceTreeNode::Leaf { session_ids, .. } => out.extend(session_ids.iter().copied()),
-        WorkspaceTreeNode::Split { first, second, .. } => {
-            collect_wire_tab_order(first, out);
-            collect_wire_tab_order(second, out);
-        }
-    }
-}
-
-fn wire_tab_pane_tree(
-    session_ids: &[SessionId],
-    pane_trees: &[Option<PaneTreeNode>],
-    index: usize,
-) -> Option<PaneTreeNode> {
-    let session_id = *session_ids.get(index)?;
-    Some(pane_trees.get(index).cloned().flatten().unwrap_or(PaneTreeNode::Leaf { session_id }))
+    node.tab_sessions()
 }
 
 /// One region of a wire tree, lowered for adoption: every tab paired with its
@@ -2118,29 +2083,17 @@ fn wire_tab_pane_tree(
 type WireRegionTabs = (WorkspaceId, Vec<(SessionId, PaneTreeNode)>, SessionId);
 
 /// Collect every tab's pane tree and its active tab for each leaf, left to
-/// right. Inactive trees remain dormant until their strip tab is selected.
-fn wire_leaf_display_tabs(node: &WorkspaceTreeNode, out: &mut Vec<WireRegionTabs>) {
-    match node {
-        WorkspaceTreeNode::Leaf { workspace_id, session_ids, pane_trees, active_tab_index } => {
-            let tabs = session_ids
-                .iter()
-                .enumerate()
-                .filter_map(|(index, session_id)| {
-                    wire_tab_pane_tree(session_ids, pane_trees, index)
-                        .map(|tree| (*session_id, tree))
-                })
-                .collect::<Vec<_>>();
-            let index = (*active_tab_index).min(tabs.len().saturating_sub(1));
-            let active = tabs.get(index).map(|(active, _)| *active);
-            if let Some(active) = active {
-                out.push((*workspace_id, tabs, active));
-            }
-        }
-        WorkspaceTreeNode::Split { first, second, .. } => {
-            wire_leaf_display_tabs(first, out);
-            wire_leaf_display_tabs(second, out);
-        }
-    }
+/// right. Inactive trees remain dormant until their strip tab is selected. A
+/// leaf with no tabs has no active tab and is left out.
+fn wire_leaf_display_tabs(node: &WorkspaceTreeNode) -> Vec<WireRegionTabs> {
+    node.leaves()
+        .into_iter()
+        .filter_map(|leaf| {
+            let active = leaf.active_tab()?;
+            let tabs = leaf.tabs().map(|tab| (tab.session_id, tab.display_tree())).collect();
+            Some((leaf.workspace_id(), tabs, active))
+        })
+        .collect()
 }
 
 /// Sessions that occur only inside a pane tree, paired with their workspace.
@@ -2152,15 +2105,11 @@ fn wire_leaf_display_tabs(node: &WorkspaceTreeNode, out: &mut Vec<WireRegionTabs
 /// rather than to the strip.
 #[must_use]
 pub fn wire_tree_pane_sessions(node: &WorkspaceTreeNode) -> Vec<(SessionId, WorkspaceId)> {
-    let mut leaves = Vec::new();
-    wire_leaf_display_tabs(node, &mut leaves);
     let mut panes = Vec::new();
-    for (workspace_id, tabs, _) in leaves {
+    for (workspace_id, tabs, _) in wire_leaf_display_tabs(node) {
         for (tab, tree) in tabs {
-            let mut sessions = Vec::new();
-            collect_pane_sessions(&tree, &mut sessions);
             panes.extend(
-                sessions
+                tree.sessions()
                     .into_iter()
                     .filter(|session_id| *session_id != tab)
                     .map(|session_id| (session_id, workspace_id)),
@@ -2170,103 +2119,47 @@ pub fn wire_tree_pane_sessions(node: &WorkspaceTreeNode) -> Vec<(SessionId, Work
     panes
 }
 
-fn collect_pane_sessions(node: &PaneTreeNode, out: &mut Vec<SessionId>) {
-    match node {
-        PaneTreeNode::Leaf { session_id } => out.push(*session_id),
-        PaneTreeNode::Split { first, second, .. } => {
-            collect_pane_sessions(first, out);
-            collect_pane_sessions(second, out);
-        }
-    }
-}
-
-/// Drop dead sessions from one persisted pane split. A split with one dead
-/// side collapses to the survivor — the same rule [`pane_node_to_wire`]
-/// applies to panes without sessions — and a fully dead subtree prunes to
-/// `None`.
-fn prune_pane_node(node: &PaneTreeNode, live: &HashSet<SessionId>) -> Option<PaneTreeNode> {
-    match node {
-        PaneTreeNode::Leaf { session_id } => {
-            live.contains(session_id).then_some(PaneTreeNode::Leaf { session_id: *session_id })
-        }
-        PaneTreeNode::Split { direction, ratio, first, second } => {
-            let first = prune_pane_node(first, live);
-            let second = prune_pane_node(second, live);
-            match (first, second) {
-                (Some(first), Some(second)) => Some(PaneTreeNode::Split {
-                    direction: *direction,
-                    ratio: *ratio,
-                    first: Box::new(first),
-                    second: Box::new(second),
-                }),
-                (Some(only), None) | (None, Some(only)) => Some(only),
-                (None, None) => None,
-            }
-        }
-    }
-}
-
 /// Drop dead sessions, emptied tabs, and emptied workspaces from a persisted
 /// workspace tree.
 ///
-/// Mirrors [`prune_pane_node`]'s collapse rule one level up: a workspace
-/// split with one emptied side collapses to the survivor, and a tree that
-/// prunes away entirely yields `None`. A surviving leaf keeps its displayed
-/// tab when that tab survives, else falls back to its first surviving tab.
+/// The collapse rule is the wire tree's own
+/// ([`WorkspaceTreeNode::filter_map_leaves`], and
+/// [`PaneTreeNode::retain_sessions`] one level down): a split with one
+/// emptied side collapses to the survivor, and a tree that prunes away
+/// entirely yields `None`.
 fn prune_workspace_node(
     node: &WorkspaceTreeNode,
     live: &HashSet<SessionId>,
 ) -> Option<WorkspaceTreeNode> {
-    match node {
-        WorkspaceTreeNode::Leaf { workspace_id, session_ids, pane_trees, active_tab_index } => {
-            let mut kept_sessions = Vec::new();
-            let mut kept_trees = Vec::new();
-            let mut kept_active = 0;
-            for (index, &session_id) in session_ids.iter().enumerate() {
-                let Some(tab) = wire_tab_pane_tree(session_ids, pane_trees, index) else {
-                    continue;
-                };
-                let Some(kept) = prune_pane_node(&tab, live) else { continue };
-                if index == *active_tab_index {
-                    kept_active = kept_sessions.len();
-                }
-                // A live tab's identity is its `session_ids` entry, not the
-                // split tree's leftmost pane. Replacing an active split tab
-                // with `first_session` shifts its pane tree and active index
-                // on reconnect (and would make a tear-out re-report a
-                // different tree than the server committed).
-                kept_sessions.push(if live.contains(&session_id) {
-                    session_id
-                } else {
-                    first_session(&kept)
-                });
-                kept_trees.push(match kept {
-                    PaneTreeNode::Leaf { .. } => None,
-                    split @ PaneTreeNode::Split { .. } => Some(split),
-                });
-            }
-            (!kept_sessions.is_empty()).then_some(WorkspaceTreeNode::Leaf {
-                workspace_id: *workspace_id,
-                session_ids: kept_sessions,
-                pane_trees: kept_trees,
-                active_tab_index: kept_active,
-            })
+    node.filter_map_leaves(|leaf| prune_workspace_leaf(leaf, live))
+}
+
+/// One leaf with its dead sessions and emptied tabs dropped, or `None` when no
+/// tab is left. A surviving leaf keeps its displayed tab when that tab
+/// survives, else falls back to its first surviving tab.
+fn prune_workspace_leaf(
+    leaf: WorkspaceLeaf<'_>,
+    live: &HashSet<SessionId>,
+) -> Option<WorkspaceTreeNode> {
+    let mut kept = Vec::new();
+    let mut kept_active = 0;
+    for (index, tab) in leaf.tabs().enumerate() {
+        let Some(tree) = tab.display_tree().retain_sessions(|id| live.contains(&id)) else {
+            continue;
+        };
+        if index == leaf.reported_active_index() {
+            kept_active = kept.len();
         }
-        WorkspaceTreeNode::Split { direction, ratio, first, second } => {
-            let first = prune_workspace_node(first, live);
-            let second = prune_workspace_node(second, live);
-            match (first, second) {
-                (Some(first), Some(second)) => Some(WorkspaceTreeNode::Split {
-                    direction: *direction,
-                    ratio: *ratio,
-                    first: Box::new(first),
-                    second: Box::new(second),
-                }),
-                (Some(only), None) | (None, Some(only)) => Some(only),
-                (None, None) => None,
-            }
-        }
+        // A live tab's identity is its `session_ids` entry, not the split
+        // tree's leftmost pane. Replacing an active split tab with the first
+        // pane's session shifts its pane tree and active index on reconnect
+        // (and would make a tear-out re-report a different tree than the
+        // server committed).
+        let session_id =
+            if live.contains(&tab.session_id) { tab.session_id } else { tree.first_session() };
+        kept.push((session_id, Some(tree)));
     }
+    (!kept.is_empty()).then(|| WorkspaceTreeNode::leaf_of(leaf.workspace_id(), kept, kept_active))
 }
 
 #[cfg(test)]
@@ -2775,7 +2668,12 @@ mod tests {
         assert_eq!(carried.session_ids, [first, second, third]);
         assert_eq!(carried.active_tab_index, 2);
         assert_eq!(
-            wire_tab_pane_tree(&carried.session_ids, &carried.pane_trees, carried.active_tab_index),
+            scribe_common::workspace_tree::WireTab::at(
+                &carried.session_ids,
+                &carried.pane_trees,
+                carried.active_tab_index
+            )
+            .map(|tab| tab.display_tree()),
             Some(split),
             "the report round-trips back to the same split"
         );

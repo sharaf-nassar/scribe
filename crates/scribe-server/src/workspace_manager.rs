@@ -8,7 +8,6 @@ use scribe_common::ids::{SessionId, WindowId, WorkspaceId};
 use scribe_common::protocol::{
     LayoutDirection, PaneTreeNode, ServerMessage, WorkspaceMoveOperation, WorkspaceMoveRefusal,
     WorkspaceTransferRefusal, WorkspaceTreeEdge, WorkspaceTreeError, WorkspaceTreeNode,
-    active_tab_index_after_departure, workspace_tree_contains,
 };
 
 use serde::{Deserialize, Serialize};
@@ -596,19 +595,8 @@ impl WorkspaceManager {
         node: &WorkspaceTreeNode,
         workspace_id: WorkspaceId,
     ) -> Option<(&[SessionId], usize)> {
-        match node {
-            WorkspaceTreeNode::Leaf {
-                workspace_id: leaf_id,
-                session_ids,
-                active_tab_index,
-                ..
-            } if *leaf_id == workspace_id => Some((session_ids, *active_tab_index)),
-            WorkspaceTreeNode::Leaf { .. } => None,
-            WorkspaceTreeNode::Split { first, second, .. } => {
-                Self::workspace_leaf_tabs(first, workspace_id)
-                    .or_else(|| Self::workspace_leaf_tabs(second, workspace_id))
-            }
-        }
+        let leaf = node.leaf(workspace_id)?;
+        Some((leaf.session_ids(), leaf.reported_active_index()))
     }
 
     // ── Workspace move (existing destination window) ────────────────
@@ -858,115 +846,51 @@ impl WorkspaceManager {
         ))
     }
 
+    /// Take a tab and its pane subtree out of the first leaf naming
+    /// `workspace_id`. The wire tree's own accessor keeps the leaf's lists
+    /// parallel, moves its active index, and names every session that goes
+    /// with the tab.
     fn take_tab_subtree(
         node: &mut WorkspaceTreeNode,
         workspace_id: WorkspaceId,
         tab_session_id: SessionId,
     ) -> Result<MovedTabSubtree, WorkspaceMoveRefusal> {
-        match node {
-            WorkspaceTreeNode::Leaf {
-                workspace_id: leaf_id,
-                session_ids,
-                pane_trees,
-                active_tab_index,
-            } if *leaf_id == workspace_id => {
-                let index = session_ids
-                    .iter()
-                    .position(|session_id| *session_id == tab_session_id)
-                    .ok_or(WorkspaceMoveRefusal::NotWorkspaceOwner)?;
-                pane_trees.resize(session_ids.len(), None);
-                let previously_active_index = *active_tab_index;
-                session_ids.remove(index);
-                let pane_tree = pane_trees.remove(index);
-                *active_tab_index = active_tab_index_after_departure(
-                    session_ids.len(),
-                    index,
-                    previously_active_index,
-                );
-                let mut sessions = Vec::new();
-                if let Some(tree) = pane_tree.as_ref() {
-                    Self::collect_pane_sessions(tree, &mut sessions);
-                }
-                if !sessions.contains(&tab_session_id) {
-                    sessions.insert(0, tab_session_id);
-                }
-                Ok(MovedTabSubtree { tab_session_id, pane_tree, sessions })
-            }
-            WorkspaceTreeNode::Split { first, second, .. } => {
-                if workspace_tree_contains(first, workspace_id) {
-                    Self::take_tab_subtree(first, workspace_id, tab_session_id)
-                } else {
-                    Self::take_tab_subtree(second, workspace_id, tab_session_id)
-                }
-            }
-            WorkspaceTreeNode::Leaf { .. } => Err(WorkspaceMoveRefusal::NotWorkspaceOwner),
-        }
+        let taken = node
+            .leaf_mut(workspace_id)
+            .and_then(|mut leaf| leaf.take_tab(tab_session_id))
+            .ok_or(WorkspaceMoveRefusal::NotWorkspaceOwner)?;
+        Ok(MovedTabSubtree {
+            tab_session_id: taken.session_id,
+            pane_tree: taken.pane_tree,
+            sessions: taken.sessions,
+        })
     }
 
+    /// Insert a moved tab into the first leaf naming `workspace_id`.
+    ///
+    /// The moved tab always becomes the destination's active tab (same-window
+    /// and cross-window alike).
     fn insert_tab_subtree(
         node: &mut WorkspaceTreeNode,
         workspace_id: WorkspaceId,
         target_index: usize,
         moved: MovedTabSubtree,
     ) -> Result<(), WorkspaceMoveRefusal> {
-        match node {
-            WorkspaceTreeNode::Leaf {
-                workspace_id: leaf_id,
-                session_ids,
-                pane_trees,
-                active_tab_index,
-            } if *leaf_id == workspace_id => {
-                if target_index > session_ids.len() {
-                    return Err(WorkspaceMoveRefusal::TargetWorkspaceUnavailable);
-                }
-                pane_trees.resize(session_ids.len(), None);
-                session_ids.insert(target_index, moved.tab_session_id);
-                pane_trees.insert(target_index, moved.pane_tree);
-                // The moved tab always becomes the destination's active tab
-                // (same-window and cross-window alike).
-                *active_tab_index = target_index;
-                Ok(())
-            }
-            WorkspaceTreeNode::Split { first, second, .. } => {
-                if workspace_tree_contains(first, workspace_id) {
-                    Self::insert_tab_subtree(first, workspace_id, target_index, moved)
-                } else {
-                    Self::insert_tab_subtree(second, workspace_id, target_index, moved)
-                }
-            }
-            WorkspaceTreeNode::Leaf { .. } => Err(WorkspaceMoveRefusal::TargetWorkspaceUnavailable),
-        }
+        let inserted = node.leaf_mut(workspace_id).is_some_and(|mut leaf| {
+            leaf.insert_tab(target_index, moved.tab_session_id, moved.pane_tree)
+        });
+        if inserted { Ok(()) } else { Err(WorkspaceMoveRefusal::TargetWorkspaceUnavailable) }
     }
 
     /// Whether any leaf naming this workspace has no sessions left.
     ///
-    /// Any-match like [`workspace_tree_contains`], which existence checks
-    /// delegate to: a duplicate leaf earlier in the walk cannot hide a later
-    /// empty one.
+    /// Any-match like [`scribe_common::protocol::workspace_tree_contains`], which
+    /// existence checks delegate to: a duplicate leaf earlier in the walk
+    /// cannot hide a later empty one.
     fn workspace_leaf_is_empty(node: &WorkspaceTreeNode, workspace_id: WorkspaceId) -> bool {
-        match node {
-            WorkspaceTreeNode::Leaf { workspace_id: leaf_id, session_ids, .. } => {
-                *leaf_id == workspace_id && session_ids.is_empty()
-            }
-            WorkspaceTreeNode::Split { first, second, .. } => {
-                Self::workspace_leaf_is_empty(first, workspace_id)
-                    || Self::workspace_leaf_is_empty(second, workspace_id)
-            }
-        }
-    }
-
-    fn collect_pane_sessions(node: &PaneTreeNode, sessions: &mut Vec<SessionId>) {
-        match node {
-            PaneTreeNode::Leaf { session_id } => {
-                if !sessions.contains(session_id) {
-                    sessions.push(*session_id);
-                }
-            }
-            PaneTreeNode::Split { first, second, .. } => {
-                Self::collect_pane_sessions(first, sessions);
-                Self::collect_pane_sessions(second, sessions);
-            }
-        }
+        node.leaves()
+            .iter()
+            .any(|leaf| leaf.workspace_id() == workspace_id && leaf.session_ids().is_empty())
     }
 
     fn move_tab_membership(
@@ -1128,7 +1052,7 @@ impl WorkspaceManager {
         // follows in workspace-stored order, workspaces in a stable id order.
         let mut candidates: Vec<SessionId> = Vec::with_capacity(window_sids.len());
         if let Some(tree) = self.window_trees.get(&window_id) {
-            collect_tree_sessions(tree, &mut candidates);
+            candidates.extend(tree.tab_sessions());
         }
         let mut workspace_ids: Vec<WorkspaceId> = self.workspaces.keys().copied().collect();
         workspace_ids.sort_by_key(|id| id.to_full_string());
@@ -1193,9 +1117,7 @@ impl WorkspaceManager {
         window_id: WindowId,
         tree: &WorkspaceTreeNode,
     ) -> bool {
-        let mut session_ids = Vec::new();
-        collect_tree_sessions(tree, &mut session_ids);
-        session_ids
+        tree.tab_sessions()
             .into_iter()
             .all(|session_id| self.window_for_session(session_id) == Some(window_id))
     }
@@ -1270,7 +1192,7 @@ impl WorkspaceManager {
     #[must_use]
     pub fn tab_for_session(&self, session_id: SessionId) -> Option<SessionId> {
         let tree = self.window_tree(self.window_for_session(session_id)?)?;
-        tree_tab_for_session(tree, session_id)
+        tree.tab_holding(session_id)
     }
 
     /// Return the window that owns a session, if any.
@@ -1533,45 +1455,6 @@ impl crate::agent_api::world::WorkspaceView for WorkspaceManager {
     }
 }
 
-/// The root session of the leaf tab that is, or holds as a pane, `session_id`.
-fn tree_tab_for_session(node: &WorkspaceTreeNode, session_id: SessionId) -> Option<SessionId> {
-    match node {
-        // `pane_trees` runs parallel to `session_ids` and may be shorter.
-        WorkspaceTreeNode::Leaf { session_ids, pane_trees, .. } => {
-            session_ids.iter().enumerate().find_map(|(index, &tab)| {
-                let in_panes = pane_trees
-                    .get(index)
-                    .and_then(Option::as_ref)
-                    .is_some_and(|panes| pane_tree_contains(panes, session_id));
-                (tab == session_id || in_panes).then_some(tab)
-            })
-        }
-        WorkspaceTreeNode::Split { first, second, .. } => tree_tab_for_session(first, session_id)
-            .or_else(|| tree_tab_for_session(second, session_id)),
-    }
-}
-
-fn pane_tree_contains(node: &PaneTreeNode, session_id: SessionId) -> bool {
-    match node {
-        PaneTreeNode::Leaf { session_id: leaf } => *leaf == session_id,
-        PaneTreeNode::Split { first, second, .. } => {
-            pane_tree_contains(first, session_id) || pane_tree_contains(second, session_id)
-        }
-    }
-}
-
-/// Every session a reported workspace tree names, in left-to-right region order
-/// and, within a region, in the client's own tab order.
-fn collect_tree_sessions(node: &WorkspaceTreeNode, out: &mut Vec<SessionId>) {
-    match node {
-        WorkspaceTreeNode::Leaf { session_ids, .. } => out.extend(session_ids.iter().copied()),
-        WorkspaceTreeNode::Split { first, second, .. } => {
-            collect_tree_sessions(first, out);
-            collect_tree_sessions(second, out);
-        }
-    }
-}
-
 // Expose the private helper for unit-testing without making it pub on the
 // main type.
 #[cfg(test)]
@@ -1595,6 +1478,8 @@ impl WorkspaceManager {
 
 #[cfg(test)]
 mod tests {
+    use scribe_common::protocol::workspace_tree_contains;
+
     use super::*;
 
     fn manager_with_roots(roots: Vec<&str>) -> WorkspaceManager {

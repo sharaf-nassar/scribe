@@ -761,7 +761,7 @@ fn node_to_tree(
                 .map(|tab| {
                     let tree = layout_node_to_pane_tree(tab.pane_layout.root(), pane_to_session);
                     // Only store split trees; single-pane tabs are represented as None.
-                    if matches!(tree, PaneTreeNode::Leaf { .. }) { None } else { Some(tree) }
+                    tree.into_stored()
                 })
                 .collect();
             WorkspaceTreeNode::Leaf {

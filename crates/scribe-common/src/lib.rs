@@ -18,3 +18,4 @@ pub mod shell;
 pub mod socket;
 pub mod terminal_images;
 pub mod theme;
+pub mod workspace_tree;
