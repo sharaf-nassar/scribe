@@ -297,3 +297,102 @@ async fn an_interrupt_key_is_taken_by_a_lane_that_is_refusing_input() {
     drop(client);
     assert!(matches!(timeout(LIMIT, task).await.unwrap().unwrap(), LoopExit::Disconnected));
 }
+
+/// Wait, bounded, for something a lane job or a handler is about to do.
+async fn until(what: &str, done: impl Fn() -> bool) {
+    timeout(LIMIT, async {
+        while !done() {
+            tokio::time::sleep(Duration::from_millis(2)).await;
+        }
+    })
+    .await
+    .unwrap_or_else(|_| panic!("timed out waiting until {what}"));
+}
+
+/// Long enough for a task that has been woken to run and queue on a lock.
+async fn let_the_loop_run() {
+    tokio::time::sleep(Duration::from_millis(50)).await;
+}
+
+/// A lane job is polled only by its connection's task, and a tokio lock is
+/// handed to the first waiter in line whether or not anyone polls it. So the
+/// task must never wait on something that can queue behind a lane job without
+/// polling the lanes too. Here the window's output fails while a `Resize` is
+/// waiting on the Term behind a paste: the loop used to stop polling the
+/// lanes and wait for the `Resize`, which waited on a paste nobody ran. The
+/// connection never ended and the session's Term stayed locked for good.
+#[tokio::test]
+async fn a_window_whose_output_fails_mid_request_still_ends_with_input_queued_ahead_of_it() {
+    let mut fixture = transfer_fixture([None, None]).await;
+    let id = fixture.left_session;
+    let mut program = program_input(&fixture, id).await;
+    let (barrier, term, images) = {
+        let sessions = fixture.server.live_sessions.read().await;
+        let handles = &sessions[&id].handles;
+        (
+            Arc::clone(&handles.input_handoff),
+            Arc::clone(&handles.term),
+            Arc::clone(&handles.terminal_images),
+        )
+    };
+    let (mut client, task) = local_loop(&fixture);
+
+    // The paste takes the barrier and the writer and queues on the Term to
+    // learn whether to bracket itself. The resize queues behind it.
+    let busy_term = term.lock().await;
+    send(&mut client, &paste(id, "pasted")).await;
+    until("the paste is waiting on the Term", || barrier.try_lock().is_err()).await;
+    let_the_loop_run().await;
+    let size = TerminalSize { cols: 101, rows: 31, cell_width: 8, cell_height: 16 };
+    send(&mut client, &ClientMessage::Resize { session_id: id, size }).await;
+    until("the resize is waiting on the Term", || images.try_lock().is_err()).await;
+    let_the_loop_run().await;
+
+    // The window goes away: its socket is closed and the next frame for it
+    // fails to write.
+    let (gone, _) = tokio::io::split(unix_stream_pair().0);
+    drop(std::mem::replace(&mut fixture.client_read, gone));
+    send_error(&fixture.writer, "written to a closed window").await;
+    let_the_loop_run().await;
+
+    drop(busy_term);
+    let exit = timeout(LIMIT + input_lanes::LOCAL_DRAIN_GRACE, task).await;
+    assert!(matches!(exit, Ok(Ok(LoopExit::Disconnected))), "the connection never ended");
+    expect_bytes(&mut program, b"pasted").await;
+    assert!(term.try_lock().is_ok() && images.try_lock().is_ok(), "the session stayed locked");
+}
+
+/// The same rule at admission: checking a frame waits on the window's locks,
+/// and a lane job can be ahead in line for one of them.
+#[tokio::test]
+async fn admitting_input_does_not_wait_behind_a_lane_job_nobody_is_running() {
+    let mut fixture = transfer_fixture([None, None]).await;
+    let (first_id, second_id) = (fixture.left_session, fixture.right_session);
+    let mut first = program_input(&fixture, first_id).await;
+    let mut second = program_input(&fixture, second_id).await;
+    let (barrier, writer) = {
+        let sessions = fixture.server.live_sessions.read().await;
+        let handles = &sessions[&first_id].handles;
+        (Arc::clone(&handles.input_handoff), Arc::clone(&handles.pty_write))
+    };
+    let (mut client, task) = local_loop(&fixture);
+
+    // The first key's job is let as far as asking the attached set whether
+    // the window still has the session, and waits there. The second key's
+    // admission asks the same set and queues behind it.
+    let busy_writer = writer.lock().await;
+    send(&mut client, &key(first_id, b"one")).await;
+    until("the first key is waiting on the writer", || barrier.try_lock().is_err()).await;
+    let busy_attached = fixture.attached_ids.lock().await;
+    drop(busy_writer);
+    let_the_loop_run().await;
+    send(&mut client, &key(second_id, b"two")).await;
+    let_the_loop_run().await;
+
+    drop(busy_attached);
+    expect_bytes(&mut first, b"one").await;
+    expect_bytes(&mut second, b"two").await;
+    probe(&mut client, &mut fixture).await;
+    drop(client);
+    assert!(matches!(timeout(LIMIT, task).await.unwrap().unwrap(), LoopExit::Disconnected));
+}
