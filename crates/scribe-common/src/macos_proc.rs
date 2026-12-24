@@ -1,56 +1,53 @@
 #[cfg(target_os = "macos")]
 #[allow(unsafe_code, reason = "macOS process FFI is required for process metadata")]
 mod imp {
+    /// Read `child_pid`'s working directory from the kernel.
+    ///
+    /// The kernel fills the buffer only when it is at least as large as its
+    /// own `proc_vnodepathinfo`, and answers an error otherwise. The size and
+    /// the path's place in the struct therefore come from libc's definition
+    /// and not from numbers worked out by hand: an earlier version assumed
+    /// 2304 bytes with the path at byte 128, where the struct is 2352 bytes
+    /// with the path at 152, so every call failed.
     pub fn macos_proc_cwd(child_pid: u32) -> Option<std::path::PathBuf> {
-        use std::ffi::CStr;
         use std::mem::MaybeUninit;
         use std::os::raw::c_void;
+        use std::os::unix::ffi::OsStringExt as _;
 
-        const PROC_PIDVNODEPATHINFO: i32 = 9;
-
-        // `proc_vnodepathinfo` is 2 * `vnode_info_path` (each 1152 bytes) = 2304 bytes.
-        // `vnode_info_path` = `vnode_info` (128 bytes) + path `[c_char; 1024]`.
-        // `pvi_cdir` is the first `vnode_info_path` member; its path starts at byte 128.
-        const VIP_PATH_OFFSET: usize = 128;
-        const VNODE_INFO_PATH_SIZE: usize = 1152;
-        const PROC_VNODEPATHINFO_SIZE: usize = VNODE_INFO_PATH_SIZE * 2;
-
-        unsafe extern "C" {
-            fn proc_pidinfo(
-                pid: i32,
-                flavor: i32,
-                arg: u64,
-                buffer: *mut c_void,
-                buffersize: i32,
-            ) -> i32;
-        }
-
-        let mut buf = MaybeUninit::<[u8; PROC_VNODEPATHINFO_SIZE]>::uninit();
+        let size = i32::try_from(std::mem::size_of::<libc::proc_vnodepathinfo>()).ok()?;
+        let mut info = MaybeUninit::<libc::proc_vnodepathinfo>::zeroed();
 
         let ret = unsafe {
-            proc_pidinfo(
+            libc::proc_pidinfo(
                 i32::try_from(child_pid).ok()?,
-                PROC_PIDVNODEPATHINFO,
+                libc::PROC_PIDVNODEPATHINFO,
                 0,
-                buf.as_mut_ptr().cast::<c_void>(),
-                i32::try_from(PROC_VNODEPATHINFO_SIZE).ok()?,
+                info.as_mut_ptr().cast::<c_void>(),
+                size,
             )
         };
 
-        if ret <= 0 {
+        // `proc_pidinfo` returns the number of bytes written; a short write
+        // means the struct was not fully populated.
+        if ret != size {
             return None;
         }
 
-        let buf = unsafe { buf.assume_init() };
-        let path_bytes = buf.get(VIP_PATH_OFFSET..VNODE_INFO_PATH_SIZE)?;
-        let c_str = CStr::from_bytes_until_nul(path_bytes).ok()?;
-        let path = std::path::PathBuf::from(c_str.to_str().ok()?);
-
-        if path.as_os_str().is_empty() {
+        let info = unsafe { info.assume_init() };
+        // libc spells the kernel's `[c_char; MAXPATHLEN]` as 32 rows of 32.
+        let path: Vec<u8> = info
+            .pvi_cdir
+            .vip_path
+            .as_flattened()
+            .iter()
+            .map(|unit| u8::from_ne_bytes(unit.to_ne_bytes()))
+            .take_while(|byte| *byte != 0)
+            .collect();
+        if path.is_empty() {
             return None;
         }
 
-        Some(path)
+        Some(std::path::PathBuf::from(std::ffi::OsString::from_vec(path)))
     }
 
     /// Read `pid`'s process start time as `(seconds, microseconds)`.
@@ -197,3 +194,22 @@ mod imp {
 
 #[cfg(target_os = "macos")]
 pub use imp::{macos_proc_args, macos_proc_cwd, macos_proc_exe_path, macos_proc_start_time};
+
+#[cfg(all(test, target_os = "macos"))]
+mod tests {
+    use super::macos_proc_cwd;
+
+    /// The probe must answer for a live process. Asked about this one, it
+    /// names the directory the test runs in.
+    #[test]
+    fn the_working_directory_of_a_live_process_is_read() {
+        let expected = std::env::current_dir().unwrap().canonicalize().unwrap();
+        let probed = macos_proc_cwd(std::process::id()).expect("the kernel answered");
+        assert_eq!(probed.canonicalize().unwrap(), expected);
+    }
+
+    #[test]
+    fn a_process_that_does_not_exist_has_no_working_directory() {
+        assert_eq!(macos_proc_cwd(u32::try_from(i32::MAX).unwrap()), None);
+    }
+}
