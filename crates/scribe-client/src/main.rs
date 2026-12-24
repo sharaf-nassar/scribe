@@ -2450,6 +2450,12 @@ struct PointerState {
     /// owed a release for. Mode 1002 gates drag motion on them, and the
     /// reported Cb carries the newest of them rather than a hardcoded Left.
     reported: ForwardedButtons,
+    /// Whether some button came up while a press was still recorded as held.
+    ///
+    /// From then on a motion event's `pressed_button` says nothing about the
+    /// held button: the Wayland backend keeps one pressed-button slot and
+    /// clears it on any button's release. Cleared once nothing is held.
+    release_while_held: bool,
     /// The cell the last motion report named, for xterm's "reported only if the
     /// pointer has moved to a different character cell" de-duplication.
     report_cell: Option<(u16, u16)>,
@@ -2484,6 +2490,7 @@ impl Default for PointerState {
             clicks: MouseClickState::new(),
             drag: GridDrag::Idle,
             reported: ForwardedButtons::default(),
+            release_while_held: false,
             report_cell: None,
             prompt_hover: None,
             jump_hover: None,
@@ -12728,8 +12735,12 @@ impl TerminalView {
 
     fn move_over_grid(&mut self, event: &MouseMoveEvent, cx: &mut Context<Self>) {
         // Motion with no button down while a press is recorded as held: the
-        // release was never delivered.
-        if event.pressed_button.is_none() && self.grid_gesture_held() {
+        // release was never delivered. `pressed_button` is only believed while
+        // no other button has come up since, see `release_while_held`.
+        if event.pressed_button.is_none()
+            && self.grid_gesture_held()
+            && !self.pointer.release_while_held
+        {
             self.abandon_grid_gestures(cx);
         }
         if matches!(self.pointer.drag, GridDrag::JumpButton(_)) {
@@ -12782,9 +12793,16 @@ impl TerminalView {
     /// other wherever the button comes up, copy-on-select included.
     fn end_grid_gesture(&mut self, event: &MouseUpEvent, cx: &mut Context<Self>) {
         self.forward_mouse_release(event);
-        if event.button != MouseButton::Left {
-            return;
+        if event.button == MouseButton::Left {
+            self.end_left_gesture(cx);
         }
+        // A press still recorded after this release belongs to another button
+        // that is still down.
+        self.pointer.release_while_held = self.grid_gesture_held();
+    }
+
+    /// End the client's own gesture, which only the left button starts.
+    fn end_left_gesture(&mut self, cx: &mut Context<Self>) {
         match std::mem::replace(&mut self.pointer.drag, GridDrag::Idle) {
             GridDrag::Selecting => {
                 self.with_focused_grid(DisplayOnlyTerminal::end_selection_drag);
@@ -12804,11 +12822,14 @@ impl TerminalView {
     /// End every held gesture with no release to go by.
     ///
     /// A button-up can be lost: a compositor grab, a Wayland pointer leave
-    /// mid-drag, or the window losing the pointer to another one. Pointer
-    /// motion with no button down and a window deactivation both prove the
-    /// button is no longer held. A selection keeps what it reached but is not
-    /// copied, because the release that would have settled it was never seen.
+    /// mid-drag, or the window losing the pointer to another one. A window
+    /// deactivation proves the button is no longer held. So does pointer
+    /// motion that reports no button down, unless another button has come up
+    /// during the hold: the Wayland backend then reports none for the rest of
+    /// it. A selection keeps what it reached but is not copied, because the
+    /// release that would have settled it was never seen.
     fn abandon_grid_gestures(&mut self, cx: &mut Context<Self>) {
+        self.pointer.release_while_held = false;
         self.release_forwarded_buttons();
         match std::mem::replace(&mut self.pointer.drag, GridDrag::Idle) {
             GridDrag::Selecting => {
@@ -23753,6 +23774,58 @@ mod tests {
         });
         assert_eq!(before, [SelectionSpan { row: 0, start_col: 1, end_col: 5 }]);
         assert_eq!(after, before, "a bare pointer move extended the selection");
+    }
+
+    // @lat: [[test#GPUI Client Headless Suites#Grid pointer gestures#A second button clicked during a hold does not end it]]
+    #[gpui::test]
+    fn a_second_button_clicked_during_a_hold_does_not_end_it(cx: &mut gpui::TestAppContext) {
+        let mut backend = suspend_test_backend();
+        let (window, session) = mouse_tracking_window(cx, &backend);
+        with_view(window, cx, |view, view_cx| {
+            let cell = cell_centre(view, 3, 2);
+            // Left is forwarded and held; Middle is clicked. On Wayland every
+            // later motion reports no pressed button, though Left is down.
+            view.press_grid(&left_press(cell), view_cx);
+            assert!(view.forward_mouse_press(&button_press(MouseButton::Middle, cell)));
+            view.end_grid_gesture(&button_release(MouseButton::Middle, cell), view_cx);
+            view.move_over_grid(&pointer_move(cell_centre(view, 5, 2), None), view_cx);
+            assert_eq!(view.pointer.reported.held, [MouseButton::Left]);
+            view.end_grid_gesture(
+                &button_release(MouseButton::Left, cell_centre(view, 5, 2)),
+                view_cx,
+            );
+        });
+        // The drag goes on as a left drag and ends with the real release.
+        assert_eq!(
+            drain_key_input(&mut backend),
+            [
+                b"\x1b[<0;4;3M".to_vec(),
+                b"\x1b[<1;4;3M".to_vec(),
+                b"\x1b[<1;4;3m".to_vec(),
+                b"\x1b[<32;6;3M".to_vec(),
+                b"\x1b[<0;6;3m".to_vec(),
+            ]
+        );
+
+        // A selection drag likewise survives a right click made during it.
+        let (extended, ended) = with_view(window, cx, |view, view_cx| {
+            let pane = view.pane_for(session).unwrap();
+            pane.with_terminal(|terminal| terminal.feed_output(b"\x1b[?1002l selectable text"));
+            view.press_grid(&left_press(cell_centre(view, 1, 0)), view_cx);
+            let off_grid = left_release_off_the_grid().position;
+            view.end_grid_gesture(&button_release(MouseButton::Right, off_grid), view_cx);
+            view.move_over_grid(&pointer_move(cell_centre(view, 5, 0), None), view_cx);
+            let extended = pane.frame().unwrap().selection_spans.clone();
+            view.end_grid_gesture(
+                &button_release(MouseButton::Left, cell_centre(view, 5, 0)),
+                view_cx,
+            );
+            // With nothing held, a lost release is detected again.
+            assert!(!view.pointer.release_while_held);
+            (extended, matches!(view.pointer.drag, GridDrag::Idle))
+        });
+        assert_eq!(extended, [SelectionSpan { row: 0, start_col: 1, end_col: 5 }]);
+        assert!(ended);
     }
 
     // @lat: [[test#GPUI Client Headless Suites#Grid pointer gestures#A release with no forwarded press is not reported]]

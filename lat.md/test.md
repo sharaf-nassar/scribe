@@ -6536,6 +6536,10 @@ A press is forwarded in one pane, the focus moves to another, and the button com
 
 A forwarded press whose button-up never arrives is released by the next motion with no button down, and by a window deactivation. A selection drag in the same situation stops following the pointer.
 
+#### A second button clicked during a hold does not end it
+
+Left is forwarded and held, Middle is clicked, and the next motion reports no pressed button, as Wayland does. The drag goes on as a left drag and ends with the real release. A selection drag survives a right click the same way.
+
 #### A release with no forwarded press is not reported
 
 With mouse tracking on, the release of a click that forwarded nothing sends nothing, and neither does the release of a Shift-press selection once Shift is let go.
