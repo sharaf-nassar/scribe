@@ -5048,15 +5048,33 @@ The round trip is taken with `restore_rect` present on purpose: it serializes as
 
 ### Pinned boards round-trip
 
-A capture pins nothing itself, leaving the workspaces to the caller's [[crates/scribe-client/src/window_state.rs#WindowGeometry#with_pinned_boards]] exactly as it leaves the zoom level, and the filled-in record survives a TOML round trip.
+A capture pins nothing itself, leaving the workspaces to the caller's [[crates/scribe-client/src/window_state.rs#WindowGeometry#with_boards]] exactly as it leaves the zoom level, and the filled-in record survives a TOML round trip.
 
 The round trip is taken with `restore_rect` present for the same reason the zoom's is: the pinned list is an array, which TOML writes as a bare key, and one emitted after a table would be read back as part of it. A record written before the field existed restores with no board pinned.
 
 ### Pinned lanes round-trip
 
-A capture pins no lane itself, leaving the workspace/queue pairs to the caller's [[crates/scribe-client/src/window_state.rs#WindowGeometry#with_pinned_lanes]] exactly as it leaves the board pins, and the filled-in record survives a TOML round trip.
+A capture pins no lane itself, leaving the workspace/queue pairs to the caller's [[crates/scribe-client/src/window_state.rs#WindowGeometry#with_boards]] exactly as it leaves the board pins, and the filled-in record survives a TOML round trip.
 
 The round trip is taken with `restore_rect` present for the same reason the board pins' is: the array is a bare key, and one emitted after a table would be read back as part of it. Two distinct workspaces each carry their own queue, so a collapse into one entry would show up in the round trip. A record written before the field existed restores with no lane pinned.
+
+### Board furniture travels as one value
+
+Board pins, lane pins, non-default heights and the text scale move between the board store and the geometry record as one [[crates/scribe-client/src/window_state.rs#BoardFurniture]].
+
+`board_furniture_survives_the_geometry_record` in [[crates/scribe-client/src/beads_board.rs]] takes the furniture of a store with all four set, puts it in a record, sends the record through TOML, and restores a fresh store from what comes back: the same path the capture and both restore sites use. The restored store's furniture equals the original.
+
+### The record's keys are a file format
+
+A fully populated record is written under exactly the keys every earlier build reads, in the same order, with `restore_rect` as the one trailing table.
+
+The test pins the list by name, so grouping the board fields in memory, or any later regrouping, cannot change what is on disk without failing here.
+
+### A save replaces the record whole
+
+Saving a window's geometry goes through a temp file, fsync and rename, so the record is never rewritten in place.
+
+A second hard link to the record as first written still holds that complete record after a second save, the path holds the complete new one, and no temp file is left. Written in place, the first name would show the new bytes and, for a moment, none: a crash there left a record that does not parse, and the window came back at the default size without its zoom or board pins.
 
 ### Beads height and text scale round-trip
 

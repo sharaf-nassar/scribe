@@ -25,6 +25,7 @@ use crate::fonts::TERMINAL_FONT_FAMILY;
 use crate::layout::Rect;
 use crate::opacity::surface;
 use crate::restore_replay::round_positive_f32_to_u16;
+use crate::window_state::BoardFurniture;
 use scribe_common::ids::{SessionId, WorkspaceId};
 use scribe_common::protocol::{
     BeadsBoardItem, BeadsBoardSnapshot, BeadsBoardState, BeadsEpicGraph, BeadsEpicGraphOutcome,
@@ -1169,6 +1170,27 @@ impl BeadsBoards {
     pub fn toggle_pin(&mut self, workspace_id: WorkspaceId) {
         let board = self.workspaces.entry(workspace_id).or_default();
         board.pinned = !board.pinned;
+    }
+
+    /// Everything this window's boards keep across a restart, for the
+    /// geometry record. Each list is in a stable order, so the record changes
+    /// only when the furniture does.
+    pub fn furniture(&self) -> BoardFurniture {
+        BoardFurniture {
+            pinned: self.pinned(),
+            lane_pinned: self.lane_pinned(),
+            heights: self.heights(),
+            text_scale_steps: self.text_scale_steps(),
+        }
+    }
+
+    /// Take the furniture a previous run of this window left in its geometry
+    /// record. Pins and heights wait for their region to appear.
+    pub fn restore(&mut self, furniture: &BoardFurniture) {
+        self.restore_pins(furniture.pinned.iter().copied());
+        self.restore_lane_pins(furniture.lane_pinned.iter().copied());
+        self.restore_heights(furniture.heights.iter().copied());
+        self.restore_text_scale_steps(furniture.text_scale_steps);
     }
 
     /// Every pinned board, in a stable order so a caller comparing this
@@ -5218,6 +5240,38 @@ mod tests {
         );
         assert!((restored.height(workspace) - height).abs() < f32::EPSILON);
         assert!((restored.text_scale() - 1.6).abs() < f32::EPSILON);
+    }
+
+    /// The same restart through the geometry record, the way both restore
+    /// sites take it: the store's furniture into the record, the record through
+    /// its file format, and the furniture read back into a fresh store.
+    // @lat: [[test#Window geometry compat#Board furniture travels as one value]]
+    #[test]
+    fn board_furniture_survives_the_geometry_record() {
+        use crate::window_state::WindowGeometry;
+
+        let workspace = WorkspaceId::new();
+        let mut before = BeadsBoards::default();
+        before.toggle_pin(workspace);
+        before.pin_lane(workspace, BeadsIssueQueue::Done);
+        before.start_resize(workspace, 100.0);
+        before.resize_to(163.0, 600.0);
+        before.adjust_text_scale(6);
+        let furniture = before.furniture();
+        assert_eq!(furniture.pinned, vec![workspace]);
+        assert_eq!(furniture.lane_pinned, vec![(workspace, BeadsIssueQueue::Done)]);
+        assert_eq!(furniture.heights.len(), 1);
+        assert_eq!(furniture.text_scale_steps, 6);
+
+        let record = WindowGeometry::default().with_boards(furniture.clone());
+        let text = toml::to_string_pretty(&record).expect("serialize");
+        let read: WindowGeometry = toml::from_str(&text).expect("parse");
+        assert_eq!(read.boards(), furniture);
+
+        let mut restored = BeadsBoards::default();
+        restored.restore(&read.boards());
+        restored.retain_regions(&HashSet::from([workspace]));
+        assert_eq!(restored.furniture(), furniture, "every piece came back");
     }
 
     /// Dragging one board's bottom bar resizes that board and no other, stays
