@@ -4680,10 +4680,13 @@ impl TerminalView {
         // advanced. Taking them the other way round here would be the one
         // inversion able to deadlock a jump against a firehosed pane.
         let jumped = pane.with_terminal(|terminal| {
-            let Ok(marks) = self.shared.prompt_marks.lock() else {
+            let Ok(mut marks) = self.shared.prompt_marks.lock() else {
                 tracing::warn!("prompt-mark mutex poisoned; dropping jump");
                 return None;
             };
+            // Rows the full ring evicted since the marks were recorded have
+            // moved every absolute row; the marks follow before they are read.
+            marks.settle_evictions(session_id, terminal.evictions());
             let viewport_top_abs = terminal.viewport_top_abs();
             let total = marks.marks(session_id).len();
             let Some(target) = pick(&marks, session_id, viewport_top_abs) else {
@@ -12513,12 +12516,18 @@ impl TerminalView {
     /// another thread and the element outlives this call.
     fn scrollbar_paint(&self, session_id: SessionId) -> Option<ScrollbarPaint> {
         let state = Rc::clone(self.scrollbars.panes.get(&session_id)?);
-        let metrics = self.pane_frame(session_id)?.metrics;
+        let frame = self.pane_frame(session_id)?;
+        let metrics = frame.metrics;
+        // The ticks are placed against this frame's history, so the marks are
+        // first moved past the rows the grid had evicted when it was captured.
         let marks = self
             .shared
             .prompt_marks
             .lock()
-            .map(|marks| marks.marks(session_id).to_vec())
+            .map(|mut marks| {
+                marks.settle_evictions(session_id, frame.evictions);
+                marks.marks(session_id).to_vec()
+            })
             .unwrap_or_default();
         Some(ScrollbarPaint { state, metrics, marks, style: self.scrollbars.style })
     }
@@ -27867,8 +27876,7 @@ mod tests {
             session_lifecycle::PromptAnchor {
                 history: 5,
                 screen_lines: 3,
-                cursor_row: 0,
-                cursor_col: 0,
+                ..session_lifecycle::PromptAnchor::default()
             },
         );
         apply_scrollback_capacity(&panes, &prompt_marks, &configured(2));
@@ -28059,6 +28067,36 @@ mod tests {
             pane.with_terminal(|terminal| (terminal.viewport_top_abs(), terminal.display_offset())),
             Some((12, 0))
         );
+    }
+
+    // @lat: [[client#GPUI Client Spike#Prompt Marks And Jumps#A rebuild that drops rows moves the marks]]
+    #[gpui::test]
+    fn a_rebuild_that_drops_rows_moves_the_marks(_cx: &mut gpui::TestAppContext) {
+        let session = SessionId::new();
+        let mut grids = PaneGrids::new(20, 3);
+        let pane = grids.pane(session);
+        let prompt_marks = Arc::new(Mutex::new(PromptMarks::default()));
+        let apply = |op: &PaneOp| {
+            pane.with_stream(|stream| apply_pane_op(op, session, stream, &prompt_marks))
+                .expect("pane accepts the operation");
+        };
+        let first_mark = || prompt_marks.lock().unwrap().marks(session)[0].abs_pos;
+
+        apply(&rebuild_op(&numbered_snapshot_with_history(12)));
+        apply(&PaneOp::PromptMark { kind: PromptMarkKind::PromptStart, exit_code: None });
+        let recorded = first_mark();
+        assert!(recorded >= 12, "the prompt was marked below twelve rows of history");
+
+        // The replacement holds eight fewer rows of history. The next mark the
+        // drain applies settles the stored one against the grid first.
+        apply(&rebuild_op(&numbered_snapshot_with_history(4)));
+        apply(&PaneOp::PromptMark { kind: PromptMarkKind::CommandEnd, exit_code: Some(0) });
+        assert_eq!(first_mark(), recorded - 8);
+
+        // A rebuild that drops nothing moves nothing.
+        apply(&rebuild_op(&numbered_snapshot_with_history(4)));
+        apply(&PaneOp::PromptMark { kind: PromptMarkKind::CommandStart, exit_code: None });
+        assert_eq!(first_mark(), recorded - 8);
     }
 
     #[gpui::test]

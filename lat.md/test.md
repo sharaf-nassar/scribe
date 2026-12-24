@@ -7434,6 +7434,26 @@ These are the reachability tests for : the pure modules already had unit tests, 
 
 The surviving top row is the one after the cut rather than a renumbered original, anchors below the cut shift down, anchors inside it are retired, and a trim that keeps everything the grid already holds is a no-op.
 
+### A full ring counts the rows it evicts
+
+A grid with eight rows of scrollback is fed past its capacity. It still holds eight rows, and [[crates/scribe-client/src/terminal.rs#DisplayOnlyTerminal#evictions]] reports exactly how many left the top.
+
+That holds for one frame far larger than the ring's headroom, because the frame is parsed in steps. An explicit trim is not counted, and two grids never share an id.
+
+### Marks follow their rows after the ring saturates
+
+A prompt is marked, more output fills the ring, and the stored row is shown to have drifted onto a later line. Settling the marks against the grid puts it back on the prompt's row.
+
+A second prompt lands in the same space as the first, and the first mark is retired once its row leaves the ring.
+
+### An uncountable eviction retires every mark
+
+A run of whole-screen scroll sequences fills the ring inside one parse step, so rows leave before they can be counted. The marks recorded before it are all retired.
+
+### A live drag survives output through a full ring
+
+A selection being dragged while output streams through a full ring keeps its range: the counted trim does not clear it the way an explicit trim does.
+
 ### Link lookup follows the scrolled viewport
 
 [[crates/scribe-client/src/terminal.rs#DisplayOnlyTerminal#link_at]] resolves a viewport cell onto the URL, path, or OSC 8 span painted there, and keeps answering for what is painted there *now* after the grid moves.
