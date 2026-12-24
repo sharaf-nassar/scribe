@@ -733,6 +733,8 @@ A push made after a repository is entered and before its baseline is in is repor
 
 The first test registers a repository in two steps, checks the map is free in between, pushes, sees nothing reported for four debounce periods, installs the baseline and receives the push as a same-OID generation. The second pins the registration number: a baseline taken for a registration that was released and made again is not installed into the new one, and a baseline that cannot be taken removes the entry it was for.
 
+`the_sweep_resolves_paths_before_it_takes_the_repository_map` hands a symlink to the checkout to the whole sweep, which keeps the repository, and to the half that runs under the map, which does not follow it and releases the repository.
+
 #### Git has a deadline
 
 A command returns its status and both streams however much it prints, and one past its deadline is killed with everything it started.
