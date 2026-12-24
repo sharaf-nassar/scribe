@@ -64,6 +64,9 @@ pub(super) struct LegacyInputHandles {
     pub(super) handoff: Arc<Mutex<()>>,
     pub(super) term:
         Arc<Mutex<alacritty_terminal::Term<scribe_pty::event_listener::ScribeEventListener>>>,
+    /// The PTY master, for asking the terminal its modes. Nothing is written
+    /// through it.
+    pub(super) tty: Arc<std::os::fd::OwnedFd>,
 }
 
 /// One desktop input, as its frame carried it.
