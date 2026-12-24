@@ -1458,6 +1458,22 @@ pub struct AttachAuthority {
     window_shares: WindowShares,
     workspace_manager: Arc<RwLock<WorkspaceManager>>,
     window_id: WindowId,
+    is_remote: bool,
+}
+
+/// Whether a connection of `window_id` may attach a session that `owner`
+/// owns, by ownership alone.
+///
+/// A session belongs to the window the workspace manager maps it to, and
+/// only that window's connections attach it. A session it maps to no window
+/// is an orphan: one restored by a handoff that had no window to give it. The
+/// owning machine's own clients may adopt those, which is how they come back
+/// into a window at all. A remote peer may not: an orphan came out of some
+/// window of this machine that the peer had no part in, and being reachable
+/// from any window is exactly what would let a session leave the window it
+/// was shared through.
+fn window_may_attach(owner: Option<WindowId>, window_id: WindowId, is_remote: bool) -> bool {
+    owner.map_or(!is_remote, |owner| owner == window_id)
 }
 
 impl AttachAuthority {
@@ -1466,14 +1482,15 @@ impl AttachAuthority {
             window_shares: Arc::clone(&context.server.window_shares),
             workspace_manager: Arc::clone(&context.server.workspace_manager),
             window_id: context.window_id,
+            is_remote: context.is_remote,
         }
     }
 
     /// Whether `writer` may attach `session_id` as things stand under the
     /// caller's two guards: it still belongs to its window's share
-    /// ([`share_connection_is_attached`]), and no other window owns the
-    /// session. A session the manager never mapped stays attachable, as in
-    /// [`filter_attachable_sessions`].
+    /// ([`share_connection_is_attached`]), and its window may attach the
+    /// session ([`window_may_attach`]), as [`filter_attachable_sessions`]
+    /// asked when the request arrived.
     fn permits(
         &self,
         shares: &HashMap<WindowId, WindowShare>,
@@ -1482,7 +1499,11 @@ impl AttachAuthority {
         writer: &SharedWriter,
     ) -> bool {
         shares.get(&self.window_id).is_some_and(|share| share_connection_is_attached(share, writer))
-            && workspaces.window_for_session(session_id).is_none_or(|owner| owner == self.window_id)
+            && window_may_attach(
+                workspaces.window_for_session(session_id),
+                self.window_id,
+                self.is_remote,
+            )
     }
 
     /// An authority that answers yes for `writer` and any session: a window
@@ -1496,6 +1517,7 @@ impl AttachAuthority {
             window_shares: Arc::new(RwLock::new(HashMap::from([(window_id, share)]))),
             workspace_manager: Arc::new(RwLock::new(WorkspaceManager::new(Vec::new()))),
             window_id,
+            is_remote: false,
         }
     }
 
@@ -6334,8 +6356,10 @@ async fn dispatch_session_message(msg: ClientMessage, context: &mut ClientDispat
             .await;
         }
         ClientMessage::CloseSession { session_id } => {
+            // Nothing more here. An accepted close unmaps the session itself,
+            // with everything else it tears down; a refused one must leave
+            // the session where it is, in its window.
             handle_close_session(session_id, context.server, context.writer).await;
-            context.server.workspace_manager.write().await.remove_session_from_window(session_id);
         }
         ClientMessage::Resize { session_id, size } => {
             handle_resize_message(session_id, size, context).await;
@@ -10127,11 +10151,13 @@ fn list_session_launch_id(
 fn listed_session_ids(
     sessions: &HashMap<SessionId, LiveSession>,
     wm: &WorkspaceManager,
-    window_id: WindowId,
+    (window_id, is_remote): (WindowId, bool),
 ) -> Vec<SessionId> {
     let mut ids = wm.sessions_for_window(window_id);
-    if ids.is_empty() {
+    if ids.is_empty() && !is_remote {
         // Legacy or first-time connection: include only unowned sessions.
+        // Local connections only: a peer is never offered a session that
+        // belongs to no window ([`window_may_attach`]).
         ids.extend(sessions.keys().copied().filter(|&id| wm.window_for_session(id).is_none()));
     }
     ids
@@ -10147,7 +10173,7 @@ async fn handle_list_sessions(
     let queue = writer.queue();
     let mut sessions = live_sessions.read().await;
     let mut wm = workspace_manager.read().await;
-    let mut ids = listed_session_ids(&sessions, &wm, window_id);
+    let mut ids = listed_session_ids(&sessions, &wm, (window_id, is_remote));
     let pending: Vec<_> = ids
         .iter()
         .filter_map(|&id| {
@@ -10165,7 +10191,7 @@ async fn handle_list_sessions(
         // Take one fresh snapshot and use only branches keyed to its CWDs.
         sessions = live_sessions.read().await;
         wm = workspace_manager.read().await;
-        ids = listed_session_ids(&sessions, &wm, window_id);
+        ids = listed_session_ids(&sessions, &wm, (window_id, is_remote));
     }
     let build_info = |sid: SessionId, s: &LiveSession| {
         s.meta.session_info(SessionListing {
@@ -10796,17 +10822,15 @@ async fn filter_attachable_sessions(
     let mut denied_ids = Vec::new();
 
     for (idx, &session_id) in session_ids.iter().enumerate() {
-        match wm.window_for_session(session_id) {
-            Some(owner) if owner != context.window_id => {
-                warn!(%session_id, owner = %owner, requester = %context.window_id, "AttachSessions denied for another window's session");
-                denied_ids.push(session_id);
+        let owner = wm.window_for_session(session_id);
+        if window_may_attach(owner, context.window_id, context.is_remote) {
+            allowed_ids.push(session_id);
+            if include_dimensions {
+                allowed_dimensions.push(dimensions.get(idx).copied().unwrap_or_default());
             }
-            _ => {
-                allowed_ids.push(session_id);
-                if include_dimensions {
-                    allowed_dimensions.push(dimensions.get(idx).copied().unwrap_or_default());
-                }
-            }
+        } else {
+            warn!(%session_id, ?owner, requester = %context.window_id, "AttachSessions denied for a session this window may not attach");
+            denied_ids.push(session_id);
         }
     }
     drop(wm);

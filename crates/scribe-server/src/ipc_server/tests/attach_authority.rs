@@ -130,6 +130,7 @@ async fn admitting_a_connection_that_lost_its_window_removes_its_sink() {
         window_shares: Arc::clone(&fixture.server.window_shares),
         workspace_manager: Arc::clone(&fixture.server.workspace_manager),
         window_id: fixture.source_window,
+        is_remote: true,
     };
 
     // Still a participant: admitted, and the sink stays.
@@ -440,4 +441,71 @@ async fn a_displaced_controllers_queued_attach_leaves_the_new_controllers_sink()
         "the controller lost its sink"
     );
     assert!(!has_sink(&server, id, &fixture.writer).await, "the displaced connection got a sink");
+}
+
+/// A `CloseSession` the server refuses must change nothing. The dispatcher
+/// used to drop the session's window mapping whether or not the close was
+/// accepted, so a window's controller that had not attached a session could
+/// leave it running and belonging to no window: gone from its owner's window,
+/// and attachable from any other.
+#[tokio::test]
+async fn a_refused_close_leaves_the_session_in_its_window() {
+    let fixture = transfer_fixture([None, None]).await;
+    let (server, window_id, id) =
+        (fixture.server.clone(), fixture.source_window, fixture.left_session);
+    // A peer takes the window over and attaches nothing.
+    let (peer, _peer_client) = ci_test_writer();
+    let take = HelloClaim {
+        requested_window_id: Some(window_id),
+        intent: ClaimIntent::Takeover,
+        terminal_images: TerminalImageCapabilities::default(),
+        controller: &ControllerIdentity::Remote { device_name: "peer".to_owned() },
+    };
+    assert_eq!(handle_client_hello(take, &server, &peer).await, window_id);
+    let mut controller =
+        ClientDispatchContext { server: &server, writer: &peer, window_id, is_remote: true };
+
+    dispatch_message(ClientMessage::CloseSession { session_id: id }, &mut controller).await;
+
+    assert!(server.live_sessions.read().await.contains_key(&id), "the session was closed");
+    let owner = server.workspace_manager.read().await.window_for_session(id);
+    assert_eq!(owner, Some(window_id), "a refused close took the session out of its window");
+}
+
+/// A session that belongs to no window is an orphan from this machine's own
+/// windows. The owning machine's clients are offered it and may adopt it,
+/// which is how it gets a window again. A remote peer is not offered it and
+/// may not attach it, however it names it: the peer had no part in the window
+/// it came from.
+#[tokio::test]
+async fn a_peer_is_never_offered_and_cannot_attach_a_session_no_window_owns() {
+    let (elsewhere, _elsewhere_client) = ci_test_writer();
+    let (id, live_sessions, _slaves) = live_session_with_sink(80, 24, &elsewhere).await;
+    let shares = new_window_shares();
+    let server = transfer_server_state(
+        Arc::new(RwLock::new(WorkspaceManager::new(Vec::new()))),
+        live_sessions,
+        Arc::clone(&shares),
+    );
+    let listed = |frame: ServerMessage| match frame {
+        ServerMessage::SessionList { sessions, .. } => Some(sessions.len()),
+        _ => None,
+    };
+
+    for (is_remote, offered) in [(true, 0), (false, 1)] {
+        let (writer, mut client) = ci_test_writer();
+        let window_id = WindowId::new();
+        let participant =
+            if is_remote { remote_peer(&writer) } else { Participant::local(&writer) };
+        shares.write().await.insert(window_id, WindowShare::new_single_controller(participant));
+        let mut context =
+            ClientDispatchContext { server: &server, writer: &writer, window_id, is_remote };
+
+        dispatch_message(ClientMessage::ListSessions, &mut context).await;
+        assert_eq!(next_frame_matching(&mut client, listed).await, offered, "remote={is_remote}");
+
+        handle_attach_sessions(&[id], &[], &mut context).await;
+        let attached = session_attached(&server.live_sessions, id, &writer).await;
+        assert_eq!(attached, !is_remote, "remote={is_remote}");
+    }
 }
