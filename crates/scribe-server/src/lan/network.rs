@@ -29,10 +29,7 @@
 //! (only `netdev` gateway/interface reads), so it cannot trip the macOS
 //! Location permission.
 
-use std::io::Write as _;
 use std::net::IpAddr;
-#[cfg(unix)]
-use std::os::unix::fs::{OpenOptionsExt as _, PermissionsExt as _};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -43,6 +40,8 @@ use serde::{Deserialize, Serialize};
 use scribe_common::app::current_state_dir;
 use scribe_common::protocol::TrustedNetworkInfo;
 
+use crate::lan::private_store::{self, unix_time_ms, write_toml_atomic};
+
 /// On-disk store format version. Bumped only on an incompatible layout change.
 const STORE_VERSION: u32 = 1;
 /// Marks the store as server-owned; a mismatch is rejected on load.
@@ -51,11 +50,6 @@ const STORE_OWNER: &str = "server";
 const TRUSTED_NETWORKS_FILE: &str = "lan_trusted_networks.toml";
 /// The canonical zero `MAC`, which never counts as a match anchor.
 const ZERO_MAC: &str = "00:00:00:00:00:00";
-
-#[cfg(unix)]
-const PRIVATE_DIR_MODE: u32 = 0o700;
-#[cfg(unix)]
-const PRIVATE_FILE_MODE: u32 = 0o600;
 
 /// Interval between the supervisor's looks at the network while LAN access is
 /// on. Low frequency keeps enabled-but-idle cost negligible while still
@@ -315,6 +309,15 @@ pub enum TrustedNetworksError {
     Unreadable,
 }
 
+impl From<private_store::WriteError> for TrustedNetworksError {
+    fn from(error: private_store::WriteError) -> Self {
+        match error {
+            private_store::WriteError::Io(error) => Self::Io(error),
+            private_store::WriteError::Serialize(reason) => Self::Serialize(reason),
+        }
+    }
+}
+
 /// The trusted-networks activation store. Loaded once; every mutation writes
 /// the whole document back atomically with owner-private permissions.
 pub struct TrustedNetworksStore {
@@ -340,8 +343,9 @@ impl TrustedNetworksStore {
     }
 
     /// The store kept at `path`. With no path it lives in memory and cannot
-    /// persist.
-    fn open(path: Option<PathBuf>) -> Self {
+    /// persist, which is what a test wants: no test may read or write the
+    /// trust files of whoever runs it.
+    pub(crate) fn open(path: Option<PathBuf>) -> Self {
         let (data, unreadable) = match Self::read(path.as_deref()) {
             Ok(data) => (data, false),
             Err(error) => {
@@ -456,79 +460,6 @@ impl TrustedNetworksStore {
     }
 }
 
-fn write_toml_atomic<T: Serialize>(path: &Path, value: &T) -> Result<(), TrustedNetworksError> {
-    ensure_private_parent(path)?;
-    let content = toml::to_string_pretty(value)
-        .map_err(|error| TrustedNetworksError::Serialize(error.to_string()))?;
-    let tmp_path = private_temp_path(path);
-    {
-        let mut file = create_private_file(&tmp_path)?;
-        file.write_all(content.as_bytes())?;
-        file.sync_all()?;
-    }
-    if let Err(error) = std::fs::rename(&tmp_path, path) {
-        drop(std::fs::remove_file(&tmp_path));
-        return Err(error.into());
-    }
-    set_private_file_permissions(path)?;
-    Ok(())
-}
-
-fn ensure_private_parent(path: &Path) -> Result<(), TrustedNetworksError> {
-    if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent)?;
-        set_private_dir_permissions(parent)?;
-    }
-    Ok(())
-}
-
-fn create_private_file(path: &Path) -> std::io::Result<std::fs::File> {
-    let mut options = std::fs::OpenOptions::new();
-    options.write(true).create(true).truncate(true);
-    #[cfg(unix)]
-    {
-        options.mode(PRIVATE_FILE_MODE);
-    }
-    let file = options.open(path)?;
-    set_private_file_permissions(path)?;
-    Ok(file)
-}
-
-#[cfg(unix)]
-fn set_private_dir_permissions(path: &Path) -> std::io::Result<()> {
-    std::fs::set_permissions(path, std::fs::Permissions::from_mode(PRIVATE_DIR_MODE))
-}
-
-#[cfg(not(unix))]
-fn set_private_dir_permissions(_path: &Path) -> std::io::Result<()> {
-    Ok(())
-}
-
-#[cfg(unix)]
-fn set_private_file_permissions(path: &Path) -> std::io::Result<()> {
-    std::fs::set_permissions(path, std::fs::Permissions::from_mode(PRIVATE_FILE_MODE))
-}
-
-#[cfg(not(unix))]
-fn set_private_file_permissions(_path: &Path) -> std::io::Result<()> {
-    Ok(())
-}
-
-fn private_temp_path(path: &Path) -> PathBuf {
-    let file_name =
-        path.file_name().and_then(|name| name.to_str()).unwrap_or("lan_trusted_networks");
-    path.with_file_name(format!(".{file_name}.{}.{}.tmp", std::process::id(), unix_time_ms()))
-}
-
-fn unix_time_ms() -> u64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_millis()
-        .try_into()
-        .unwrap_or(u64::MAX)
-}
-
 #[cfg(test)]
 mod tests {
     use std::time::{SystemTime, UNIX_EPOCH};
@@ -576,6 +507,14 @@ mod tests {
         assert!(!reloaded.remove("home").expect("remove an unknown network"));
         let last = TrustedNetworksStore::open(Some(path));
         assert_eq!(last.list().len(), 1);
+    }
+
+    #[test]
+    fn a_store_with_no_file_behind_it_cannot_persist() {
+        let mut store = TrustedNetworksStore::open(None);
+        let next = trusting(&store, "home");
+        assert!(matches!(store.persist(next), Err(TrustedNetworksError::NoStateDir)));
+        assert!(store.list().is_empty());
     }
 
     /// A file this build cannot read still holds the user's trusted networks.

@@ -1980,6 +1980,13 @@ impl RemoteControl {
     /// task to actually drive the listeners. Both transports start disabled with
     /// their own admission caps and empty sever registries.
     pub fn new() -> Arc<Self> {
+        Self::with_stores(TrustedDevicesStore::load(), TrustedNetworksStore::load())
+    }
+
+    /// A control handle over the given trust stores. [`new`](Self::new) loads
+    /// them from the state directory; tests pass stores with no file behind
+    /// them.
+    fn with_stores(devices: TrustedDevicesStore, networks: TrustedNetworksStore) -> Arc<Self> {
         Arc::new(Self {
             reload: tokio::sync::Notify::new(),
             sharing: std::sync::Mutex::new(SharingSnapshot::default()),
@@ -1988,10 +1995,18 @@ impl RemoteControl {
             tailnet: TransportControl::new(REMOTE_CONNECTION_CAP, REMOTE_PENDING_HANDSHAKE_CAP),
             lan: TransportControl::new(LAN_CONNECTION_CAP, LAN_PENDING_HANDSHAKE_CAP),
             pending_approvals: PendingApprovals::new(),
-            trusted_devices: Arc::new(std::sync::Mutex::new(TrustedDevicesStore::load())),
-            trusted_networks: Arc::new(std::sync::Mutex::new(TrustedNetworksStore::load())),
+            trusted_devices: Arc::new(std::sync::Mutex::new(devices)),
+            trusted_networks: Arc::new(std::sync::Mutex::new(networks)),
             lan_peer_handle: std::sync::Mutex::new(None),
         })
+    }
+
+    /// A control handle whose trust stores live in memory. Every test uses
+    /// this: [`new`](Self::new) would read the trust files of whoever runs the
+    /// tests, and an approval in a test would write to them.
+    #[cfg(test)]
+    fn in_memory() -> Arc<Self> {
+        Self::with_stores(TrustedDevicesStore::open(None), TrustedNetworksStore::open(None))
     }
 
     /// The per-transport control state for `transport`.
@@ -19747,7 +19762,7 @@ mod tests {
             release_catalog: Arc::new(Mutex::new(crate::releases::ReleaseCatalog::default())),
             release_fetcher: Arc::new(UnusedReleaseFetcher),
             env_store: Arc::new(crate::env_store::EnvStoreState::default()),
-            remote_control: RemoteControl::new(),
+            remote_control: RemoteControl::in_memory(),
             git_ref_watcher: Arc::new(GitRefWatcherControl::new(false)),
             agent_api: crate::agent_api::AgentApiState::new(
                 scribe_common::config::AgentApiConfig::default(),

@@ -194,7 +194,7 @@ async fn device_listener(fixture: &TransferFixture) -> (TcpListener, RemoteAccep
     } else {
         Transport::Lan
     };
-    let control = RemoteControl::new();
+    let control = RemoteControl::in_memory();
     control.transport_control(transport).enabled.store(true, Ordering::SeqCst);
     let accept = RemoteAccept {
         transport,
@@ -511,7 +511,7 @@ async fn attached_phone(transport: Transport) -> AttachedPhone {
     let phone_id =
         crate::lan::tls::device_id_from_cert(&CertificateDer::from(phone.certificate.clone()))
             .unwrap();
-    let control = RemoteControl::new();
+    let control = RemoteControl::in_memory();
     control.transport_control(transport).enabled.store(true, Ordering::SeqCst);
     let accept = RemoteAccept {
         transport,
@@ -589,7 +589,7 @@ async fn silent_tcp_peer_cannot_hold_a_tls_handshake_slot() {
     use rustls::pki_types::{CertificateDer, PrivatePkcs8KeyDer};
     let fixture = transfer_fixture([None, None]).await;
     let host = scribe_remote_core::client::generate_credential().unwrap();
-    let control = RemoteControl::new();
+    let control = RemoteControl::in_memory();
     let accept = RemoteAccept {
         transport: Transport::Lan,
         server: fixture.server.clone(),
@@ -661,7 +661,7 @@ async fn a_device_revoked_between_handshake_and_preamble_is_refused_at_admission
         crate::lan::tls::device_id_from_cert(&CertificateDer::from(phone.certificate.clone()))
             .unwrap();
     let pins = Arc::new(RevocablePhone { pinned: true.into(), asked: 0.into() });
-    let control = RemoteControl::new();
+    let control = RemoteControl::in_memory();
     control.transport_control(Transport::Lan).enabled.store(true, Ordering::SeqCst);
     let accept = RemoteAccept {
         transport: Transport::Lan,
@@ -1248,4 +1248,30 @@ async fn cleared(client: &mut tokio::net::UnixStream, repo: &Path) -> String {
     };
     assert_eq!(repo_root, repo);
     head_sha
+}
+
+/// No test may read or write the trust files of whoever runs it: the control
+/// handle every fixture builds has no file behind either store, so an
+/// approval in a test is refused instead of reaching the state directory.
+#[tokio::test]
+async fn the_fixture_trust_stores_have_no_file_behind_them() {
+    let fixture = transfer_fixture([None, None]).await;
+    for control in [Arc::clone(&fixture.server.remote_control), RemoteControl::in_memory()] {
+        let request = crate::lan::trust::ApprovalRequest {
+            device_id: [7; 32],
+            cert_der: vec![7; 4],
+            device_name: "Phone".to_owned(),
+            network_label: String::new(),
+            network_id: None,
+            name_collision: false,
+        };
+        let refused = control.trusted_devices.lock().unwrap().approve(&request);
+        assert!(
+            matches!(refused, Err(crate::lan::trust::TrustedDevicesError::NoStateDir)),
+            "{refused:?}"
+        );
+        assert!(control.list_trusted_devices().is_empty());
+        let (networks, current_trusted) = control.trusted_networks_snapshot().await;
+        assert!(networks.is_empty() && !current_trusted);
+    }
 }
