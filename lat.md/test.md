@@ -987,6 +987,26 @@ The two-process model keeps the server connection alive across many short-lived 
 
 Two exit codes distinguish failure kinds.  has two variants: `TestFailure` (exit 1) for assertion mismatches, and `InfraError` (exit 2) for socket, spawn, or timeout problems.
 
+## In-Process Probes Under cargo test
+
+`crates/scribe-test/tests/probes.rs` runs each of the eighteen in-process `scribe-test` probes as its own process, with the arguments its `tests/e2e` wrapper script uses, so `just test` and the Quality workflow cover them.
+
+The probes drive production seams with no server, socket or display, but they are subcommands of a binary, so `cargo test` never reached them: only the Docker func image and the manually dispatched macOS workflow did, and neither `just e2e` nor any CI job names the wrapper scripts. Each test gives its probe a scratch directory under the system temp dir, a cleared environment, and `HOME`, every XDG directory and `TMPDIR` pointed into that scratch, then requires exit 0 and a non-empty evidence file. So the settings probe writes its `config.toml` there and never into the config of whoever runs the tests.
+
+The probes stay separate processes because the decode scheduler and the image policy are process-wide `OnceLock`s, and a mutex runs them one at a time because several carry wall-clock budgets tuned for a probe running alone. All eighteen take six to eleven seconds in a debug build. The cost is one more build per platform: `cargo test` now also compiles and links the non-test `scribe-test` binary, about 25 seconds on four cores once its dependencies are built. The shell wrappers remain the entry points that publish evidence under `test-output/` for [[test#Test Harness#Terminal Image Release Gate]].
+
+### Golden wire fixture matches the encoder
+
+`golden_wire_fixture_matches_the_encoder` runs `terminal-image-ipc` against `tests/e2e/fixtures/terminal-images/ipc.json` on every platform, so a wire change that leaves the golden bytes behind fails `cargo test`.
+
+`ipc_fixtures::verify` fails on a `remote_protocol_version` mismatch or on any byte of drift in the named MessagePack records. Nothing automatic ran it before, which is how the fixture stayed stale from 2026-10-30 to 2026-12-19 across at least three commits that changed the wire (two local-handshake fields and the remote protocol version). After an intended wire change, set the fixture's version if it moved, run the probe with `--dump`, and copy the `messagepack_hex` map it writes into the fixture.
+
+### Every probe passes as its wrapper runs it
+
+The other seventeen probes run on Linux, one `#[test]` each, and are `#[ignore]`d on other platforms until an automatic run has shown them green there.
+
+They are accounting, client replay, client scene, convergence, framing, handoff, Kitty decode, mutations, observer parity, replay, replies and sharing, scheduler, server state, settings, Sixel decoder, state seam and transfer lifecycle. Nothing in them is Linux-specific and `tests/native-macos/terminal-images-metal.sh` runs the same set natively, but only from the manual workflow; `cargo test -p scribe-test -- --ignored` runs them anywhere. The settings test also repeats its wrapper's check that the run log carries no image payload bytes. `terminal-image-contract.sh` is a Python check rather than a probe and is not covered here.
+
 ## Terminal Image Client Scene
 
 The functional harness applies owned fixtures directly to the production client CPU scene without touching a host Scribe process.
