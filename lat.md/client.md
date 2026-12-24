@@ -1682,6 +1682,17 @@ a cached render does not invalidate that cache when notified, which is why
 the refresh convention, not the editor's own `cx.notify`, is the load-bearing
 edge here.
 
+Both diffs rest on one rule: paint reads only diffed inputs. Each
+`same_inputs` destructures its input struct without `..`, so a new paint
+input does not compile until it is compared or explicitly left out. The
+panel's unfolded pick row and expanded comments live in the store rather
+than in the panel record, so
+[[crates/scribe-client/src/beads_panel.rs#BeadsPanels#disclosure]] copies
+them out as an input too. They used to be read from the store at paint time,
+which left one hole: a detail re-read that folds the pick row but changes
+nothing else arrives on the reader thread, earns no uncached frame, and
+left the row painted open.
+
 ### Board interaction and issue detail
 
 Board gestures, detail loading, and read-only panel rendering share the Beads state but do not weaken the guarded write boundary above.
@@ -2494,7 +2505,7 @@ Tab and Shift+Tab auto-scroll the landed node into view (A3-I6). [[crates/scribe
 
 Pin, height, lane pin, and text scale all live outside `FlowView`, so a round trip through Flow and back leaves the strip exactly as the reader left it. A2 has no scroll state or axis: whole-row clipping, ellipsis, and the overflow cue are its A2-R1 overflow contract. Below the fixed 197px Flow module height the same workspace paints A2; growing the stored board height back restores the still-frozen Flow. Board pins, lane pins, non-default heights, and text scale also round-trip through the window geometry record, while transient drawers and Flow state die with the window. Two regions side by side each enter, leave, pin, and resize on their own; text scale is intentionally window-wide.
 
-Painting reads the graph as owned data, never through the store. [[crates/scribe-client/src/main.rs#TerminalView#render_beads_boards]] holds the board guard across the whole render pass, so [[crates/scribe-client/src/beads_board.rs#BeadsBoards#flow_snapshot]] copies the graph, layout, cursor, offset, trace, and live ids out under that guard and hands them to the strip on `BeadsBoardRender`. A strip that looked itself up would take the same non-reentrant `Mutex` a second time on the same thread and hang the board — and because the lookup would precede the is-this-Flow test, it would blank lanes too, not just Flow. Event closures still hold the `Arc` and still lock, which is correct: they run from callbacks after the render guard is dropped.
+Painting reads the graph as owned data, never through the store. [[crates/scribe-client/src/main.rs#TerminalView#render_beads_boards]] takes the board guard once per board while it assembles that strip's inputs, so [[crates/scribe-client/src/beads_board.rs#BeadsBoards#flow_snapshot]] copies the graph, layout, cursor, offset, trace, and live ids out under that guard and hands them to the strip on `BeadsBoardRender`. The guard is released before the cached strip renders, so a strip that looked itself up would not deadlock; it would read a value the cache diff never sees and keep replaying it stale. Event closures still hold the `Arc` and still lock, which is correct: they write, and each asks for its own frame.
 
 ### Retargeting the panel from a Flow node
 

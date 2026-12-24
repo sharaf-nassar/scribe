@@ -374,11 +374,11 @@ impl BeadsBoards {
 
     /// Copy out everything painting this workspace's Flow strip needs.
     ///
-    /// Takes `&self` so the caller can read it through the guard it is already
-    /// holding for the rest of the render pass. The strip cannot look this up
-    /// for itself: painting happens inside that guard, and `Mutex` is not
-    /// reentrant, so a second lock would deadlock every board — lanes
-    /// included, since the lookup would precede the is-this-Flow test.
+    /// Takes `&self` so the caller can read it through the guard it already
+    /// holds while it assembles the strip's inputs. The strip must not look
+    /// this up for itself: it is a cached view that repaints only when the
+    /// inputs [`BoardStrip::same_inputs`] diffs have changed, so a value read
+    /// from the store at paint time would go stale without anything noticing.
     pub fn flow_snapshot(&self, workspace_id: WorkspaceId) -> Option<FlowStripSnapshot> {
         let flow = self.flow(workspace_id)?;
         Some(FlowStripSnapshot {
@@ -535,8 +535,8 @@ impl BeadsBoards {
     }
 
     /// Every lane's scroll offset for `workspace_id`, for the frame painting
-    /// it (A2-I7). Read through the guard the render pass already holds, the
-    /// way `flow_snapshot` is.
+    /// it (A2-I7). Read by the caller as a strip input, the way
+    /// `flow_snapshot` is.
     #[must_use]
     pub fn lane_scroll(&self, workspace_id: WorkspaceId) -> LaneScroll {
         self.lane_scroll.get(&workspace_id).copied().unwrap_or_default()
@@ -1929,8 +1929,8 @@ pub struct BeadsBoardRender {
     pub rail: RailState,
     /// How far each of this board's five lanes is wheeled down its own rows
     /// (A2-I7), read under that same guard. An input rather than a paint-time
-    /// lookup for the same reason `rail` and `flow` are: the strip paints
-    /// inside the guard and cannot retake a non-reentrant lock.
+    /// lookup for the same reason `rail` and `flow` are: the cached strip
+    /// repaints only when a diffed input changes.
     pub lane_scroll: LaneScroll,
     /// Stable Tab stops for Blocked's and Done's own collapsible-lane
     /// control, held by the view across frames the same way
@@ -1965,8 +1965,9 @@ pub struct BeadsBoardRender {
     /// `None` when the strip is painting lanes.
     ///
     /// Read by the caller under the guard it already holds rather than looked
-    /// up here: painting runs inside that guard, so a second lock on the same
-    /// non-reentrant mutex would deadlock the board rather than fail.
+    /// up here: the strip paints later, from its cache, and
+    /// [`BoardStrip::same_inputs`] can only invalidate that cache for a
+    /// change it is handed.
     pub flow: Option<FlowStripSnapshot>,
 }
 
@@ -1988,6 +1989,11 @@ pub struct BeadsBoardRender {
 /// — server-pushed snapshots, flow graphs, geometry, palette, focus-handle
 /// churn — flows through the root's per-frame [`BoardStrip::same_inputs`]
 /// diff, which notifies this entity only on a real change.
+///
+/// The second edge only works if paint reads nothing but those diffed
+/// inputs. The strip renders after the root has let go of the board store,
+/// so a paint-time store read would not deadlock; it would silently escape
+/// the diff and replay stale until some unrelated repaint.
 pub struct BoardStrip {
     pub name: String,
     pub state: Option<BeadsBoardState>,
@@ -2010,26 +2016,48 @@ impl BoardStrip {
         state: Option<&BeadsBoardState>,
         wiring: &BeadsBoardRender,
     ) -> bool {
-        let ours = &self.wiring;
+        // Destructured without `..` on purpose: a field added to
+        // `BeadsBoardRender` does not compile here until it is compared or
+        // explicitly left out, so paint cannot gain an input this diff does
+        // not see.
+        let BeadsBoardRender {
+            rect,
+            overlay,
+            hover_state: _,
+            panel_state: _,
+            workspace_id,
+            card_drag,
+            key_move,
+            rail,
+            lane_scroll,
+            blocked_tab_focus,
+            done_tab_focus,
+            row_focus,
+            scale,
+            colors,
+            flow_controls,
+            flow_band,
+            flow,
+        } = &self.wiring;
         self.name == name
             && self.state.as_ref() == state
-            && ours.rect == wiring.rect
-            && ours.overlay == wiring.overlay
-            && ours.workspace_id == wiring.workspace_id
-            && ours.card_drag == wiring.card_drag
-            && ours.key_move == wiring.key_move
-            && ours.rail == wiring.rail
-            && ours.lane_scroll == wiring.lane_scroll
-            && ours.blocked_tab_focus == wiring.blocked_tab_focus
-            && ours.done_tab_focus == wiring.done_tab_focus
-            && ours.row_focus == wiring.row_focus
+            && *rect == wiring.rect
+            && *overlay == wiring.overlay
+            && *workspace_id == wiring.workspace_id
+            && *card_drag == wiring.card_drag
+            && *key_move == wiring.key_move
+            && *rail == wiring.rail
+            && *lane_scroll == wiring.lane_scroll
+            && *blocked_tab_focus == wiring.blocked_tab_focus
+            && *done_tab_focus == wiring.done_tab_focus
+            && *row_focus == wiring.row_focus
             // Exact-bits is the right cache test: any scale change repaints,
             // and equal bits paint equal strips.
-            && ours.scale.to_bits() == wiring.scale.to_bits()
-            && ours.colors == wiring.colors
-            && same_flow_controls(&ours.flow_controls, &wiring.flow_controls)
-            && same_flow_band(ours, wiring)
-            && ours.flow == wiring.flow
+            && scale.to_bits() == wiring.scale.to_bits()
+            && *colors == wiring.colors
+            && same_flow_controls(flow_controls, &wiring.flow_controls)
+            && same_flow_band(flow_band, wiring)
+            && *flow == wiring.flow
     }
 }
 
@@ -2041,10 +2069,11 @@ impl BoardStrip {
 /// the handles come from the root's retained per-workspace map, so identity
 /// is meaningful. `on_exit` is rebuilt every call and stays out of the diff:
 /// its behaviour is fixed by the workspace id and store handle, both stable.
-fn same_flow_band(ours: &BeadsBoardRender, theirs: &BeadsBoardRender) -> bool {
+fn same_flow_band(ours: &FlowBandControl, theirs: &BeadsBoardRender) -> bool {
+    let FlowBandControl { back_focus, lanes_focus, on_exit: _ } = ours;
     theirs.flow.is_none()
-        || (ours.flow_band.back_focus == theirs.flow_band.back_focus
-            && ours.flow_band.lanes_focus == theirs.flow_band.lanes_focus)
+        || (*back_focus == theirs.flow_band.back_focus
+            && *lanes_focus == theirs.flow_band.lanes_focus)
 }
 
 impl gpui::Render for BoardStrip {
@@ -2080,10 +2109,11 @@ fn same_flow_controls(
 ) -> bool {
     ours.len() == theirs.len()
         && ours.iter().all(|(id, control)| {
+            let FlowNodeControl { focus, on_activate, on_hover } = control;
             theirs.get(id).is_some_and(|other| {
-                control.focus == other.focus
-                    && std::sync::Arc::ptr_eq(&control.on_activate, &other.on_activate)
-                    && std::sync::Arc::ptr_eq(&control.on_hover, &other.on_hover)
+                *focus == other.focus
+                    && std::sync::Arc::ptr_eq(on_activate, &other.on_activate)
+                    && std::sync::Arc::ptr_eq(on_hover, &other.on_hover)
             })
         })
 }
@@ -2435,8 +2465,8 @@ const FLOW_WHEEL_LINE: f32 = 20.0;
 
 /// Everything the Flow strip needs from the board around it.
 struct FlowStrip<'a> {
-    /// Wheel target only. Event closures run after the caller's guard is
-    /// dropped, so locking there is safe; locking during paint is not.
+    /// Wheel target only. Event closures lock it; paint never reads it,
+    /// because a cached strip repaints only for an input the diff was handed.
     wheel_state: &'a std::sync::Arc<std::sync::Mutex<BeadsBoards>>,
     /// `None` paints lanes. Owned rather than looked up here — see
     /// [`BeadsBoards::flow_snapshot`].

@@ -113,6 +113,20 @@ enum PanelPickRow {
     IssueType,
 }
 
+/// Which of one workspace's foldable panel parts are unfolded right now: the
+/// priority or type pick row, and the open issue's expanded comments.
+///
+/// The store owns this state and the overlay only paints it, so it is copied
+/// out by [`BeadsPanels::disclosure`] and handed to the cached overlay as an
+/// input like every other fact it paints. Opaque outside this module: a
+/// caller carries it from the store to [`PanelLayerInputs`] and compares it,
+/// nothing more.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct PanelDisclosure {
+    pick_row: Option<PanelPickRow>,
+    expanded_comments: HashSet<usize>,
+}
+
 const OPEN_VERBS: [PanelVerb; 2] = [PanelVerb::Claim, PanelVerb::CloseIssue];
 
 /// Data-derived panel shape consumed by the renderer and its build tests.
@@ -1372,6 +1386,28 @@ impl BeadsPanels {
         self.pick_rows.get(&workspace_id).copied()
     }
 
+    /// What `workspace_id`'s overlay has unfolded, for the frame painting it.
+    ///
+    /// Comments are keyed by issue, so only the ones belonging to the issue
+    /// the panel is showing are reported: the indices mean nothing against
+    /// another issue's list.
+    #[must_use]
+    pub fn disclosure(&self, workspace_id: WorkspaceId) -> PanelDisclosure {
+        let issue_id = self
+            .open
+            .get(&workspace_id)
+            .and_then(|panel| panel.detail.as_deref())
+            .map(|detail| detail.id.as_str());
+        let expanded_comments = issue_id.map_or_else(HashSet::new, |issue_id| {
+            self.expanded_comments
+                .iter()
+                .filter(|(workspace, issue, _)| *workspace == workspace_id && issue == issue_id)
+                .map(|(_, _, index)| *index)
+                .collect()
+        });
+        PanelDisclosure { pick_row: self.pick_row(workspace_id), expanded_comments }
+    }
+
     fn toggle_pick_row(&mut self, workspace_id: WorkspaceId, row: PanelPickRow) -> bool {
         if !self.can_write(workspace_id) {
             return false;
@@ -1785,15 +1821,6 @@ impl BeadsPanels {
         }
     }
 
-    pub fn comment_expanded(
-        &self,
-        workspace_id: WorkspaceId,
-        issue_id: &str,
-        index: usize,
-    ) -> bool {
-        self.expanded_comments.contains(&(workspace_id, issue_id.to_owned(), index))
-    }
-
     pub fn toggle_comment(&mut self, workspace_id: WorkspaceId, issue_id: String, index: usize) {
         let key = (workspace_id, issue_id, index);
         if !self.expanded_comments.remove(&key) {
@@ -1932,6 +1959,7 @@ pub struct BeadsPanelRender<'a> {
     pub scale: f32,
     pub colors: BeadsBoardColors,
     pub animations: AnimationSettings,
+    pub disclosure: &'a PanelDisclosure,
 }
 
 /// One workspace's issue-detail overlay as a cached GPUI view, the panel
@@ -1945,6 +1973,13 @@ pub struct BeadsPanelRender<'a> {
 /// focus, which refreshes from inside GPUI — so the live editor never
 /// depends on this cache invalidating. Everything else the panel paints is
 /// owned data diffed by [`PanelLayer::same_inputs`] on the root's frame.
+///
+/// That holds only while paint reads nothing else. The panel store is
+/// written from the IPC reader thread as well as from click handlers, and a
+/// reader-side write requests no uncached frame; a value paint read from the
+/// store directly would therefore replay stale until some unrelated repaint.
+/// `state` is in the inputs for event handlers to write through, never for
+/// paint to read.
 pub struct PanelLayer {
     pub inputs: PanelLayerInputs,
 }
@@ -1964,6 +1999,9 @@ pub struct PanelLayerInputs {
     pub animations: AnimationSettings,
     pub panel: Option<BeadsPanel>,
     pub notice: Option<PanelNotice>,
+    /// The pick row and comments the panel has unfolded, from
+    /// [`BeadsPanels::disclosure`].
+    pub disclosure: PanelDisclosure,
 }
 
 impl PanelLayer {
@@ -1972,19 +2010,37 @@ impl PanelLayer {
     /// absent: their identities are process-stable and their visual changes
     /// arrive through `window.refresh()`, never through this diff.
     pub fn same_inputs(&self, inputs: &PanelLayerInputs) -> bool {
-        let ours = &self.inputs;
-        ours.region == inputs.region
-            && ours.board == inputs.board
-            && ours.workspace_id == inputs.workspace_id
-            && ours.terminal_focus == inputs.terminal_focus
-            && ours.write_enabled == inputs.write_enabled
+        // Destructured without `..` on purpose, as in
+        // `BoardStrip::same_inputs`: a new input does not compile here until
+        // it is compared or explicitly left out.
+        let PanelLayerInputs {
+            region,
+            board,
+            workspace_id,
+            state: _,
+            editor: _,
+            terminal_focus,
+            write_enabled,
+            scale,
+            colors,
+            animations,
+            panel,
+            notice,
+            disclosure,
+        } = &self.inputs;
+        *region == inputs.region
+            && *board == inputs.board
+            && *workspace_id == inputs.workspace_id
+            && *terminal_focus == inputs.terminal_focus
+            && *write_enabled == inputs.write_enabled
             // Exact-bits, as in `BoardStrip::same_inputs`: any change
             // repaints, equal bits paint equal panels.
-            && ours.scale.to_bits() == inputs.scale.to_bits()
-            && ours.colors == inputs.colors
-            && ours.animations == inputs.animations
-            && ours.panel == inputs.panel
-            && ours.notice == inputs.notice
+            && scale.to_bits() == inputs.scale.to_bits()
+            && *colors == inputs.colors
+            && *animations == inputs.animations
+            && *panel == inputs.panel
+            && *notice == inputs.notice
+            && *disclosure == inputs.disclosure
     }
 }
 
@@ -2004,6 +2060,7 @@ impl gpui::Render for PanelLayer {
             scale: inputs.scale,
             colors: inputs.colors,
             animations: inputs.animations,
+            disclosure: &inputs.disclosure,
         };
         let mut layers =
             inputs.panel.as_ref().map_or_else(Vec::new, |panel| render(panel, &wiring));
@@ -2369,6 +2426,7 @@ fn panel_body(
             write_enabled: wiring.write_enabled,
             colors,
             scale,
+            disclosure: wiring.disclosure,
         };
         surface.child(detail_content(detail, presentation, content)).child(status_rail(
             detail,
@@ -2477,11 +2535,7 @@ fn priority_pick_row(
 ) -> AnyElement {
     let workspace_id = wiring.workspace_id;
     let writable = wiring.write_enabled && detail.is_some_and(|issue| issue.status != "closed");
-    let expanded = writable
-        && wiring
-            .state
-            .lock()
-            .is_ok_and(|panels| panels.pick_row(workspace_id) == Some(PanelPickRow::Priority));
+    let expanded = writable && wiring.disclosure.pick_row == Some(PanelPickRow::Priority);
     let mark = div()
         .flex_none()
         .mr(px(6.0))
@@ -2702,11 +2756,7 @@ fn identity_labels(
 fn type_pick_row(issue: &BeadsIssueDetail, wiring: &BeadsPanelRender<'_>) -> AnyElement {
     let workspace_id = wiring.workspace_id;
     let writable = wiring.write_enabled && issue.status != "closed";
-    let expanded = writable
-        && wiring
-            .state
-            .lock()
-            .is_ok_and(|panels| panels.pick_row(workspace_id) == Some(PanelPickRow::IssueType));
+    let expanded = writable && wiring.disclosure.pick_row == Some(PanelPickRow::IssueType);
     if expanded {
         return div()
             .flex()
@@ -3127,6 +3177,7 @@ struct PanelContentWiring<'a> {
     write_enabled: bool,
     colors: &'a BeadsBoardColors,
     scale: f32,
+    disclosure: &'a PanelDisclosure,
 }
 
 impl PanelContentWiring<'_> {
@@ -3366,9 +3417,16 @@ fn comments(
     wiring: PanelContentWiring<'_>,
 ) -> AnyElement {
     let edit = wiring.edit_wiring();
-    let PanelContentWiring { workspace_id, state, colors, scale, .. } = wiring;
-    let comment_wiring =
-        CommentWiring { workspace_id, issue_id: &detail.id, state, edit, colors, scale };
+    let PanelContentWiring { workspace_id, state, colors, scale, disclosure, .. } = wiring;
+    let comment_wiring = CommentWiring {
+        workspace_id,
+        issue_id: &detail.id,
+        state,
+        edit,
+        colors,
+        scale,
+        expanded: &disclosure.expanded_comments,
+    };
     let rows = detail
         .comments
         .iter()
@@ -3399,12 +3457,13 @@ struct CommentWiring<'a> {
     colors: &'a BeadsBoardColors,
     scale: f32,
     issue_id: &'a str,
+    /// The indices of this issue's expanded comments.
+    expanded: &'a HashSet<usize>,
 }
 
 fn comment_row(comment: &BeadsIssueComment, index: usize, wiring: CommentWiring<'_>) -> AnyElement {
-    let CommentWiring { workspace_id, state, edit, colors, scale, issue_id } = wiring;
-    let expanded =
-        state.lock().is_ok_and(|panels| panels.comment_expanded(workspace_id, issue_id, index));
+    let CommentWiring { workspace_id, state, edit, colors, scale, issue_id, expanded } = wiring;
+    let expanded = expanded.contains(&index);
     let click_state = std::sync::Arc::clone(state);
     let click_issue = issue_id.to_owned();
     let body = div()
@@ -3514,9 +3573,11 @@ fn status_rail(
     presentation: &PanelPresentation,
     wiring: PanelContentWiring<'_>,
 ) -> AnyElement {
-    let PanelContentWiring { workspace_id, state, colors, .. } = wiring;
+    let PanelContentWiring { colors, write_enabled, .. } = wiring;
     let current = detail.status.as_str();
-    let writable = state.lock().is_ok_and(|panels| panels.can_write(workspace_id));
+    // The same rule as `BeadsPanels::can_write`, from the inputs this panel
+    // was handed rather than from the store.
+    let writable = write_enabled && current != "closed";
     div()
         .relative()
         .flex_none()
@@ -4485,6 +4546,46 @@ mod tests {
         panels.set_write_enabled(false);
         assert!(!panels.toggle_pick_row(workspace, PanelPickRow::Priority));
         assert_eq!(panels.pick_row(workspace), None);
+    }
+
+    /// A detail re-read folds the pick row even when it changes nothing the
+    /// panel record carries, and it arrives on the reader thread, which asks
+    /// for no uncached frame. The fold therefore has to show up in the
+    /// overlay's diffed inputs, or the cached overlay keeps the row open.
+    #[test]
+    fn an_unchanged_detail_reread_still_changes_what_the_overlay_is_handed() {
+        let (workspace, mut panels) = loaded_writable_panels(detail());
+        assert!(panels.toggle_pick_row(workspace, PanelPickRow::Priority));
+        let unfolded = panels.disclosure(workspace);
+        let panel = panels.visible(workspace).cloned();
+        let notice = panels.active_notice(workspace).cloned();
+
+        let same = loaded_detail(&panels, workspace).clone();
+        let issue_id = same.id.clone();
+        panels.update(workspace, &issue_id, Some(Box::new(same)));
+
+        assert_eq!(panels.visible(workspace).cloned(), panel, "the panel record is unchanged");
+        assert_eq!(panels.active_notice(workspace).cloned(), notice);
+        assert_ne!(panels.disclosure(workspace), unfolded, "the folded row reaches the diff");
+        assert_eq!(panels.disclosure(workspace), PanelDisclosure::default());
+    }
+
+    #[test]
+    fn expanded_comments_are_reported_for_the_open_issue_only() {
+        let (workspace, mut panels) = loaded_writable_panels(detail());
+        let issue_id = loaded_detail(&panels, workspace).id.clone();
+        assert_eq!(panels.disclosure(workspace), PanelDisclosure::default());
+
+        panels.toggle_comment(workspace, issue_id.clone(), 1);
+        panels.toggle_comment(workspace, "scribe-other.1".into(), 0);
+        panels.toggle_comment(WorkspaceId::new(), issue_id.clone(), 2);
+        assert_eq!(
+            panels.disclosure(workspace),
+            PanelDisclosure { pick_row: None, expanded_comments: HashSet::from([1]) }
+        );
+
+        panels.toggle_comment(workspace, issue_id, 1);
+        assert_eq!(panels.disclosure(workspace), PanelDisclosure::default());
     }
 
     #[test]
@@ -5878,6 +5979,7 @@ mod panel_cache_tests {
                 animations: AnimationSettings::resolve_with_env(false, None),
                 panel: Some(panel()),
                 notice: None,
+                disclosure: PanelDisclosure::default(),
             },
         })
     }
@@ -5897,7 +5999,23 @@ mod panel_cache_tests {
             animations: inputs.animations,
             panel: inputs.panel.clone(),
             notice: inputs.notice.clone(),
+            disclosure: inputs.disclosure.clone(),
         }
+    }
+
+    /// The pick row and expanded comments are store state the panel record
+    /// does not carry, so each has to bust the cache as an input of its own.
+    #[gpui::test]
+    fn unfolding_a_pick_row_or_a_comment_invalidates(cx: &mut gpui::TestAppContext) {
+        let layer = layer(cx);
+
+        let mut picking = clone_inputs(&layer);
+        picking.disclosure.pick_row = Some(PanelPickRow::Priority);
+        assert!(!layer.same_inputs(&picking), "pick row");
+
+        let mut reading = clone_inputs(&layer);
+        reading.disclosure.expanded_comments.insert(0);
+        assert!(!layer.same_inputs(&reading), "expanded comment");
     }
 
     #[gpui::test]
@@ -6262,6 +6380,7 @@ mod panel_cache_tests {
                 animations: AnimationSettings::resolve_with_env(false, None),
                 panel: Some(panel()),
                 notice: None,
+                disclosure: PanelDisclosure::default(),
             },
         })
     }
