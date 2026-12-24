@@ -605,6 +605,8 @@ Overlay, dialog, and paste tests fail on observable output rather than leaving s
 
 `settings-entry.sh` and `settings-theme-picker.sh` check live behavior instead of collecting static page and hover screenshots. `settings-anchor.sh` measures the settings window's center on X11, both at first open and after moving its parent and raising settings again.
 
+`settings-singleton.sh` drives the standalone `--settings` process from outside: a second launch exits and the first window moves over the launcher rectangle it sent, the server's quit frame ends the process and leaves its geometry on disk, and the next launch opens at that size.
+
 The screenshot-only reconnect script was removed in favor of attach, server-lifecycle, and cold-restart assertions. Font zoom remains solely in `terminal-zoom.sh`, which checks both pixels and published cell geometry.
 
 ### Compact unit matrices
@@ -7930,9 +7932,15 @@ A track press at the top resolves to the full display offset and a press at the 
 
 ### Singleton focus handoff
 
- makes the first launch the primary; a second launch against the same paths sends a `focus` command with the anchor and returns `AlreadyRunning`.
+The first launch becomes the primary; a second launch against the same paths sends a `focus` command with the anchor and returns `AlreadyRunning`.
 
-The primary then accepts the handoff connection, verifies the peer UID, and reads back that exact focus command — proving the second launch focuses the running window instead of opening a duplicate.
+The primary's own listener thread, the one the standalone window starts, then accepts the connection, verifies the peer UID and delivers that exact focus request. A frame naming an unknown command is dropped, and the server's `{"cmd":"quit"}` frame behind it is delivered as a quit.
+
+### Saved geometry round trips
+
+A geometry record written by the settings window reads back unchanged, with or without a position, and a file the retired app wrote still loads.
+
+The record a close produces from a resized window is whole logical pixels and passes the same fit check the next open applies. A window whose platform hides its origin records the size alone. A legacy file carrying `open = true` and both coordinates parses to the same geometry.
 
 ## Terminal Image Release Gate
 

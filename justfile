@@ -790,6 +790,7 @@ e2e-all-visual: (_ensure-e2e-image "visual")
         'visual/settings-entry.sh|e2e-visual-settings-entry'
         'visual/settings-keybindings.sh|e2e-visual-settings-keybindings'
         'visual/settings-scrollbar.sh|e2e-visual-settings-scrollbar'
+        'visual/settings-singleton.sh|e2e-visual'
         'visual/settings-theme-picker.sh|e2e-visual-settings-theme-picker'
         'visual/settings-trust.sh|e2e-visual-settings-trust'
         'visual/share-control.sh|e2e-visual-share'

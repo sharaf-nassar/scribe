@@ -3269,7 +3269,7 @@ impl Render for SettingsWindow {
             .track_focus(&self.focus_handle)
             .on_action(cx.listener(|this, _: &CloseWindow, action_window, ctx| {
                 this.flush_theme_preset(ctx);
-                action_window.remove_window();
+                close_settings_window(action_window);
             }))
             .on_key_down(cx.listener(|this, event: &KeyDownEvent, key_window, ctx| {
                 this.on_key_down(event, key_window, ctx);
@@ -8486,7 +8486,7 @@ fn settings_window_control(
         .on_click(cx.listener(move |_, _, window, _| match kind {
             SettingsWindowControl::Minimize => window.minimize_window(),
             SettingsWindowControl::Maximize => window.zoom_window(),
-            SettingsWindowControl::Close => window.remove_window(),
+            SettingsWindowControl::Close => close_settings_window(window),
         }))
         .on_key_down(cx.listener(move |_, event: &KeyDownEvent, window, ctx| {
             if matches!(event.keystroke.key.as_str(), "enter" | "space") {
@@ -8497,7 +8497,7 @@ fn settings_window_control(
                 match kind {
                     SettingsWindowControl::Minimize => window.minimize_window(),
                     SettingsWindowControl::Maximize => window.zoom_window(),
-                    SettingsWindowControl::Close => window.remove_window(),
+                    SettingsWindowControl::Close => close_settings_window(window),
                 }
             }
         }))
@@ -8933,6 +8933,12 @@ fn open_settings_window_at(
                     crate::window_state::WindowState::Windowed,
                 );
             }
+            // A close the window manager asks for (Alt+F4, a taskbar close)
+            // never reaches the in-window close control, so it saves here.
+            window.on_window_should_close(cx, |window, _| {
+                save_settings_geometry(window);
+                true
+            });
             let view = cx.new(|cx| SettingsWindow::new(window, cx));
             if anchored {
                 view.update(cx, |this, _| {
@@ -8977,10 +8983,125 @@ fn saved_settings_bounds(
     visible: Option<Bounds<Pixels>>,
     cx: &App,
 ) -> Bounds<Pixels> {
-    visible.map_or_else(
-        || Bounds::centered(None, window_size, cx),
-        |display| clamped_settings_bounds(geometry.x, geometry.y, window_size, display),
-    )
+    match (geometry.origin(), visible) {
+        (Some((x, y)), Some(display)) => clamped_settings_bounds(x, y, window_size, display),
+        // No recorded position (the platform hid it) or no display to clamp to.
+        _ => Bounds::centered(None, window_size, cx),
+    }
+}
+
+/// The geometry record for a window of `size` at `origin`, in the whole logical
+/// pixels [`settings_open_bounds`] reads back. `origin` is `None` where the
+/// platform does not report one.
+fn settings_geometry(
+    size: Size<Pixels>,
+    origin: Option<Point<Pixels>>,
+) -> crate::settings::state::SettingsWindowGeometry {
+    let whole = |value: Pixels| crate::window_state::logical_px_to_i32(f32::from(value));
+    crate::settings::state::SettingsWindowGeometry {
+        x: origin.map(|origin| whole(origin.x)),
+        y: origin.map(|origin| whole(origin.y)),
+        width: whole(size.width),
+        height: whole(size.height),
+    }
+}
+
+/// Record the window's size and position so the next open can match them.
+///
+/// Called from every path that closes the window. A maximized or fullscreen
+/// window is skipped: its bounds are the work area rather than a size to
+/// reopen at, so the last windowed record stays on disk.
+fn save_settings_geometry(window: &Window) {
+    if window.is_maximized() || window.is_fullscreen() {
+        return;
+    }
+    let bounds = window.bounds();
+    // The cached origin can be frame-relative under a reparenting window
+    // manager; the measured one wins wherever X11 answers.
+    let origin = crate::monitor::window_origin_is_exposed(window)
+        .then(|| crate::monitor::logical_window_origin(window).unwrap_or(bounds.origin));
+    crate::settings::state::save(&crate::settings::state::SettingsState {
+        geometry: Some(settings_geometry(bounds.size, origin)),
+    });
+}
+
+/// Close the settings window, saving its geometry first.
+fn close_settings_window(window: &mut Window) {
+    save_settings_geometry(window);
+    window.remove_window();
+}
+
+/// Serve the `settings.sock` singleton for the standalone `--settings` window.
+///
+/// The singleton's sending half has always been live: a second `--settings`
+/// launch writes `focus` (with its launcher rectangle) and the server writes
+/// `quit` once the last client has gone. This is the receiving half. `focus`
+/// raises the window and brings it back over the launcher that asked, exactly
+/// as the in-app entry point does for its own retained handle; `quit` flushes
+/// a pending preset, saves the geometry and exits.
+///
+/// Only the standalone process calls this. A settings window opened from a
+/// terminal window is deduplicated by that window's handle and does not own
+/// the socket.
+pub fn serve_settings_singleton(
+    listener: std::os::unix::net::UnixListener,
+    handle: Option<WindowHandle<SettingsWindow>>,
+    cx: &mut App,
+) {
+    use crate::settings::singleton::start_settings_listener;
+
+    let Some(handle) = handle else { return };
+    let mut requests = match start_settings_listener(listener) {
+        Ok(requests) => requests,
+        Err(error) => {
+            tracing::warn!(%error, "settings singleton commands will not be served");
+            return;
+        }
+    };
+    cx.spawn(async move |app| {
+        while let Some(request) = requests.recv().await {
+            if !apply_singleton_request(request, handle, app) {
+                return;
+            }
+        }
+    })
+    .detach();
+}
+
+/// Act on one singleton request. Returns `false` once the process is quitting,
+/// so the caller stops serving.
+fn apply_singleton_request(
+    request: crate::settings::singleton::SettingsSingletonRequest,
+    handle: WindowHandle<SettingsWindow>,
+    app: &mut gpui::AsyncApp,
+) -> bool {
+    use crate::settings::singleton::SettingsSingletonRequest;
+
+    match request {
+        SettingsSingletonRequest::Focus(anchor) => {
+            let focused = handle.update(app, |_, window, cx| {
+                window.activate_window();
+                if let Some(anchor) = anchor {
+                    recenter_settings_window(window, anchor, cx);
+                }
+            });
+            if focused.is_ok() {
+                tracing::info!("focused the settings window for a second launch");
+            }
+            true
+        }
+        SettingsSingletonRequest::Quit => {
+            handle
+                .update(app, |settings, window, cx| {
+                    settings.flush_theme_preset(cx);
+                    save_settings_geometry(window);
+                })
+                .ok();
+            tracing::info!("settings window quitting on request");
+            app.update(|cx| cx.quit());
+            false
+        }
+    }
 }
 
 fn clamped_settings_bounds(
@@ -9093,6 +9214,23 @@ mod tests {
         let bounds = centered_settings_bounds(anchor, size(px(1040.0), px(720.0)), display);
 
         assert_eq!(bounds.origin, point(px(280.0), px(140.0)));
+    }
+
+    // @lat: [[test#GPUI Settings Window#Saved geometry round trips]]
+    #[test]
+    fn the_geometry_a_close_saves_is_one_the_next_open_accepts() {
+        let display = size(px(1920.0), px(1080.0));
+        let resized = size(px(1180.4), px(801.6));
+
+        let saved = super::settings_geometry(resized, Some(point(px(-12.0), px(48.0))));
+        assert_eq!((saved.width, saved.height), (1180, 802));
+        assert_eq!(saved.origin(), Some((-12, 48)));
+        assert!(super::saved_settings_geometry_fits(saved, display));
+
+        // Wayland reports no origin, so none is recorded and the size still is.
+        let hidden = super::settings_geometry(resized, None);
+        assert_eq!(hidden.origin(), None);
+        assert!(super::saved_settings_geometry_fits(hidden, display));
     }
 
     // @lat: [[test#GPUI Settings Window#Scrollbar gestures map back onto the scroller]]

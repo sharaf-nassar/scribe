@@ -267,11 +267,19 @@ The settings app uses the same singleton structure as the terminal client: a loc
 
 Singleton socket commands are one-line JSON payloads capped at 4 KiB before parsing, so a same-UID peer cannot force unbounded line allocation in the settings process. Focus commands may carry the launcher terminal rectangle; `run_settings` parses the same anchor from `SCRIBE_SETTINGS_ANCHOR` before singleton acquisition and window creation.
 
-That same socket also accepts a `quit` command from the client and server shutdown paths. The client sends it immediately for explicit `Quit Scribe`, and the server sends it after a short grace period once the last client disconnects, so the standalone settings window does not outlive the app while still tolerating fast reconnect handoffs. Socket-driven `quit` exits preserve the persisted `open` flag on both Linux and macOS so the next fresh Scribe launch restores settings only when the window had been open before app shutdown; native user closes still mark it closed.
+The standalone window serves that socket through [[crates/scribe-client/src/settings/window.rs#serve_settings_singleton]]. [[crates/scribe-client/src/settings/singleton.rs#start_settings_listener]] runs the accept loop on its own thread, reads a connection only when its peer is the current user, and hands each request to the GPUI thread.
+
+A `focus` request activates the window and re-centres it over the launcher rectangle it carried, the same pair of calls the in-app entry point makes on its retained handle. An unknown command is dropped and the listener keeps serving.
+
+That same socket also accepts a `quit` command. The server sends it after a short grace period once the last client disconnects, so the standalone settings window does not outlive the app while still tolerating fast reconnect handoffs. The window flushes a pending theme preset, saves its geometry and quits the process.
 
 ## State Persistence
 
-Window geometry and open state are saved to the active flavor's state root, using `$XDG_STATE_HOME/scribe/settings_state.toml` for stable installs and `$XDG_STATE_HOME/scribe-dev/settings_state.toml` for `scribe-dev`, via .
+Window geometry is saved to the active flavor's state root: `$XDG_STATE_HOME/scribe/settings_state.toml` for stable installs and `$XDG_STATE_HOME/scribe-dev/settings_state.toml` for `scribe-dev`.
+
+The window writes it through [[crates/scribe-client/src/settings/state.rs#save]] on every path that closes it: the titlebar close control, the close-window shortcut, a close the window manager asks for, and a `quit` over the singleton socket. A maximized or fullscreen window is skipped, so the last windowed size stays on disk. The position is recorded only where the platform reports one (not on Wayland), and a record without one opens centred.
+
+The retired app also wrote an `open` flag to this file. Nothing reads it, so it is no longer written; a file that still carries it loads unchanged.
 
 The GPUI settings launch opens at its 1040×720 layout minimum when the display can hold it. [[crates/scribe-client/src/main.rs#TerminalView#open_or_focus_settings]] passes the launching terminal's live screen-space rectangle to [[crates/scribe-client/src/settings/window.rs#open_settings_window]].
 
@@ -685,10 +693,10 @@ Three surfaces in the running terminal window open the settings window, and all 
 
  is that single handler. The `settings` keybinding reaches it through ; the palette's "Open Settings" row lowers onto the same  via ; and the status bar's far-right settings gear activates it through the `on_settings` handler wired in `render_status_bar`. Because GPUI is multi-window in one process, the window is opened in place rather than by spawning a second binary the way the winit client had to.
 
-The handle the open returns is retained on the view, and that handle *is* the deduplication: a later request updates it, which fails once the window has been closed, and a live update activates the existing window instead of stacking a duplicate. The cross-process singleton below is deliberately not consulted from this path — its primary holds an exclusive `flock` for the settings window's whole lifetime, so acquiring it from the terminal window would park the live shell on a lock rather than answer a keystroke.
+The handle the open returns is retained on the view, and that handle *is* the deduplication: a later request updates it, which fails once the window has been closed, and a live update activates the existing window instead of stacking a duplicate. The cross-process singleton below is deliberately not consulted from this path: it belongs to the standalone `--settings` process, and a window opened here neither binds nor serves `settings.sock`.
 
 ### Singleton and launch
 
  absorbs the `settings.lock`/`settings.sock` singleton unchanged;  splits the path resolution out so a second `--settings` launch hands focus (with the launcher anchor) to the running window instead of opening a duplicate.
 
-Window geometry persists via . During side-by-side development the old GTK app stays the sole live-config writer; this window is pointed at a separate dev config via the `SCRIBE_CONFIG_DIR` override that  already honours, so the two never race on `config.toml`.
+Window geometry persists as [[settings#State Persistence]] describes. During side-by-side development the old GTK app stays the sole live-config writer; this window is pointed at a separate dev config via the `SCRIBE_CONFIG_DIR` override that  already honours, so the two never race on `config.toml`.
