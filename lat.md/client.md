@@ -4002,7 +4002,11 @@ app still reads as a refusal. A session that is gone is its own code,
 `SessionEnded`, because the link is not: the app returns to that
 computer's list on the same link and says the session ended, where it once
 closed the link and showed "Disconnected". If that link turns out to be
-gone too, leaving the session replaces it. What may be pasted is likewise decided once, by
+gone too, leaving the session replaces it. Anything a read loop meets that
+is not a `Failure` is a fault in the app, such as generated bridge code
+older than its Rust: the link is given up in sight of the user and not
+redialled, and the fault is reported through `FlutterError`, where the loop
+once stopped silently under a screen that still looked live. What may be pasted is likewise decided once, by
 [[apps/mobile/rust/src/api/simple.rs#paste_problem]]. The numbers a frame
 does carry (style bits, underline kinds, the default background, the image
 placeholder glyph) are named in `apps/mobile/lib/cells.dart`, and a test
