@@ -1,6 +1,7 @@
 //! GPUI Scribe client over Scribe's frozen local IPC protocol.
 
 mod ipc_bridge;
+mod key_router;
 mod mirror_size;
 mod mirror_window;
 mod pane_shell;
@@ -224,6 +225,7 @@ use crate::{
         PendingCreate, SessionLaunch, SinkError, WriteOutcome, inbound_channel, outbound_channel,
         run_drain, write_or_tear,
     },
+    key_router::KeyboardOwner,
     pane_shell::{
         BoardReservation, ClosedPane, PANE_CARD_MARGIN, PanePlacement, PaneShell, RegionGeometry,
         SnapshotSources, WorkspaceInfo, WorkspaceInfoOutcome,
@@ -3684,21 +3686,42 @@ impl TerminalView {
     /// method already decided what characters the user meant, so it is written
     /// through the ordinary `KeyInput` path as UTF-8, exactly as the winit
     /// client's `Ime::Commit` arm did.
+    ///
+    /// The text goes to whoever [`Self::keyboard_owner`] names: a query field
+    /// takes it as typed text, and a surface with no text field drops it
+    /// rather than letting it through to the shell underneath.
     fn commit_ime_text(&mut self, text: String, cx: &mut Context<Self>) {
-        if text.is_empty() || self.remote_recovering() || self.window_displaced() {
+        if text.is_empty() {
             return;
         }
-        if let Some(palette) = &self.command_palette {
-            palette.update(cx, |view, ctx| view.push_str(&text, ctx));
-            return;
-        }
-        if self.remote_connect.is_active() {
-            self.remote_connect.append_manual(&text);
-            cx.notify();
-            return;
-        }
-        if self.disconnect_dialog.is_some() {
-            return;
+        match self.keyboard_owner() {
+            KeyboardOwner::Terminal => {}
+            KeyboardOwner::Palette => {
+                if let Some(palette) = &self.command_palette {
+                    palette.update(cx, |view, ctx| view.push_str(&text, ctx));
+                }
+                return;
+            }
+            KeyboardOwner::RemotePicker => {
+                self.remote_connect.append_manual(&text);
+                cx.notify();
+                return;
+            }
+            KeyboardOwner::Find => {
+                if let Some(overlay) = &self.find_overlay {
+                    overlay.update(cx, |view, ctx| view.push_str(&text, ctx));
+                }
+                return;
+            }
+            owner @ (KeyboardOwner::DisconnectDialog
+            | KeyboardOwner::Reconnect
+            | KeyboardOwner::Displaced
+            | KeyboardOwner::SharePrompt
+            | KeyboardOwner::Dialog
+            | KeyboardOwner::Vi) => {
+                tracing::debug!(?owner, "dropped IME text: the keyboard owner takes no text");
+                return;
+            }
         }
         // Only the size is logged: composed text is user input from the OS
         // input method and must never reach a log line, the same rule the
@@ -13773,23 +13796,12 @@ impl TerminalView {
     /// leaking `j` into the shell while the user is reading scrollback is
     /// exactly the failure copy mode exists to prevent.
     fn handle_vi_key(&mut self, event: &KeyDownEvent, cx: &mut Context<Self>) -> bool {
-        if !self
-            .focused_session()
-            .and_then(|session| self.pane_frame(session))
-            .is_some_and(|frame| frame.vi_mode)
-        {
-            return false;
-        }
-        let modifiers = event.keystroke.modifiers;
-        if modifiers.control || modifiers.alt || modifiers.platform {
-            return false;
-        }
         // A configured binding always wins, the same precedence
         // `translate_overlay_chord` applies: `shift+pageup` has to keep paging
         // the scrollback while the vi cursor is up.
-        let yields_to_binding = KeyInput::from_key_down(event)
-            .is_some_and(|input| translate_key_action(&input, self.config.bindings()).is_some());
-        if yields_to_binding {
+        if self.keyboard_owner() != KeyboardOwner::Vi
+            || !self.vi_swallows(&event.keystroke, KeyInput::from_key_down(event))
+        {
             return false;
         }
         let key = event.keystroke.key.as_str();
@@ -13797,7 +13809,7 @@ impl TerminalView {
             self.toggle_vi_mode(cx);
             return true;
         }
-        if let Some(motion) = vi_motion_for_key(key, modifiers.shift) {
+        if let Some(motion) = vi_motion_for_key(key, event.keystroke.modifiers.shift) {
             self.with_focused_grid(|terminal| terminal.vi_motion(motion));
             cx.notify();
         }
@@ -13840,11 +13852,14 @@ impl TerminalView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> bool {
-        if self.disconnect_dialog.is_some()
-            || self.window_displaced()
-            || self.share_prompt_pending()
-            || self.remote_connect.is_active()
-        {
+        if matches!(
+            self.keyboard_owner(),
+            KeyboardOwner::DisconnectDialog
+                | KeyboardOwner::Reconnect
+                | KeyboardOwner::Displaced
+                | KeyboardOwner::SharePrompt
+                | KeyboardOwner::RemotePicker
+        ) {
             cx.stop_propagation();
             self.handle_overlay_key(event, window, cx);
             return true;
@@ -13872,68 +13887,90 @@ impl TerminalView {
         }
     }
 
+    /// Give the key to a modal keyboard owner. Returns `false` when the owner
+    /// is not modal, so the Escape steps, chords and the find field still run.
+    fn handle_modal_owner_key(
+        &mut self,
+        owner: KeyboardOwner,
+        event: &KeyDownEvent,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        match owner {
+            KeyboardOwner::DisconnectDialog => {
+                if let Some(dialog) = &self.disconnect_dialog {
+                    Self::handle_dialog_key(dialog, event, cx);
+                }
+            }
+            KeyboardOwner::Reconnect => self.answer_reconnect_key(event),
+            KeyboardOwner::Displaced => self.handle_displaced_key(event, cx),
+            // A phone's pending request for control is a full-window modal: it
+            // is answered before anything else reaches a binding, an overlay,
+            // or the PTY.
+            KeyboardOwner::SharePrompt => {
+                self.run_share_key(event, cx);
+            }
+            KeyboardOwner::RemotePicker => {
+                self.handle_remote_connect_key(event, cx);
+            }
+            KeyboardOwner::Palette => {
+                if let Some(palette) = self.command_palette.clone() {
+                    self.handle_palette_key(&palette, event, cx);
+                }
+            }
+            // A modal dialog owns the keyboard while it is up: Tab/Shift+Tab
+            // cycle focus, Enter activates the focused button, Esc dismisses
+            // (safe action). It is asked before the Escape steps below, so
+            // Escape answers the dialog rather than closing a panel behind it.
+            KeyboardOwner::Dialog => {
+                if let Some(dialog) = self.dialog.as_ref().map(|open| open.view.clone()) {
+                    Self::handle_dialog_key(&dialog, event, cx);
+                }
+            }
+            KeyboardOwner::Find | KeyboardOwner::Vi | KeyboardOwner::Terminal => return false,
+        }
+        true
+    }
+
+    /// Whether Escape closed the most local Beads surface that takes it.
+    fn handle_beads_escape(&self, window: &Window, cx: &mut Context<Self>) -> bool {
+        // A transient collapsed-lane drawer is the most local thing Escape
+        // can close, so it goes first (specs/028's "Escape closes only a
+        // transient drawer" closed decision): a pinned lane is never in
+        // this state, so this step can never cost the panel or Flow their
+        // own Escape.
+        let closed = self.dismiss_lane_drawer()
+            || (self.flow_node_has_keyboard_focus(window)
+                && self.shared.beads_boards.lock().is_ok_and(|mut boards| boards.exit_latest_flow()))
+            || self.shared.beads_panels.lock().is_ok_and(|mut panels| panels.dismiss_latest())
+            // Only once the panel has declined the key: a focused panel
+            // dismisses before the strip changes mode, so Escape never strands
+            // a reader in lanes with the panel they were reading still open.
+            || self.shared.beads_boards.lock().is_ok_and(|mut boards| boards.exit_latest_flow());
+        if closed {
+            cx.notify();
+        }
+        closed
+    }
+
     /// Route a keystroke while an overlay owns the keyboard. Returns `true` when
     /// the key was consumed by an overlay (and must not reach the PTY).
+    ///
+    /// [`Self::keyboard_owner`] decides which overlay that is; the steps here
+    /// that are not owners (Escape closing a Beads surface, the shell chords)
+    /// run only once every modal owner has been ruled out.
     fn handle_overlay_key(
         &mut self,
         event: &KeyDownEvent,
         window: &Window,
         cx: &mut Context<Self>,
     ) -> bool {
-        if let Some(dialog) = &self.disconnect_dialog {
-            Self::handle_dialog_key(dialog, event, cx);
+        let owner = self.keyboard_owner();
+        if self.handle_modal_owner_key(owner, event, cx) {
             return true;
         }
-        if self.window_displaced() {
-            self.handle_displaced_key(event, cx);
+        if event.keystroke.key == "escape" && self.handle_beads_escape(window, cx) {
             return true;
         }
-        // A phone's pending request for control is a full-window modal: it is
-        // answered before anything else reaches a binding, an overlay, or the PTY.
-        if self.share_prompt_pending() && self.run_share_key(event, cx) {
-            return true;
-        }
-        if self.handle_remote_connect_key(event, cx) {
-            return true;
-        }
-        if let Some(palette) = self.command_palette.clone() {
-            self.handle_palette_key(&palette, event, cx);
-            return true;
-        }
-        // A transient collapsed-lane drawer is the most local thing Escape
-        // can close, so it goes first (specs/028's "Escape closes only a
-        // transient drawer" closed decision): a pinned lane is never in
-        // this state, so this step can never cost the panel or Flow their
-        // own Escape.
-        if event.keystroke.key == "escape" && self.dismiss_lane_drawer() {
-            cx.notify();
-            return true;
-        }
-        if event.keystroke.key == "escape"
-            && self.flow_node_has_keyboard_focus(window)
-            && self.shared.beads_boards.lock().is_ok_and(|mut boards| boards.exit_latest_flow())
-        {
-            cx.notify();
-            return true;
-        }
-        if event.keystroke.key == "escape"
-            && self.shared.beads_panels.lock().is_ok_and(|mut panels| panels.dismiss_latest())
-        {
-            cx.notify();
-            return true;
-        }
-        // Only once the panel has declined the key: a focused panel dismisses
-        // before the strip changes mode, so Escape never strands a reader in
-        // lanes with the panel they were reading still open.
-        if event.keystroke.key == "escape"
-            && self.shared.beads_boards.lock().is_ok_and(|mut boards| boards.exit_latest_flow())
-        {
-            cx.notify();
-            return true;
-        }
-        let overlay_free = self.dialog.is_none()
-            && self.find_overlay.is_none()
-            && !self.remote_connect.is_active();
 
         // Config-driven shortcuts are matched against the live bindings, which
         // the config watcher re-parses on every reload — so a saved keybinding
@@ -13947,15 +13984,8 @@ impl TerminalView {
         // chord claimed here never reaches `handle_binding`, so without it a
         // hard-coded overlay chord silently shadows a bound action (the
         // `close_tab` / `ctrl+shift+q` collision).
-        if overlay_free && self.claim_shell_chord(event, cx) {
-            return true;
-        }
-
-        // A modal dialog owns the keyboard while it is up: Tab/Shift+Tab cycle
-        // focus, Enter activates the focused button, Esc dismisses (safe action).
-        if let Some(dialog) = self.dialog.as_ref().map(|open| open.view.clone()) {
-            Self::handle_dialog_key(&dialog, event, cx);
-            return true;
+        if owner != KeyboardOwner::Find {
+            return self.claim_shell_chord(event, cx);
         }
 
         // The find overlay is a text field over the grid: while it is up every
@@ -13963,10 +13993,8 @@ impl TerminalView {
         // reopen the overlay through its own chord.
         if let Some(overlay) = self.find_overlay.clone() {
             self.handle_find_overlay_key(&overlay, event, cx);
-            return true;
         }
-
-        false
+        true
     }
 
     fn handle_dialog_key(
@@ -14163,13 +14191,12 @@ impl TerminalView {
     /// Releases never enter the press-only overlay/binding/share router. They
     /// produce bytes only when the focused application negotiated Kitty event
     /// types; legacy mode and every other Kitty flag continue to swallow them.
+    ///
+    /// [`Self::release_reaches_terminal`] asks the keyboard owner first, so a
+    /// release is dropped while a modal, the find field or vi mode's bare keys
+    /// hold the keyboard.
     fn on_key_up(&mut self, event: &KeyUpEvent) {
-        if self.remote_connect.is_active()
-            || self.remote_recovering()
-            || self.window_displaced()
-            || self.disconnect_dialog.is_some()
-            || self.command_palette.is_some()
-        {
+        if !self.release_reaches_terminal(event) {
             return;
         }
         if event.keystroke.key.eq_ignore_ascii_case("z") && self.swallowed_suspend_z {
@@ -16011,30 +16038,37 @@ impl TerminalView {
         self.on_key_down(event, cx);
     }
 
-    fn capture_reconnect_key(&self, event: &KeyDownEvent) -> bool {
-        let Some(target) = &self.shared.remote_target else { return false };
-        if self.disconnect_dialog.is_some() || !target.recovery.active() {
-            return false;
-        }
+    /// Answer the reconnect overlay: Escape and Enter choose, the rest is
+    /// swallowed.
+    fn answer_reconnect_key(&self, event: &KeyDownEvent) {
+        let Some(target) = &self.shared.remote_target else { return };
         if event.is_held {
-            return true;
+            return;
         }
         match event.keystroke.key.as_str() {
             "escape" => target.recovery.respond(PickerKey::Escape),
             "enter" | "return" => target.recovery.respond(PickerKey::Enter),
             _ => {}
         }
-        true
     }
 
     fn attach_root_interactions(root: gpui::Div, cx: &mut Context<Self>) -> gpui::Div {
         root.capture_key_down(cx.listener(|view, event: &KeyDownEvent, window, ctx| {
-            if view.capture_reconnect_key(event) || view.compositor_overlay_active(event) {
+            // The owner is read once per press. The reconnect overlay, the
+            // remote picker and the palette claim it here, in the capture
+            // phase, so they beat any focused chrome control.
+            let owner = view.keyboard_owner();
+            if owner == KeyboardOwner::Reconnect {
+                view.answer_reconnect_key(event);
+                ctx.stop_propagation();
+                return;
+            }
+            if view.compositor_overlay_active(event) {
                 ctx.stop_propagation();
                 return;
             }
             view.dismiss_link_annotations(ctx);
-            if view.remote_connect.is_active() || view.command_palette.is_some() {
+            if matches!(owner, KeyboardOwner::RemotePicker | KeyboardOwner::Palette) {
                 ctx.stop_propagation();
                 view.handle_overlay_key(event, window, ctx);
             }
@@ -22531,6 +22565,174 @@ mod tests {
             assert!(backend.ipc.out_rx.try_recv().is_none(), "overlay must retain keyboard ownership");
             assert!(!view.swallowed_suspend_z);
         })).unwrap();
+    }
+
+    /// Drain the outbound queue, keeping only the bytes bound for a PTY.
+    fn drain_key_input(backend: &mut PreparedWindowBackend) -> Vec<Vec<u8>> {
+        drain_outbound(backend)
+            .into_iter()
+            .filter_map(|message| match message {
+                ClientMessage::KeyInput { data, .. } => Some(data),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// A focused session whose application asked for Kitty release events.
+    fn release_reporting_session(backend: &PreparedWindowBackend) -> SessionId {
+        let session = SessionId::new();
+        let shared = &backend.shared;
+        shared.tabs.lock().unwrap().insert_active(TabEntry::new(
+            session,
+            WorkspaceId::new(),
+            "bash".into(),
+        ));
+        *shared.active_session.lock().unwrap() = Some(session);
+        session
+    }
+
+    // @lat: [[test#GPUI Client Headless Suites#GPUI Negotiated Keyboard Routing#Releases and composed text follow the keyboard owner]]
+    #[gpui::test]
+    fn releases_and_composed_text_follow_the_keyboard_owner(cx: &mut gpui::TestAppContext) {
+        const COMPOSED: &str = "\u{691c}\u{7d22}";
+        let mut backend = suspend_test_backend();
+        let shared = backend.shared.clone();
+        let session = release_reporting_session(&backend);
+        let window = suspend_test_window(cx, &backend);
+        let release = key_up("up", gpui::Modifiers::default());
+        // Arrange an owner, then send it one key release and one IME commit.
+        let step =
+            |app: &mut gpui::TestAppContext,
+             arrange: &dyn Fn(&mut TerminalView, &mut Context<TerminalView>)| {
+                window
+                    .update(app, |probe, _, ctx| {
+                        probe.0.update(ctx, |view, view_cx| {
+                            arrange(view, view_cx);
+                            view.on_key_up(&release);
+                            view.commit_ime_text(COMPOSED.into(), view_cx);
+                            view.keyboard_owner()
+                        })
+                    })
+                    .unwrap()
+            };
+
+        // The terminal owns the keyboard: the release and the text both arrive.
+        let terminal = step(cx, &|view, _| {
+            let pane = view.pane_for(session).unwrap();
+            pane.with_terminal(|terminal| terminal.feed_output(b"\x1b[>3u"));
+        });
+        assert_eq!(terminal, KeyboardOwner::Terminal);
+        assert_eq!(
+            drain_key_input(&mut backend),
+            [b"\x1b[1;1:3A".to_vec(), COMPOSED.as_bytes().to_vec()]
+        );
+
+        // Vi mode swallows a bare press, so it keeps the release and the text.
+        let vi = step(cx, &|view, view_cx| view.toggle_vi_mode(view_cx));
+        assert_eq!(vi, KeyboardOwner::Vi);
+        assert!(drain_key_input(&mut backend).is_empty(), "vi mode leaked to the PTY");
+
+        // The find field takes composed text as its query and keeps the release.
+        let find = step(cx, &|view, view_cx| {
+            view.toggle_vi_mode(view_cx);
+            view.open_find_overlay(view_cx);
+        });
+        assert_eq!(find, KeyboardOwner::Find);
+        cx.run_until_parked();
+        assert!(drain_key_input(&mut backend).is_empty(), "the find field leaked to the PTY");
+        let query = window
+            .update(cx, |probe, _, ctx| {
+                let overlay = probe.0.read(ctx).find_overlay.clone().unwrap();
+                overlay.read(ctx).query().to_owned()
+            })
+            .unwrap();
+        assert_eq!(query, COMPOSED);
+
+        // A modal dialog and a pending share prompt have no text field at all.
+        let dialog = step(cx, &|view, view_cx| {
+            view.close_find_overlay();
+            let close = AnyDialog::Close(CloseDialog::new(1));
+            assert!(view.open_dialog(close, ModalReply::Plain, view_cx));
+        });
+        assert_eq!(dialog, KeyboardOwner::Dialog);
+        assert!(drain_key_input(&mut backend).is_empty(), "a modal dialog leaked to the PTY");
+        let share_prompt = step(cx, &|view, _| {
+            view.dialog = None;
+            let request = scribe_common::protocol::SessionControlRequest {
+                session_id: session,
+                request_id: 1,
+                device_name: "phone".into(),
+            };
+            shared.share.lock().unwrap().set_session_controls(Vec::new(), &[request], Vec::new());
+        });
+        assert_eq!(share_prompt, KeyboardOwner::SharePrompt);
+        assert!(drain_key_input(&mut backend).is_empty(), "a share prompt leaked to the PTY");
+    }
+
+    // @lat: [[test#GPUI Client Headless Suites#GPUI Negotiated Keyboard Routing#Vi mode passes modified releases]]
+    #[gpui::test]
+    fn vi_mode_passes_modified_releases(cx: &mut gpui::TestAppContext) {
+        let mut backend = suspend_test_backend();
+        let session = release_reporting_session(&backend);
+        let window = suspend_test_window(cx, &backend);
+        window
+            .update(cx, |probe, _, cx| {
+                probe.0.update(cx, |view, cx| {
+                    let pane = view.pane_for(session).unwrap();
+                    pane.with_terminal(|terminal| terminal.feed_output(b"\x1b[>3u"));
+                    view.toggle_vi_mode(cx);
+                    assert_eq!(view.keyboard_owner(), KeyboardOwner::Vi);
+                    let ctrl = gpui::Modifiers { control: true, ..Default::default() };
+                    view.on_key_up(&key_up("up", ctrl));
+                    let shift = gpui::Modifiers { shift: true, ..Default::default() };
+                    view.on_key_up(&key_up("pageup", shift));
+                });
+            })
+            .unwrap();
+        // Vi mode declines a modified press and a bound chord, so their
+        // releases stay paired with presses the application did see.
+        assert_eq!(
+            drain_key_input(&mut backend),
+            [b"\x1b[1;5:3A".to_vec(), b"\x1b[5;2:3~".to_vec()]
+        );
+    }
+
+    // @lat: [[test#GPUI Client Headless Suites#GPUI Negotiated Keyboard Routing#Escape answers a modal before a Beads surface]]
+    #[gpui::test]
+    fn escape_answers_a_modal_before_a_beads_surface(cx: &mut gpui::TestAppContext) {
+        let backend = suspend_test_backend();
+        let shared = backend.shared.clone();
+        let workspace = WorkspaceId::new();
+        let window = suspend_test_window(cx, &backend);
+        window
+            .update(cx, |probe, window, cx| {
+                probe.0.update(cx, |view, cx| {
+                    shared.beads_boards.lock().unwrap().hover_lane(
+                        workspace,
+                        scribe_common::protocol::BeadsIssueQueue::Done,
+                        LaneHoverSource::Focus,
+                        true,
+                    );
+                    assert!(view.open_dialog(
+                        AnyDialog::Close(CloseDialog::new(1)),
+                        ModalReply::Plain,
+                        cx
+                    ));
+                    view.handle_root_key_down(
+                        &key_down("escape", gpui::Modifiers::default()),
+                        window,
+                        cx,
+                    );
+                });
+            })
+            .unwrap();
+        cx.run_until_parked();
+
+        window.update(cx, |probe, _, cx| assert!(probe.0.read(cx).dialog.is_none())).unwrap();
+        assert!(
+            shared.beads_boards.lock().unwrap().close_any_lane_drawer(),
+            "Escape closed the drawer behind the dialog"
+        );
     }
 
     #[test]

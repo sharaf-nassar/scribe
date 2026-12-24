@@ -3578,6 +3578,8 @@ On macOS, GPUI application actions reserve bare `cmd+w` and `cmd+q` before that 
 
 Above the level-4 encoder, the GPUI IME owns composed text through [[crates/scribe-client/src/main.rs#TerminalView#commit_ime_text]], so committed multi-codepoint text bypasses single-key encoding and raw key presses clear stale preedit state only after the press router declines them.
 
+Presses, releases and composed text all ask [[crates/scribe-client/src/key_router.rs#TerminalView#keyboard_owner]] where typed input belongs. Its order is: disconnect dialog, reconnect overlay, displaced window, share prompt, remote picker, command palette, modal dialog, find field, vi mode, terminal. Composed text goes to the palette, picker or find query when one of them owns the keyboard, reaches the PTY only for the terminal, and is dropped for every other owner. A modal dialog is answered before Escape may close a Beads drawer, panel or Flow strip behind it.
+
 1. Layout shortcuts (configurable keybindings) produce `LayoutAction` enum values
 2. Special commands (command palette, settings, find, hover-preview inline editor)
 3. Terminal shortcuts (word navigation, line navigation)
@@ -3620,7 +3622,7 @@ The desktop module retains GPUI event lowering and adapts modifiers at the bound
 its existing golden fixtures remain unchanged. Mobile input can use the same
 legacy, DEC and Kitty encoder without linking GPUI.
 
-The keybinding dispatch above this encoder remains press-only, and the level-4 byte encoder is the binary's own production path: [[crates/scribe-client/src/main.rs#encode_key_down]] and [[crates/scribe-client/src/main.rs#encode_key_up]] call [[crates/scribe-client/src/input.rs#encode]] with the focused pane's current mode. Root key-up handling does not run overlays, bindings, share claims, or the Codex override. The port remains verified against `tests/fixtures/gpui-client/keyboard-byte-golden.json`, with production regressions for negotiated Shift+Enter, release routing, Codex Alt+Enter, text-special report-all encoding, C0/C1 filtering, Kitty stack/screen/pane isolation, and live DEC modes.
+The keybinding dispatch above this encoder remains press-only, and the level-4 byte encoder is the binary's own production path: [[crates/scribe-client/src/main.rs#encode_key_down]] and [[crates/scribe-client/src/main.rs#encode_key_up]] call [[crates/scribe-client/src/input.rs#encode]] with the focused pane's current mode. Root key-up handling does not run overlays, bindings, share claims, or the Codex override. It asks the keyboard owner instead: a release reaches the encoder only for the terminal, or in vi mode for a modified or bound key that vi mode declines on press. A release is judged by the owner at the time it arrives, so the release of the key that closed an overlay still reaches an application that asked for release events. The port remains verified against `tests/fixtures/gpui-client/keyboard-byte-golden.json`, with production regressions for negotiated Shift+Enter, release routing, Codex Alt+Enter, text-special report-all encoding, C0/C1 filtering, Kitty stack/screen/pane isolation, and live DEC modes.
 
 ### GPUI Keybindings Port
 
