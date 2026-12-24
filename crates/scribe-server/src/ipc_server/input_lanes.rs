@@ -374,12 +374,19 @@ impl<'a> Pending<'a> {
         } else {
             self.active.push(write);
         }
-        // Whatever was admitted is what the terminal reads next, so it uses
-        // up a literal-next before it, and only a literal-next leaves one.
-        if kind == Kind::LiteralNext {
-            self.literal_next.insert(id);
-        } else {
-            self.literal_next.remove(&id);
+        // What was admitted is what the terminal reads next, so it uses up a
+        // literal-next before it, and only a literal-next leaves one. A focus
+        // report may write nothing at all, and then the terminal is still
+        // waiting for its literal byte: it leaves the quote standing, which
+        // errs towards keeping what was typed.
+        match kind {
+            Kind::LiteralNext => {
+                self.literal_next.insert(id);
+            }
+            Kind::Typed | Kind::Interrupt => {
+                self.literal_next.remove(&id);
+            }
+            Kind::Focus => {}
         }
         Ok(())
     }
