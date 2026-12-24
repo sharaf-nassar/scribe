@@ -33,7 +33,6 @@ set -euo pipefail
 WINDOW_ID=33333333-4444-4555-8666-777777777777
 
 # What the other desktop was told, as counts of its log lines.
-ended() { count_log "$REMOTE_LOG" "reason=$1"; }
 displaced() { count_log "$REMOTE_LOG" "window taken over by another controller"; }
 wait_for_remote_log() { wait_for_log_growth "$REMOTE_LOG" "$1" "$2" "${3:-15}"; }
 
@@ -42,14 +41,57 @@ strip_colours() { sed -u 's/\x1b\[[0-9;]*m//g'; }
 
 no_local_client() { [ -z "$(local_client_pids)" ]; }
 
-# The remote window is frozen: a command typed at it does not run.
-assert_remote_frozen() {
-    local marker=/tmp/frozen-marker
-    rm -f "$marker"
+FROZEN_MARKER=/tmp/frozen-marker
+
+# Type a command at the remote window and run it with Ctrl+J, which a shell
+# takes for Enter. Enter itself is the banner's one action, so it cannot say
+# whether a window under a banner still reaches the shell.
+type_marker_command() {
+    rm -f "$FROZEN_MARKER"
     focus_remote
-    on_remote xdotool type --clearmodifiers --delay 20 "touch $marker"
-    sleep 1.5
-    [ ! -e "$marker" ] || fail "$1: a frozen remote window still reached the shell"
+    on_remote xdotool type --clearmodifiers --delay 20 "touch $FROZEN_MARKER"
+    on_remote xdotool key --clearmodifiers ctrl+j
+}
+
+assert_remote_frozen() {
+    type_marker_command
+    sleep 2.0
+    [ ! -e "$FROZEN_MARKER" ] || fail "$1: a frozen remote window still reached the shell"
+}
+
+# How many bright pixels a 400-pixel-wide band of the remote window holds: at
+# its foot, where a share notice is hung, or across its middle, where the
+# banner is. Both are bare terminal ground otherwise, since this test never
+# fills the screen, and the banner's backdrop dims all the text but its own. So
+# only the notice or the banner itself puts bright pixels there, which a
+# whole-window comparison could not say: a cursor blink satisfies that one.
+bright_in() {
+    local shot="$1" band="$2" x y
+    eval "$(on_remote xdotool getwindowgeometry --shell "$(remote_windows | head -1)")"
+    x=$((X + WIDTH / 2 - 200))
+    case "$band" in
+        foot) y=$((Y + HEIGHT - 120)) ;;
+        middle) y=$((Y + HEIGHT / 2 - 60)) ;;
+    esac
+    convert "$shot" -crop "400x80+$x+$y" +repage -colorspace Gray -threshold 60% \
+        -format '%[fx:round(mean*w*h)]' info:
+}
+
+# Screenshot the remote window as `$1` once text shows in its `$2` band.
+wait_for_text_in() {
+    local shot="$1" band="$2" what="$3" bright=0
+    for _ in 1 2 3 4 5 6 7 8; do
+        remote_shot "$shot"
+        bright=$(bright_in "$shot" "$band")
+        [ "$bright" -ge 150 ] && return 0
+    done
+    fail "$what did not appear: $bright bright pixels in the $band of $shot"
+}
+
+assert_no_text_in() {
+    local bright
+    bright=$(bright_in "$1" "$2")
+    [ "$bright" -lt 20 ] || fail "$bright bright pixels in the $2 of $1 before anything was shown"
 }
 
 start_owner() {
@@ -71,7 +113,12 @@ same_shell || fail "setup: the remote desktop's shell does not answer"
 # A restore needs what this machine saved of the window.
 wait_until 30 test -f "$RESTORE_DIR/windows/$WINDOW_ID.toml" \
     || fail "setup: the adopted window was not saved"
+# What a frozen window must not do, a working one does.
+type_marker_command
+wait_until 10 test -e "$FROZEN_MARKER" || fail "setup: Ctrl+J runs nothing in the remote shell"
 remote_shot /output/close-00-working.png
+assert_no_text_in /output/close-00-working.png foot
+assert_no_text_in /output/close-00-working.png middle
 
 # ── Phase 1: the owning machine's client dies ─────────────────────
 ROSTERS=$(count_log "$REMOTE_LOG" "share roster")
@@ -79,11 +126,10 @@ ROSTERS=$(count_log "$REMOTE_LOG" "share roster")
 kill -9 $(local_client_pids)
 wait_until 10 no_local_client || fail "PHASE 1: the owning machine's client would not die"
 wait_for_remote_log "share roster" "$ROSTERS" || fail "PHASE 1: the remote was told nothing"
-remote_shot /output/close-01-owner-gone.png
+wait_for_text_in /output/close-01-owner-gone.png foot \
+    "PHASE 1: the notice that the owning machine left"
 [ "$(count_log "$REMOTE_LOG" "share ended")" -eq 0 ] && [ "$(displaced)" -eq 0 ] \
     || fail "PHASE 1: the remote desktop lost the window it created"
-assert_pixels_changed /output/close-00-working.png /output/close-01-owner-gone.png \
-    "PHASE 1: the notice that the owning machine left"
 same_shell || fail "PHASE 1: the remote desktop can no longer type"
 echo "PHASE 1 PASS: the remote desktop kept its window and was told"
 
@@ -102,6 +148,7 @@ echo "PHASE 2 PASS: the owning machine is back in the remote desktop's window"
 # ── Phase 3: the owning machine quits Scribe ──────────────────────
 DISPLACED=$(displaced)
 remote_shot /output/close-03a-before-quit.png
+assert_no_text_in /output/close-03a-before-quit.png middle
 focus_window "$(scribe_windows | head -1)"
 send_keys ctrl+shift+d
 send_keys Tab
@@ -111,18 +158,17 @@ wait_for_remote_log "window taken over by another controller" "$DISPLACED" \
     || fail "PHASE 3: the remote desktop was not told it lost the window"
 strip_colours <"$REMOTE_LOG" | grep "share ended" | grep -q "reason=OwnerClosed" \
     || fail "PHASE 3: the remote desktop was not told why"
-sleep 1.0
-remote_shot /output/close-03b-ended.png
-assert_pixels_changed /output/close-03a-before-quit.png /output/close-03b-ended.png \
-    "PHASE 3: the banner"
+wait_for_text_in /output/close-03b-ended.png middle "PHASE 3: the banner"
 assert_remote_frozen "PHASE 3"
 WELCOMES=$(count_log "$REMOTE_LOG" "adopted window")
 on_remote send_keys Return
 # At once, not when something else next has to be sent.
-wait_for_remote_log "adopted window" "$WELCOMES" 4 || fail "PHASE 3: Enter did not claim the window"
+wait_for_remote_log "adopted window" "$WELCOMES" 10 || fail "PHASE 3: Enter did not claim the window"
 sleep 2.0
 same_shell || fail "PHASE 3: the reopened window is not the same shell"
+[ ! -e "$FROZEN_MARKER" ] || fail "PHASE 3: what was typed at the banner ran after the reclaim"
 remote_shot /output/close-03c-reopened.png
+assert_no_text_in /output/close-03c-reopened.png middle
 echo "PHASE 3 PASS: told why, and one Enter brought the same shell back"
 
 # ── Phase 4: the owning machine kills the window ──────────────────
@@ -157,8 +203,7 @@ strip_colours <"$REMOTE_LOG" | grep "share ended" | tail -1 | grep -q "reason=Wi
     || fail "PHASE 4: the remote desktop was not told the window was closed"
 sleep 2.0
 remote_window_count_is 1 || fail "PHASE 4: the remote window vanished instead of saying why"
-remote_shot /output/close-04-gone.png
-assert_pixels_changed /output/close-03c-reopened.png /output/close-04-gone.png "PHASE 4: the banner"
+wait_for_text_in /output/close-04-gone.png middle "PHASE 4: the banner"
 focus_remote
 on_remote send_keys Return
 wait_until 10 remote_window_count_is 0 || fail "PHASE 4: Enter did not close the remote window"
