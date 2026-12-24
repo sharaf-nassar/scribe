@@ -84,7 +84,14 @@ pub fn reap_orphaned_stages(runtime_dir: &Path) {
     let Ok(entries) = std::fs::read_dir(runtime_dir) else {
         return;
     };
-    let paths: Vec<PathBuf> = entries.filter_map(Result::ok).map(|e| e.path()).collect();
+    // Directories only. The Linux updater keeps two flag *files* under the
+    // same `update-` prefix in this directory; they are not staging dirs, and
+    // trying to remove one as a tree failed with a warning on every upgrade.
+    let paths: Vec<PathBuf> = entries
+        .filter_map(Result::ok)
+        .filter(|entry| entry.file_type().is_ok_and(|kind| kind.is_dir()))
+        .map(|entry| entry.path())
+        .collect();
 
     for stage in orphaned_stage_dirs(&paths) {
         match std::fs::remove_dir_all(&stage) {
@@ -269,6 +276,25 @@ mod tests {
             orphaned_stage_dirs(&entries).is_empty(),
             "reaping a live socket would strand every connected client"
         );
+    }
+
+    // @lat: [[test#Test Harness#Post-upgrade announcement#The reaper leaves the updater's flag files alone]]
+    #[test]
+    fn the_reaper_leaves_the_updaters_flag_files_alone() {
+        let dir = RuntimeDir::new("reap");
+        let stage = dir.0.join("update-6bcce7cd");
+        std::fs::create_dir_all(stage.join("nested")).unwrap();
+        let flags = ["update-defer-cold-restart", "update-restart-required"];
+        for flag in flags {
+            std::fs::write(dir.0.join(flag), "").unwrap();
+        }
+
+        reap_orphaned_stages(&dir.0);
+
+        assert!(!stage.exists(), "an orphaned staging dir is still reaped");
+        for flag in flags {
+            assert!(dir.0.join(flag).is_file(), "{flag} is the updater's, not a staging dir");
+        }
     }
 
     // @lat: [[test#Test Harness#Post-upgrade announcement#The status file names the phase and the owning process]]
