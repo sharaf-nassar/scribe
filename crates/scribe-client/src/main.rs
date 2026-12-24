@@ -16999,14 +16999,9 @@ fn start_terminal_focus_listener(
     std::thread::Builder::new()
         .name("scribe-client-singleton".to_owned())
         .spawn(move || {
-            loop {
-                let stream = match listener.accept() {
-                    Ok((stream, _)) => stream,
-                    Err(error) => {
-                        tracing::warn!(%error, "terminal singleton listener stopped");
-                        return;
-                    }
-                };
+            use scribe_client::settings::singleton::accept_connection;
+            // A failed accept is waited out; only a dead listener ends this.
+            while let Some(stream) = accept_connection(&listener, "terminal singleton") {
                 handle_terminal_focus_connection(&stream, &listener_broker, &focus_tx);
             }
         })
