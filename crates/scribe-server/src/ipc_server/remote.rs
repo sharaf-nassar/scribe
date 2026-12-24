@@ -81,6 +81,8 @@ pub(super) struct RemoteAudit {
 /// a trust key.
 pub(super) struct RemoteContext {
     pub(super) node_name: String,
+    /// The pinned id of the approved device this connection authenticated as.
+    pub(super) device_id: DeviceId,
     pub(super) audit: RemoteAudit,
     /// Feature 013 (T023): fires when remote access is disabled. The shared read
     /// paths `select!` on it so a disable drops this connection out of its loop
@@ -1612,6 +1614,7 @@ pub(super) async fn handle_remote_client(
     let writer: SharedWriter = Arc::new(ClientSink::new(sink.clone()));
     let ctx = RemoteContext {
         node_name: device_name,
+        device_id: peer.device_id,
         audit: RemoteAudit { transport, device_id_short: short_device_id(&peer.device_id) },
         sever: sever_rx,
     };

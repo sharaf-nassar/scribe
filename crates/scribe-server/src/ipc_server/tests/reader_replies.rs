@@ -584,70 +584,6 @@ async fn a_clipboard_prompt_ends_when_the_connection_it_was_sent_to_leaves() {
     timeout(LIMIT, asked).await.expect("the new controller was not asked");
 }
 
-/// A remote controller's "always" counts for the request it answers and no
-/// further. It used to change the session's clipboard mode for good, so the
-/// mode stayed on allow after the owner took the window back, and every later
-/// program in that session read the host's clipboard unasked.
-// @lat: [[server#Sessions#Clipboard Gating#Only the addressee answers]]
-#[tokio::test]
-async fn a_remote_controllers_always_allow_is_an_allow_once() {
-    use scribe_common::protocol::ClipboardDecision;
-
-    assert_eq!(
-        clipboard_decision_from(ClipboardDecision::AlwaysAllow, false),
-        ClipboardDecision::AlwaysAllow
-    );
-    assert_eq!(
-        clipboard_decision_from(ClipboardDecision::AlwaysDeny, true),
-        ClipboardDecision::DenyOnce
-    );
-
-    let (mut fixture, mut program) = prompting_for_reads().await;
-    let mut frames = host_frames(&mut fixture);
-    let server = fixture.server.clone();
-    // The window's controller, reached over a remote transport. No burst
-    // window, so the second read cannot reuse the first decision.
-    let mut peer = ClientDispatchContext {
-        server: &server,
-        writer: &fixture.writer,
-        window_id: fixture.source_window,
-        is_remote: true,
-    };
-    {
-        let sessions = server.live_sessions.read().await;
-        let policy = scribe_common::config::ClipboardPolicyConfig {
-            read_mode: scribe_common::config::ClipboardMode::Prompt,
-            burst_window_ms: 0,
-            ..scribe_common::config::ClipboardPolicyConfig::default()
-        };
-        let refresh = ClipboardCommand::RefreshPolicy { policy };
-        assert!(sessions[&fixture.left_session].clipboard_command_tx.send(refresh).is_ok());
-    }
-
-    program.write_all(b"\x1b]52;c;?\x07").await.unwrap();
-    let prompt = frame_within(&mut frames, LIMIT, clipboard_read_prompted)
-        .await
-        .expect("the peer was asked");
-    let always = ClientMessage::ClipboardPromptResponse {
-        request_id: prompt,
-        decision: ClipboardDecision::AlwaysAllow,
-    };
-    dispatch_message(always, &mut peer).await;
-    let read = frame_within(&mut frames, LIMIT, clipboard_read_asked).await.expect("allowed once");
-    let reply =
-        ClientMessage::ClipboardBridgeReadReply { request_id: read, payload: Ok(String::new()) };
-    dispatch_message(reply, &mut peer).await;
-    expect_empty_clipboard_replies(&mut program, 1).await;
-
-    // The next read is asked about again instead of going straight through.
-    program.write_all(b"\x1b]52;c;?\x07").await.unwrap();
-    let next = frame_within(&mut frames, LIMIT, |frame| {
-        clipboard_read_prompted(frame).map(|_| true).or(clipboard_read_asked(frame).map(|_| false))
-    })
-    .await;
-    assert_eq!(next, Some(true), "the peer's \"always\" outlived the request it answered");
-}
-
 /// A handoff carries the cell size last applied, not the one last reported.
 /// The successor answers `CSI 14 t` from what it is handed, and the PTY it
 /// inherits keeps the winsize of the last applied resize, so a report that
@@ -746,7 +682,20 @@ async fn takes_over(
     fixture: &TransferFixture,
     controller: &ControllerIdentity,
 ) -> (SharedWriter, tokio::net::UnixStream) {
+    takes_over_as(fixture, controller, None).await
+}
+
+/// [`takes_over`], on a connection that authenticated as `device` if one is
+/// given, as every remote connection has by the time it is served.
+async fn takes_over_as(
+    fixture: &TransferFixture,
+    controller: &ControllerIdentity,
+    device: Option<crate::lan::trust::DeviceId>,
+) -> (SharedWriter, tokio::net::UnixStream) {
     let (writer, client) = ci_test_writer();
+    if let Some(device) = device {
+        writer.set_remote_device(device);
+    }
     writer.queue().set_capability(Cap::ClipboardGating, true);
     let claim = HelloClaim {
         requested_window_id: Some(fixture.source_window),
@@ -897,4 +846,279 @@ async fn a_clipboard_allow_is_served_through_the_connection_that_gave_it() {
     assert!(matches!(asked, ServerMessage::ClipboardBridgeReadRequest { .. }), "{asked:?}");
     let stray = timeout(SILENCE, next_clipboard_frame(&mut other_client)).await;
     assert!(stray.is_err(), "another connection's clipboard was asked for: {stray:?}");
+}
+
+const LAPTOP: crate::lan::trust::DeviceId = [7; 32];
+const TABLET: crate::lan::trust::DeviceId = [9; 32];
+const READ: &[u8] = b"\x1b]52;c;?\x07";
+/// An OSC 52 write of "hi".
+const WRITE: &[u8] = b"\x1b]52;c;aGk=\x07";
+
+/// A policy that prompts for reads and writes and has no burst window, so
+/// nothing but an "always" can spare a second prompt.
+fn prompt_for_everything() -> scribe_common::config::ClipboardPolicyConfig {
+    scribe_common::config::ClipboardPolicyConfig {
+        read_mode: scribe_common::config::ClipboardMode::Prompt,
+        write_mode: scribe_common::config::ClipboardMode::Prompt,
+        burst_window_ms: 0,
+        ..scribe_common::config::ClipboardPolicyConfig::default()
+    }
+}
+
+/// Push `policy` to the left session's reader, as a config reload does.
+async fn reload_clipboard_policy(
+    fixture: &TransferFixture,
+    policy: scribe_common::config::ClipboardPolicyConfig,
+) {
+    let sessions = fixture.server.live_sessions.read().await;
+    let refresh = ClipboardCommand::RefreshPolicy { policy };
+    assert!(sessions[&fixture.left_session].clipboard_command_tx.send(refresh).is_ok());
+}
+
+/// The left session, prompting for everything, and its program.
+async fn prompting_for_everything() -> (TransferFixture, scribe_pty::async_fd::AsyncPtyFd) {
+    let (fixture, program) = prompting_for_reads().await;
+    reload_clipboard_policy(&fixture, prompt_for_everything()).await;
+    (fixture, program)
+}
+
+/// What a connection is sent about the clipboard.
+#[derive(Debug, PartialEq, Eq)]
+enum Asked {
+    /// A prompt: the user is asked.
+    Prompt(scribe_common::protocol::PromptId),
+    /// A request for its clipboard, with nobody asked.
+    Read,
+    /// Text for its clipboard, with nobody asked.
+    Write,
+}
+
+impl Asked {
+    /// What `frame` asks of a connection about the clipboard, if anything.
+    fn by(frame: &ServerMessage) -> Option<Self> {
+        match frame {
+            ServerMessage::ClipboardPromptRequest { request_id, .. } => {
+                Some(Self::Prompt(*request_id))
+            }
+            ServerMessage::ClipboardBridgeReadRequest { .. } => Some(Self::Read),
+            ServerMessage::ClipboardBridgeWrite { .. } => Some(Self::Write),
+            _ => None,
+        }
+    }
+
+    /// The next clipboard matter sent down `connection`.
+    async fn next(connection: &mut tokio::net::UnixStream) -> Self {
+        loop {
+            if let Some(asked) = Self::by(&read_message(connection).await.unwrap()) {
+                return asked;
+            }
+        }
+    }
+}
+
+/// A connection that controls the fixture's window, and its client's end.
+struct Controller {
+    server: IpcServerState,
+    window_id: WindowId,
+    writer: SharedWriter,
+    client: tokio::net::UnixStream,
+}
+
+impl Controller {
+    /// Take the window over as the approved remote device `device`, on a new
+    /// connection.
+    async fn device(fixture: &TransferFixture, device: crate::lan::trust::DeviceId) -> Self {
+        let name = ControllerIdentity::Remote { device_name: "a device".to_owned() };
+        Self::over(fixture, takes_over_as(fixture, &name, Some(device)).await)
+    }
+
+    /// Take the window back as the owning machine.
+    async fn owner(fixture: &TransferFixture) -> Self {
+        Self::over(fixture, takes_over(fixture, &ControllerIdentity::Local).await)
+    }
+
+    fn over(
+        fixture: &TransferFixture,
+        (writer, client): (SharedWriter, tokio::net::UnixStream),
+    ) -> Self {
+        Self { server: fixture.server.clone(), window_id: fixture.source_window, writer, client }
+    }
+
+    /// The next thing this connection is sent about the clipboard.
+    async fn asked(&mut self) -> Asked {
+        timeout(LIMIT, Asked::next(&mut self.client))
+            .await
+            .expect("the controller was sent nothing about the clipboard")
+    }
+
+    /// Whether this connection is sent nothing about the clipboard for a while.
+    async fn is_left_alone(&mut self) -> bool {
+        timeout(SILENCE, self.asked()).await.is_err()
+    }
+
+    /// Answer the prompt this connection is about to be sent.
+    async fn answers(&mut self, decision: scribe_common::protocol::ClipboardDecision) {
+        let Asked::Prompt(request_id) = self.asked().await else {
+            panic!("the controller was not prompted");
+        };
+        let mut context = ClientDispatchContext {
+            server: &self.server,
+            writer: &self.writer,
+            window_id: self.window_id,
+            is_remote: self.writer.remote_device().is_some(),
+        };
+        let answer = ClientMessage::ClipboardPromptResponse { request_id, decision };
+        dispatch_message(answer, &mut context).await;
+    }
+}
+
+/// The owner's complaint: someone controlling their own machine from another
+/// of their devices clicks "always allow" and is asked again at the very next
+/// request. A remote controller's "always" is kept for its device, for reads
+/// and writes separately, and its next request of that kind is served with
+/// nobody asked.
+// @lat: [[server#Sessions#Clipboard Gating#Always from a remote controller]]
+#[tokio::test]
+async fn a_remote_controllers_always_allow_spares_it_the_next_prompt() {
+    use scribe_common::protocol::ClipboardDecision;
+
+    let (fixture, mut program) = prompting_for_everything().await;
+    let mut laptop = Controller::device(&fixture, LAPTOP).await;
+
+    program.write_all(READ).await.unwrap();
+    laptop.answers(ClipboardDecision::AlwaysAllow).await;
+    assert_eq!(laptop.asked().await, Asked::Read);
+    // Reads only: a write is still asked about.
+    program.write_all(WRITE).await.unwrap();
+    laptop.answers(ClipboardDecision::AlwaysAllow).await;
+    assert_eq!(laptop.asked().await, Asked::Write);
+
+    program.write_all(READ).await.unwrap();
+    assert_eq!(laptop.asked().await, Asked::Read, "asked again after \"always allow\"");
+    program.write_all(WRITE).await.unwrap();
+    assert_eq!(laptop.asked().await, Asked::Write, "asked again after \"always allow\"");
+}
+
+/// "Always deny" is kept the same way: the device's next read is answered
+/// empty at once and its user is not asked.
+// @lat: [[server#Sessions#Clipboard Gating#Always from a remote controller]]
+#[tokio::test]
+async fn a_remote_controllers_always_deny_spares_it_the_next_prompt() {
+    let (fixture, mut program) = prompting_for_everything().await;
+    let mut laptop = Controller::device(&fixture, LAPTOP).await;
+
+    program.write_all(READ).await.unwrap();
+    laptop.answers(scribe_common::protocol::ClipboardDecision::AlwaysDeny).await;
+    expect_empty_clipboard_replies(&mut program, 1).await;
+
+    program.write_all(READ).await.unwrap();
+    expect_empty_clipboard_replies(&mut program, 1).await;
+    assert!(laptop.is_left_alone().await, "asked again after \"always deny\"");
+}
+
+/// A remote controller's "always" is its device's and nobody else's. It does
+/// not change the session's own mode, so when the owner takes the window
+/// back the next read is put to the owner as the configured mode says, here
+/// by a prompt. Had the answer changed the mode, the owner's clipboard would
+/// be read with nobody asked.
+// @lat: [[server#Sessions#Clipboard Gating#Always from a remote controller]]
+#[tokio::test]
+async fn the_owner_is_asked_after_a_remote_controller_said_always() {
+    let (fixture, mut program) = prompting_for_everything().await;
+    let mut laptop = Controller::device(&fixture, LAPTOP).await;
+    program.write_all(READ).await.unwrap();
+    laptop.answers(scribe_common::protocol::ClipboardDecision::AlwaysAllow).await;
+    assert_eq!(laptop.asked().await, Asked::Read);
+
+    let mut owner = Controller::owner(&fixture).await;
+    program.write_all(READ).await.unwrap();
+    assert!(
+        matches!(owner.asked().await, Asked::Prompt(_)),
+        "the owner's clipboard was read on a remote controller's \"always\""
+    );
+}
+
+/// The answer is kept under the device's pinned id, not under the connection
+/// that carried it: the same device back on a new connection is still spared
+/// the prompt, and a different device that takes the window is asked.
+// @lat: [[server#Sessions#Clipboard Gating#Always from a remote controller]]
+#[tokio::test]
+async fn a_devices_always_comes_back_with_the_device_and_is_no_other_devices() {
+    let (fixture, mut program) = prompting_for_everything().await;
+    let mut laptop = Controller::device(&fixture, LAPTOP).await;
+    program.write_all(READ).await.unwrap();
+    laptop.answers(scribe_common::protocol::ClipboardDecision::AlwaysAllow).await;
+    assert_eq!(laptop.asked().await, Asked::Read);
+    drop(Controller::owner(&fixture).await);
+
+    let mut laptop_again = Controller::device(&fixture, LAPTOP).await;
+    program.write_all(READ).await.unwrap();
+    assert_eq!(laptop_again.asked().await, Asked::Read, "the same device was asked again");
+
+    let mut tablet = Controller::device(&fixture, TABLET).await;
+    program.write_all(READ).await.unwrap();
+    assert!(
+        matches!(tablet.asked().await, Asked::Prompt(_)),
+        "one device's \"always\" was spent on another device's clipboard"
+    );
+}
+
+/// A device's "always" lasts as long as the owner's would: a config reload
+/// pushes the policy to the session again and ends it.
+// @lat: [[server#Sessions#Clipboard Gating#Always from a remote controller]]
+#[tokio::test]
+async fn a_config_reload_ends_a_remote_controllers_always() {
+    let (fixture, mut program) = prompting_for_everything().await;
+    let mut laptop = Controller::device(&fixture, LAPTOP).await;
+    program.write_all(READ).await.unwrap();
+    laptop.answers(scribe_common::protocol::ClipboardDecision::AlwaysAllow).await;
+    assert_eq!(laptop.asked().await, Asked::Read);
+
+    reload_clipboard_policy(&fixture, prompt_for_everything()).await;
+    program.write_all(READ).await.unwrap();
+    assert!(matches!(laptop.asked().await, Asked::Prompt(_)), "the reload kept the \"always\"");
+}
+
+/// Revoking a device's trust forgets what it answered, so that the same
+/// device approved again later is asked again.
+// @lat: [[server#Sessions#Clipboard Gating#Always from a remote controller]]
+#[tokio::test]
+async fn revoking_a_device_ends_its_always() {
+    let (fixture, mut program) = prompting_for_everything().await;
+    let mut laptop = Controller::device(&fixture, LAPTOP).await;
+    program.write_all(READ).await.unwrap();
+    laptop.answers(scribe_common::protocol::ClipboardDecision::AlwaysAllow).await;
+    assert_eq!(laptop.asked().await, Asked::Read);
+
+    // LAPTOP's id in hex, as the settings window names the device to revoke.
+    handle_transient_revoke_trusted_device(&fixture.server, "07".repeat(32)).await;
+    // Nothing real to sever here, so the connection still controls the window.
+    program.write_all(READ).await.unwrap();
+    assert!(matches!(laptop.asked().await, Asked::Prompt(_)), "the revoke kept the \"always\"");
+}
+
+/// Every remote connection is served with its device recorded on its sink,
+/// which is what names it to the reader; a local one has none.
+#[tokio::test]
+async fn a_served_remote_connection_carries_its_device() {
+    let fixture = transfer_fixture([None, None]).await;
+    let (_cut, sever) = tokio::sync::oneshot::channel();
+    let context = remote::RemoteContext {
+        node_name: "a device".to_owned(),
+        device_id: LAPTOP,
+        audit: remote::RemoteAudit {
+            transport: remote::Transport::Lan,
+            device_id_short: String::new(),
+        },
+        sever,
+    };
+    let (remote_sink, _remote_client) = ci_test_writer();
+    let state = fixture.server.clone();
+    serve_connection(tokio::io::empty(), Arc::clone(&remote_sink), state, Some(context), None)
+        .await;
+    assert_eq!(remote_sink.remote_device(), Some(LAPTOP));
+
+    let (local_sink, _local_client) = ci_test_writer();
+    serve_connection(tokio::io::empty(), Arc::clone(&local_sink), fixture.server, None, None).await;
+    assert_eq!(local_sink.remote_device(), None);
 }

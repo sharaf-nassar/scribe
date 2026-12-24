@@ -19,8 +19,12 @@
 
 use std::time::Instant;
 
+use std::collections::HashMap;
+
 use scribe_common::config::ClipboardPolicyConfig;
 use scribe_common::protocol::{ClipboardDecision, ClipboardOp, ClipboardSelection, PromptId};
+
+use crate::lan::trust::DeviceId;
 
 /// Closure shape produced by `alacritty_terminal` for OSC 52 read replies.
 /// Mirror of the private alias in `scribe_pty::event_listener`; lives here
@@ -86,6 +90,63 @@ pub struct ClipboardBurstState {
     /// counterparts so a tmux-style "no, deny everything" choice silences
     /// the burst rather than re-prompting per op.
     pub last_decision: Option<(ClipboardOp, ClipboardDecision, Instant)>,
+    /// The "always" answers remote controllers have given, each for its own
+    /// device. Not part of `policy`, which is the session's own.
+    pub device_always: DeviceAlways,
+}
+
+/// "Always allow" and "always deny" answers given by remote controllers,
+/// kept per approved device and per operation.
+///
+/// When the owning machine's user answers "always", the session's policy
+/// changes: it is their session and their clipboard. A remote controller's
+/// "always" is about that device's clipboard and that device's user, so it
+/// is kept here instead, under the device's pinned id. It is consulted only
+/// for a request that would otherwise be put to that same device, and so it
+/// means nothing once anyone else controls the window, and comes back into
+/// force when the device does. Like the owner's, it lasts until the next
+/// config reload or the end of the session.
+#[derive(Default)]
+pub struct DeviceAlways {
+    read: HashMap<DeviceId, ClipboardDecision>,
+    write: HashMap<DeviceId, ClipboardDecision>,
+}
+
+impl DeviceAlways {
+    /// Keep `decision` for `device` if it is an "always"; a "once" is not kept.
+    pub fn record(&mut self, device: DeviceId, op: ClipboardOp, decision: ClipboardDecision) {
+        if matches!(decision, ClipboardDecision::AlwaysAllow | ClipboardDecision::AlwaysDeny) {
+            self.axis_mut(op).insert(device, decision);
+        }
+    }
+
+    /// The "always" `device` gave for `op`, if it gave one.
+    #[must_use]
+    pub fn decision_for(&self, device: &DeviceId, op: ClipboardOp) -> Option<ClipboardDecision> {
+        match op {
+            ClipboardOp::Read => self.read.get(device).copied(),
+            ClipboardOp::Write => self.write.get(device).copied(),
+        }
+    }
+
+    /// Forget what `device` answered, for both operations.
+    pub fn forget(&mut self, device: &DeviceId) {
+        self.read.remove(device);
+        self.write.remove(device);
+    }
+
+    /// Forget every device's answers.
+    pub fn clear(&mut self) {
+        self.read.clear();
+        self.write.clear();
+    }
+
+    fn axis_mut(&mut self, op: ClipboardOp) -> &mut HashMap<DeviceId, ClipboardDecision> {
+        match op {
+            ClipboardOp::Read => &mut self.read,
+            ClipboardOp::Write => &mut self.write,
+        }
+    }
 }
 
 impl ClipboardBurstState {
@@ -97,6 +158,7 @@ impl ClipboardBurstState {
             policy,
             pending_for_prompt: Vec::new(),
             last_decision: None,
+            device_always: DeviceAlways::default(),
         }
     }
 
