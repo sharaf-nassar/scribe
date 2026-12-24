@@ -244,23 +244,12 @@ async fn welcome(server: &mut DuplexStream, window: WindowId, initial: bool) {
 }
 
 fn welcome_frame(window: WindowId) -> ServerMessage {
-    ServerMessage::Welcome {
-        window_id: window,
-        other_windows: vec![],
-        participant_id: Some(1),
-        clipboard_gating: true,
-        terminal_images: scribe_common::terminal_images::TerminalImageCapabilities::default(),
-        session_controls: false,
-        beads_detail: false,
-        beads_write: false,
-        beads_flow: false,
-        pi_provider: false,
-        agent_api: false,
-        workspace_transfer: false,
-        workspace_move: false,
-        tab_transfer: false,
-        config_fallback: None,
+    let mut welcome = ServerMessage::bare_welcome(window);
+    if let ServerMessage::Welcome { participant_id, clipboard_gating, .. } = &mut welcome {
+        *participant_id = Some(1);
+        *clipboard_gating = true;
     }
+    welcome
 }
 
 fn window_row(window: WindowId, connected: bool, participant_count: usize) -> WindowInfo {

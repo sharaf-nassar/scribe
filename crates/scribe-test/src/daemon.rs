@@ -22,7 +22,6 @@ use scribe_common::protocol::{
 };
 use scribe_common::screen::ScreenSnapshot;
 use scribe_common::screen_replay::SessionReplay;
-use scribe_common::terminal_images::TerminalImageCapabilities;
 use tokio::io::AsyncRead;
 use tokio::net::unix::OwnedWriteHalf;
 use tokio::net::{UnixListener, UnixStream};
@@ -419,26 +418,12 @@ pub async fn observe_ci_run(
 ) -> Result<(), ScribeError> {
     let stream = crate::ipc::connect().await?;
     let (mut reader, mut writer) = stream.into_split();
-    crate::ipc::send(
-        &mut writer,
-        &ClientMessage::Hello {
-            window_id: Some(window_id),
-            clipboard_gating: false,
-            takeover: false,
-            join_window: true,
-            terminal_images: TerminalImageCapabilities::default(),
-            ci_run_bar: true,
-            pi_provider: false,
-            agent_api: false,
-            workspace_transfer: false,
-            workspace_move: false,
-            tab_transfer: false,
-            ai_background_wait: false,
-            lan_approval_dismiss: false,
-            binary_output: false,
-        },
-    )
-    .await?;
+    let mut hello = ClientMessage::bare_hello(Some(window_id));
+    if let ClientMessage::Hello { join_window, ci_run_bar, .. } = &mut hello {
+        *join_window = true;
+        *ci_run_bar = true;
+    }
+    crate::ipc::send(&mut writer, &hello).await?;
     let target = CiRunTarget { head_sha: &head_sha, stale };
     let observation =
         observe_shared_ci_messages(&mut reader, window_id, &repo_root, target, timeout).await?;
@@ -594,33 +579,28 @@ pub async fn run() -> Result<(), ScribeError> {
     // any `AttachSessions` for sessions whose owning window is the previous
     // daemon's `WindowId` is denied. That breaks the reconnect flow:
     // daemon stop → daemon start → session attach.
-    crate::ipc::send(
-        &mut raw_server_writer,
-        &ClientMessage::Hello {
-            window_id: None,
-            clipboard_gating: false,
-            takeover: false,
-            join_window: false,
-            // Read the same default-on `terminal.images.enabled` switch the
-            // client reads, so the harness daemon stands in for a real viewer
-            // instead of mirroring it by hand. A script that wants a text-only
-            // live server writes `enabled = false` into the container's config
-            // — exactly the rollback a user would perform.
-            // @lat: [[test#Terminal Image Safety and Continuity#Live Capable Viewer]]
-            terminal_images: scribe_common::terminal_images::advertised_capabilities(),
-            ci_run_bar: true,
-            pi_provider: pi_provider_capability(),
-            agent_api: false,
-            workspace_transfer: false,
-            workspace_move: false,
-            tab_transfer: false,
-            // The Pi-capable stand-in is a current client in every AI respect.
-            ai_background_wait: pi_provider_capability(),
-            lan_approval_dismiss: false,
-            binary_output: false,
-        },
-    )
-    .await?;
+    let mut hello = ClientMessage::bare_hello(None);
+    if let ClientMessage::Hello {
+        terminal_images,
+        ci_run_bar,
+        pi_provider,
+        ai_background_wait,
+        ..
+    } = &mut hello
+    {
+        // Read the same default-on `terminal.images.enabled` switch the
+        // client reads, so the harness daemon stands in for a real viewer
+        // instead of mirroring it by hand. A script that wants a text-only
+        // live server writes `enabled = false` into the container's config
+        // — exactly the rollback a user would perform.
+        // @lat: [[test#Terminal Image Safety and Continuity#Live Capable Viewer]]
+        *terminal_images = scribe_common::terminal_images::advertised_capabilities();
+        *ci_run_bar = true;
+        *pi_provider = pi_provider_capability();
+        // The Pi-capable stand-in is a current client in every AI respect.
+        *ai_background_wait = pi_provider_capability();
+    }
+    crate::ipc::send(&mut raw_server_writer, &hello).await?;
 
     let server_writer = Arc::new(Mutex::new(raw_server_writer));
 
@@ -2651,28 +2631,12 @@ mod tests {
             .unwrap()
         });
 
-        write_message(
-            &mut server,
-            &ServerMessage::Welcome {
-                session_controls: false,
-                window_id,
-                other_windows: Vec::new(),
-                clipboard_gating: true,
-                participant_id: Some(2),
-                terminal_images: TerminalImageCapabilities::default(),
-                beads_detail: false,
-                beads_write: false,
-                beads_flow: false,
-                pi_provider: false,
-                agent_api: false,
-                workspace_transfer: false,
-                workspace_move: false,
-                tab_transfer: false,
-                config_fallback: None,
-            },
-        )
-        .await
-        .unwrap();
+        let mut welcome = ServerMessage::bare_welcome(window_id);
+        if let ServerMessage::Welcome { clipboard_gating, participant_id, .. } = &mut welcome {
+            *clipboard_gating = true;
+            *participant_id = Some(2);
+        }
+        write_message(&mut server, &welcome).await.unwrap();
         write_message(
             &mut server,
             &ServerMessage::ShareRoster {
