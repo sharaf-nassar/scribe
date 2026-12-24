@@ -475,6 +475,13 @@ e2e-visual-window-manager: (e2e-visual "visual/window-manager.sh")
 # on and windows shared so the client may join the window it is told about.
 e2e-visual-remote-window-adopt: (e2e-visual "visual/remote-window-adopt.sh")
 
+# Run the E2E that puts a real second desktop beside the owning machine's and
+# asserts whose clipboard a program's copy lands on. The second desktop dials the
+# owning machine's LAN listener over the synthetic LAN the entrypoint seeds, so
+# it needs the same namespaced capability as the settings trust E2E.
+e2e-visual-remote-window-clipboard:
+    SCRIBE_E2E_DOCKER_ARGS="--cap-add NET_ADMIN" just e2e-visual visual/remote-window-clipboard.sh
+
 # Run the cold-restart restore E2E against the real client. No wire tap: the run
 # restarts the real server, and the tap renames the socket `scribe-test server`
 # addresses. It kills the client, cold-restarts the server, and relaunches, so
@@ -792,6 +799,7 @@ e2e-all-visual: (_ensure-e2e-image "visual")
         'visual/relaunch-focus.sh|e2e-visual-relaunch-focus'
         'visual/remote-control.sh|e2e-visual-remote-control'
         'visual/remote-window-adopt.sh|e2e-visual-remote-window-adopt'
+        'visual/remote-window-clipboard.sh|e2e-visual-remote-window-clipboard'
         'visual/restore-child-focus-recency.sh|e2e-visual-restore-child-focus-recency'
         'visual/scrollbar.sh|e2e-visual-scrollbar'
         'visual/selection-release.sh|e2e-visual'
