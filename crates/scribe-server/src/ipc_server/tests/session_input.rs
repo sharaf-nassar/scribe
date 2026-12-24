@@ -1427,3 +1427,32 @@ async fn a_restore_waits_for_an_attach_that_is_under_way() {
     assert_eq!(phone.winsize(), (140, 50));
     finish(phone).await;
 }
+
+/// A connection displaced while the answer to its fenced key waits its turn
+/// is not told who controls the window it lost.
+// @lat: [[server#Server#Sessions#Detach and Reattach#An attach moves the input generation only to end control]]
+#[tokio::test]
+async fn a_connection_displaced_while_its_answer_waits_is_told_nothing() {
+    let mut phone = phone(64 * 1024).await;
+    opt_in(&mut phone.fixture).await;
+    let server = phone.fixture.server.clone();
+    let (session, window_id) = (phone.fixture.left_session, phone.fixture.source_window);
+    let writer = Arc::clone(&phone.fixture.writer);
+    let mut desktop =
+        ClientDispatchContext { server: &server, writer: &writer, window_id, is_remote: false };
+    let earlier = server.remote_control.inventory_order.lock().await;
+    let answer = dispatch_message(stamped_key(session, b"stale", 99), &mut desktop);
+    tokio::pin!(answer);
+    assert!(futures_util::poll!(&mut answer).is_pending());
+
+    server.window_shares.write().await.remove(&window_id);
+    drop(earlier);
+    answer.await;
+
+    let told = tokio::time::timeout(
+        std::time::Duration::from_millis(200),
+        read_message::<ServerMessage, _>(&mut phone.fixture.client_read),
+    );
+    assert!(told.await.is_err(), "a displaced connection was sent the inventory");
+    finish(phone).await;
+}
