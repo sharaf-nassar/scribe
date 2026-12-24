@@ -9232,6 +9232,29 @@ fn close_settings_window(window: &mut Window) {
     window.remove_window();
 }
 
+/// Quit the standalone settings process on its `Quit` action (Cmd+Q, or the
+/// macOS menu item), leaving the window the way every other close does: a
+/// preset step still waiting on its debounce is written and the geometry is
+/// saved. The bare `cx.quit()` this replaces did neither.
+///
+/// GPUI takes the active window out of its table while it dispatches an action
+/// through it, so the window cannot be reached from inside the handler; the
+/// work is deferred until dispatch has returned.
+pub fn quit_settings_process(window: Option<WindowHandle<SettingsWindow>>, cx: &mut App) {
+    cx.defer(move |cx| {
+        if let Some(handle) = window {
+            handle
+                .update(cx, |settings, settings_window, settings_cx| {
+                    settings.flush_theme_preset(settings_cx);
+                    save_settings_geometry(settings_window);
+                })
+                .ok();
+        }
+        tracing::info!("settings window quitting on its quit shortcut");
+        cx.quit();
+    });
+}
+
 /// Serve the `settings.sock` singleton for the standalone `--settings` window.
 ///
 /// The singleton's sending half has always been live: a second `--settings`

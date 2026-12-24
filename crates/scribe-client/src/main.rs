@@ -17633,11 +17633,13 @@ fn run_settings() {
         let animations = load_config().map_or(true, |config| config.appearance.animations);
         AnimationSettings::resolve(animations).apply_to_app(cx);
         app_shortcuts::register(cx);
-        cx.on_action(|_: &Quit, cx| cx.quit());
         // The singleton socket is this process's second entry point: a later
         // `--settings` launch asks the window to come forward over it, and the
         // server asks it to quit.
         let window = open_settings_window(cx, anchor);
+        cx.on_action(move |_: &Quit, cx| {
+            scribe_client::settings::quit_settings_process(window, cx);
+        });
         scribe_client::settings::serve_settings_singleton(listener, window, cx);
         cx.activate(true);
     });

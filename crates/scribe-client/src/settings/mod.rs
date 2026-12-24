@@ -33,7 +33,8 @@ pub mod window;
 mod write_pin_tests;
 
 pub use window::{
-    SettingsWindow, open_settings_window, recenter_settings_window, serve_settings_singleton,
+    SettingsWindow, open_settings_window, quit_settings_process, recenter_settings_window,
+    serve_settings_singleton,
 };
 
 #[cfg(test)]
