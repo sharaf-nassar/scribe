@@ -3985,10 +3985,24 @@ bit values `apps/mobile/lib/keys.dart` combines them with stay private to
 Dart. A failure carries a `FailureCode`, and
 [[apps/mobile/rust/src/api/simple.rs#link_lost]] is the one definition of
 which codes mean the link is gone, used by the input path in Rust and the
-reconnect logic in Dart. A failed socket is worded there too
-([[apps/mobile/rust/src/api/simple.rs#io_words]]): the system's own text
+reconnect logic in Dart. Every failure the shared client can report gets
+its code and the sentence the user reads in one place
+([[apps/mobile/rust/src/api/simple.rs#classify]]), with no catch-all over
+the client's errors, its wire errors or the computer's refusals: one added
+to `scribe-remote-core` does not compile into the app until it is given
+both. A catch-all once turned each new one into a lost link worded for a
+developer. A failed socket is worded by
+[[apps/mobile/rust/src/api/simple.rs#io_words]] wherever it failed, in the
+dial, on a link already up or under the handshake: the system's own text
 for it ends in an error number, so a refused, lost or unreachable
-connection each gets a sentence. What may be pasted is likewise decided once, by
+connection each gets a sentence. A refusal is worded by
+[[apps/mobile/rust/src/api/simple.rs#refusal_sentence]], the one table of
+them, which a session's control status reads too; a reason newer than the
+app still reads as a refusal. A session that is gone is its own code,
+`SessionEnded`, because the link is not: the app returns to that
+computer's list on the same link and says the session ended, where it once
+closed the link and showed "Disconnected". If that link turns out to be
+gone too, leaving the session replaces it. What may be pasted is likewise decided once, by
 [[apps/mobile/rust/src/api/simple.rs#paste_problem]]. The numbers a frame
 does carry (style bits, underline kinds, the default background, the image
 placeholder glyph) are named in `apps/mobile/lib/cells.dart`, and a test

@@ -119,4 +119,29 @@ void main() {
     await _until(() => link.frame != null, 'the session shows its screen');
     expect(transcriptOf(link.frame!), contains('typed on the phone'));
   });
+
+  // The one refusal the demo can be made to give: a session it does not
+  // have, which is what a computer answers once a session has ended. It
+  // crosses the real bridge, so the code Rust chose is the one Dart reads.
+  test('a session that is gone leaves the demo computer connected', () async {
+    fakeDevice();
+    final link = Connection();
+    addTearDown(link.dispose);
+    await link.connect(demoHost);
+    expect(link.sessions, hasLength(4));
+
+    await link.open(
+      const SessionRow(id: 'gone', workspaceId: 'gone', title: 'gone'),
+    );
+    expect(link.online, isTrue);
+    expect(link.busy, isFalse);
+    expect(link.selected, isNull);
+    expect(link.error, 'That session has ended. Choose another one.');
+    expect(link.sessions, hasLength(4));
+
+    final shell = link.sessions.firstWhere((session) => session.title == 'zsh');
+    await link.open(shell);
+    await _until(() => link.frame != null, 'the session shows its screen');
+    expect(link.error, isNull);
+  });
 }

@@ -345,7 +345,7 @@ class Connection extends ChangeNotifier with WidgetsBindingObserver {
             selected = null;
             _dropFrame();
             _forgetProject();
-            error = 'That session has ended. Choose another one.';
+            error = _sessionEnded;
           });
         } else {
           await open(matching.first);
@@ -533,14 +533,18 @@ class Connection extends ChangeNotifier with WidgetsBindingObserver {
         await _poll(generation);
       }
     } on Failure catch (failure) {
-      if (!_disposed && generation == _generation) {
-        _cancelConnection();
-        _set(() {
-          error = failure.message;
-          status = 'Disconnected';
-        });
-        _retry(failure.code);
+      if (_disposed || generation != _generation) return;
+      if (failure.code == FailureCode.sessionEnded) {
+        busy = false;
+        await _leaveSession(ended: true);
+        return;
       }
+      _cancelConnection();
+      _set(() {
+        error = failure.message;
+        status = 'Disconnected';
+      });
+      _retry(failure.code);
     }
   }
 
@@ -617,6 +621,10 @@ class Connection extends ChangeNotifier with WidgetsBindingObserver {
       );
     } on Failure catch (failure) {
       if (_disposed || generation != _generation) return;
+      if (failure.code == FailureCode.sessionEnded) {
+        await _leaveSession(ended: true);
+        return;
+      }
       _cancelConnection();
       _set(() {
         error = failure.message;
@@ -978,10 +986,21 @@ class Connection extends ChangeNotifier with WidgetsBindingObserver {
 
   /// Leave the open session and return to the list. The session itself keeps
   /// running on the computer.
-  Future<void> backToSessions() async {
+  Future<void> backToSessions() => _leaveSession();
+
+  /// What the user reads when the session they had open is gone.
+  static const _sessionEnded = 'That session has ended. Choose another one.';
+
+  /// Return to the list on the link that is up. [ended] is for a session
+  /// the computer says is gone, which is the session's end and not the
+  /// link's: the computer goes on answering, so nothing is redialled and the
+  /// user is told why they are back at the list.
+  Future<void> _leaveSession({bool ended = false}) async {
     final remote = _remote;
     final target = host;
-    final held = control?.yours == true || control?.pending == true;
+    // A session that ended took its control with it: asking to give that
+    // back would be refused, and a refusal here replaces the link.
+    final held = !ended && (control?.yours == true || control?.pending == true);
     _timer?.cancel();
     final generation = ++_generation;
     _polling = false;
@@ -997,7 +1016,7 @@ class Connection extends ChangeNotifier with WidgetsBindingObserver {
       _dropFrame();
       _boardOpen = false;
       _offset = 0;
-      error = null;
+      error = ended ? _sessionEnded : null;
       status = remote == null ? 'Disconnected' : 'Connected';
     });
     if (remote == null) {
@@ -1013,6 +1032,10 @@ class Connection extends ChangeNotifier with WidgetsBindingObserver {
       // A link that cannot detach cleanly is replaced, never reused.
       if (!_disposed && generation == _generation && target != null) {
         await connect(target);
+        // The new link says nothing of the session the old one lost.
+        if (ended && !_disposed && online && error == null) {
+          _set(() => error = _sessionEnded);
+        }
       }
     }
   }

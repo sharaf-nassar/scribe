@@ -161,7 +161,16 @@ every underline kind reaches the phone as its own number, inverse and hidden
 cells are folded into the phone's own ANSI colours, held modifiers become the bits the key
 encoder reads, a paste is plain text within the limit, a fingerprint reads as
 the words its computer shows, a failed socket is worded without the system's
-error number, and only a lost link is worth trying again.
+error number whether it failed a dial, a link or a handshake, and only a
+lost link is worth trying again. One of each failure the shared client
+reports must get its code, a sentence and its place among the codes that
+mean a lost link. Every refusal must get a sentence of its own that carries
+neither the reason's name nor a developer's wording, the same one a
+session's control status shows; the walk over them is written so that a
+refusal added to the shared client stops it compiling. A role newer than the
+app views. A session the demo computer does not have, asked for through the
+bridge the app calls, must be reported as ended with the link still
+answering.
 
 What the app shares with the desktop is pinned where it cannot be shared
 outright. `scribe-remote-core` tests that agent states keep their fixed names
@@ -332,6 +341,11 @@ ends to drop unsent strokes and latched modifiers; and input cut off mid-send
 or left unconfirmed to leave a warning the reconnect keeps, never sent again.
 Scrolling the screen left up while a redial waits must not call the redial
 off; leaving the computer, the background and the user's own redial must.
+A session that ends on the computer must return the app to the list on the
+same link with nothing redialled and no control released, as must opening
+one that has just ended; when the link itself proves gone it is replaced.
+`demo_test.dart` asks the demo computer for a session it does not have, so
+the code crosses the real bridge.
 
 The driver passes `--no-uninstall` to `flutter test` and `--keep-app-running`
 to `flutter drive`, because both otherwise uninstall the app when they finish

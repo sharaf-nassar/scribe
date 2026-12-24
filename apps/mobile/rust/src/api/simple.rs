@@ -6,6 +6,7 @@ use scribe_remote_core::{
         CellStyle, Color, Frame, MAX_MOBILE_SCENE_BYTES, MAX_PIXEL_CHUNK_BYTES, Underline,
         validate_size,
     },
+    framing::WireError,
     image_geometry::{
         ImageGridGeometry, ImagePaintPhase, PlacementGeometry, Rect, classic_geometry,
         default_placeholder_placements, frame_placeholder_cells, image_phase, image_sort_key,
@@ -13,12 +14,13 @@ use scribe_remote_core::{
     image_scene::CommittedImageScene,
     keyboard::{KeyInput, KeyLocation, KeyState, KeyToken, Modifiers, NamedKey},
     project,
-    session::{self, ControlStatus, InputAction, InputOutcome, Refusal},
+    session::{self, ControlRole, ControlStatus, InputAction, InputOutcome, Refusal},
     terminal_images::{
         TerminalImageDefinition, TerminalImagePlacement, TerminalImagePlacementKind,
     },
+    tls::LanTlsError,
 };
-use std::time::Duration;
+use std::{borrow::Cow, time::Duration};
 use tokio::sync::{Mutex, watch};
 
 /// Why a request failed, for the app to decide what to do about it. The
@@ -32,7 +34,11 @@ pub enum FailureCode {
     Timeout,
     Closed,
     StaleScene,
+    /// The computer said no, for the reason the message gives.
     Refused,
+    /// The open session is gone and the link to its computer is not, so
+    /// the app returns to that computer's sessions on the same link.
+    SessionEnded,
     Authentication,
     Credential,
     Connection,
@@ -171,23 +177,107 @@ pub fn paste_problem(text: String) -> Option<String> {
 #[flutter_rust_bridge::frb(ignore)]
 impl From<ClientError> for Failure {
     fn from(error: ClientError) -> Self {
-        let (code, fingerprint) = match &error {
-            ClientError::UnverifiedHost(value) => (FailureCode::VerifyHost, Some(value.clone())),
-            ClientError::HostChanged => (FailureCode::HostChanged, None),
-            ClientError::Incompatible => (FailureCode::UpdateHost, None),
-            ClientError::Timeout => (FailureCode::Timeout, None),
-            ClientError::Closed => (FailureCode::Closed, None),
-            ClientError::Refused(Refusal::StaleScene) => (FailureCode::StaleScene, None),
-            ClientError::Refused(_) => (FailureCode::Refused, None),
-            ClientError::Authentication(_) => (FailureCode::Authentication, None),
-            ClientError::Identity(_) => (FailureCode::Credential, None),
-            _ => (FailureCode::Connection, None),
-        };
-        let message = match &error {
-            ClientError::Io(io) => io_words(io.kind()).to_owned(),
-            _ => error.to_string(),
-        };
-        Self { code, message, fingerprint }
+        let (code, message) = classify(&error);
+        let fingerprint =
+            if let ClientError::UnverifiedHost(value) = error { Some(value) } else { None };
+        Self { code, message: message.into_owned(), fingerprint }
+    }
+}
+
+/// What a failed request is to the app, which acts on the code, and to the
+/// person holding the phone, who reads the sentence. Every failure the
+/// shared client can report is named, here and in the tables this calls:
+/// one added there has to be given both before this compiles, where a
+/// catch-all once made it a lost link worded for a developer.
+///
+/// The client has already dropped its stream by the time it reports a wire,
+/// frame, protocol, TLS, timeout or closed failure, so each keeps a code
+/// that [`link_lost`] counts: input sent over a link that went that way is
+/// reported as unconfirmed, and the app redials.
+fn classify(error: &ClientError) -> (FailureCode, Cow<'static, str>) {
+    const UNREADABLE: &str = "That computer sent something this app could not read.";
+    let (code, words) = match error {
+        ClientError::Wire(WireError::Io(io)) | ClientError::Io(io) => {
+            (FailureCode::Connection, io_words(io.kind()))
+        }
+        ClientError::Wire(WireError::Limit | WireError::Decode(_) | WireError::Encode(_))
+        | ClientError::Frame(_)
+        | ClientError::Protocol => (FailureCode::Connection, UNREADABLE),
+        ClientError::Tls(tls) => (FailureCode::Connection, tls_words(tls)),
+        ClientError::Timeout => (FailureCode::Timeout, "That computer did not answer in time."),
+        ClientError::Closed => (FailureCode::Closed, "The connection to that computer is closed."),
+        // The shared client already words a refused approval as a sentence.
+        ClientError::Authentication(_) => {
+            return (FailureCode::Authentication, Cow::Owned(error.to_string()));
+        }
+        ClientError::Incompatible => (
+            FailureCode::UpdateHost,
+            "Scribe on that computer and this app are versions that cannot work together. Update both.",
+        ),
+        ClientError::Refused(reason) => (refusal_code(*reason), refusal_sentence(*reason)),
+        ClientError::UnverifiedHost(_) => {
+            (FailureCode::VerifyHost, "Check that computer's identity before connecting.")
+        }
+        ClientError::HostChanged => (
+            FailureCode::HostChanged,
+            "That computer's identity is not the one saved. If you expected that, forget it and add it again.",
+        ),
+        ClientError::Identity(_) => {
+            (FailureCode::Credential, "This device could not create its identity.")
+        }
+    };
+    (code, Cow::Borrowed(words))
+}
+
+/// What the app does about a refusal. A session that is gone leaves the
+/// link in place and a scene that moved on is read again; any other is the
+/// computer's answer to show.
+fn refusal_code(reason: Refusal) -> FailureCode {
+    match reason {
+        Refusal::SessionNotFound | Refusal::StaleAttachment => FailureCode::SessionEnded,
+        Refusal::StaleScene => FailureCode::StaleScene,
+        Refusal::InvalidRequest
+        | Refusal::ResourceLimit
+        | Refusal::ImagesUnavailable
+        | Refusal::Disabled
+        | Refusal::AccessRevoked
+        | Refusal::InternalError
+        | Refusal::DesktopUpdateRequired
+        | Refusal::ApprovalRequired
+        | Refusal::ApprovalDenied
+        | Refusal::ControlLost
+        | Refusal::InputBusy
+        | Refusal::RepeatedInput
+        | Refusal::NotReady
+        | Refusal::Unknown => FailureCode::Refused,
+    }
+}
+
+/// What a computer's refusal means to the person holding the phone. This
+/// is the one table of them: a refused request shows its sentence as the
+/// failure, and a session's control status shows it as why typing is off.
+fn refusal_sentence(reason: Refusal) -> &'static str {
+    match reason {
+        Refusal::SessionNotFound => "That session has ended.",
+        Refusal::StaleAttachment => "That session is no longer open here. Open it again.",
+        Refusal::InvalidRequest => "That computer did not accept the request.",
+        Refusal::ResourceLimit => "That is more than that computer will handle at once.",
+        Refusal::ImagesUnavailable => "That computer could not send this session's images.",
+        Refusal::StaleScene => "The session's images changed while they were being read.",
+        Refusal::Disabled => "Remote access is turned off on that computer.",
+        Refusal::AccessRevoked => "This device's access to that computer was removed.",
+        Refusal::InternalError => "That computer ran into a problem of its own. Try again.",
+        Refusal::DesktopUpdateRequired => "Update desktop Scribe before taking control.",
+        Refusal::ApprovalRequired => "This host requires desktop approval.",
+        Refusal::ApprovalDenied => "The desktop denied the request, or it lapsed.",
+        Refusal::ControlLost => "Control ended. Take control again to type.",
+        Refusal::InputBusy => "That session is busy with other input. Try again.",
+        Refusal::RepeatedInput => "That input was already sent, and was not sent twice.",
+        Refusal::NotReady => "That session is not ready yet. Try again in a moment.",
+        // A reason newer than this build: the computer still said no.
+        Refusal::Unknown => {
+            "That computer refused, for a reason this version of the app has no words for."
+        }
     }
 }
 
@@ -204,6 +294,22 @@ fn io_words(kind: std::io::ErrorKind) -> &'static str {
         | ErrorKind::BrokenPipe
         | ErrorKind::UnexpectedEof => "The connection to that computer was lost.",
         _ => "Could not reach that computer. Check its address and the network.",
+    }
+}
+
+/// What a failed handshake means to the person holding the phone. A socket
+/// that failed under it is worded as a socket. Anything else is the two
+/// ends not agreeing on the encryption, which arrives as invalid data and
+/// which no address or network setting changes.
+fn tls_words(error: &LanTlsError) -> &'static str {
+    match error {
+        LanTlsError::Handshake(io) if io.kind() != std::io::ErrorKind::InvalidData => {
+            io_words(io.kind())
+        }
+        LanTlsError::Handshake(_)
+        | LanTlsError::Config(_)
+        | LanTlsError::ServerName(_)
+        | LanTlsError::MissingPeerCert => "Could not set up a secure connection to that computer.",
     }
 }
 
@@ -1228,22 +1334,22 @@ fn parse_accent(value: &str) -> Option<u32> {
 }
 
 fn display_control(control: &ControlStatus) -> ControlState {
+    // Spelled out, so that a role added to the shared client has to be
+    // given its place here. One this build has no name for holds nothing
+    // and awaits nothing: the phone views, and may claim only if the
+    // computer says so.
+    let (yours, pending) = match control.role {
+        ControlRole::Holder => (true, false),
+        ControlRole::Pending => (false, true),
+        ControlRole::Observer | ControlRole::Unknown => (false, false),
+    };
     ControlState {
         holder: control.holder.clone(),
-        yours: control.yours(),
+        yours,
         can_claim: control.can_claim,
-        pending: control.pending(),
+        pending,
         shared: control.shared,
-        refusal: control.refusal.map(|reason| {
-            match reason {
-                Refusal::DesktopUpdateRequired => "Update desktop Scribe before taking control.",
-                Refusal::ApprovalRequired => "This host requires desktop approval.",
-                Refusal::ApprovalDenied => "The desktop denied the request, or it lapsed.",
-                Refusal::ControlLost => "Control ended. Take control again to type.",
-                _ => "Session control is unavailable.",
-            }
-            .into()
-        }),
+        refusal: control.refusal.map(|reason| refusal_sentence(reason).into()),
     }
 }
 
@@ -1350,7 +1456,7 @@ pub fn init_app() {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use scribe_remote_core::frame::{Cell, Cursor, CursorShape, InputModes, Run};
+    use scribe_remote_core::frame::{Cell, Cursor, CursorShape, FrameError, InputModes, Run};
 
     const RED: Color = Color::Indexed(1);
     const BLUE: Color = Color::Indexed(4);
@@ -1447,9 +1553,171 @@ mod tests {
         assert!(refused.message.contains("Scribe is running"));
         assert!(said(ErrorKind::BrokenPipe).message.contains("was lost"));
         // The system's own wording for an unreachable host names its errno.
-        let raw = Error::from_raw_os_error(65);
-        assert!(raw.to_string().contains("os error"));
-        assert!(!Failure::from(ClientError::Io(raw)).message.contains("os error"));
+        let raw = || Error::from_raw_os_error(65);
+        assert!(raw().to_string().contains("os error"));
+        // A dial fails as the first of these, a link already up as the
+        // second and a handshake as the third.
+        for error in [
+            ClientError::Io(raw()),
+            ClientError::Wire(WireError::Io(raw())),
+            ClientError::Tls(LanTlsError::Handshake(raw())),
+        ] {
+            assert!(error.to_string().contains("os error"));
+            let failure = Failure::from(error);
+            assert_eq!(failure.code, FailureCode::Connection);
+            assert!(failure.message.starts_with("Could not reach"), "{}", failure.message);
+        }
+        let dropped = ClientError::Wire(WireError::Io(Error::from(ErrorKind::ConnectionReset)));
+        assert!(Failure::from(dropped).message.contains("was lost"));
+    }
+
+    /// The refusal after `reason`, so that the walk below covers every one:
+    /// a refusal added to the shared client stops this compiling until it
+    /// is given its place.
+    fn refusal_after(reason: Refusal) -> Option<Refusal> {
+        Some(match reason {
+            Refusal::SessionNotFound => Refusal::StaleAttachment,
+            Refusal::StaleAttachment => Refusal::InvalidRequest,
+            Refusal::InvalidRequest => Refusal::ResourceLimit,
+            Refusal::ResourceLimit => Refusal::ImagesUnavailable,
+            Refusal::ImagesUnavailable => Refusal::StaleScene,
+            Refusal::StaleScene => Refusal::Disabled,
+            Refusal::Disabled => Refusal::AccessRevoked,
+            Refusal::AccessRevoked => Refusal::InternalError,
+            Refusal::InternalError => Refusal::DesktopUpdateRequired,
+            Refusal::DesktopUpdateRequired => Refusal::ApprovalRequired,
+            Refusal::ApprovalRequired => Refusal::ApprovalDenied,
+            Refusal::ApprovalDenied => Refusal::ControlLost,
+            Refusal::ControlLost => Refusal::InputBusy,
+            Refusal::InputBusy => Refusal::RepeatedInput,
+            Refusal::RepeatedInput => Refusal::NotReady,
+            Refusal::NotReady => Refusal::Unknown,
+            Refusal::Unknown => return None,
+        })
+    }
+
+    #[test]
+    fn every_refusal_reaches_the_phone_as_a_sentence_of_its_own() {
+        let all: Vec<Refusal> =
+            std::iter::successors(Some(Refusal::SessionNotFound), |reason| refusal_after(*reason))
+                .collect();
+        assert_eq!(all.len(), 17);
+        let mut sentences = std::collections::HashSet::new();
+        for reason in all {
+            let name = format!("{reason:?}");
+            let failure = Failure::from(ClientError::Refused(reason));
+            // Neither the developer's wording nor the name of the reason.
+            assert!(!failure.message.contains("refused:"), "{name}");
+            assert!(!failure.message.contains(&name), "{name}: {}", failure.message);
+            assert!(failure.message.ends_with('.'), "{name}");
+            assert!(sentences.insert(failure.message.clone()), "{name} shares its sentence");
+            let expected = match reason {
+                Refusal::SessionNotFound | Refusal::StaleAttachment => FailureCode::SessionEnded,
+                Refusal::StaleScene => FailureCode::StaleScene,
+                _ => FailureCode::Refused,
+            };
+            assert_eq!(failure.code, expected, "{name}");
+            // A refusal is an answer, and nothing is redialled over one.
+            assert!(!link_lost(failure.code), "{name}");
+            // A session's control status says it in the same words.
+            let status = ControlStatus { refusal: Some(reason), ..ControlStatus::default() };
+            assert_eq!(display_control(&status).refusal, Some(failure.message), "{name}");
+        }
+    }
+
+    /// One of each failure the shared client reports, with the code the app
+    /// acts on and a few of the words a person reads.
+    #[tokio::test]
+    async fn every_failure_is_given_its_code_and_a_sentence() {
+        use std::io::{Error, ErrorKind};
+        let reset = || Error::from(ErrorKind::ConnectionReset);
+        // A message of one byte that is no MessagePack at all.
+        let garbled = [0, 0, 0, 1, 0xc1];
+        let undecoded =
+            scribe_remote_core::framing::read::<String, _>(&mut garbled.as_slice(), 16).await;
+        let undecoded = undecoded.unwrap_err();
+        assert!(matches!(undecoded, WireError::Decode(_)));
+        let pin = "ab".repeat(32);
+        let table = [
+            (ClientError::Wire(WireError::Io(reset())), FailureCode::Connection, "was lost"),
+            (ClientError::Wire(WireError::Limit), FailureCode::Connection, "could not read"),
+            (ClientError::Wire(undecoded), FailureCode::Connection, "could not read"),
+            (ClientError::Io(reset()), FailureCode::Connection, "was lost"),
+            (
+                ClientError::Tls(LanTlsError::Handshake(reset())),
+                FailureCode::Connection,
+                "was lost",
+            ),
+            (
+                ClientError::Tls(LanTlsError::Handshake(Error::from(ErrorKind::InvalidData))),
+                FailureCode::Connection,
+                "secure connection",
+            ),
+            (
+                ClientError::Tls(LanTlsError::MissingPeerCert),
+                FailureCode::Connection,
+                "secure connection",
+            ),
+            (ClientError::Frame(FrameError::Cell), FailureCode::Connection, "could not read"),
+            (ClientError::Protocol, FailureCode::Connection, "could not read"),
+            (ClientError::Timeout, FailureCode::Timeout, "in time"),
+            (ClientError::Closed, FailureCode::Closed, "is closed"),
+            (
+                ClientError::Authentication("declined".into()),
+                FailureCode::Authentication,
+                "not approved",
+            ),
+            (ClientError::Incompatible, FailureCode::UpdateHost, "Update both"),
+            (ClientError::Refused(Refusal::InputBusy), FailureCode::Refused, "busy"),
+            (ClientError::Refused(Refusal::StaleScene), FailureCode::StaleScene, "images changed"),
+            (
+                ClientError::Refused(Refusal::SessionNotFound),
+                FailureCode::SessionEnded,
+                "has ended",
+            ),
+            (ClientError::UnverifiedHost(pin.clone()), FailureCode::VerifyHost, "identity"),
+            (ClientError::HostChanged, FailureCode::HostChanged, "forget it"),
+        ];
+        for (error, code, words) in table {
+            let raw = error.to_string();
+            // The client has dropped its stream before reporting each of
+            // these, or never had one: input sent then is unconfirmed, and
+            // only these are worth a redial.
+            let gone = matches!(
+                error,
+                ClientError::Wire(_)
+                    | ClientError::Io(_)
+                    | ClientError::Tls(_)
+                    | ClientError::Frame(_)
+                    | ClientError::Protocol
+                    | ClientError::Timeout
+                    | ClientError::Closed
+            );
+            let unverified = matches!(error, ClientError::UnverifiedHost(_));
+            let failure = Failure::from(error);
+            assert_eq!(failure.code, code, "{raw}");
+            assert_eq!(link_lost(failure.code), gone, "{raw}");
+            assert!(failure.message.contains(words), "{raw}: {}", failure.message);
+            assert!(failure.message.starts_with(char::is_uppercase), "{raw}");
+            assert!(failure.message.ends_with('.'), "{raw}");
+            // Only a computer not seen before comes with its fingerprint.
+            assert_eq!(failure.fingerprint, unverified.then(|| pin.clone()), "{raw}");
+        }
+    }
+
+    #[test]
+    fn a_role_newer_than_this_app_views_and_the_known_ones_read_as_themselves() {
+        let shown = |role, can_claim| {
+            let state =
+                display_control(&ControlStatus { role, can_claim, ..ControlStatus::default() });
+            (state.yours, state.pending, state.can_claim)
+        };
+        assert_eq!(shown(ControlRole::Holder, false), (true, false, false));
+        assert_eq!(shown(ControlRole::Pending, false), (false, true, false));
+        assert_eq!(shown(ControlRole::Observer, true), (false, false, true));
+        // It neither types nor waits, and may ask only if the computer says so.
+        assert_eq!(shown(ControlRole::Unknown, false), (false, false, false));
+        assert_eq!(shown(ControlRole::Unknown, true), (false, false, true));
     }
 
     #[test]
@@ -1496,6 +1764,17 @@ mod tests {
         assert!(session.board(notes, Some(0)).await.unwrap().is_none());
     }
 
+    /// A refusal through the bridge the app calls. The demo has no session
+    /// of that name, which is what a computer answers once one has ended.
+    #[tokio::test]
+    async fn a_session_that_is_gone_is_reported_as_ended_and_the_link_stays_up() {
+        let session = Dial::new().connect_demo().await.unwrap();
+        let failure = session.attach("no such session".into()).await.unwrap_err();
+        assert_eq!(failure.code, FailureCode::SessionEnded);
+        assert_eq!(failure.message, "That session has ended.");
+        assert_eq!(session.sessions().await.unwrap().len(), 4);
+    }
+
     /// A run's times are the computer's, and the two clocks need not agree.
     #[test]
     fn a_runs_times_are_moved_onto_the_phones_clock() {
@@ -1537,5 +1816,8 @@ mod tests {
         assert!(link_lost(FailureCode::Closed));
         assert!(!link_lost(FailureCode::InvalidSize));
         assert!(!link_lost(FailureCode::InputUncertain));
+        // The computer answered, so its link is there to be used again.
+        assert!(!link_lost(FailureCode::Refused));
+        assert!(!link_lost(FailureCode::SessionEnded));
     }
 }
