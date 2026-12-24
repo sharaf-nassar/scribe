@@ -4279,7 +4279,22 @@ async fn handle_transient_list_trusted_networks(server: &IpcServerState, writer:
 /// the disabled "Add current network" control. Local-socket only by construction.
 async fn handle_transient_add_current_network(server: &IpcServerState) {
     info!("transient client requested to trust the current network");
+    reload_config_for_settings_request(server).await;
     server.remote_control.add_current_trusted_network().await;
+}
+
+/// Re-read `config.toml` on behalf of a settings-window request that pokes
+/// the remote-control supervisor.
+///
+/// The supervisor reconciles against the config the server last applied, and
+/// only a terminal window's reload path sends `ConfigReloaded`: the settings
+/// process saves the file and sends nothing. So a `[remote]` edit made with no
+/// terminal window open reaches the server only through the trusted-network
+/// requests that same window sends, and the poke they end in has to find the
+/// file as saved. Local-socket only, like the requests themselves.
+// @lat: [[server#Configuration#Current config]]
+async fn reload_config_for_settings_request(server: &IpcServerState) {
+    Box::pin(handle_config_reloaded(server)).await;
 }
 
 /// Feature 014 T021: serve a transient `RemoveTrustedNetwork` — remove a trusted
@@ -4289,6 +4304,7 @@ async fn handle_transient_add_current_network(server: &IpcServerState) {
 /// UI refreshes the list afterward). Local-socket only by construction.
 async fn handle_transient_remove_trusted_network(server: &IpcServerState, id: String) {
     info!("transient client requested to remove a trusted network");
+    reload_config_for_settings_request(server).await;
     server.remote_control.remove_trusted_network(id).await;
 }
 

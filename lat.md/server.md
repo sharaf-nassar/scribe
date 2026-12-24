@@ -1355,6 +1355,8 @@ The owner remembers the file it loaded and re-reads that path, so tests point it
 
 A failed reload keeps the last applied config and is logged, so every reader has one failure policy. Startup, [[crates/scribe-server/src/ipc_server.rs#handle_config_reloaded]], the env-persistence seed, and [[crates/scribe-server/src/ipc_server.rs#remote_supervisor]] all read it. The supervisor used to open the file itself and skip the whole reconcile when it did not parse; a network-watcher poke now re-evaluates the trusted-network gate against the applied config, so a roam off a trusted network takes LAN dormant even while `config.toml` is broken.
 
+The settings window saves `config.toml` but only a terminal window's reload path sends `ConfigReloaded`. A `[remote]` edit made with no terminal window open therefore reaches the server through the trusted-network requests the settings window sends, and [[crates/scribe-server/src/ipc_server.rs#reload_config_for_settings_request]] runs the full reload before `AddCurrentNetworkTrusted` and `RemoveTrustedNetwork` poke the supervisor, which then reconciles against the file as saved. The settings process sending `ConfigReloaded` after each save would make that unnecessary.
+
 Three reads stay outside it on purpose, each commented where it happens. [[crates/scribe-server/src/hook_ingress.rs#handle_env_changed_dispatch]] and [[crates/scribe-server/src/session_manager.rs#env_persistence_enabled]] re-read the file so that turning env persistence off stops writes before any reload arrives, and they must keep agreeing with each other. [[crates/scribe-server/src/ipc_server.rs#fallback_term_color]] uses the cached snapshot in `scribe-common` because the projection carries no theme.
 
 ### Startup fallback

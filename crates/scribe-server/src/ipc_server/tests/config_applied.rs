@@ -524,3 +524,21 @@ async fn a_session_created_on_the_fallback_reaches_its_client_with_the_notice() 
     .await;
     assert!(unexpected.is_err(), "a session with nothing seeded is sent no replay");
 }
+
+/// The settings window saves `config.toml` and sends no `ConfigReloaded`; a
+/// `[remote]` edit made with no terminal window open reaches the server only
+/// through the trusted-network requests that window sends. Each of those
+/// re-reads the file before it pokes the supervisor, so the supervisor
+/// reconciles against the file as saved.
+// @lat: [[server#Configuration#Current config]]
+#[tokio::test]
+async fn a_trusted_network_request_makes_the_server_re_read_its_config() {
+    let _switch = crate::github_ci::SWITCH_TEST_LOCK.lock().await;
+    let file = ConfigFile::new("[terminal]\nscrollback_lines = 100\n");
+    let server = server_on(file.loaded(), new_window_shares());
+    assert_eq!(server.config.get().scrollback_lines, 100);
+
+    file.write(REPAIRED);
+    handle_transient_remove_trusted_network(&server, String::from("no-such-network")).await;
+    assert_eq!(server.config.get().scrollback_lines, 4242);
+}
