@@ -21,12 +21,20 @@ pub fn apply_settings_change(change_json: &str) -> Result<(), String> {
 
     let value = msg.get("value").ok_or_else(|| String::from("missing 'value' field"))?;
 
-    let mut config =
-        scribe_common::config::load_config().map_err(|e| format!("failed to load config: {e}"))?;
+    let mut config = scribe_common::config::load_config().map_err(|e| load_failure_message(&e))?;
 
     apply_config_key(&mut config, key, value)?;
 
     scribe_common::config::save_config(&config).map_err(|e| format!("failed to save config: {e}"))
+}
+
+/// Why an edit could not start: `config.toml` is there and does not load.
+///
+/// The settings window shows this in its status line, so it carries the
+/// one-line summary and not the error itself. A TOML parse error runs to
+/// several lines and quotes the offending line of the user's file.
+fn load_failure_message(error: &scribe_common::error::ScribeError) -> String {
+    format!("config.toml could not be read ({})", crate::config::failure_summary(error))
 }
 
 /// Apply a single dotted key + value to the config struct.
@@ -391,6 +399,26 @@ fn seed_theme_config(preset_name: &str) -> scribe_common::config::ThemeConfig {
 #[cfg(test)]
 mod tests {
     use super::{apply_config_key, canonical_color_value, workspace_root_from_value};
+
+    // @lat: [[test#GPUI Settings Window#Writes are observable#Refused writes]]
+    #[test]
+    fn an_unreadable_config_is_reported_in_one_line_without_quoting_the_file() {
+        let error = scribe_common::error::ScribeError::ConfigError {
+            reason: "config parse error: TOML parse error at line 7, column 12\n  |\n7 | \
+                     api_token = \"s3cr3t\u{1b}[0m\n  |            ^\ninvalid string\n"
+                .to_owned(),
+        };
+
+        let shown = super::load_failure_message(&error);
+
+        assert_eq!(
+            shown,
+            "config.toml could not be read (config parse error: TOML parse error at line 7, \
+             column 12)"
+        );
+        assert!(!shown.contains("s3cr3t"));
+        assert!(!shown.contains('\n'));
+    }
 
     #[test]
     fn rejects_a_key_no_applier_routes() {

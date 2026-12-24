@@ -277,7 +277,12 @@ pub fn fail_closed_config() -> ScribeConfig {
 
 /// The one line of a load error fit to show: a TOML error quotes the file, so
 /// only its first line is kept, without control characters, and not at length.
-fn failure_summary(error: &scribe_common::error::ScribeError) -> String {
+///
+/// Every place that puts a load error in front of the user goes through this:
+/// the terminal window's toast and status-bar notice, and the settings
+/// window's status line.
+#[must_use]
+pub fn failure_summary(error: &scribe_common::error::ScribeError) -> String {
     const MAX_CHARS: usize = 120;
     let text = match error {
         scribe_common::error::ScribeError::ConfigError { reason } => reason.clone(),
