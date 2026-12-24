@@ -3772,6 +3772,12 @@ A lit-pixel phase runs first and fails separately when the window holds no pane 
 
 A single-line paste carrying an escape byte paints the confirmation and remains absent from the PTY before and after Escape. A plain single line reaches the PTY directly.
 
+### An unparseable config starts the client fail-closed
+
+`tests/e2e/visual/config-fail-closed.sh` appends invalid TOML to the config, whose intent was `paste_confirmation = false`, and drives the real client.
+
+The client logs a fail-closed start, a paste carrying an escape byte into `cat` paints the confirmation dialog although the setting could not be read, and Escape removes it with nothing delivered. A client that fell back to the defaults would have pasted without asking.
+
 ### Overlay actions run for real
 
 `tests/e2e/visual/overlay-actions.sh` verifies that real palette and context-menu choices have observable effects, and that blank-grid menus contain no extra demo row.
@@ -6452,6 +6458,12 @@ Handoff tests distinguish a reported nested-shell directory from a probeable lau
 Confirms a config carrying every removed appearance key deserializes without error and leaves the GPUI-consumed surface intact, satisfying the parity inventory's "Removed configuration keys" rows.
 
 The test parses the removed-keys TOML into , asserts the live appearance fields (font, font size, theme) parsed correctly, then resolves the full  snapshot and checks the theme, derived chrome colors, and parsed bindings all populate — proving the removed keys are inert and never reach the paint path.
+
+### A config that cannot be read fails closed
+
+A client given a load error starts on its fail-closed settings, says so once, and returns to the user's settings at the first good load.
+
+Paste confirmation and the clipboard focus gate are on, both clipboard modes deny, every Smart Selection rule is kept with no action, and appearance and keybindings are the defaults. The recorded reason is the error's first line with nothing the file quoted. A missing file is not a failure and keeps the permissive defaults. A further failed reload is quiet and changes nothing; a failed reload of a good config keeps that config and is not a fallback.
 
 ### Config live reload
 

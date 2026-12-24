@@ -3974,6 +3974,16 @@ impl TerminalView {
             return;
         };
         self.apply_config_reload(plan, cx);
+        self.show_config_notice(cx);
+    }
+
+    /// Toast what the config runtime has for the user: that `config.toml` was
+    /// not loaded and fail-closed settings are in force, or that it loads
+    /// again.
+    fn show_config_notice(&mut self, cx: &mut Context<Self>) {
+        if let Some(notice) = self.config.take_notice() {
+            self.push_toast(notice, cx);
+        }
     }
 
     /// Reapply one reload plan: theme-derived palettes, grid font metrics,
@@ -14632,6 +14642,8 @@ async fn drive_config_reloads(
     signal: ConfigChangeSignal,
 ) {
     let mut seen = signal.generation();
+    // A window that started on fail-closed settings says so once it is up.
+    view.update(app, TerminalView::show_config_notice).ok();
     loop {
         app.background_executor().timer(CONFIG_POLL_INTERVAL).await;
         if !signal.take_change(&mut seen) {

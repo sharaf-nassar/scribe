@@ -241,3 +241,103 @@ command_palette = ["ctrl+shift+o"]
     // The signal was consumed by the earlier poll: no second reload is queued.
     assert!(!runtime.take_pending());
 }
+
+fn unreadable() -> Result<ScribeConfig, scribe_common::error::ScribeError> {
+    Err(scribe_common::error::ScribeError::ConfigError {
+        reason: "config parse error: TOML parse error at line 3, column 22\n  |\n3 | \
+                 paste_confirmation = tru\u{1b}[31m\n"
+            .to_owned(),
+    })
+}
+
+// @lat: [[test#GPUI Client Headless Suites#A config that cannot be read fails closed]]
+#[test]
+fn a_config_that_cannot_be_read_starts_the_client_fail_closed() {
+    use scribe_common::config::ClipboardMode;
+
+    let client = ClientConfig::from_load(unreadable());
+    let terminal = &client.config.terminal;
+
+    // Every boundary the client itself guards is at its strictest.
+    assert!(terminal.paste_confirmation);
+    assert!(terminal.clipboard_policy.focus_gate_writes);
+    assert_eq!(terminal.clipboard_policy.read_mode, ClipboardMode::Deny);
+    assert_eq!(terminal.clipboard_policy.write_mode, ClipboardMode::Deny);
+    assert!(!terminal.smart_selection.rules.is_empty(), "selection itself still works");
+    assert!(terminal.smart_selection.rules.iter().all(|rule| rule.actions.is_empty()));
+    assert!(!client.config.remote.enabled);
+    assert!(!client.config.remote.lan.enabled);
+
+    // Nothing else moved: appearance and keybindings are the defaults.
+    let defaults = ClientConfig::from_config(ScribeConfig::default());
+    assert_eq!(client.config.appearance.font, defaults.config.appearance.font);
+    assert_eq!(client.theme.name, defaults.theme.name);
+    assert_eq!(
+        format!("{:?}", client.config.keybindings),
+        format!("{:?}", defaults.config.keybindings)
+    );
+
+    // The reason is the error's first line, with nothing the file quoted.
+    assert_eq!(
+        client.load_failure.as_deref(),
+        Some("config parse error: TOML parse error at line 3, column 22")
+    );
+}
+
+// @lat: [[test#GPUI Client Headless Suites#A config that cannot be read fails closed]]
+#[test]
+fn a_missing_config_is_not_a_failure_and_keeps_the_defaults() {
+    // `load_config` answers a missing file with `Ok(defaults)`.
+    let client = ClientConfig::from_load(Ok(ScribeConfig::default()));
+
+    assert!(client.load_failure.is_none());
+    assert!(!client.config.terminal.paste_confirmation);
+    assert!(!client.config.terminal.clipboard_policy.focus_gate_writes);
+    assert!(
+        client.config.terminal.smart_selection.rules.iter().any(|rule| !rule.actions.is_empty())
+    );
+}
+
+// @lat: [[test#GPUI Client Headless Suites#A config that cannot be read fails closed]]
+#[test]
+fn the_fail_closed_start_is_announced_once_and_ends_at_the_first_good_load() {
+    let mut runtime = ConfigRuntime::detached(ClientConfig::from_load(unreadable()));
+
+    let notice = runtime.take_notice().expect("a fail-closed start has something to say");
+    assert!(notice.contains("TOML parse error at line 3, column 22"), "{notice}");
+    assert!(notice.contains("Safe settings"), "{notice}");
+    assert!(runtime.take_notice().is_none(), "the notice is delivered once");
+
+    // Saving the file while it is still broken changes nothing and is quiet.
+    assert!(!runtime.reload_from(unreadable()).any_changed());
+    assert!(runtime.config().config.terminal.paste_confirmation);
+    assert!(runtime.config().load_failure.is_some());
+    assert!(runtime.take_notice().is_none());
+
+    // The first load that succeeds replaces the fallback entirely.
+    let repaired = parse("[terminal]\npaste_confirmation = false\n");
+    assert!(!runtime.reload_from(Ok(repaired)).font_changed());
+    assert!(!runtime.config().config.terminal.paste_confirmation);
+    assert!(!runtime.config().config.terminal.clipboard_policy.focus_gate_writes);
+    assert!(runtime.config().load_failure.is_none());
+    assert_eq!(
+        runtime.take_notice().as_deref(),
+        Some("config.toml loaded. Your settings are in use again.")
+    );
+}
+
+// @lat: [[test#GPUI Client Headless Suites#A config that cannot be read fails closed]]
+#[test]
+fn a_failed_reload_of_a_good_config_keeps_it_and_is_not_a_fallback() {
+    let good = parse("[terminal]\npaste_confirmation = false\n[appearance]\nfont_size = 17.0\n");
+    let mut runtime = ConfigRuntime::detached(ClientConfig::from_config(good));
+    assert!(runtime.take_notice().is_none());
+
+    assert!(!runtime.reload_from(unreadable()).any_changed());
+
+    // The user's last good settings stay; nothing was tightened or announced.
+    assert!(!runtime.config().config.terminal.paste_confirmation);
+    assert!((runtime.config().config.appearance.font_size - 17.0).abs() < f32::EPSILON);
+    assert!(runtime.config().load_failure.is_none());
+    assert!(runtime.take_notice().is_none());
+}
