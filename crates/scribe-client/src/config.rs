@@ -391,11 +391,14 @@ fn load_for_reload() -> Result<ScribeConfig, scribe_common::error::ScribeError> 
     let path = current_config_dir().map(|dir| dir.join("config.toml"));
     if path.as_deref().is_some_and(is_empty_file) {
         return Err(scribe_common::error::ScribeError::ConfigError {
-            reason: "config.toml is empty".to_owned(),
+            reason: EMPTY_FILE_REASON.to_owned(),
         });
     }
     load_config()
 }
+
+/// The reason a live reload gives for refusing an empty file.
+const EMPTY_FILE_REASON: &str = "config.toml is empty";
 
 /// Whether `path` is a file with nothing in it. A missing file is not one.
 fn is_empty_file(path: &Path) -> bool {
@@ -575,6 +578,18 @@ impl ConfigRuntime {
         self.take_pending().then(|| self.reload_from(load_for_reload()))
     }
 
+    /// Whether a refused reload is worth a toast. One that found the file
+    /// empty is not: that is a save caught between its truncation and its
+    /// write (`cat > config.toml`, an editor that truncates in place), the
+    /// content follows in the next watcher event, and announcing it would put
+    /// a warning on screen for every such save.
+    fn announces(error: &scribe_common::error::ScribeError) -> bool {
+        !matches!(
+            error,
+            scribe_common::error::ScribeError::ConfigError { reason } if reason == EMPTY_FILE_REASON
+        )
+    }
+
     /// Apply the result of a reload, noting for the user when the file was
     /// refused and when a good load ends a fail-closed start. The seam behind
     /// [`Self::poll_reload`].
@@ -583,14 +598,16 @@ impl ConfigRuntime {
         loaded: Result<ScribeConfig, scribe_common::error::ScribeError>,
     ) -> ConfigReloadPlan {
         let was_fail_closed = self.config.load_failure.is_some();
-        let refused = loaded.as_ref().err().map(failure_summary);
+        let refused =
+            loaded.as_ref().err().filter(|error| Self::announces(error)).map(failure_summary);
+        let rejected = loaded.is_err();
         let plan = self.config.reload_from(loaded);
         if let Some(reason) = refused {
             // A toast per refused save: the file on disk is not what is
             // running, and without this an edit with a typo looks like an
             // edit that did nothing.
             self.notice = Some(reload_refused_notice(&reason, was_fail_closed));
-        } else if was_fail_closed {
+        } else if was_fail_closed && !rejected {
             self.notice = Some(RESTORED_NOTICE.to_owned());
         }
         plan

@@ -404,11 +404,14 @@ fn a_reload_reads_a_truncated_file_as_one_it_could_not_read() {
     let strict = parse("[terminal]\npaste_confirmation = true\n");
     let mut runtime = ConfigRuntime::detached(ClientConfig::from_config(strict));
     let truncated = Err(scribe_common::error::ScribeError::ConfigError {
-        reason: "config.toml is empty".to_owned(),
+        reason: super::EMPTY_FILE_REASON.to_owned(),
     });
     let plan = runtime.reload_from(truncated);
     assert!(plan.file_rejected());
     assert!(!plan.any_changed());
     assert!(runtime.config().config.terminal.paste_confirmation);
     assert!(runtime.config().load_failure.is_none());
+    // It is the one refused reload that is not announced: the content is on
+    // its way, and a toast for every truncating save would be noise.
+    assert!(runtime.take_notice().is_none());
 }
