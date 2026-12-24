@@ -10656,6 +10656,17 @@ async fn handle_config_reloaded(server: &IpcServerState) {
         }
     };
 
+    // Feature 013 (T007): poke the remote-control supervisor so it picks up the
+    // reloaded `[remote]` config and starts, stops, or rebinds the listener live.
+    // Synchronous notify — the actual apply runs on the supervisor task, never on
+    // this dispatch loop, and the server is never restarted.
+    //
+    // First, before anything below: the supervisor reads the config that was
+    // just applied, and the rest of a reload waits on the live registry, the
+    // Git watcher's worker and the keystore. Switching remote access OFF must
+    // not wait behind any of them with its listener still accepting.
+    server.remote_control.request_reload();
+
     server.agent_api.refresh_policy(cfg.agent_api.clone());
     server.updater_handle.reconfigure(&cfg.update);
 
@@ -10709,12 +10720,6 @@ async fn handle_config_reloaded(server: &IpcServerState) {
     );
 
     apply_env_persistence_transition(env_store, live_sessions, cfg.env_persistence.enabled).await;
-
-    // Feature 013 (T007): poke the remote-control supervisor so it picks up the
-    // reloaded `[remote]` config and starts, stops, or rebinds the listener live.
-    // Synchronous notify — the actual apply runs on the supervisor task, never on
-    // this dispatch loop, and the server is never restarted.
-    server.remote_control.request_reload();
 }
 
 /// Spec 020: mirror `terminal.images.enabled` into the process-wide master
@@ -15831,6 +15836,48 @@ mod tests {
         };
         dispatch_message(answer, &mut controller).await;
         assert!(matches!(answered.try_recv(), Ok(ClipboardCommand::PromptResponse { .. })));
+    }
+
+    /// One save can switch remote access off and change something slow, such
+    /// as stopping the Git watcher while its worker is inside `git`. The
+    /// supervisor is poked as soon as the file is applied, so the listener
+    /// does not stay up for as long as the rest of the reload takes.
+    // @lat: [[test#Test Harness#Remote Listener Retry]]
+    #[tokio::test]
+    async fn a_config_reload_pokes_the_remote_supervisor_before_its_other_work() {
+        let dir = std::env::temp_dir().join(format!(
+            "scribe-reload-order-{}-{}",
+            std::process::id(),
+            uuid::Uuid::new_v4()
+        ));
+        std::fs::create_dir_all(&dir).expect("create scratch dir");
+        let path = dir.join("config.toml");
+        std::fs::write(&path, "[update]\nenabled = false\n").expect("write the config");
+        let server = IpcServerState {
+            config: Arc::new(crate::config::CurrentConfig::load_from(Some(path))),
+            ..transfer_server_state(
+                Arc::new(RwLock::new(WorkspaceManager::new(Vec::new()))),
+                new_live_session_registry(),
+                new_window_shares(),
+            )
+        };
+
+        // Everything a reload does after applying the file starts by reading
+        // the live registry, so holding it stands in for all of that work.
+        let registry = server.live_sessions.write().await;
+        let reload = handle_config_reloaded(&server);
+        tokio::pin!(reload);
+        let poked = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            tokio::select! {
+                () = &mut reload => false,
+                () = server.remote_control.reload.notified() => true,
+            }
+        });
+        assert_eq!(poked.await, Ok(true), "the supervisor waited for the rest of the reload");
+
+        drop(registry);
+        reload.await;
+        std::fs::remove_dir_all(dir).expect("remove scratch dir");
     }
 
     #[tokio::test]

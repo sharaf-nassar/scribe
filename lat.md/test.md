@@ -253,6 +253,8 @@ The tests in `crates/scribe-server/src/ipc_server/remote_reconcile.rs` pin the s
 
 `a_timed_pass_neither_asks_the_keyring_again_nor_forgets_a_failed_bind` runs the supervisor's own pass ([[crates/scribe-server/src/ipc_server.rs#RemoteSupervision#pass]]), the whole body of its loop, three times on a timer and once as a reload: a refused identity stays refused and a short listener keeps its failed address until the reload. The schedule tests above drive a copy of the loop, so this is the one that fails if the reload-only step moves.
 
+`a_config_reload_pokes_the_remote_supervisor_before_its_other_work` in `crates/scribe-server/src/ipc_server.rs` holds the live registry, which everything a reload does after applying the file waits on, and checks the supervisor is poked while the reload is still blocked.
+
 A LAN listener coming up (which starts real mDNS) is not covered here.
 
 ## Env Store Session Lifecycle
