@@ -2828,24 +2828,52 @@ impl RemoteRuntime {
 /// identity. The old server's remote/LAN connections drop when it exits and the
 /// client auto-reconnects to the rebound listener (research D6).
 pub async fn remote_supervisor(control: Arc<RemoteControl>, server: IpcServerState) {
-    // One listener state per transport (feature 014): the tailnet and LAN
-    // listeners are reconciled independently each cycle so a change to one never
-    // disturbs the other.
-    let mut tailnet_state = RemoteListenerState::new(Transport::Tailnet);
-    let mut lan_state = RemoteListenerState::new(Transport::Lan);
-    // The lazily-built runtime both transports share (device identity + mDNS
-    // handle), owned by this task so the identity is only materialized once a
-    // transport actually goes active.
-    let mut runtime = RemoteRuntime::default();
-    // The trusted-networks store backs the LAN activation gate (`apply_lan`) AND
-    // the local-only add/remove/list handlers, so it lives on the shared
-    // `RemoteControl` (loaded from disk in `RemoteControl::new`, re-derived on a
-    // post-handoff start): a live add/remove and the gate observe ONE store, so
-    // removing the current network pokes a reload that goes dormant.
-    let mut schedule = Schedule::new();
+    let mut supervision = RemoteSupervision::new();
     // The startup pass is a reload: both transports, from scratch.
     let mut wake = Wake::Reload;
     loop {
+        supervision.pass(&control, &server, wake).await;
+        // Wait for the next config change or the next recheck. `Notify`
+        // remembers a poke that arrives mid-apply, so no reload is missed.
+        wake = supervision.schedule.next_wake(&control.reload).await;
+    }
+}
+
+/// Everything the [`remote_supervisor`] task owns between passes.
+struct RemoteSupervision {
+    /// One listener state per transport (feature 014): the tailnet and LAN
+    /// listeners are reconciled independently each pass so a change to one
+    /// never disturbs the other.
+    tailnet_state: RemoteListenerState,
+    lan_state: RemoteListenerState,
+    /// The lazily-built runtime both transports share (device identity + mDNS
+    /// handle), owned by this task so the identity is only materialized once a
+    /// transport actually goes active.
+    runtime: RemoteRuntime,
+    schedule: Schedule,
+}
+
+impl RemoteSupervision {
+    fn new() -> Self {
+        Self {
+            tailnet_state: RemoteListenerState::new(Transport::Tailnet),
+            lan_state: RemoteListenerState::new(Transport::Lan),
+            runtime: RemoteRuntime::default(),
+            schedule: Schedule::new(),
+        }
+    }
+
+    /// One pass of the supervisor, for the reason `wake` gives. The whole
+    /// body of the supervisor's loop, so that what a timed pass must never
+    /// do (ask the keyring again, rebind a listener that came up short) is
+    /// decided in the code the tests run.
+    ///
+    /// The trusted-networks store backs the LAN activation gate (`apply_lan`)
+    /// AND the local-only add/remove/list handlers, so it lives on the shared
+    /// `RemoteControl` (loaded from disk in `RemoteControl::new`, re-derived on
+    /// a post-handoff start): a live add/remove and the gate observe ONE
+    /// store, so removing the current network pokes a reload that goes dormant.
+    async fn pass(&mut self, control: &Arc<RemoteControl>, server: &IpcServerState, wake: Wake) {
         // The config the server last applied, never a fresh read of the file:
         // `handle_config_reloaded` replaces it before it pokes this task, and a
         // timed look has nothing new to read. Reading the file here used to
@@ -2860,30 +2888,29 @@ pub async fn remote_supervisor(control: Arc<RemoteControl>, server: IpcServerSta
         // ACTIVE share immediately (no restart), over this `ConfigReloaded`
         // path — demote / detach / re-broadcast per the data-model table.
         if previous.mode != cfg.remote.sharing_mode {
-            reconcile_shares_for_mode_change(&server, control.sharing_snapshot()).await;
-            mobile_control::sharing_changed(&server).await;
+            reconcile_shares_for_mode_change(server, control.sharing_snapshot()).await;
+            mobile_control::sharing_changed(server).await;
         }
         if wake == Wake::Reload {
             // Someone acted on this machine: the one moment the keyring may be
             // asked again, and a listener that came up short is bound afresh.
-            runtime.ask_for_identity_again();
-            tailnet_state.forget_failed_binds();
-            lan_state.forget_failed_binds();
+            self.runtime.ask_for_identity_again();
+            self.tailnet_state.forget_failed_binds();
+            self.lan_state.forget_failed_binds();
         }
-        let sup = RemoteSupervise { networks: &control.trusted_networks, server: &server };
+        let sup = RemoteSupervise { networks: &control.trusted_networks, server };
         // LAN first: it reads only this machine's interfaces, so a wedged
         // tailscaled (a 5 s timeout per lookup) never delays taking LAN dormant.
-        if schedule.is_due(Transport::Lan, wake) {
-            let outcome = control.apply_lan(&mut lan_state, &cfg.remote.lan, &mut runtime, sup);
-            schedule.record(Transport::Lan, wake, outcome.await);
+        if self.schedule.is_due(Transport::Lan, wake) {
+            let outcome =
+                control.apply_lan(&mut self.lan_state, &cfg.remote.lan, &mut self.runtime, sup);
+            self.schedule.record(Transport::Lan, wake, outcome.await);
         }
-        if schedule.is_due(Transport::Tailnet, wake) {
-            let outcome = control.apply_tailnet(&mut tailnet_state, &cfg.remote, &mut runtime, sup);
-            schedule.record(Transport::Tailnet, wake, outcome.await);
+        if self.schedule.is_due(Transport::Tailnet, wake) {
+            let outcome =
+                control.apply_tailnet(&mut self.tailnet_state, &cfg.remote, &mut self.runtime, sup);
+            self.schedule.record(Transport::Tailnet, wake, outcome.await);
         }
-        // Wait for the next config change or the next recheck. `Notify`
-        // remembers a poke that arrives mid-apply, so no reload is missed.
-        wake = schedule.next_wake(&control.reload).await;
     }
 }
 

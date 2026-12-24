@@ -185,3 +185,32 @@ async fn a_lan_listener_that_cannot_start_says_what_it_waits_for() {
     assert!(ready.runtime.discovery.is_none());
     assert!(ready.server.remote_control.lan_peers().is_empty());
 }
+
+/// The supervisor's own pass, not a copy of it. A timed pass leaves a refused
+/// identity refused, so nothing on a timer reaches the keyring, and leaves a
+/// listener that came up short as it is. Only a reload, which is someone
+/// acting on this machine, clears either.
+// @lat: [[test#Test Harness#Remote Listener Retry]]
+#[tokio::test]
+async fn a_timed_pass_neither_asks_the_keyring_again_nor_forgets_a_failed_bind() {
+    let Rig { server, .. } = Rig::new(Transport::Tailnet, without_identity());
+    let control = Arc::clone(&server.remote_control);
+    let mut supervision = RemoteSupervision::new();
+    supervision.runtime = without_identity();
+    supervision.tailnet_state.running = Some(RunningRemoteListener {
+        port: 1,
+        wanted: vec![LOOPBACK, NOT_OURS],
+        addrs: vec![LOOPBACK],
+        accept_tasks: Vec::new(),
+    });
+
+    for _ in 0..3 {
+        supervision.pass(&control, &server, Wake::Timer).await;
+    }
+    assert!(supervision.runtime.identity_refused, "a timed pass let the keyring be asked again");
+    let short = supervision.tailnet_state.running.as_ref().expect("the listener was left up");
+    assert_eq!(short.wanted.len(), 2, "a timed pass forgot the address that failed to bind");
+
+    supervision.pass(&control, &server, Wake::Reload).await;
+    assert!(!supervision.runtime.identity_refused, "a reload may ask the keyring again");
+}
