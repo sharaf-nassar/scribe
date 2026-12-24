@@ -584,3 +584,67 @@ async fn a_clipboard_read_with_nobody_to_ask_is_answered_empty() {
 
     expect_empty_clipboard_replies(&mut program, 1).await;
 }
+
+/// A remote controller's "always" counts for the request it answers and no
+/// further. It used to change the session's clipboard mode for good, so the
+/// mode stayed on allow after the owner took the window back, and every later
+/// program in that session read the host's clipboard unasked.
+// @lat: [[server#Sessions#Clipboard Gating#Only the addressee answers]]
+#[tokio::test]
+async fn a_remote_controllers_always_allow_is_an_allow_once() {
+    use scribe_common::protocol::ClipboardDecision;
+
+    assert_eq!(
+        clipboard_decision_from(ClipboardDecision::AlwaysAllow, false),
+        ClipboardDecision::AlwaysAllow
+    );
+    assert_eq!(
+        clipboard_decision_from(ClipboardDecision::AlwaysDeny, true),
+        ClipboardDecision::DenyOnce
+    );
+
+    let (mut fixture, mut program) = prompting_for_reads().await;
+    let mut frames = host_frames(&mut fixture);
+    let server = fixture.server.clone();
+    // The window's controller, reached over a remote transport. No burst
+    // window, so the second read cannot reuse the first decision.
+    let mut peer = ClientDispatchContext {
+        server: &server,
+        writer: &fixture.writer,
+        window_id: fixture.source_window,
+        is_remote: true,
+    };
+    {
+        let sessions = server.live_sessions.read().await;
+        let policy = scribe_common::config::ClipboardPolicyConfig {
+            read_mode: scribe_common::config::ClipboardMode::Prompt,
+            burst_window_ms: 0,
+            ..scribe_common::config::ClipboardPolicyConfig::default()
+        };
+        let refresh = ClipboardCommand::RefreshPolicy { policy };
+        assert!(sessions[&fixture.left_session].clipboard_command_tx.send(refresh).is_ok());
+    }
+
+    program.write_all(b"\x1b]52;c;?\x07").await.unwrap();
+    let prompt = frame_within(&mut frames, LIMIT, clipboard_read_prompted)
+        .await
+        .expect("the peer was asked");
+    let always = ClientMessage::ClipboardPromptResponse {
+        request_id: prompt,
+        decision: ClipboardDecision::AlwaysAllow,
+    };
+    dispatch_message(always, &mut peer).await;
+    let read = frame_within(&mut frames, LIMIT, clipboard_read_asked).await.expect("allowed once");
+    let reply =
+        ClientMessage::ClipboardBridgeReadReply { request_id: read, payload: Ok(String::new()) };
+    dispatch_message(reply, &mut peer).await;
+    expect_empty_clipboard_replies(&mut program, 1).await;
+
+    // The next read is asked about again instead of going straight through.
+    program.write_all(b"\x1b]52;c;?\x07").await.unwrap();
+    let next = frame_within(&mut frames, LIMIT, |frame| {
+        clipboard_read_prompted(frame).map(|_| true).or(clipboard_read_asked(frame).map(|_| false))
+    })
+    .await;
+    assert_eq!(next, Some(true), "the peer's \"always\" outlived the request it answered");
+}

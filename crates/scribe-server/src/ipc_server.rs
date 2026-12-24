@@ -6077,6 +6077,29 @@ async fn dispatch_mirror_message(msg: ClientMessage, context: &ClientDispatchCon
     }
 }
 
+/// What an OSC 52 prompt decision counts for, by where it came from.
+///
+/// "Always allow" and "always deny" change the session's clipboard policy
+/// until the next config reload. From the owning machine that is the user
+/// changing their own setting. A remote controller's decision is honoured for
+/// the request it answers and no further: an "always" from a peer would go on
+/// applying after the owner had taken the window back, so a peer that once
+/// held it could leave the host's clipboard open to every later program in
+/// that session, or shut for the owner. Nothing here records which connection
+/// an "always" came from, so it cannot be undone when that connection loses
+/// control; not accepting it is the choice that fails closed.
+fn clipboard_decision_from(
+    decision: scribe_common::protocol::ClipboardDecision,
+    is_remote: bool,
+) -> scribe_common::protocol::ClipboardDecision {
+    use scribe_common::protocol::ClipboardDecision;
+    match decision {
+        ClipboardDecision::AlwaysAllow if is_remote => ClipboardDecision::AllowOnce,
+        ClipboardDecision::AlwaysDeny if is_remote => ClipboardDecision::DenyOnce,
+        other => other,
+    }
+}
+
 async fn dispatch_clipboard_answer(msg: ClientMessage, context: &mut ClientDispatchContext<'_>) {
     match msg {
         ClientMessage::ClipboardPromptResponse { request_id, decision } => {
@@ -6084,7 +6107,7 @@ async fn dispatch_clipboard_answer(msg: ClientMessage, context: &mut ClientDispa
                 context,
                 ClipboardCommand::PromptResponse {
                     request_id,
-                    decision,
+                    decision: clipboard_decision_from(decision, context.is_remote),
                     from: Arc::clone(context.writer),
                 },
             )
