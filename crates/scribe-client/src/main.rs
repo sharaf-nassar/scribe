@@ -22724,7 +22724,7 @@ mod tests {
                     shared.beads_boards.lock().unwrap().hover_lane(
                         workspace,
                         scribe_common::protocol::BeadsIssueQueue::Done,
-                        LaneHoverSource::Focus,
+                        scribe_client::beads_board::LaneHoverSource::Focus,
                         true,
                     );
                     assert!(view.open_dialog(
