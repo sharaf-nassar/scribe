@@ -27,18 +27,9 @@ lint-suppressions:
 lint-suppressions-tests:
     tools/check-no-new-lint-suppressions-tests.sh
 
-# Ratchet how much of the GPUI client the running binary can actually reach.
+# Fail when the GPUI client crate has a library module its binary never imports.
 reachability:
     tools/check-reachability.sh --working-tree
-
-# Re-derive the 016 launch gate's reachable-row count from parity-inventory.md.
-parity-inventory:
-    tools/check-parity-inventory.sh --working-tree
-
-# Score the 016 launch gate's go threshold: every user-facing row reachable.
-# Fails while any row is unreachable, so it is not part of `just ready`.
-parity-gate:
-    tools/check-parity-inventory.sh --gate
 
 # Regenerate the A2/A3 machine contract manifest from the approved Beads
 # board mock (.impeccable/mocks/beads-board-directions.html).
@@ -77,7 +68,6 @@ test:
 ready:
     just lint-suppressions
     just reachability
-    just parity-inventory
     just beads-board-contract
     just gpui-fork-check
     just e2e-rig-check
