@@ -775,38 +775,59 @@ save_remote_window_env() {
     ' _ "$STATE_DIR" "$@" || true
 }
 
-# How many 0.2 s polls a client gets to exit after SIGTERM before SIGKILL: ten
-# seconds, the time the client's own stopper allows (CLIENT_EXIT_TIMEOUT in
+# How many 0.2 s polls the clients get to exit after SIGTERM before SIGKILL:
+# ten seconds, the time the client's own stopper allows (CLIENT_EXIT_TIMEOUT in
 # crates/scribe-client/src/server_lifecycle.rs, whose tests hold the two
 # together). SIGTERM makes every window flush its restore state before the
 # process exits; the one second this used to be could SIGKILL a client in the
 # middle of that write.
 CLIENT_STOP_WAIT_ATTEMPTS=50
 
+# A zombie's task is already gone, so it counts: see wait_for_pid_exit.
+pid_has_exited() {
+    ! kill -0 "$1" 2>/dev/null || pid_is_zombie "$1"
+}
+
 stop_client_processes() {
-    local pid=""
+    local pid="" attempts="$CLIENT_STOP_WAIT_ATTEMPTS"
+    local -a remaining=() survivors=()
 
     save_remote_window_env "$@"
 
     for pid in "$@"; do
         [ -n "$pid" ] || continue
         kill "$pid" 2>/dev/null || true
+        remaining+=("$pid")
     done
 
-    for pid in "$@"; do
-        [ -n "$pid" ] || continue
-        if wait_for_pid_exit "$pid" "$CLIENT_STOP_WAIT_ATTEMPTS"; then
-            continue
-        fi
+    # One window for all of them. Every client was signalled at the same
+    # moment, so each has had the whole ten seconds when it ends; waiting it
+    # out again per PID held dpkg for ten seconds times the number of clients
+    # that ignored SIGTERM.
+    while [ "${#remaining[@]}" -gt 0 ]; do
+        survivors=()
+        for pid in "${remaining[@]}"; do
+            pid_has_exited "$pid" || survivors+=("$pid")
+        done
+        remaining=("${survivors[@]}")
+        [ "${#remaining[@]}" -gt 0 ] && [ "$attempts" -gt 0 ] || break
+        sleep 0.2
+        attempts=$((attempts - 1))
+    done
 
-        kill -9 "$pid" 2>/dev/null || true
+    if [ "${#remaining[@]}" -gt 0 ]; then
+        for pid in "${remaining[@]}"; do
+            kill -9 "$pid" 2>/dev/null || true
+        done
         sleep 0.2
 
-        if ! wait_for_pid_exit "$pid" 1; then
-            echo "  ✗ Could not stop client PID ${pid}; leaving existing clients running."
-            return 1
-        fi
-    done
+        for pid in "${remaining[@]}"; do
+            if ! wait_for_pid_exit "$pid" 1; then
+                echo "  ✗ Could not stop client PID ${pid}; leaving existing clients running."
+                return 1
+            fi
+        done
+    fi
 
     # Give the server time to observe EOF and clear connected-client state
     # before the replacement client performs Hello/ListSessions. If the new

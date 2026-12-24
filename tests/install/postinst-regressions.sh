@@ -186,6 +186,39 @@ elif wait "$stubborn_pid" 2>/dev/null; [ "$?" != "137" ]; then
 else
     echo "PASS: stop_client_processes escalates to SIGKILL once the window is spent"
 fi
+
+# The window is one deadline for every client, not one per client: three that
+# ignore SIGTERM cost the window once, where waiting it out per PID held dpkg
+# three times as long.
+stubborn_pids=()
+for _ in 1 2 3; do
+    bash -c 'trap "" TERM; while :; do sleep 0.1; done' &
+    stubborn_pids+=("$!")
+    wait_for_exec "$!"
+done
+sleep 0.3
+CLIENT_STOP_WAIT_ATTEMPTS=10
+stop_started="$(date +%s%N)"
+stop_client_processes "${stubborn_pids[@]}" >/dev/null 2>&1
+stop_status=$?
+stop_elapsed_ms=$(( ($(date +%s%N) - stop_started) / 1000000 ))
+stubborn_left=0
+for stubborn_pid in "${stubborn_pids[@]}"; do
+    if wait "$stubborn_pid" 2>/dev/null; [ "$?" != "137" ]; then
+        stubborn_left=$((stubborn_left + 1))
+    fi
+done
+# One window is 2 s plus the 1.2 s the function always spends settling; three
+# windows would be past 7 s.
+if [ "$stop_status" -ne 0 ] || [ "$stubborn_left" -ne 0 ]; then
+    echo "FAIL: stop_client_processes did not SIGKILL every client that ignored SIGTERM"
+    failures=$((failures + 1))
+elif [ "$stop_elapsed_ms" -ge 6000 ]; then
+    echo "FAIL: three stubborn clients took ${stop_elapsed_ms} ms: the stop window is being spent once per client"
+    failures=$((failures + 1))
+else
+    echo "PASS: stop_client_processes spends one stop window on all clients together"
+fi
 CLIENT_STOP_WAIT_ATTEMPTS="$saved_stop_attempts"
 rm -rf "$stop_fixture"
 unset STATE_DIR
