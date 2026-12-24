@@ -12035,6 +12035,7 @@ impl TerminalView {
             .into_any_element()
     }
 
+    /// One tab in a lower region's bar: the titlebar tab's look (flash blend,
     /// AI dot, context suffix) minus its keyboard chrome.
     ///
     /// Drag-reorder is not part of that subtraction. A region bar holds every

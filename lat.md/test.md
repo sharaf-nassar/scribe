@@ -6365,7 +6365,7 @@ fails if a generated state slug lacks a running-client image.
 
 Verifies one region's wire payload names every tab of that region, in strip order, with each tab's own split at that tab's index — the report the server persists as the window's layout.
 
-Reporting only the visible pane is what lost tab order and the active tab across a restart, so the assertions are about what is *left out*: another region's tabs are excluded, a lone pane carries no pane tree of its own (the reader rebuilds it from the tab's session id), a split round-trips back through `wire_tab_pane_tree` to the same shape, and a split's extra pane session stays inside `pane_trees` — `wire_tree_pane_sessions` finds it there, so a reconnect re-files it as a pane instead of promoting it into the strip.
+Reporting only the visible pane is what lost tab order and the active tab across a restart, so the assertions are about what is *left out*: another region's tabs are excluded, a lone pane carries no pane tree of its own (the reader rebuilds it from the tab's session id), a split round-trips back through `WireTab::display_tree` to the same shape, and a split's extra pane session stays inside `pane_trees` — `wire_tree_pane_sessions` finds it there, so a reconnect re-files it as a pane instead of promoting it into the strip.
 
 ### A pane split never adds a strip tab
 

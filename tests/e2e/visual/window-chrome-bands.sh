@@ -333,7 +333,7 @@ wait_for_log_growth "lower-region tab bars changed" "$BARS_BEFORE" 20 \
 sleep 1.5
 shot /output/chrome-tabs-03-lower-bar.png
 GRID_H=$(( WIN_H - PADDED_BAR_H - STATUS_BAR_H ))
-# `workspace_layout::split_rect` divides the region by `height * ratio` in
+# `Rect::split` (layout.rs) divides the region by `height * ratio` in
 # floats, so an odd grid puts the boundary on a half pixel and the paint lands
 # on the floor of it. Round the same way; rounding up starts the scan one row
 # inside the bar and measures one row short.

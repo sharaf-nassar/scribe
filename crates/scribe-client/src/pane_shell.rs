@@ -2075,9 +2075,6 @@ const fn wire_direction(direction: SplitDirection) -> LayoutDirection {
     }
 }
 
-/// The pane split one persisted tab displays: its stored split tree, or a
-/// single-pane leaf when the tab was serialized without one (the `None`
-/// convention `node_to_tree` writes for unsplit tabs).
 /// One region's wire payload: its ordered tabs, their pane trees, and which of
 /// them is active.
 pub struct RegionTabs {
