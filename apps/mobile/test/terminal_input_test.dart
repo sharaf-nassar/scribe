@@ -2,6 +2,7 @@ import 'package:flutter/foundation.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:scribe_mobile/terminal_input.dart';
+import 'package:scribe_mobile/terminal_screen.dart';
 
 void main() {
   testWidgets('the keyboard reaches the session as it is typed', (
@@ -96,6 +97,16 @@ void main() {
     edit(padding.substring(0, 2));
     expect(events.where((event) => event == 'key backspace').length, 65);
     expect(tester.testTextInput.editingState!['text'], padding);
+  });
+
+  test('only an iPhone sends one pasted line without asking again', () {
+    addTearDown(() => debugDefaultTargetPlatformOverride = null);
+    expect(confirmsPaste('ls -la'), isTrue);
+    debugDefaultTargetPlatformOverride = TargetPlatform.iOS;
+    expect(confirmsPaste('ls -la\tsrc'), isFalse);
+    // A line break of either kind can run a command, so it is still shown.
+    expect(confirmsPaste('ls\n'), isTrue);
+    expect(confirmsPaste('ls\rpwd'), isTrue);
   });
 
   testWidgets('an iPhone\'s Return is sent once however it is reported', (

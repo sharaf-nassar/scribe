@@ -51,6 +51,9 @@ class FakeDevice extends DeviceApi {
   @override
   Future<AppVersion> appVersion() async =>
       AppVersion(name: '0.2.5', code: 2005);
+
+  @override
+  Future<String> deviceName() async => 'Test phone';
 }
 
 /// Android's installer for tests: it records the file it was handed.

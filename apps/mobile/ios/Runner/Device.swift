@@ -2,6 +2,7 @@ import Flutter
 import Foundation
 import Network
 import Security
+import UIKit
 
 /// The iPhone's answers to what the app asks of a phone. The questions, their
 /// limits and the error codes are written once in pigeons/device.dart, which
@@ -133,6 +134,12 @@ final class Device: DeviceApi {
     return AppVersion(
       name: info?["CFBundleShortVersionString"] as? String ?? "",
       code: Int64(info?["CFBundleVersion"] as? String ?? "") ?? 0)
+  }
+
+  /// From iOS 16 an app is told only the kind of device, "iPhone", not the
+  /// name its owner gave it, unless Apple grants an entitlement to read it.
+  func deviceName() throws -> String {
+    UIDevice.current.name
   }
 }
 

@@ -1330,4 +1330,7 @@ export default function scribePiExtension(pi: ExtensionAPI) {
   registerAgentTools(pi);
   pi.registerMarkdownTransformer?.((markdown) => linkTabReferences(markdown));
   void enableScribeHyperlinks();
+  // A window attached from another machine leaves no SSH marker, so Pi would
+  // copy only to this host's clipboard; OSC 52 also reaches the attached client.
+  process.env.PI_CLIPBOARD_OSC52 ??= "1";
 }

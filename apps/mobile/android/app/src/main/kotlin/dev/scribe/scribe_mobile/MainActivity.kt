@@ -13,6 +13,7 @@ import android.net.nsd.NsdServiceInfo
 import android.os.Build
 import android.os.Handler
 import android.os.Looper
+import android.provider.Settings
 import android.security.keystore.KeyGenParameterSpec
 import android.security.keystore.KeyProperties
 import android.util.AtomicFile
@@ -78,6 +79,10 @@ class MainActivity : FlutterActivity(), DeviceApi, UpdateApi {
         val info = packageManager.getPackageInfo(packageName, 0)
         return AppVersion(info.versionName ?: "", versionCode(info))
     }
+
+    // The name its owner gave the phone, or its model where Android keeps none.
+    override fun deviceName(): String =
+        Settings.Global.getString(contentResolver, Settings.Global.DEVICE_NAME) ?: Build.MODEL
 
     override fun loadState(callback: (Result<ByteArray?>) -> Unit) = stored(callback) { readState() }
 

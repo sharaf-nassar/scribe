@@ -73,7 +73,7 @@ Evidence: `crates/scribe-server/src/ipc_server.rs:2031-2107,3974-4010,4043-4062,
 
 ### 6. Make the access record usable for device loss
 
-The `scribe_server::remote_audit` target records decisions and connection lifecycle. Desktop acceptance includes a short device identifier. Mobile observer acceptance and disconnect use the display label, and the mobile preamble uses the common label “Scribe mobile”. A label alone cannot distinguish two phones. Approval persistence failures and revocation failures are warnings rather than confirmed lifecycle outcomes.
+The `scribe_server::remote_audit` target records decisions and connection lifecycle. Desktop acceptance includes a short device identifier. Mobile observer acceptance and disconnect use the display label, and the mobile preamble carries the name the phone reports: the name its owner gave it on Android, only “iPhone” or “iPad” on iOS 16 and later, and “Scribe mobile” when it reports none. A label alone cannot distinguish two phones. Approval persistence failures and revocation failures are warnings rather than confirmed lifecycle outcomes.
 
 Use a stable locally scoped device reference and a separate connection reference on each decision, admission, control change, removal and disconnect. Include route, profile, outcome and reason. Render display names as untrusted data. Keep terminal text, clipboard data, credentials and raw session tokens out of the record. Verify that an operator can distinguish two same-label devices through a revoke and reconnect without needing a terminal transcript.
 

@@ -298,6 +298,7 @@ class Connection extends ChangeNotifier with WidgetsBindingObserver {
         );
       }
       final credential = demo ? null : await _credential();
+      final name = demo ? '' : await device.deviceName();
       if (_disposed || generation != _generation || !_foreground) return;
       final dial = _newDial();
       _dial = dial;
@@ -315,6 +316,7 @@ class Connection extends ChangeNotifier with WidgetsBindingObserver {
                 tailnet: target.tailnet,
                 credential: credential,
                 fingerprint: target.pin,
+                deviceName: name,
               ),
             );
       if (_disposed || generation != _generation || !_foreground) {

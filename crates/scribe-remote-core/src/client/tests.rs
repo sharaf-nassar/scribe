@@ -26,7 +26,8 @@ async fn mutual_tls_verifies_host_before_session_data_and_never_replays_failed_r
         let hello: Preamble = framing::read(&mut stream, PREAMBLE_LIMIT).await.unwrap();
         assert!(matches!(
             hello,
-            Preamble::LanHello { remote_protocol_version: 0, session_profile: Some(_), .. }
+            Preamble::LanHello { ref device_name, remote_protocol_version: 0, session_profile: Some(_) }
+                if device_name == "Pixel 9"
         ));
         framing::write(
             &mut stream,
@@ -61,18 +62,27 @@ async fn mutual_tls_verifies_host_before_session_data_and_never_replays_failed_r
         let interrupted: Request = framing::read(&mut stream, REQUEST_LIMIT).await.unwrap();
         assert!(matches!(interrupted, Request::List { request_id: 2 }));
     });
-    let unknown = Observer::lan(address, generate_credential().unwrap(), None).await;
+    let unknown = Observer::lan(address, generate_credential().unwrap(), None, "Pixel 9").await;
     assert!(
         matches!(unknown, Err(ClientError::UnverifiedHost(ref value)) if value == &hex_id(&expected))
     );
-    let changed = Observer::lan(address, generate_credential().unwrap(), Some([0; 32])).await;
+    let changed =
+        Observer::lan(address, generate_credential().unwrap(), Some([0; 32]), "Pixel 9").await;
     assert!(matches!(changed, Err(ClientError::HostChanged)));
     let mut observer =
-        Observer::lan(address, generate_credential().unwrap(), Some(expected)).await.unwrap();
+        Observer::lan(address, generate_credential().unwrap(), Some(expected), " Pixel 9\n")
+            .await
+            .unwrap();
     assert!(observer.sessions().await.unwrap().is_empty());
     assert!(observer.sessions().await.is_err());
     assert!(matches!(observer.sessions().await, Err(ClientError::Closed)));
     server.await.unwrap();
+}
+
+#[test]
+fn a_device_without_a_name_still_announces_one_and_a_long_name_is_cut() {
+    assert_eq!(announced("  "), UNNAMED);
+    assert_eq!(announced(&"é".repeat(NAME_LIMIT + 1)), "é".repeat(NAME_LIMIT));
 }
 
 #[tokio::test]

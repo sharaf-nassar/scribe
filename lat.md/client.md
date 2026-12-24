@@ -1186,7 +1186,7 @@ The killed window's IPC backend goes with it. The server answers `WindowClosed` 
 
 Focus reporting has two producers and one chokepoint.  is the focus observer registered on the live window, and the lifecycle tick reconciles pane changes the IPC reader caused (a reattach moves the focused pane with no UI event behind it); both call , where  collapses "is the window active" and "which pane is attached" into one gained/lost pair and drops the report when nothing moved. That pair leaves through , which is how the server knows to relay CSI focus events to PTY applications that enabled DECSET 1004.
 
-[[crates/scribe-client/src/main.rs#TerminalView#poll_window_list]] requests `ListWindows` only in local windows with `remote.enabled`. The result feeds the owning machine's remote-control summary. A remote desktop client skips this poll and displays its own route and host instead.
+[[crates/scribe-client/src/main.rs#TerminalView#poll_window_list]] requests `ListWindows` only in local windows, while `remote.enabled` is set or the [[client#GPUI Overlays#Window Manager|window manager]] is open. The result feeds the owning machine's remote-control summary and the manager's rows. A remote desktop client skips this poll and displays its own route and host instead.
 
 The whole surface is verified against the running app, not headlessly: see .
 
@@ -3328,6 +3328,86 @@ Typing and paste replace selected text or insert at the caret. Control character
 
 Selection wraps across all matches. Enter runs the highlighted action, including the last row beyond the initial viewport. Enter does nothing when the query matches no commands.
 
+### Window Manager
+
+The palette's `Window manager…` row turns it into a list of every window the local server holds, including windows this machine is not showing. Enter raises a window that is on screen and opens one that is not.
+
+A window another device created from the [[client#Remote Control#Connect Picker|connect picker]] never had a local client, and a local client reopens unattached windows only during its startup handshake. Before this list such a window could not be reached from the owning machine while Scribe was running. One made while windows are shared now [[client#GPUI Overlays#Window Manager#Remote-created windows open here|opens here by itself]]; the list is how the rest are reached.
+
+[[crates/scribe-client/src/window_manager.rs#window_place]] sorts each `WindowInfo` into one of four places. No protocol field says "a local client is attached", so it is derived: `participant_count` counts everyone and `participants` lists only other devices. A window this process hosts counts as open even when the server names a remote controller, because a window another device took over is still on screen offering reclaim.
+
+| Place | Tag | Enter |
+|---|---|---|
+| The window asking | This window | closes the list |
+| Shown on this machine | Open | raises it |
+| Attached only by other devices, shared | Remote | opens it here alongside them |
+| Attached only by another device, exclusive | Remote | takes control and opens it here |
+| Sessions running, no client anywhere | Background | opens it here |
+
+[[crates/scribe-client/src/window_manager.rs#window_entries]] builds the rows in that order, titled by workspace names, and ends with a New window row. A window with no named workspace is titled by the tab it shows when this process hosts it, and by its id otherwise, because the server's list carries no tab titles. The footer names what Enter does to the highlighted row, so taking control from another device never reads as "Run". [[crates/scribe-client/src/window_manager.rs#initial_selection]] starts on the first window that is not the one asking, as a window switcher does.
+
+The list is the same [[crates/scribe-client/src/command_palette.rs#CommandPaletteView]] on its [[crates/scribe-client/src/command_palette.rs#PalettePage|Windows page]], so search, navigation and dismissal are the palette's. A query also matches a row's tag and device names. Escape closes the list rather than stepping back, as the connect picker does.
+
+[[crates/scribe-client/src/main.rs#TerminalView#open_window_manager]] requests `ListWindows` at once and [[crates/scribe-client/src/main.rs#TerminalView#poll_window_list]] keeps polling while the list is open, whether or not `remote.enabled` is set. Opening the palette asks too, so the reply has landed before the row can be confirmed. [[crates/scribe-client/src/command_palette.rs#CommandPaletteView#refresh_entries]] folds each reply in without clearing the query, and the highlight follows its window rather than its index, even when that window's state changed. A click confirms the row it was pressed on, not whichever row holds that position when it lands. This window and its in-process siblings are always listed, even before the server has named them; a sibling still handshaking counts by the id it asked for, so it is raised rather than opened twice.
+
+[[crates/scribe-client/src/main.rs#TerminalView#switch_to_window]] resolves the place again when a row is confirmed. A sibling in this process is activated through its GPUI handle. A window in another Scribe process, which is where restored windows live after a cold restart, is raised by a transient `DispatchAction` carrying `FocusSession`: with an explicit window the server routes it without checking the session, and a focus raises its window even when it names no tab. Any other window is opened by [[crates/scribe-client/src/main.rs#open_server_window]].
+
+That claim sets `Hello.join_window`, so a window other devices share is joined instead of being answered with a different window ([[protocol#Remote Protocol#Local Share Join Intent]]). An exclusive window has one controller, so the claim is marked as a reclaim and carries `takeover`; the displaced device keeps its one-action reclaim.
+
+Taking a window from another device is only ever done by a row that said so. Each row's action records whether it showed Take control, and a confirmation that would now need a takeover the row did not announce reopens the list with a notice instead. A held Enter never confirms, because the Enter that opens the list would otherwise run its highlighted row. A window opened this way ignores a saved minimized state or virtual desktop, since the user asked to see it now. Only the first handshake that reaches the wire joins: once claimed it is an ordinary local window, and a redial that still joined could seat the client beside its own dying connection, whose teardown ends the share. The opened window is the owning user's own view and keeps the owner's CI controls, unlike a `SCRIBE_JOIN_WINDOW` viewer. Once a local client holds a shared window it is that share's owner, so closing it ends the share for the other devices.
+
+A remote desktop window has no such row: its process is not connected to this machine's server, and the connect picker already lists the host's windows.
+
+`tests/e2e/visual/window-manager.sh` drives every row through the real palette: see [[test#Test Harness#Visual E2E Tests#Window manager]].
+
+#### Remote-created windows open here
+
+When another device creates a window, the owning machine opens it too, so it is on screen here and in the restore snapshots. Without this a restart of the machine destroyed it, because nothing local had ever saved it.
+
+Cold-restart restore replays only what a local client wrote down ([[client#GPUI Client Spike#Cold Restart Restore]]), and a window made from a remote session had no local client. [[crates/scribe-client/src/main.rs#TerminalView#adopt_remote_windows]] checks each `WindowList` reply once and opens every window [[crates/scribe-client/src/window_manager.rs#windows_to_adopt]] names through the same [[crates/scribe-client/src/main.rs#open_server_window]] claim the list uses. It runs only while `remote.enabled` is set, which is also what keeps the window-list poll going.
+
+Only windows in a shared mode are opened. A window a device controls exclusively cannot be shown here without taking it, so it stays a **Remote** row for the user to take deliberately. A background window is not opened either: its own client may simply be reconnecting, and claiming it first would hand that client a different window.
+
+Only the process that owns the terminal singleton adopts, so an owner and its restore children cannot each open the same window. Each window id is tried once per process, which stops a failed open from retrying every poll.
+
+The opened window is passive until someone here uses it. A shared grid is the smallest attached view's ([[server#Remote Control#Sharing]]), so a window nobody is looking at would otherwise shrink the terminal of the person working remotely: until its first click, or the first time the user comes to it, [[crates/scribe-client/src/main.rs#TerminalView#publish_pane_sizes]] reports nothing for it and [[crates/scribe-client/src/main.rs#TerminalView#stream_session]] attaches with no grid. The second matters as much as the first: rebuilding the layout from the server's workspace tree attaches every visible pane, and a window a remote client made always has a tree. It also takes no keys in that state, so a window that appears under someone's hands cannot type into the remote user's shell: a passive window is a keyboard owner of its own ([[crates/scribe-client/src/key_router.rs#KeyboardOwner]], asked by presses and composed text alike), ranked above everything a local window can show, and it consumes both.
+
+It does not keep the focus it was given for appearing. The window that was active when it opened is activated again from [[crates/scribe-client/src/main.rs#TerminalView#on_activation]]. An activation within one second of opening is taken to be the window manager's, not the user's. The window that did the opening shows a toast naming the device.
+
+From then on it is an ordinary local window. The local client is the share's owner, so quitting Scribe here ends the share for the other device, and Kill Window ends its sessions. The other device is told the share ended and then that the window was taken from it, and it stops receiving the window ([[server#Server#Startup#Frame Policy Tables]]).
+
+`tests/e2e/visual/remote-window-adopt.sh` covers it: see [[test#Test Harness#Visual E2E Tests#Remote-created windows open here]].
+
+#### A passive window takes no keys or composed text
+
+A press and an IME commit in a window that opened on its own send nothing to the PTY. After the window is used, the same press and the same text arrive.
+
+#### Only shared remote windows are adopted
+
+Of this window, a sibling, a shared remote window, an exclusively controlled one and a background one, only the shared remote window is chosen, and not once this process hosts it.
+
+#### Window places follow who is attached
+
+Each place is derived from the reply's participant counts, including a shared window this machine also shows, a taken-over window still on screen here, two devices advertising one name, and a server that predates sharing.
+
+#### Rows say where a window is and what Enter does
+
+Rows are grouped by place and sorted by title within a group, with a tag, a detail line naming session count and devices, and the footer verb.
+
+An unnamed window nobody hosts here is titled by its id. A fresh list highlights the first other window.
+
+#### Unnamed windows take their shown tab's title
+
+A window with no named workspace that this process hosts is titled by the tab it shows, cut to one line. A blank title falls back to the id, and a named window keeps its workspace names.
+
+#### The palette reaches the window manager by any of its verbs
+
+The row's label names only the noun, so its detail line carries the verbs: "switch window", "open window" and "take over" all find it. A window row is found by its tag as well as its title.
+
+#### A refresh keeps the query and the highlighted window
+
+A window arriving above the highlighted row leaves Enter pointing at the same window, typed text survives the refresh, a window whose state changed keeps the highlight, and one that goes away leaves the highlight in range.
+
 ### Context menu head reflects selection state
 
 Verifies  always leads with Copy / Paste / Select All and enables Copy only when a selection exists.
@@ -3619,7 +3699,7 @@ On macOS, GPUI application actions reserve bare `cmd+w` and `cmd+q` before that 
 
 Above the level-4 encoder, the GPUI IME owns composed text through [[crates/scribe-client/src/main.rs#TerminalView#commit_ime_text]], so committed multi-codepoint text bypasses single-key encoding and raw key presses clear stale preedit state only after the press router declines them.
 
-Presses and composed text both ask [[crates/scribe-client/src/key_router.rs#TerminalView#keyboard_owner]] where typed input belongs. Its order is: disconnect dialog, reconnect overlay, displaced window, share prompt, remote picker, command palette, modal dialog, find field, vi mode, terminal. Composed text goes to the palette, picker or find query when one of them owns the keyboard, reaches the PTY only for the terminal, and is dropped for every other owner. A modal dialog is answered before Escape may close a Beads drawer, panel or Flow strip behind it. A composition ends with the owner it started under: a press an owner consumes clears the preedit, and so does the first paint after the owner, or the session it types into, changes.
+Presses and composed text both ask [[crates/scribe-client/src/key_router.rs#TerminalView#keyboard_owner]] where typed input belongs. Its order is: disconnect dialog, reconnect overlay, a passive window ([[client#GPUI Overlays#Window Manager#Remote-created windows open here]]), displaced window, share prompt, remote picker, command palette, modal dialog, find field, vi mode, terminal. Composed text goes to the palette, picker or find query when one of them owns the keyboard, reaches the PTY only for the terminal, and is dropped for every other owner. A modal dialog is answered before Escape may close a Beads drawer, panel or Flow strip behind it. A composition ends with the owner it started under: a press an owner consumes clears the preedit, and so does the first paint after the owner, or the session it types into, changes.
 
 1. Layout shortcuts (configurable keybindings) produce `LayoutAction` enum values
 2. Special commands (command palette, settings, find, hover-preview inline editor)
@@ -4286,7 +4366,12 @@ fast as the link delivers, and drops everything queued after a failed send or
 lost control. An acknowledged stroke triggers a frame read at once instead of
 waiting out the 50 ms poll timer. Paste reads the clipboard only on that tap,
 previews the text with a line-break warning, and sends one `Paste` after
-confirmation, behind any strokes still queued. Queued strokes and latched
+confirmation, behind any strokes still queued. An iPhone skips the preview
+for one line (`confirmsPaste` in `apps/mobile/lib/terminal_screen.dart`): iOS has
+already asked whether to allow the paste, a second question only repeated
+it, and one line runs nothing until Enter. Text with a line break is still
+previewed there. Apple's own paste button would drop the iOS question
+instead and was not built, because it needs a Mac to build and check. Queued strokes and latched
 modifiers clear on control loss, session change and backgrounding, and the
 keyboard closes with the control that let it type. Uncertain input never retries;
 a warning survives reconnect until the user acknowledges inspecting the session.
@@ -4467,8 +4552,8 @@ What the app asks of the phone it runs on is declared once, in `apps/mobile/pige
 A side that drifts from the declaration stops compiling, and CI fails when
 the committed output is not what the declaration generates. The questions
 are few: load and save the state (opaque bytes, at most 64 KiB), search the
-local network, whether a VPN is up, the app's version, and on Android
-install an update. `apps/mobile/lib/device.dart` holds the two callers, which
+local network, whether a VPN is up, the app's version, what the phone is
+called, and on Android install an update. `apps/mobile/lib/device.dart` holds the two callers, which
 tests replace.
 
 Policy lives in Dart so that it is written once. The service name, the
@@ -4498,6 +4583,14 @@ How each phone answers is deliberately its own:
 - **VPN.** Android asks whether the active network is a VPN. iOS always has
   tunnel interfaces of its own, so an iPhone looks for one holding a tailnet
   address (100.64.0.0/10).
+- **Name.** Android answers with the name its owner gave the phone, or its
+  model where it keeps none. From iOS 16 an iPhone tells an app only its
+  kind, "iPhone" or "iPad", unless Apple grants an entitlement, so two
+  iPhones announce the same name. The app sends the answer with every
+  connection; [[crates/scribe-remote-core/src/client.rs#announced]] trims it,
+  cuts it to 64 characters and falls back to "Scribe mobile" when nothing is
+  left. The computer shows it on the approval prompt and beside what the
+  phone has open, and never trusts it: identity is the phone's certificate.
 - **Screen privacy.** Android refuses capture outright. iOS cannot refuse a
   screenshot; `PrivacyCover.swift` covers the app once it is in the
   background, which is in time for the app switcher's picture, and while
@@ -4842,7 +4935,7 @@ Feature 013 (T022) adds two owning-machine remote indicators to the left side, b
 
 A persistent subtle `⇅` (U+21C5, dimmed) shows while this machine allows remote control (`remote.enabled`, FR-009a). While a remote peer controls any window, a prominent accent segment names the controller(s) and window counts (e.g. `laptop-2 controls 1 window`, FR-009b) built by , whose hover tooltip lists each device with its account. Both fields live in  on .
 
-The controller list is fed by polling the local server's window list every  (2s) while `remote.enabled`:  issues `::ListWindows`, and  caches the windows with `controller = Some` from the `::LocalWindowList` reply. Because the list comes from the server, it covers remotely-created windows that never had a local client (SC-006). Controlling-side (remote-dialed) windows suppress both surfaces, and disabling remote clears the cache via .
+The controller list is fed by polling the local server's window list every  (2s) while `remote.enabled`:  issues `::ListWindows`, and  caches the windows with `controller = Some` from the `::LocalWindowList` reply. Because the list comes from the server, it covers remotely-created windows that never had a local client (SC-006). The [[client#GPUI Overlays#Window Manager|window manager]] opens such a window on this machine. Controlling-side (remote-dialed) windows suppress both surfaces, and disabling remote clears the cache via .
 
 Feature 014 (T025) adds a transport indicator on the CONTROLLING side: a controlling-side window carries the  it dials over on `::remote_transport`, and `::remote_transport` renders a persistent right-side `⇅ Local network` / `⇅ Tailscale` segment via , so the user always sees which path a controlled window uses (FR-009). An owning or ordinary local window leaves it `None` and renders nothing. A remote window names the dial address instead of `local` unless the shell reports a further SSH hop. It omits this device's CPU, memory and network readings so they cannot be mistaken for host metrics.
 

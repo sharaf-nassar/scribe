@@ -1,0 +1,9 @@
+# Client and server config seeded through SCRIBE_EXTRA_CONFIG for
+# tests/e2e/visual/remote-window-adopt.sh.
+#
+# Remote control has to be on for the client to poll the window list and to
+# open remote-created windows on its own, and windows have to be shared for it
+# to be able to join one without taking it from the device that made it.
+[remote]
+enabled = true
+sharing_mode = "free_for_all"
