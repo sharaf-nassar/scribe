@@ -971,6 +971,22 @@ or on one line beside plain text; only then does it fall back to a plain
 stderr line, preferring one that names an error over a usage banner. The
 board read path uses the same reader for its unavailable message.
 
+Queries and writes share one launcher,
+[[crates/scribe-server/src/beads_board.rs#invoke_bd]]: argv prefix, working
+directory, envelope mode, search path, process group, bounded output and the
+deadline kill are decided once, and a query differs only by `--readonly`, its
+5-second deadline and its `bd board query timed out` message.
+
+[[crates/scribe-server/src/beads_board.rs#known_failure]] decides the typed
+outcomes of a failed query ("not a Beads project", "issue vanished") from
+everything that reader reads and more: all of stderr as one text, then every
+envelope message on either stream, not only the one line chosen for display.
+It used to read stderr, or else a bare `{"error": …}` alone on stdout, so the
+schema-1 envelope the server asks for was always a generic failure. A missing
+issue is `issue` with `not found`, or bd's resolver wording `no issue found
+matching`. What `bd show` prints for an unknown id has not been captured from
+a real bd; the fixture for that path is still hand-written.
+
 ### Generation fence and fan-out
 
 Only a committed generation may replace the board cache or reach another authorized workspace on its project root.

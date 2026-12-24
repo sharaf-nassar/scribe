@@ -764,6 +764,41 @@ impl From<String> for WriteError {
     }
 }
 
+/// Why a `bd` call produced no output to read.
+#[derive(Debug)]
+enum InvokeError {
+    /// `bd` was killed at its deadline.
+    TimedOut(String),
+    Failed(String),
+}
+
+impl From<String> for InvokeError {
+    fn from(reason: String) -> Self {
+        Self::Failed(reason)
+    }
+}
+
+impl From<InvokeError> for WriteError {
+    fn from(error: InvokeError) -> Self {
+        match error {
+            InvokeError::TimedOut(reason) => Self::TimedOut(reason),
+            InvokeError::Failed(reason) => Self::Failed(reason),
+        }
+    }
+}
+
+/// One `bd` call: whether it may write, its arguments after the fixed
+/// prefix, its deadline, and what a timeout calls it.
+struct BdCall<'a, A> {
+    /// Pass `--readonly`, so a query can never change the project.
+    read_only: bool,
+    argv: &'a [A],
+    timeout: Duration,
+    /// Names the call in `bd {operation} timed out`. The read path's
+    /// `bd board query timed out` is what the host-load runbook greps for.
+    operation: &'a str,
+}
+
 #[derive(Debug)]
 struct BdOutput {
     status: std::process::ExitStatus,
@@ -929,7 +964,8 @@ async fn run_bd_write(
     argv: &[OsString],
     timeout: Duration,
 ) -> Result<(), WriteError> {
-    let output = invoke_bd(bd, project_root, argv, timeout, "issue write").await?;
+    let call = BdCall { read_only: false, argv, timeout, operation: "issue write" };
+    let output = invoke_bd(bd, project_root, call).await?;
     if !output.status.success() {
         return Err(WriteError::Failed(format!("bd failed: {}", failure_detail(&output))));
     }
@@ -990,24 +1026,33 @@ fn open_and_lock_project_file(path: &Path, uid: u32) -> Result<File, String> {
     Ok(file)
 }
 
-async fn invoke_bd(
+/// Run `bd` once in its own process group and collect what it printed, or
+/// kill the whole group at the deadline. The one place that decides how `bd`
+/// is launched, for queries and writes alike.
+async fn invoke_bd<A: AsRef<std::ffi::OsStr>>(
     bd: &Bd,
     project_root: &Path,
-    argv: &[OsString],
-    timeout: Duration,
-    operation: &str,
-) -> Result<BdOutput, WriteError> {
+    call: BdCall<'_, A>,
+) -> Result<BdOutput, InvokeError> {
+    let BdCall { read_only, argv, timeout, operation } = call;
     let mut command = Command::new(&bd.exe);
+    if read_only {
+        command.arg("--readonly");
+    }
     command
         .args(["--json", "-C"])
         .arg(project_root)
-        .current_dir(project_root)
         .args(argv)
+        // `-C` does not cover everything: `bd context` resolves the repository
+        // through git in the process's own directory, and the server's is `/`.
+        .current_dir(project_root)
         .env("BD_JSON_ENVELOPE", "1")
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .kill_on_drop(true);
+    // bd's own lookups get the same search list bd was found on, not the
+    // packaged service's minimal PATH.
     if let Some(search_path) = &bd.search_path {
         command.env("PATH", search_path);
     }
@@ -1036,7 +1081,7 @@ async fn invoke_bd(
         kill_process_group(pid);
         drop(child.kill().await);
         drop(child.wait().await);
-        return Err(WriteError::TimedOut(format!("bd {operation} timed out")));
+        return Err(InvokeError::TimedOut(format!("bd {operation} timed out")));
     };
     Ok(BdOutput {
         status: status.map_err(|error| format!("could not wait for bd: {error}"))?,
@@ -1080,116 +1125,97 @@ fn bd_error_message(stdout: &[u8], stderr: &[u8]) -> Option<String> {
 /// reparsed once per line.
 const MAX_JSON_CANDIDATES: usize = 8;
 
-/// The first envelope message in `text`, reading each line that opens a JSON
-/// object as the start of a document that may run on past that line.
+/// The first envelope message in `text`.
 fn json_message(text: &str) -> Option<String> {
+    json_messages(text).next()
+}
+
+/// Every envelope message in `text`, reading each line that opens a JSON
+/// object as the start of a document that may run on past that line.
+fn json_messages(text: &str) -> impl Iterator<Item = String> + '_ {
     let mut offset = 0;
     text.split_inclusive('\n')
-        .filter_map(|line| {
+        .filter_map(move |line| {
             let start = offset + (line.len() - line.trim_start().len());
             offset += line.len();
             text.get(start..).filter(|document| document.starts_with('{'))
         })
         .take(MAX_JSON_CANDIDATES)
-        .find_map(envelope_message)
+        .flat_map(envelope_messages)
 }
 
-/// The message one JSON document carries: a per-issue cause before the
-/// envelope's summary, and either before a bare top-level `error`.
-fn envelope_message(document: &str) -> Option<String> {
-    let value = serde_json::Deserializer::from_str(document)
-        .into_iter::<serde_json::Value>()
-        .next()?
-        .ok()?;
+/// The messages one JSON document carries, most specific first: each
+/// per-issue cause, then the envelope's summary or a bare top-level `error`.
+fn envelope_messages(document: &str) -> Vec<String> {
+    let Some(Ok(value)) =
+        serde_json::Deserializer::from_str(document).into_iter::<serde_json::Value>().next()
+    else {
+        return Vec::new();
+    };
     let body = value.get("data").unwrap_or(&value);
-    let cause = body.get("failed").and_then(serde_json::Value::as_array).and_then(|failed| {
-        failed.iter().find_map(|entry| entry.get("error").and_then(serde_json::Value::as_str))
-    });
-    cause
-        .or_else(|| body.get("error").and_then(serde_json::Value::as_str))
+    let causes = body.get("failed").and_then(serde_json::Value::as_array).into_iter().flatten();
+    causes
+        .chain(std::iter::once(body))
+        .filter_map(|entry| entry.get("error").and_then(serde_json::Value::as_str))
         .map(str::trim)
         .filter(|message| !message.is_empty())
         .map(str::to_owned)
+        .collect()
+}
+
+/// What a failed query was about, when `bd` said so. Read from everything
+/// the message shown to the user is read from, and more: all of stderr as one
+/// text, then each envelope message on either stream. Matching only the one
+/// line chosen for display would stop recognising a no-project error printed
+/// beside another message, and every workspace without Beads would turn from
+/// "not a Beads project" into "Beads unavailable".
+fn known_failure(stdout: &[u8], stderr: &[u8]) -> Option<RunError> {
+    let stdout = String::from_utf8_lossy(stdout);
+    let stderr = String::from_utf8_lossy(stderr);
+    let said: Vec<String> = std::iter::once(stderr.trim().to_owned())
+        .chain(json_messages(&stdout))
+        .chain(json_messages(&stderr))
+        .map(|text| text.to_ascii_lowercase())
+        .collect();
+    if said.iter().any(|text| text.contains("no beads project found")) {
+        Some(RunError::NoProject)
+    } else if said.iter().any(|text| names_a_missing_issue(text)) {
+        Some(RunError::IssueNotFound)
+    } else {
+        None
+    }
+}
+
+/// Whether one lowercased message says the issue asked for does not exist.
+/// `no issue found matching` is what bd's id resolver prints for an unknown
+/// id (captured from a real `bd update`); it does not contain `not found`.
+fn names_a_missing_issue(text: &str) -> bool {
+    text.contains("no issue found matching")
+        || (text.contains("issue") && text.contains("not found"))
 }
 
 async fn run_bd(bd: &Bd, project_root: &Path, command_args: &[&str]) -> Result<Vec<u8>, RunError> {
-    let mut command = Command::new(&bd.exe);
-    command
-        .args(["--readonly", "--json", "-C"])
-        .arg(project_root)
-        .args(command_args)
-        // `-C` does not cover everything: `bd context` resolves the repository
-        // through git in the process's own directory, and the server's is `/`.
-        .current_dir(project_root)
-        .env("BD_JSON_ENVELOPE", "1")
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .kill_on_drop(true);
-    // bd's own lookups get the same search list bd was found on, not the
-    // packaged service's minimal PATH.
-    if let Some(search_path) = &bd.search_path {
-        command.env("PATH", search_path);
-    }
-    #[cfg(unix)]
-    command.process_group(0);
-
-    let mut child = command.spawn().map_err(|error| {
-        RunError::Failed(if error.kind() == std::io::ErrorKind::NotFound {
-            "bd disappeared after it was discovered".into()
-        } else {
-            format!("could not start bd: {error}")
-        })
-    })?;
-    let pid = child.id();
-    let stdout_pipe =
-        child.stdout.take().ok_or_else(|| RunError::Failed("bd stdout unavailable".into()))?;
-    let stderr_pipe =
-        child.stderr.take().ok_or_else(|| RunError::Failed("bd stderr unavailable".into()))?;
-    let completed = Box::pin(tokio::time::timeout(COMMAND_TIMEOUT, async {
-        tokio::join!(
-            child.wait(),
-            read_bounded(stdout_pipe, MAX_STDOUT_BYTES),
-            read_bounded(stderr_pipe, MAX_STDERR_BYTES),
-        )
-    }))
-    .await;
-    let Ok((status_result, stdout_result, stderr_result)) = completed else {
-        kill_process_group(pid);
-        drop(child.kill().await);
-        drop(child.wait().await);
-        return Err(RunError::Failed("bd board query timed out".into()));
+    let call = BdCall {
+        read_only: true,
+        argv: command_args,
+        timeout: COMMAND_TIMEOUT,
+        operation: "board query",
     };
-    let status = status_result
-        .map_err(|error| RunError::Failed(format!("could not wait for bd: {error}")))?;
-    let stdout_bytes = stdout_result.map_err(RunError::Failed)?;
-    let stderr_bytes = stderr_result.map_err(RunError::Failed)?;
-
-    if status.success() {
-        return Ok(stdout_bytes);
+    let output = match invoke_bd(bd, project_root, call).await {
+        Ok(output) => output,
+        Err(InvokeError::TimedOut(reason) | InvokeError::Failed(reason)) => {
+            return Err(RunError::Failed(reason));
+        }
+    };
+    if output.status.success() {
+        return Ok(output.stdout);
     }
-    // A `--json` failure is reported as `{"error": …}` on stdout with nothing on
-    // stderr, so reading only stderr turns every one of them into a bare status.
-    let stderr_text = String::from_utf8_lossy(&stderr_bytes).trim().to_owned();
-    let detail = if stderr_text.is_empty() { json_error(&stdout_bytes) } else { stderr_text };
-    let lowercase = detail.to_ascii_lowercase();
-    if lowercase.contains("no beads project found") {
-        Err(RunError::NoProject)
-    } else if lowercase.contains("issue") && lowercase.contains("not found") {
-        Err(RunError::IssueNotFound)
-    } else {
-        Err(RunError::Failed(bd_error_message(&stdout_bytes, &stderr_bytes).map_or_else(
-            || format!("bd exited with {status}"),
+    Err(known_failure(&output.stdout, &output.stderr).unwrap_or_else(|| {
+        RunError::Failed(bd_error_message(&output.stdout, &output.stderr).map_or_else(
+            || format!("bd exited with {}", output.status),
             |message| format!("bd failed: {message}"),
-        )))
-    }
-}
-
-fn json_error(stdout: &[u8]) -> String {
-    serde_json::from_slice::<serde_json::Value>(stdout)
-        .ok()
-        .and_then(|value| value.get("error").and_then(serde_json::Value::as_str).map(str::to_owned))
-        .unwrap_or_default()
+        ))
+    }))
 }
 
 async fn read_bounded(mut reader: impl AsyncRead + Unpin, cap: usize) -> Result<Vec<u8>, String> {
@@ -1795,6 +1821,60 @@ mod tests {
             "a plain error line outranks a banner"
         );
         assert_eq!(bd_error_message(b"", b"  \n"), None);
+    }
+
+    /// The typed outcome is read from every shape the shown message is read
+    /// from. Before, an envelope on stdout or a cause inside one was only
+    /// ever a generic failure.
+    #[test]
+    fn a_failed_query_is_classified_from_every_shape_bd_reports_in() {
+        let missing = |stdout: &str, stderr: &str| {
+            matches!(
+                known_failure(stdout.as_bytes(), stderr.as_bytes()),
+                Some(RunError::IssueNotFound)
+            )
+        };
+        let no_project = |stdout: &str, stderr: &str| {
+            matches!(known_failure(stdout.as_bytes(), stderr.as_bytes()), Some(RunError::NoProject))
+        };
+
+        // The shapes that were already recognised: all of stderr, or a bare
+        // error object alone on stdout.
+        assert!(no_project("", "Error: no beads project found"));
+        assert!(missing(r#"{"error":"issue gone not found"}"#, ""));
+        assert!(missing("", "Error: issue bd-9\nwas not found\n"), "stderr is read as one text");
+
+        // The schema-1 envelope the server asks bd for, on stdout.
+        let enveloped = r#"{"data":{"error":"no beads project found in /tmp"},"schema_version":1}"#;
+        assert!(no_project(enveloped, ""));
+        assert!(
+            no_project(enveloped, "Thanks for using bd!\n"),
+            "a banner on stderr hides nothing"
+        );
+
+        // Real bd output for an unknown id, captured verbatim: a plain line,
+        // then an envelope whose per-issue cause is the specific message.
+        let unknown_issue = concat!(
+            "Error resolving nope-123: no issue found matching \"nope-123\"\n",
+            r#"{"data":{"error":"1 of 1 issues failed","failed":"#,
+            r#"[{"id":"nope-123","error":"resolving issue: no issue found matching \"nope-123\""}]},"#,
+            r#""schema_version":1}"#,
+            "\n",
+        );
+        assert!(missing("", unknown_issue));
+        assert!(missing(unknown_issue.lines().nth(1).unwrap_or_default(), ""));
+
+        // A no-project message beside the line that is shown still counts.
+        let beside = "Error: could not open the database\nhint: no beads project found here\n";
+        assert_eq!(
+            bd_error_message(b"", beside.as_bytes()).as_deref(),
+            Some("Error: could not open the database")
+        );
+        assert!(no_project("", beside));
+
+        assert!(known_failure(b"", b"Error: database is locked\n").is_none());
+        assert!(known_failure(br#"{"data":{"error":"invalid priority"}}"#, b"").is_none());
+        assert!(known_failure(b"", b"").is_none());
     }
 
     #[tokio::test]
@@ -2583,10 +2663,9 @@ mod tests {
         let fake = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/bd-write-timeout.sh");
         let bd = Bd { exe: fake, search_path: None };
 
-        let error =
-            invoke_bd(&bd, &scratch, &["update".into()], Duration::from_millis(100), "issue write")
-                .await
-                .expect_err("fake bd must time out");
+        let error = run_bd_write(&bd, &scratch, &["update".into()], Duration::from_millis(100))
+            .await
+            .expect_err("fake bd must time out");
 
         assert!(
             matches!(&error, WriteError::TimedOut(reason) if reason == "bd issue write timed out"),
