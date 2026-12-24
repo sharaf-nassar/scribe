@@ -498,22 +498,25 @@ async fn resize(
             (live.meta.cell_width, live.meta.cell_height),
         )
     };
-    let current = {
+    {
         use alacritty_terminal::grid::Dimensions as _;
+        // The override is recorded with the Term held, as an attach asks for
+        // one with the Term held: a desktop size lands either before the grid
+        // is read here or as the size to restore, never between the two.
         let term = target.term.lock().await;
-        TerminalSize {
+        let current = TerminalSize {
             cols: u16::try_from(term.columns()).map_err(|_| Refusal::InternalError)?,
             rows: u16::try_from(term.screen_lines()).map_err(|_| Refusal::InternalError)?,
             cell_width,
             cell_height,
-        }
-    };
-    authority
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .begin_geometry_override(access.identity.connection, epoch, current, Instant::now())
-        .map_err(lease_error)?;
-    let size = TerminalSize { cols: columns, rows, ..current };
+        };
+        authority
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .begin_geometry_override(access.identity.connection, epoch, current, Instant::now())
+            .map_err(lease_error)?;
+    }
+    let size = TerminalSize { cols: columns, rows, cell_width, cell_height };
     let reflowed = super::resize_term(&target, size).await;
     if let Err(error) = super::set_pty_winsize(resize_fd.as_ref(), size) {
         tracing::warn!(session = %attachment.session, %error, "mobile TIOCSWINSZ failed");

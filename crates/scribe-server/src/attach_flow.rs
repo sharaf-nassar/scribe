@@ -257,6 +257,10 @@ fn still_installed(entry: &AttachSessionData, writer: &SharedWriter) -> bool {
 /// the session before its size went in: the phone's control has ended either
 /// way, and nothing later would take the session off the phone's size. The
 /// caller holds the replay order, so the next attach's size comes after it.
+///
+/// A phone can take control and set its size again while this waits. The size
+/// then becomes the one its control will restore, and the connection attaches
+/// to the session as the phone has it.
 async fn resize_for_attach(
     entry: &AttachSessionData,
     writer: &SharedWriter,
@@ -281,7 +285,8 @@ async fn resize_for_attach(
 }
 
 /// Resize the grid and the PTY to `size` if `still` says so with the Term
-/// held, and `None` if it does not.
+/// held, and `None` if it does not. A size that a phone's own size defers is
+/// recorded for its end and counts as taken care of.
 async fn apply_attach_size(
     entry: &AttachSessionData,
     size: TerminalSize,
@@ -296,7 +301,21 @@ async fn apply_attach_size(
         client_writer: Arc::clone(&entry.client_writer),
         sharing: Arc::clone(&entry.image_sharing),
     };
-    resize_term_while(&target, size, still).await?;
+    let mut deferred = false;
+    let may_resize = || {
+        if !still() {
+            return false;
+        }
+        let mut input =
+            entry.input_authority.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        deferred = input.defer_desktop_resize(size, std::time::Instant::now());
+        !deferred
+    };
+    let resized = resize_term_while(&target, size, may_resize).await;
+    if deferred {
+        return Some(());
+    }
+    resized?;
     if let Err(error) = set_pty_winsize(entry.resize_fd.as_ref(), size) {
         warn!(%session_id, "pre-snapshot TIOCSWINSZ failed: {error}");
     }
