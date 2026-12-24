@@ -217,6 +217,14 @@ const fn shifted_ascii(key: char) -> Option<char> {
     Some(shifted)
 }
 
+/// The other glyph on the same US-layout key: the shifted form of an
+/// unshifted digit or symbol, or the unshifted form of a shifted one.
+#[must_use]
+pub fn us_shift_counterpart(key: char) -> Option<char> {
+    const UNSHIFTED: &str = "`1234567890-=[]\\;',./";
+    shifted_ascii(key).or_else(|| UNSHIFTED.chars().find(|base| shifted_ascii(*base) == Some(key)))
+}
+
 /// Compare two modifier states on the four real modifiers, ignoring the GPUI
 /// function flag (which no keybinding string can request).
 fn modifiers_match(required: Modifiers, actual: Modifiers) -> bool {

@@ -338,10 +338,10 @@ impl TerminalView {
             owed.clear();
             return;
         }
-        if !owed.take_release(Some(session_id), &event.keystroke.key) {
+        let Some(release) = owed.release_for(Some(session_id), event) else {
             return;
-        }
-        if let Some(bytes) = encode_key_up(event, mode) {
+        };
+        if let Some(bytes) = encode_key_up(&release, mode) {
             self.send_session_key_bytes(session_id, bytes);
         }
     }
