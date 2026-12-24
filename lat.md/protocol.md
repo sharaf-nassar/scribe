@@ -778,7 +778,7 @@ All per-connection state — the `clipboard_gating` capability bit and clipboard
 
 `ClientMessage::Hello.join_window` distinguishes an explicit local share join from an ordinary named restore claim.
 
-Only the `SCRIBE_JOIN_WINDOW` launch path sets the bit. The server requires it before a local claim may join a connected window, while remote join, reconnect, and takeover rules remain unchanged. The field defaults to `false` when absent, so an old client's named claim is safe. Its additive map field is ignored by old servers, matching the existing `terminal_images` compatibility pattern.
+The `SCRIBE_JOIN_WINDOW` launch path sets the bit, and so does the [[client#GPUI Overlays#Window Manager|window manager]] when it opens a window this machine is not showing. The server requires it before a local claim may join a connected window, while remote join, reconnect, and takeover rules remain unchanged. The field defaults to `false` when absent, so an old client's named claim is safe. Its additive map field is ignored by old servers, matching the existing `terminal_images` compatibility pattern.
 
 ### Disconnect and Sever
 

@@ -1056,7 +1056,7 @@ The killed window's IPC backend goes with it. The server answers `WindowClosed` 
 
 Focus reporting has two producers and one chokepoint.  is the focus observer registered on the live window, and the lifecycle tick reconciles pane changes the IPC reader caused (a reattach moves the focused pane with no UI event behind it); both call , where  collapses "is the window active" and "which pane is attached" into one gained/lost pair and drops the report when nothing moved. That pair leaves through , which is how the server knows to relay CSI focus events to PTY applications that enabled DECSET 1004.
 
-[[crates/scribe-client/src/main.rs#TerminalView#poll_window_list]] requests `ListWindows` only in local windows with `remote.enabled`. The result feeds the owning machine's remote-control summary. A remote desktop client skips this poll and displays its own route and host instead.
+[[crates/scribe-client/src/main.rs#TerminalView#poll_window_list]] requests `ListWindows` only in local windows, while `remote.enabled` is set or the [[client#GPUI Overlays#Window Manager|window manager]] is open. The result feeds the owning machine's remote-control summary and the manager's rows. A remote desktop client skips this poll and displays its own route and host instead.
 
 The whole surface is verified against the running app, not headlessly: see .
 
@@ -3148,6 +3148,60 @@ Typing and paste replace selected text or insert at the caret. Control character
 
 Selection wraps across all matches. Enter runs the highlighted action, including the last row beyond the initial viewport. Enter does nothing when the query matches no commands.
 
+### Window Manager
+
+The palette's `Window manager…` row turns it into a list of every window the local server holds, including windows this machine is not showing. Enter raises a window that is on screen and opens one that is not.
+
+A window another device created from the [[client#Remote Control#Connect Picker|connect picker]] never had a local client, and a local client reopens unattached windows only during its startup handshake. Before this list such a window could not be reached from the owning machine while Scribe was running.
+
+[[crates/scribe-client/src/window_manager.rs#window_place]] sorts each `WindowInfo` into one of four places. No protocol field says "a local client is attached", so it is derived: `participant_count` counts everyone and `participants` lists only other devices. A window this process hosts counts as open even when the server names a remote controller, because a window another device took over is still on screen offering reclaim.
+
+| Place | Tag | Enter |
+|---|---|---|
+| The window asking | This window | closes the list |
+| Shown on this machine | Open | raises it |
+| Attached only by other devices, shared | Remote | opens it here alongside them |
+| Attached only by another device, exclusive | Remote | takes control and opens it here |
+| Sessions running, no client anywhere | Background | opens it here |
+
+[[crates/scribe-client/src/window_manager.rs#window_entries]] builds the rows in that order, titled by workspace names, and ends with a New window row. A window with no named workspace is titled by the tab it shows when this process hosts it, and by its id otherwise, because the server's list carries no tab titles. The footer names what Enter does to the highlighted row, so taking control from another device never reads as "Run". [[crates/scribe-client/src/window_manager.rs#initial_selection]] starts on the first window that is not the one asking, as a window switcher does.
+
+The list is the same [[crates/scribe-client/src/command_palette.rs#CommandPaletteView]] on its [[crates/scribe-client/src/command_palette.rs#PalettePage|Windows page]], so search, navigation and dismissal are the palette's. A query also matches a row's tag and device names. Escape closes the list rather than stepping back, as the connect picker does.
+
+[[crates/scribe-client/src/main.rs#TerminalView#open_window_manager]] requests `ListWindows` at once and [[crates/scribe-client/src/main.rs#TerminalView#poll_window_list]] keeps polling while the list is open, whether or not `remote.enabled` is set. Opening the palette asks too, so the reply has landed before the row can be confirmed. [[crates/scribe-client/src/command_palette.rs#CommandPaletteView#refresh_entries]] folds each reply in without clearing the query, and the highlight follows its window rather than its index, even when that window's state changed. A click confirms the row it was pressed on, not whichever row holds that position when it lands. This window and its in-process siblings are always listed, even before the server has named them; a sibling still handshaking counts by the id it asked for, so it is raised rather than opened twice.
+
+[[crates/scribe-client/src/main.rs#TerminalView#switch_to_window]] resolves the place again when a row is confirmed. A sibling in this process is activated through its GPUI handle. A window in another Scribe process, which is where restored windows live after a cold restart, is raised by a transient `DispatchAction` carrying `FocusSession`: with an explicit window the server routes it without checking the session, and a focus raises its window even when it names no tab. Any other window is opened by [[crates/scribe-client/src/main.rs#open_server_window]].
+
+That claim sets `Hello.join_window`, so a window other devices share is joined instead of being answered with a different window ([[protocol#Remote Protocol#Local Share Join Intent]]). An exclusive window has one controller, so the claim is marked as a reclaim and carries `takeover`; the displaced device keeps its one-action reclaim.
+
+Taking a window from another device is only ever done by a row that said so. Each row's action records whether it showed Take control, and a confirmation that would now need a takeover the row did not announce reopens the list with a notice instead. A held Enter never confirms, because the Enter that opens the list would otherwise run its highlighted row. A window opened this way ignores a saved minimized state or virtual desktop, since the user asked to see it now. Only the first handshake that reaches the wire joins: once claimed it is an ordinary local window, and a redial that still joined could seat the client beside its own dying connection, whose teardown ends the share. The opened window is the owning user's own view and keeps the owner's CI controls, unlike a `SCRIBE_JOIN_WINDOW` viewer. Once a local client holds a shared window it is that share's owner, so closing it ends the share for the other devices.
+
+A remote desktop window has no such row: its process is not connected to this machine's server, and the connect picker already lists the host's windows.
+
+`tests/e2e/visual/window-manager.sh` drives every row through the real palette: see [[test#Test Harness#Visual E2E Tests#Window manager]].
+
+#### Window places follow who is attached
+
+Each place is derived from the reply's participant counts, including a shared window this machine also shows, a taken-over window still on screen here, two devices advertising one name, and a server that predates sharing.
+
+#### Rows say where a window is and what Enter does
+
+Rows are grouped by place and sorted by title within a group, with a tag, a detail line naming session count and devices, and the footer verb.
+
+An unnamed window nobody hosts here is titled by its id. A fresh list highlights the first other window.
+
+#### Unnamed windows take their shown tab's title
+
+A window with no named workspace that this process hosts is titled by the tab it shows, cut to one line. A blank title falls back to the id, and a named window keeps its workspace names.
+
+#### The palette reaches the window manager by any of its verbs
+
+The row's label names only the noun, so its detail line carries the verbs: "switch window", "open window" and "take over" all find it. A window row is found by its tag as well as its title.
+
+#### A refresh keeps the query and the highlighted window
+
+A window arriving above the highlighted row leaves Enter pointing at the same window, typed text survives the refresh, a window whose state changed keeps the highlight, and one that goes away leaves the highlight in range.
+
 ### Context menu head reflects selection state
 
 Verifies  always leads with Copy / Paste / Select All and enables Copy only when a selection exists.
@@ -4596,7 +4650,7 @@ Feature 013 (T022) adds two owning-machine remote indicators to the left side, b
 
 A persistent subtle `⇅` (U+21C5, dimmed) shows while this machine allows remote control (`remote.enabled`, FR-009a). While a remote peer controls any window, a prominent accent segment names the controller(s) and window counts (e.g. `laptop-2 controls 1 window`, FR-009b) built by , whose hover tooltip lists each device with its account. Both fields live in  on .
 
-The controller list is fed by polling the local server's window list every  (2s) while `remote.enabled`:  issues `::ListWindows`, and  caches the windows with `controller = Some` from the `::LocalWindowList` reply. Because the list comes from the server, it covers remotely-created windows that never had a local client (SC-006). Controlling-side (remote-dialed) windows suppress both surfaces, and disabling remote clears the cache via .
+The controller list is fed by polling the local server's window list every  (2s) while `remote.enabled`:  issues `::ListWindows`, and  caches the windows with `controller = Some` from the `::LocalWindowList` reply. Because the list comes from the server, it covers remotely-created windows that never had a local client (SC-006). The [[client#GPUI Overlays#Window Manager|window manager]] opens such a window on this machine. Controlling-side (remote-dialed) windows suppress both surfaces, and disabling remote clears the cache via .
 
 Feature 014 (T025) adds a transport indicator on the CONTROLLING side: a controlling-side window carries the  it dials over on `::remote_transport`, and `::remote_transport` renders a persistent right-side `⇅ Local network` / `⇅ Tailscale` segment via , so the user always sees which path a controlled window uses (FR-009). An owning or ordinary local window leaves it `None` and renders nothing. A remote window names the dial address instead of `local` unless the shell reports a further SSH hop. It omits this device's CPU, memory and network readings so they cannot be mistaken for host metrics.
 

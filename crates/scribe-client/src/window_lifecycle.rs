@@ -80,6 +80,7 @@ pub struct WindowLifecycle {
     pending: Option<PendingShutdown>,
     exit: Option<ExitReason>,
     controllers: Vec<ControllerInfo>,
+    windows: Vec<WindowInfo>,
     window_active: bool,
     focus: Option<SessionId>,
     siblings: Vec<WindowId>,
@@ -96,6 +97,7 @@ impl Default for WindowLifecycle {
             pending: None,
             exit: None,
             controllers: Vec::new(),
+            windows: Vec::new(),
             window_active: true,
             focus: None,
             siblings: Vec::new(),
@@ -243,12 +245,20 @@ impl WindowLifecycle {
     /// repaint.
     pub fn set_windows(&mut self, windows: Vec<WindowInfo>) -> bool {
         let controllers: Vec<ControllerInfo> =
-            windows.into_iter().filter_map(|window| window.controller).collect();
+            windows.iter().filter_map(|window| window.controller.clone()).collect();
+        self.windows = windows;
         if controllers == self.controllers {
             return false;
         }
         self.controllers = controllers;
         true
+    }
+
+    /// Every window the server holds, as of the latest `WindowList` reply. The
+    /// window manager lists these, including ones no client here is showing.
+    #[must_use]
+    pub fn windows(&self) -> &[WindowInfo] {
+        &self.windows
     }
 
     /// Remote peers controlling windows on this machine, newest reply wins.

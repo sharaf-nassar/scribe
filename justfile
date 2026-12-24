@@ -452,6 +452,11 @@ e2e-visual-terminal-links: e2e-visual-image-current
 e2e-visual-window-lifecycle: e2e-visual-image-current
     docker run --rm --network none {{ gpu_flags }} -e TEST_TIMEOUT=240 -e SCRIBE_SHARE_TAP=1 -e SCRIBE_EXTRA_CONFIG="$(cat tests/e2e/visual/window-lifecycle-config.toml)" -v ./tests/e2e:/tests:ro {{ e2e_output }} scribe-test-visual /tests/visual/window-lifecycle.sh
 
+# Run the window-manager E2E through the wire tap, which records the claims the
+# client makes and injects the window list a remote-held window would produce.
+e2e-visual-window-manager: e2e-visual-image-current
+    docker run --rm --network none {{ gpu_flags }} -e TEST_TIMEOUT=300 -e SCRIBE_SHARE_TAP=1 -v ./tests/e2e:/tests:ro {{ e2e_output }} scribe-test-visual /tests/visual/window-manager.sh
+
 # Run the cold-restart restore E2E against the real client. No wire tap: the run
 # restarts the real server, and the tap renames the socket `scribe-test server`
 # addresses. It kills the client, cold-restarts the server, and relaunches, so
@@ -841,6 +846,7 @@ e2e-all-visual: (_ensure-e2e-image "visual")
         'visual/update-trigger.sh|e2e-visual-update'
         'visual/window-chrome-bands.sh|e2e-visual-chrome-bands'
         'visual/window-lifecycle.sh|e2e-visual-window-lifecycle'
+        'visual/window-manager.sh|e2e-visual-window-manager'
         'visual/window-resize.sh|e2e-visual-window-resize'
         'visual/workspace-cross-window.sh|e2e-visual-workspace-cross-window'
         'visual/workspace-drag-palette.sh|e2e-visual-workspace-drag-palette'

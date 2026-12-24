@@ -4049,6 +4049,14 @@ The Docker visual probe requires EWMH reactivation to emit `FocusChanged.gained`
 
 The bounded raw-PTY stand-in reproduces Claude's exact alternate-screen suspend and restore order. It stops reading while blurred, requests the original XID, and restores immediately; the wire tap proves the client repaired its focus state, while the probe proves the server delivered the resulting `ESC[I` to the application.
 
+### Window manager
+
+`tests/e2e/visual/window-manager.sh` reaches every kind of row through the real palette and asserts each outcome on the wire or the X server. `just e2e-visual-window-manager` runs it with the wire tap and remote control off.
+
+Remote control stays off so the run proves the [[client#GPUI Overlays#Window Manager|manager]] asks for the window list on its own. Phases 1 to 3 are real end to end. The harness daemon's window stands in for a window in another Scribe process, and phase 1 requires the `DispatchAction` naming it and the server's `ActionDispatched`. Stopping the daemon leaves that window with a running session and no client, and phase 2 requires a `Hello` claiming it with `join_window`, an `AttachSessions` for its session, and a second mapped window. Phase 3 raises the first window from the second and checks X11 activation.
+
+A container has no second machine, so phases 4 and 5 inject the `WindowList` a remote-held window would produce. The injection follows a real poll so the next one cannot overwrite it, and the query is typed first to keep only the screenshot and Enter inside that interval. The shared window must be claimed with `takeover: false` and the exclusive one with `takeover: true`. No `KeyInput` may leave the client during the run.
+
 ### Client relaunch handling
 
 The Docker visual relaunch cases cover singleton focus routing, cross-process restore-child recency, and stale-restore refusal against real GPUI windows and the server.

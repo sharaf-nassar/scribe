@@ -67,6 +67,13 @@ pub enum PaletteAction {
     /// Move the focused region's shown tab into another connected window's
     /// named region, appended as its last tab and shown there.
     MoveTabToWindow { target_window: WindowId, target_workspace: WorkspaceId },
+    /// Turn the palette to its window-manager page.
+    OpenWindowManager,
+    /// Raise this window, or open it here when this machine is not showing it.
+    /// The shell resolves which against live state when the row is confirmed.
+    /// `take_control` is what the row told the user: only a row that said it
+    /// takes the window from another device may do so.
+    SwitchToWindow { window: WindowId, take_control: bool },
 }
 
 // `AutomationAction` (frozen scribe-common) derives neither `PartialEq` nor
@@ -84,7 +91,12 @@ impl PartialEq for PaletteAction {
             | (Self::OpenRemoteConnect, Self::OpenRemoteConnect)
             | (Self::DisconnectRemote, Self::DisconnectRemote)
             | (Self::MoveWorkspaceToNewWindow, Self::MoveWorkspaceToNewWindow)
-            | (Self::MoveTabToNewWindow, Self::MoveTabToNewWindow) => true,
+            | (Self::MoveTabToNewWindow, Self::MoveTabToNewWindow)
+            | (Self::OpenWindowManager, Self::OpenWindowManager) => true,
+            (
+                Self::SwitchToWindow { window: aw, take_control: at },
+                Self::SwitchToWindow { window: bw, take_control: bt },
+            ) => aw == bw && at == bt,
             (
                 Self::MoveTabToWindow { target_window: aw, target_workspace: ar },
                 Self::MoveTabToWindow { target_window: bw, target_workspace: br },
@@ -110,8 +122,30 @@ impl PartialEq for PaletteAction {
 
 impl Eq for PaletteAction {}
 
+impl PaletteAction {
+    /// Whether both rows stand for the same thing, even if what Enter does to
+    /// it changed. A window row keeps the highlight when its state changes.
+    fn same_target(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Self::SwitchToWindow { window: a, .. }, Self::SwitchToWindow { window: b, .. }) => {
+                a == b
+            }
+            _ => self == other,
+        }
+    }
+}
+
+/// A short state tag shown at a row's trailing edge.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PaletteBadge {
+    /// The tag text, matched against the query like the detail line.
+    pub text: String,
+    /// Whether the tag takes the accent colour, for a state worth noticing.
+    pub accent: bool,
+}
+
 /// A single command-palette row: its display label and the action it dispatches.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct CommandPaletteEntry {
     /// The row label shown in the list and matched against the query.
     pub label: String,
@@ -121,6 +155,10 @@ pub struct CommandPaletteEntry {
     pub detail: Option<String>,
     /// The first usable configured chord, in display order.
     shortcut: Vec<String>,
+    /// A state tag for a row that stands for a thing rather than a command.
+    pub badge: Option<PaletteBadge>,
+    /// What Enter does to this row, for the footer hint. `None` reads "Run".
+    pub confirm: Option<&'static str>,
     /// The action confirmed when the row is selected.
     pub action: PaletteAction,
 }
@@ -129,7 +167,21 @@ impl CommandPaletteEntry {
     /// Build a plain entry with no explanatory line.
     #[must_use]
     pub fn new(label: impl Into<String>, action: PaletteAction) -> Self {
-        Self { label: label.into(), detail: None, shortcut: Vec::new(), action }
+        Self {
+            label: label.into(),
+            detail: None,
+            shortcut: Vec::new(),
+            badge: None,
+            confirm: None,
+            action,
+        }
+    }
+
+    /// Add the explanatory line under the label.
+    #[must_use]
+    pub fn with_detail(mut self, detail: impl Into<String>) -> Self {
+        self.detail = Some(detail.into());
+        self
     }
 
     /// Resolve on open so a changed shortcut never requires a restart.
@@ -213,18 +265,17 @@ pub fn workspace_move_entries(targets: &[WorkspaceMoveTarget]) -> Vec<CommandPal
                         },
                     },
                 ),
-                CommandPaletteEntry {
-                    label: format!("Swap workspace with {label} in {window}"),
-                    // The same sentence the centre drop zone paints, so the two
-                    // paths cannot describe one operation differently.
-                    detail: Some(swap_hint_text(target.workspace_name.as_deref())),
-                    shortcut: Vec::new(),
-                    action: PaletteAction::MoveWorkspaceToWindow {
+                CommandPaletteEntry::new(
+                    format!("Swap workspace with {label} in {window}"),
+                    PaletteAction::MoveWorkspaceToWindow {
                         target_window: window,
                         target_workspace: workspace,
                         operation: WorkspaceMoveOperation::Swap,
                     },
-                },
+                )
+                // The same sentence the centre drop zone paints, so the two
+                // paths cannot describe one operation differently.
+                .with_detail(swap_hint_text(target.workspace_name.as_deref())),
             ]
         })
         .collect()
@@ -252,6 +303,9 @@ pub fn tab_move_entries(targets: &[WorkspaceMoveTarget]) -> Vec<CommandPaletteEn
     .collect()
 }
 
+/// Names the verbs a user may search by, since the label names only the noun.
+const WINDOW_MANAGER_DETAIL: &str = "Switch, open, or take over any window on this machine";
+
 /// The fixed base command-palette rows, in display order. Ported verbatim from
 /// the winit `base_command_palette_entries`, including the feature-013
 /// client-local "Connect to remote machine…" row.
@@ -270,6 +324,8 @@ pub fn base_entries() -> Vec<CommandPaletteEntry> {
         CommandPaletteEntry::automation("Close Pane", AutomationAction::ClosePane),
         CommandPaletteEntry::automation("Close Tab", AutomationAction::CloseTab),
         CommandPaletteEntry::automation("New Window", AutomationAction::NewWindow),
+        CommandPaletteEntry::new("Window manager…", PaletteAction::OpenWindowManager)
+            .with_detail(WINDOW_MANAGER_DETAIL),
         CommandPaletteEntry::new(
             "Move workspace to new window",
             PaletteAction::MoveWorkspaceToNewWindow,
@@ -355,7 +411,9 @@ pub fn filter_entries(entries: &[CommandPaletteEntry], query: &str) -> Vec<Comma
         if label.contains(&needle) {
             direct.push(entry.clone());
         } else {
-            let detail = entry.detail.as_deref().unwrap_or_default().to_lowercase();
+            let badge = entry.badge.as_ref().map_or("", |badge| badge.text.as_str());
+            let detail =
+                format!("{} {badge}", entry.detail.as_deref().unwrap_or_default()).to_lowercase();
             if words.iter().all(|word| label.contains(word) || detail.contains(word)) {
                 partial.push(entry.clone());
             }
@@ -363,6 +421,34 @@ pub fn filter_entries(entries: &[CommandPaletteEntry], query: &str) -> Vec<Comma
     }
     direct.extend(partial);
     direct
+}
+
+/// What the palette is listing. One view serves both, so the window manager
+/// keeps the palette's search field, navigation and key handling.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum PalettePage {
+    /// Every command, tab and profile.
+    #[default]
+    Commands,
+    /// The window manager: every window the server holds.
+    Windows,
+}
+
+impl PalettePage {
+    const fn placeholder(self) -> &'static str {
+        match self {
+            Self::Commands => "Search commands, tabs, and profiles",
+            Self::Windows => "Search windows by workspace, device, or state",
+        }
+    }
+
+    /// The plural noun for what the list holds.
+    const fn noun(self) -> &'static str {
+        match self {
+            Self::Commands => "commands",
+            Self::Windows => "windows",
+        }
+    }
 }
 
 /// Events the command palette emits for the shell to act on.
@@ -423,6 +509,7 @@ impl From<&ChromeColors> for CommandPaletteColors {
 /// `CommandPalette` state plus the `main.rs` entry/routing machinery.
 pub struct CommandPaletteView {
     colors: CommandPaletteColors,
+    page: PalettePage,
     /// The full, unfiltered entry list (rebuilt when the palette opens).
     entries: Vec<CommandPaletteEntry>,
     editor: SingleLineEditor,
@@ -446,11 +533,13 @@ impl CommandPaletteView {
     /// Build a palette over `entries` with an empty query.
     pub fn new(
         colors: CommandPaletteColors,
+        page: PalettePage,
         entries: Vec<CommandPaletteEntry>,
         cx: &mut Context<Self>,
     ) -> Self {
         Self {
             colors,
+            page,
             matches: entries.clone(),
             entries,
             editor: SingleLineEditor::default(),
@@ -464,6 +553,38 @@ impl CommandPaletteView {
     pub fn set_entries(&mut self, entries: Vec<CommandPaletteEntry>, cx: &mut Context<Self>) {
         self.entries = entries;
         self.clear_query(cx);
+    }
+
+    /// Replace the entry list under an open palette, keeping the query and the
+    /// highlighted row.
+    ///
+    /// The window manager lists live state, so its rows change while it is
+    /// open. The highlight follows its row by action rather than by index: a
+    /// window appearing above it must not change what Enter is about to do.
+    pub fn refresh_entries(&mut self, entries: Vec<CommandPaletteEntry>, cx: &mut Context<Self>) {
+        if entries == self.entries {
+            return;
+        }
+        let selected = self.matches.get(self.selected).map(|entry| entry.action.clone());
+        self.entries = entries;
+        self.matches = filter_entries(&self.entries, self.query());
+        let index = selected
+            .and_then(|action| {
+                self.matches.iter().position(|entry| entry.action.same_target(&action))
+            })
+            .unwrap_or_else(|| self.selected.min(self.matches.len().saturating_sub(1)));
+        self.select(index, cx);
+    }
+
+    /// Which list this palette shows.
+    #[must_use]
+    pub const fn page(&self) -> PalettePage {
+        self.page
+    }
+
+    /// Highlight the row at `index` in the filtered list, clamped to its end.
+    pub fn select_index(&mut self, index: usize, cx: &mut Context<Self>) {
+        self.select(index.min(self.matches.len().saturating_sub(1)), cx);
     }
 
     /// The current query string.
@@ -636,6 +757,22 @@ impl CommandPaletteView {
             .when(!selected, |row| row.hover(move |s| s.bg(colors.hover_bg)))
             .active(move |s| s.bg(colors.selection_bg))
             .child(label)
+            .when_some(entry.badge.as_ref(), |row, badge| {
+                // The accent tag is the one thing in the list that says "this
+                // window is not on your screen", so it keeps full strength.
+                let ink = if badge.accent { colors.border } else { colors.header_fg };
+                row.child(
+                    div()
+                        .flex_none()
+                        .px_1p5()
+                        .rounded(px(3.0))
+                        .border_1()
+                        .border_color(with_alpha(ink, if badge.accent { 0.55 } else { 0.22 }))
+                        .text_xs()
+                        .text_color(ink)
+                        .child(badge.text.clone()),
+                )
+            })
             .when(show_keys && !entry.shortcut.is_empty(), |row| {
                 row.child(
                     div()
@@ -645,9 +782,12 @@ impl CommandPaletteView {
                         .children(entry.shortcut.iter().map(|key| keycap(key.clone(), colors))),
                 )
             })
-            .on_click(cx.listener(move |this, _, _win, ctx| {
-                this.selected = index;
-                this.confirm(ctx);
+            // Confirms the row that was pressed, not whichever row holds this
+            // index by the time the click lands: a live list can refresh between
+            // the press and the release.
+            .on_click(cx.listener({
+                let action = entry.action.clone();
+                move |_, _, _win, ctx| ctx.emit(CommandPaletteEvent::Execute(action.clone()))
             }))
             .into_any_element()
     }
@@ -655,7 +795,7 @@ impl CommandPaletteView {
     fn search_bar(&self, cx: &Context<Self>) -> gpui::AnyElement {
         let colors = self.colors;
         let empty = self.query().is_empty();
-        let placeholder = "Search commands, tabs, and profiles";
+        let placeholder = self.page.placeholder();
         let visual = find_editor_visual(&self.editor, colors.border);
         let text = StyledText::new(if empty { placeholder } else { self.query() }.to_owned())
             .with_highlights(visual.highlights);
@@ -663,7 +803,10 @@ impl CommandPaletteView {
         let input = div()
             .id("palette-query")
             .role(Role::SearchInput)
-            .aria_label("Command search")
+            .aria_label(match self.page {
+                PalettePage::Commands => "Command search",
+                PalettePage::Windows => "Window search",
+            })
             .aria_value(self.query().to_owned())
             .aria_placeholder(placeholder)
             .relative()
@@ -687,6 +830,10 @@ impl CommandPaletteView {
             .border_b_1()
             .border_color(with_alpha(colors.item_fg, 0.14))
             .child(magnifier_icon(colors.border))
+            // Names the page, so a list of windows is not mistaken for commands.
+            .when(self.page == PalettePage::Windows, |bar| {
+                bar.child(keycap("Windows".into(), colors))
+            })
             .child(input)
             .child(
                 div()
@@ -714,7 +861,7 @@ impl CommandPaletteView {
                 .justify_between()
                 .text_sm()
                 .text_color(self.colors.item_fg)
-                .child("No matching commands")
+                .child(format!("No matching {}", self.page.noun()))
                 .child(
                     div()
                         .id("clear-query")
@@ -730,7 +877,10 @@ impl CommandPaletteView {
         div()
             .id("palette-results")
             .role(Role::ListBox)
-            .aria_label("Commands")
+            .aria_label(match self.page {
+                PalettePage::Commands => "Commands",
+                PalettePage::Windows => "Windows",
+            })
             .flex()
             .flex_col()
             .min_h_0()
@@ -765,7 +915,9 @@ impl CommandPaletteView {
             .child(keycap("↑ ↓".into(), colors))
             .child("Select")
             .child(div().ml_2().child(keycap("Enter".into(), colors)))
-            .child("Run")
+            // A window row says what Enter does to that window, which differs
+            // by where it is open; taking control must never read as "Run".
+            .child(self.matches.get(self.selected).and_then(|entry| entry.confirm).unwrap_or("Run"))
             .child(div().flex_1())
             .child(format!("{} of {}", self.selected + 1, self.matches.len()))
             .into_any_element()
@@ -813,7 +965,10 @@ impl Render for CommandPaletteView {
                     .id("command-palette")
                     .track_focus(&self.focus_handle)
                     .role(Role::Dialog)
-                    .aria_label("Command palette")
+                    .aria_label(match self.page {
+                        PalettePage::Commands => "Command palette",
+                        PalettePage::Windows => "Window manager",
+                    })
                     .mt(size.height * 0.12)
                     .w(px(600.0))
                     .max_w(relative(0.94))
