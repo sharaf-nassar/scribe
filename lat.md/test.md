@@ -6452,15 +6452,35 @@ Live DECCKM and DECPAM sequences set `app_cursor` and `app_keypad`; disabling `k
 
 A GPUI key-up emits the Kitty event-type release through the generic encoder and emits nothing in legacy mode. Root key-up wiring calls this seam directly rather than entering overlays, bindings, share routing, or Codex compatibility.
 
-#### Releases and composed text follow the keyboard owner
+#### Composed text follows the keyboard owner
 
-One Kitty-reporting session is driven through each keyboard owner with a key release and an IME commit.
+One session is driven through each keyboard owner with an IME commit.
 
-The terminal receives both. Vi mode, a modal dialog and a pending share prompt send nothing to the PTY. The find field sends nothing to the PTY and takes the composed text as its query.
+The terminal receives the text. Vi mode, a modal dialog and a pending share prompt send nothing to the PTY. The find field sends nothing to the PTY and takes the composed text as its query.
 
-#### Vi mode passes modified releases
+#### A release follows its press
 
-In vi mode the release of a Control-modified key and of a bound chord still reach the encoder, because vi mode declines both on press.
+A key release reaches the PTY only when the press of the same key did, whoever owns the keyboard when it comes up.
+
+##### A release with no forwarded press is dropped
+
+A release whose press never reached the encoder sends nothing: the case of a key typed into the Beads editor, of the Escape that closed the find field, and of a key held while the window lost the keyboard.
+
+##### A forwarded press gets its release whoever owns the keyboard
+
+Up is pressed in the terminal and a dialog opens before it comes up. The application still receives the release, exactly once.
+
+##### Vi mode pairs a release with its press, not with the modifiers at release
+
+Ctrl+C reaches the application in vi mode, and its release still does after Ctrl is let go first. A swallowed bare key sends no release even with Ctrl held at release, and neither does a bound chord.
+
+##### The owed set is bounded and per session
+
+[[crates/scribe-client/src/key_router.rs#ForwardedPresses]] pairs by key name whatever its case, owes nothing in a mode that reports no releases, voids an earlier press when the key goes down again, owes one session nothing for another's presses, and drops the oldest key past its bound.
+
+#### A composition ends with the owner it started under
+
+A dead-key mark is cleared when the find field consumes the composed character's press, and a composition is retired by the first paint after a dialog takes the keyboard. The same owner keeps its composition across paints.
 
 #### Escape answers a modal before a Beads surface
 

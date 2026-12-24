@@ -227,7 +227,7 @@ use crate::{
         PendingCreate, SessionLaunch, SinkError, WriteOutcome, inbound_channel, outbound_channel,
         run_drain, write_or_tear,
     },
-    key_router::KeyboardOwner,
+    key_router::{KeyRouting, KeyboardOwner},
     pane_geometry::{PaneGeometry, ReaderGeometry},
     pane_shell::{
         BoardReservation, ClosedPane, PANE_CARD_MARGIN, PanePlacement, PaneShell, RegionGeometry,
@@ -2806,8 +2806,9 @@ struct TerminalView {
     /// window id (so: X11 sessions only). Suppresses keystrokes while a
     /// compositor overlay covers the window without sending a focus event.
     x11_focus: Option<X11FocusGuard>,
-    /// Pair a swallowed press with its release even after focus/modifiers change.
-    swallowed_suspend_z: bool,
+    /// Key-routing state that outlives one event: the presses a PTY is owed a
+    /// release for, and the owner an IME composition started under.
+    keys: KeyRouting,
     /// Floating windows mirroring one of this window's pane sessions.
     mirrors: Vec<mirror_window::TabMirror>,
     /// IME composition state, handed to the platform by the focused pane's
@@ -3776,7 +3777,7 @@ impl TerminalView {
             ci_action_focus: HashMap::new(),
             jump_button_focus: HashMap::new(),
             x11_focus,
-            swallowed_suspend_z: false,
+            keys: KeyRouting::default(),
             mirrors: Vec::new(),
             ime: Self::start_ime(cx),
             bell,
@@ -3916,7 +3917,14 @@ impl TerminalView {
         // Read off the published projection rather than the grid: this runs on
         // every paint, and a paint must never queue behind a VTE parse.
         let placement = frame.focused_frame().map(|focused| focused.cursor);
+        // A composition belongs to the owner it started under: a dialog or the
+        // find field opening mid-composition must not leave it painted at the
+        // shell cursor.
+        let owner_changed = self.keyboard_owner_changed();
         let preedit = self.ime.update(cx, |ime, _| {
+            if owner_changed {
+                ime.clear();
+            }
             if let Some(placement) = placement {
                 ime.set_anchor(placement.abs_row, placement.col);
             }
@@ -14021,6 +14029,7 @@ impl TerminalView {
         {
             return false;
         }
+        self.clear_preedit(cx);
         let key = event.keystroke.key.as_str();
         if matches!(key, "escape" | "q") {
             self.toggle_vi_mode(cx);
@@ -14183,6 +14192,10 @@ impl TerminalView {
     ) -> bool {
         let owner = self.keyboard_owner();
         if self.handle_modal_owner_key(owner, event, cx) {
+            // A press an owner consumed was not consumed by the input method,
+            // so a composition still on screen is as stale as it is when a
+            // press reaches the encoder.
+            self.clear_preedit(cx);
             return true;
         }
         if event.keystroke.key == "escape" && self.handle_beads_escape(window, cx) {
@@ -14211,6 +14224,7 @@ impl TerminalView {
         if let Some(overlay) = self.find_overlay.clone() {
             self.handle_find_overlay_key(&overlay, event, cx);
         }
+        self.clear_preedit(cx);
         true
     }
 
@@ -14316,6 +14330,9 @@ impl TerminalView {
             // OS input method has already moved on, so keeping the overlay up
             // would strand it over a pane nobody is typing into.
             self.clear_preedit(cx);
+            // A key released while another window has the keyboard is never
+            // reported here, so nothing is owed for the ones still held.
+            self.keys.forwarded.clear();
             return;
         }
         if let Some(guard) = self.x11_focus.as_mut() {
@@ -14370,7 +14387,6 @@ impl TerminalView {
             .focused_session()
             .is_some_and(|session| self.guards_suspend(session, &event.keystroke))
         {
-            self.swallowed_suspend_z = true;
             return;
         }
         let mode = self.focused_terminal_mode();
@@ -14400,6 +14416,7 @@ impl TerminalView {
             cx.notify();
         }
         self.send_key_bytes(bytes);
+        self.note_press_sent(event, mode);
     }
 
     /// Encode a release only through the generic level-4 encoder.
@@ -14408,18 +14425,17 @@ impl TerminalView {
     /// produce bytes only when the focused application negotiated Kitty event
     /// types; legacy mode and every other Kitty flag continue to swallow them.
     ///
-    /// [`Self::release_reaches_terminal`] asks the keyboard owner first, so a
-    /// release is dropped while a modal, the find field or vi mode's bare keys
-    /// hold the keyboard.
+    /// A release is forwarded only when the press of the same key was sent to
+    /// this pane ([`Self::release_is_owed`]). Whoever owns the keyboard when
+    /// the key comes up does not matter: an application that saw a key go down
+    /// sees it come up, and one that never saw the press (an overlay, a
+    /// binding, vi mode, the Beads editor or the suspend guard consumed it)
+    /// sees nothing.
     fn on_key_up(&mut self, event: &KeyUpEvent) {
-        if !self.release_reaches_terminal(event) {
-            return;
-        }
-        if event.keystroke.key.eq_ignore_ascii_case("z") && self.swallowed_suspend_z {
-            self.swallowed_suspend_z = false;
-            return;
-        }
         let mode = self.focused_terminal_mode();
+        if !self.release_is_owed(event, mode) {
+            return;
+        }
         if let Some(bytes) = encode_key_up(event, mode) {
             self.send_key_bytes(bytes);
         }
@@ -16248,8 +16264,8 @@ impl TerminalView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if !event.is_held && event.keystroke.key.eq_ignore_ascii_case("z") {
-            self.swallowed_suspend_z = false;
+        if !event.is_held {
+            self.keys.forwarded.begin_press(&event.keystroke.key);
         }
         if self.focus.cursor_blink.show_now() {
             cx.notify();
@@ -22753,7 +22769,6 @@ mod tests {
                 shared.focus.post(AttachIntent::Show(shell));
                 view.on_key_up(&KeyUpEvent { keystroke: key_down("z", gpui::Modifiers::default()).keystroke });
                 assert!(backend.ipc.out_rx.try_recv().is_none(), "paired release leaked after focus/modifier change");
-                assert!(!view.swallowed_suspend_z);
                 view.handle_root_key_down(&key_down("z", ctrl), window, cx);
                 let expected = encode_key_down(&key_down("z", ctrl), view.focused_terminal_mode()).unwrap();
                 assert!(matches!(backend.ipc.out_rx.try_recv(), Some(ClientMessage::KeyInput { session_id, data, .. }) if session_id == shell && data == expected));
@@ -22791,7 +22806,7 @@ mod tests {
             for modifiers in [gpui::Modifiers { shift: true, ..ctrl }, gpui::Modifiers { platform: true, ..ctrl }, gpui::Modifiers { function: true, ..ctrl }] {
                 let event = key_down("z", modifiers);
                 view.handle_root_key_down(&event, window, cx);
-                assert!(!view.swallowed_suspend_z, "an extra modifier was guarded");
+                assert!(!view.guards_suspend(session, &event.keystroke), "an extra modifier was guarded");
                 while backend.ipc.out_rx.try_recv().is_some() {}
             }
             view.handle_root_key_down(&key_down("z", gpui::Modifiers { alt: true, ..ctrl }), window, cx);
@@ -22803,11 +22818,9 @@ mod tests {
             view.handle_root_key_down(&key_down("z", ctrl), window, cx);
             assert!(matches!(backend.ipc.out_rx.try_recv(), Some(ClientMessage::CreateSession { .. })));
             assert!(backend.ipc.out_rx.try_recv().is_none(), "configured action executes exactly once");
-            assert!(!view.swallowed_suspend_z);
             view.open_find_overlay(cx);
             view.handle_root_key_down(&key_down("z", ctrl), window, cx);
             assert!(backend.ipc.out_rx.try_recv().is_none(), "overlay must retain keyboard ownership");
-            assert!(!view.swallowed_suspend_z);
         })).unwrap();
     }
 
@@ -22835,16 +22848,15 @@ mod tests {
         session
     }
 
-    // @lat: [[test#GPUI Client Headless Suites#GPUI Negotiated Keyboard Routing#Releases and composed text follow the keyboard owner]]
+    // @lat: [[test#GPUI Client Headless Suites#GPUI Negotiated Keyboard Routing#Composed text follows the keyboard owner]]
     #[gpui::test]
-    fn releases_and_composed_text_follow_the_keyboard_owner(cx: &mut gpui::TestAppContext) {
+    fn composed_text_follows_the_keyboard_owner(cx: &mut gpui::TestAppContext) {
         const COMPOSED: &str = "\u{691c}\u{7d22}";
         let mut backend = suspend_test_backend();
         let shared = backend.shared.clone();
         let session = focused_test_session(&backend);
         let window = suspend_test_window(cx, &backend);
-        let release = key_up("up", gpui::Modifiers::default());
-        // Arrange an owner, then send it one key release and one IME commit.
+        // Arrange an owner, then send it one IME commit.
         let step =
             |app: &mut gpui::TestAppContext,
              arrange: &dyn Fn(&mut TerminalView, &mut Context<TerminalView>)| {
@@ -22852,7 +22864,6 @@ mod tests {
                     .update(app, |probe, _, ctx| {
                         probe.0.update(ctx, |view, view_cx| {
                             arrange(view, view_cx);
-                            view.on_key_up(&release);
                             view.commit_ime_text(COMPOSED.into(), view_cx);
                             view.keyboard_owner()
                         })
@@ -22860,23 +22871,17 @@ mod tests {
                     .unwrap()
             };
 
-        // The terminal owns the keyboard: the release and the text both arrive.
-        let terminal = step(cx, &|view, _| {
-            let pane = view.pane_for(session).unwrap();
-            pane.with_terminal(|terminal| terminal.feed_output(b"\x1b[>3u"));
-        });
+        // The terminal owns the keyboard: the text arrives.
+        let terminal = step(cx, &|_, _| {});
         assert_eq!(terminal, KeyboardOwner::Terminal);
-        assert_eq!(
-            drain_key_input(&mut backend),
-            [b"\x1b[1;1:3A".to_vec(), COMPOSED.as_bytes().to_vec()]
-        );
+        assert_eq!(drain_key_input(&mut backend), [COMPOSED.as_bytes().to_vec()]);
 
-        // Vi mode swallows a bare press, so it keeps the release and the text.
+        // Vi mode swallows a bare press, so it keeps the text too.
         let vi = step(cx, &|view, view_cx| view.toggle_vi_mode(view_cx));
         assert_eq!(vi, KeyboardOwner::Vi);
         assert!(drain_key_input(&mut backend).is_empty(), "vi mode leaked to the PTY");
 
-        // The find field takes composed text as its query and keeps the release.
+        // The find field takes composed text as its query.
         let find = step(cx, &|view, view_cx| {
             view.toggle_vi_mode(view_cx);
             view.open_find_overlay(view_cx);
@@ -22913,32 +22918,182 @@ mod tests {
         assert!(drain_key_input(&mut backend).is_empty(), "a share prompt leaked to the PTY");
     }
 
-    // @lat: [[test#GPUI Client Headless Suites#GPUI Negotiated Keyboard Routing#Vi mode passes modified releases]]
-    #[gpui::test]
-    fn vi_mode_passes_modified_releases(cx: &mut gpui::TestAppContext) {
-        let mut backend = suspend_test_backend();
-        let session = focused_test_session(&backend);
-        let window = suspend_test_window(cx, &backend);
+    /// A window whose focused session's application asked for Kitty release
+    /// events, which is the only mode a release produces bytes in.
+    fn release_reporting_window(
+        cx: &mut gpui::TestAppContext,
+        backend: &PreparedWindowBackend,
+    ) -> WindowHandle<SuspendRouterProbe> {
+        let session = focused_test_session(backend);
+        let window = suspend_test_window(cx, backend);
+        with_view(window, cx, |view, _| {
+            let pane = view.pane_for(session).unwrap();
+            pane.with_terminal(|terminal| terminal.feed_output(b"\x1b[>3u"));
+        });
         window
-            .update(cx, |probe, _, cx| {
-                probe.0.update(cx, |view, cx| {
-                    let pane = view.pane_for(session).unwrap();
-                    pane.with_terminal(|terminal| terminal.feed_output(b"\x1b[>3u"));
-                    view.toggle_vi_mode(cx);
-                    assert_eq!(view.keyboard_owner(), KeyboardOwner::Vi);
-                    let ctrl = gpui::Modifiers { control: true, ..Default::default() };
-                    view.on_key_up(&key_up("up", ctrl));
-                    let shift = gpui::Modifiers { shift: true, ..Default::default() };
-                    view.on_key_up(&key_up("pageup", shift));
+    }
+
+    /// Send one press through the root router.
+    fn press(
+        window: WindowHandle<SuspendRouterProbe>,
+        cx: &mut gpui::TestAppContext,
+        key: &str,
+        modifiers: gpui::Modifiers,
+    ) {
+        window
+            .update(cx, |probe, window, app| {
+                probe.0.update(app, |view, view_cx| {
+                    view.handle_root_key_down(&key_down(key, modifiers), window, view_cx);
                 });
             })
             .unwrap();
-        // Vi mode declines a modified press and a bound chord, so their
-        // releases stay paired with presses the application did see.
+    }
+
+    const UP_PRESS: &[u8] = b"\x1b[A";
+    const UP_RELEASE: &[u8] = b"\x1b[1;1:3A";
+
+    // @lat: [[test#GPUI Client Headless Suites#GPUI Negotiated Keyboard Routing#A release follows its press#A release with no forwarded press is dropped]]
+    #[gpui::test]
+    fn a_release_with_no_forwarded_press_is_dropped(cx: &mut gpui::TestAppContext) {
+        let mut backend = suspend_test_backend();
+        let window = release_reporting_window(cx, &backend);
+        let none = gpui::Modifiers::default();
+
+        // The Beads editor takes its presses through its own input handler, so
+        // they never reach the encoder; the release still bubbles to the root.
+        // Nothing owns the keyboard here, and the application saw no press.
+        with_view(window, cx, |view, _| view.on_key_up(&key_up("x", none)));
+        assert!(drain_key_input(&mut backend).is_empty(), "an unpaired release reached the PTY");
+
+        // Escape closes the find field. Its release arrives with the terminal
+        // owning the keyboard again, and still belongs to no press it saw.
+        with_view(window, cx, TerminalView::open_find_overlay);
+        press(window, cx, "escape", none);
+        cx.run_until_parked();
+        with_view(window, cx, |view, _| {
+            assert_eq!(view.keyboard_owner(), KeyboardOwner::Terminal);
+            view.on_key_up(&key_up("escape", none));
+        });
+        assert!(drain_key_input(&mut backend).is_empty(), "the closing key's release leaked");
+
+        // A press the window lost the keyboard under is owed nothing either.
+        press(window, cx, "up", none);
+        with_view(window, cx, |view, view_cx| {
+            view.update_window_activation(false, view_cx);
+            view.update_window_activation(true, view_cx);
+            view.on_key_up(&key_up("up", none));
+        });
+        assert_eq!(drain_key_input(&mut backend), [UP_PRESS.to_vec()]);
+    }
+
+    // @lat: [[test#GPUI Client Headless Suites#GPUI Negotiated Keyboard Routing#A release follows its press#A forwarded press gets its release whoever owns the keyboard]]
+    #[gpui::test]
+    fn a_forwarded_press_gets_its_release_whoever_owns_the_keyboard(cx: &mut gpui::TestAppContext) {
+        let mut backend = suspend_test_backend();
+        let window = release_reporting_window(cx, &backend);
+        let none = gpui::Modifiers::default();
+
+        // The application sees Up go down. A dialog opens while it is held:
+        // dropping the release would leave the application with a stuck key.
+        press(window, cx, "up", none);
+        with_view(window, cx, |view, view_cx| {
+            let close = AnyDialog::Close(CloseDialog::new(1));
+            assert!(view.open_dialog(close, ModalReply::Plain, view_cx));
+            assert_eq!(view.keyboard_owner(), KeyboardOwner::Dialog);
+            view.on_key_up(&key_up("up", none));
+            // The release is owed once.
+            view.on_key_up(&key_up("up", none));
+        });
+        assert_eq!(drain_key_input(&mut backend), [UP_PRESS.to_vec(), UP_RELEASE.to_vec()]);
+    }
+
+    // @lat: [[test#GPUI Client Headless Suites#GPUI Negotiated Keyboard Routing#A release follows its press#Vi mode pairs a release with its press, not with the modifiers at release]]
+    #[gpui::test]
+    fn vi_mode_pairs_a_release_with_its_press(cx: &mut gpui::TestAppContext) {
+        let mut backend = suspend_test_backend();
+        let window = release_reporting_window(cx, &backend);
+        let none = gpui::Modifiers::default();
+        let ctrl = gpui::Modifiers { control: true, ..Default::default() };
+        let shift = gpui::Modifiers { shift: true, ..Default::default() };
+        with_view(window, cx, |view, view_cx| {
+            view.toggle_vi_mode(view_cx);
+            assert_eq!(view.keyboard_owner(), KeyboardOwner::Vi);
+        });
+
+        // Vi mode declines Ctrl+C, so the application sees the press. Ctrl is
+        // let go first: the bare `c` release still pairs with it.
+        press(window, cx, "c", ctrl);
+        with_view(window, cx, |view, _| view.on_key_up(&key_up("c", none)));
         assert_eq!(
             drain_key_input(&mut backend),
-            [b"\x1b[1;5:3A".to_vec(), b"\x1b[5;2:3~".to_vec()]
+            [b"\x1b[99;5u".to_vec(), b"\x1b[99;1:3u".to_vec()]
         );
+
+        // Vi mode swallows a bare `j`. Ctrl goes down before the key comes up:
+        // the modified release still pairs with a press nothing was sent for.
+        press(window, cx, "j", none);
+        with_view(window, cx, |view, _| view.on_key_up(&key_up("j", ctrl)));
+        assert!(drain_key_input(&mut backend).is_empty(), "a swallowed press leaked its release");
+
+        // A bound chord runs its action and sends no press, so no release.
+        press(window, cx, "pageup", shift);
+        with_view(window, cx, |view, _| view.on_key_up(&key_up("pageup", shift)));
+        assert!(drain_key_input(&mut backend).is_empty(), "a bound chord leaked its release");
+    }
+
+    /// Arm a composition the way the platform's input method does.
+    fn mark_preedit(window: WindowHandle<SuspendRouterProbe>, cx: &mut gpui::TestAppContext) {
+        window
+            .update(cx, |probe, window, app| {
+                let ime = probe.0.read(app).ime.clone();
+                ime.update(app, |ime, ime_cx| {
+                    ime.replace_and_mark_text_in_range(None, "\u{b4}", None, window, ime_cx);
+                });
+            })
+            .unwrap();
+    }
+
+    fn composing(window: WindowHandle<SuspendRouterProbe>, cx: &mut gpui::TestAppContext) -> bool {
+        with_view(window, cx, |view, view_cx| view.ime.read(view_cx).is_composing())
+    }
+
+    // @lat: [[test#GPUI Client Headless Suites#GPUI Negotiated Keyboard Routing#A composition ends with the owner it started under]]
+    #[gpui::test]
+    fn a_composition_ends_with_the_owner_it_started_under(cx: &mut gpui::TestAppContext) {
+        let backend = suspend_test_backend();
+        focused_test_session(&backend);
+        let window = suspend_test_window(cx, &backend);
+        let none = gpui::Modifiers::default();
+        with_view(window, cx, |view, view_cx| {
+            view.sync_ime(&FrameSnapshot::default(), view_cx);
+        });
+
+        // A dead key marks a composition; the composed character then arrives
+        // as an ordinary press, which the find field consumes.
+        with_view(window, cx, |view, view_cx| {
+            view.open_find_overlay(view_cx);
+            view.sync_ime(&FrameSnapshot::default(), view_cx);
+        });
+        mark_preedit(window, cx);
+        assert!(composing(window, cx));
+        press(window, cx, "e", none);
+        assert!(!composing(window, cx), "a press the find field consumed left the mark up");
+
+        // A dialog opening mid-composition takes the keyboard: the next paint
+        // retires the composition instead of leaving it at the shell cursor.
+        with_view(window, cx, |view, view_cx| {
+            view.close_find_overlay();
+            view.sync_ime(&FrameSnapshot::default(), view_cx);
+        });
+        mark_preedit(window, cx);
+        with_view(window, cx, |view, view_cx| {
+            // The same owner keeps its composition across paints.
+            assert!(view.sync_ime(&FrameSnapshot::default(), view_cx).preedit.is_some());
+            let close = AnyDialog::Close(CloseDialog::new(1));
+            assert!(view.open_dialog(close, ModalReply::Plain, view_cx));
+            assert!(view.sync_ime(&FrameSnapshot::default(), view_cx).preedit.is_none());
+        });
+        assert!(!composing(window, cx), "a composition outlived its owner");
     }
 
     // @lat: [[test#GPUI Client Headless Suites#GPUI Negotiated Keyboard Routing#Escape answers a modal before a Beads surface]]
