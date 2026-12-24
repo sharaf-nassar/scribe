@@ -3137,7 +3137,8 @@ drawer's own bounds, the text steppers, and A3's band, graph, node, rank-pitch,
 and position-bar numbers. Copying those numbers into the script instead would
 let the mock and the suite drift apart silently.
 
-Where the adaptive rail actually put its tracks is measured, not derived.
+Where the adaptive rail actually put its tracks is measured, not derived, and
+so is the pill's Beads mark every hover aims at (`badge-center`).
 The shared [`beads_board_image_oracle.py`](../tests/e2e/beads_board_image_oracle.py)
 `rail-search` finds the one row where every visible track -- full lane, pinned
 lane, and collapsed tab alike -- paints its 2px state seam at
