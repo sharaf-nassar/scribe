@@ -6467,6 +6467,14 @@ One case guards the `equalize` default in particular, because it is the action t
 
 Four cases lock , the rule that kept `close_tab` and `new_window` unreachable until it existed. Every entry in  must resolve to its overlay *and* match no default binding, so a future overlay chord cannot quietly land on a user action; the `close_tab` and `new_window` defaults must resolve to their `LayoutAction` and be declined by ; a config that rebinds `close_tab` onto an overlay's own chord must still reach the action; and a key release matches no overlay chord.
 
+#### Dispatch precedence is pinned
+
+Which action fires when a config binds one chord to several is decided by position in the dispatch table, so the whole order is written out in `a_shared_chord_goes_to_the_same_action_it_always_did`.
+
+The test reads the order from the dispatcher: every remaining action is bound to one chord through the config's own key names, the one that fires is recorded and unbound, and so on. Panes come first, then workspaces, then tabs with `new_window` and the AI tabs ahead of `new_tab`, then clipboard, scrollback and zoom, then the palette, settings and find, and last the fixed escape sequences. Because it starts from the keys of `[keybindings]`, it also fails if a key fires nothing or two keys fire the same thing.
+
+In [[crates/scribe-common/src/config.rs]], `keybindings_keep_their_key_names_and_defaults` pins the other half of the format: the 56 key names in order, and off macOS every default chord.
+
 ### GPUI tab session strip
 
 The tab strip must keep each label paired with its session as shortcuts, drags and IPC updates change the order.
@@ -8113,6 +8121,12 @@ One table states where an out-of-range value lands for each key the write path b
 An unknown key under each prefix, a value of the wrong shape, and a keybinding action the config has no field for are refused and leave the config byte-identical.
 
 An edit refused because `config.toml` does not load is reported with the one-line summary of the error: its first line, with nothing the file quoted and no line breaks.
+
+### The keybindings page lists every action under its section
+
+The keybindings page shows each action under a section heading in a fixed order, and that layout is written out in `the_keybindings_page_keeps_its_sections_and_order`.
+
+Tabs, Panes, Workspaces, Clipboard, Navigation, Application and Terminal editing, each with its actions in the order shown. The same test requires the page to offer exactly the keys `[keybindings]` holds, so an action added to the config and not to the page fails here.
 
 ### An edit against the fallback is never written
 

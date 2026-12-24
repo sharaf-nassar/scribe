@@ -2618,6 +2618,86 @@ mod tests {
     }
 
     // @lat: [[test#Test Harness#Config bounds#An empty table equals the default]]
+    /// `[keybindings]` as a fresh install writes it off macOS. See
+    /// [`keybindings_keep_their_key_names_and_defaults`].
+    const DEFAULT_KEYBINDINGS: &str = r#"split_vertical = ['ctrl+shift+\']
+split_horizontal = ["ctrl+shift+-"]
+close_pane = ["ctrl+shift+w"]
+cycle_pane = ["ctrl+tab"]
+focus_left = ["shift+ctrl+alt+left"]
+focus_right = ["shift+ctrl+alt+right"]
+focus_up = ["shift+ctrl+alt+up"]
+focus_down = ["shift+ctrl+alt+down"]
+equalize = ["ctrl+shift+e"]
+workspace_split_vertical = ['ctrl+alt+\']
+workspace_split_horizontal = ["ctrl+alt+-"]
+workspace_focus_left = ["ctrl+alt+left"]
+workspace_focus_right = ["ctrl+alt+right"]
+workspace_focus_up = ["ctrl+alt+up"]
+workspace_focus_down = ["ctrl+alt+down"]
+new_tab = ["ctrl+shift+t"]
+new_claude_tab = ["ctrl+alt+c"]
+new_claude_resume_tab = ["ctrl+alt+r"]
+new_codex_tab = ["ctrl+alt+x"]
+new_codex_resume_tab = ["ctrl+alt+e"]
+new_pi_tab = ["ctrl+alt+z"]
+close_tab = ["ctrl+shift+q"]
+next_tab = ["ctrl+pagedown"]
+prev_tab = ["ctrl+pageup"]
+select_tab_1 = ["alt+1"]
+select_tab_2 = ["alt+2"]
+select_tab_3 = ["alt+3"]
+select_tab_4 = ["alt+4"]
+select_tab_5 = ["alt+5"]
+select_tab_6 = ["alt+6"]
+select_tab_7 = ["alt+7"]
+select_tab_8 = ["alt+8"]
+select_tab_9 = ["alt+9"]
+copy = ["ctrl+shift+c"]
+paste = ["ctrl+shift+v"]
+scroll_up = ["shift+pageup"]
+scroll_down = ["shift+pagedown"]
+scroll_top = ["shift+home"]
+scroll_bottom = ["shift+end"]
+find = ["ctrl+shift+f"]
+prompt_jump_up = ["ctrl+shift+z"]
+prompt_jump_down = ["ctrl+shift+x"]
+jump_to_failure = ["ctrl+shift+b"]
+zoom_in = ["ctrl+="]
+zoom_out = ["ctrl+-"]
+zoom_reset = ["ctrl+0"]
+new_window = ["ctrl+shift+n"]
+command_palette = ["ctrl+shift+p"]
+settings = ["ctrl+,"]
+word_left = ["ctrl+left"]
+word_right = ["ctrl+right"]
+delete_word_backward = ["alt+backspace"]
+delete_word_backward_ctrl = ["ctrl+backspace"]
+delete_word_forward = ["ctrl+delete"]
+line_start = ["ctrl+home"]
+line_end = ["ctrl+end"]
+"#;
+
+    /// The key of every `key = value` line of a flat TOML table, in order.
+    fn toml_keys(table: &str) -> Vec<&str> {
+        table.lines().filter_map(|line| line.split_once(" = ")).map(|(key, _)| key).collect()
+    }
+
+    /// `[keybindings]` is a file format. Every key name is one a user's
+    /// `config.toml` may hold, and every default is what a user who never set
+    /// the key has been pressing. Neither may change as a side effect of how
+    /// the code that reads them is organised, so both are written out here.
+    /// The names are pinned everywhere; the defaults off macOS, where they
+    /// differ by design.
+    #[test]
+    fn keybindings_keep_their_key_names_and_defaults() {
+        let text = toml::to_string(&super::KeybindingsConfig::default()).expect("serialize");
+        assert_eq!(toml_keys(&text), toml_keys(DEFAULT_KEYBINDINGS), "{text}");
+        assert_eq!(toml_keys(DEFAULT_KEYBINDINGS).len(), 56);
+        #[cfg(not(target_os = "macos"))]
+        assert_eq!(text, DEFAULT_KEYBINDINGS);
+    }
+
     #[test]
     fn every_config_struct_parses_from_an_empty_table_as_its_default() {
         assert_empty_table_is_default::<ScribeConfig>("ScribeConfig");

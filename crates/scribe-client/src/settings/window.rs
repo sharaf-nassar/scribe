@@ -9575,6 +9575,116 @@ mod tests {
             .expect("settings window");
     }
 
+    /// The keybindings page as it reads today: every action under its section
+    /// heading, in the order shown.
+    const KEYBINDINGS_PAGE: &[(&str, &[&str])] = &[
+        (
+            "Tabs",
+            &[
+                "new_tab",
+                "new_claude_tab",
+                "new_claude_resume_tab",
+                "new_codex_tab",
+                "new_codex_resume_tab",
+                "new_pi_tab",
+                "close_tab",
+                "next_tab",
+                "prev_tab",
+                "select_tab_1",
+                "select_tab_2",
+                "select_tab_3",
+                "select_tab_4",
+                "select_tab_5",
+                "select_tab_6",
+                "select_tab_7",
+                "select_tab_8",
+                "select_tab_9",
+            ],
+        ),
+        (
+            "Panes",
+            &[
+                "split_vertical",
+                "split_horizontal",
+                "close_pane",
+                "cycle_pane",
+                "focus_left",
+                "focus_right",
+                "focus_up",
+                "focus_down",
+                "equalize",
+            ],
+        ),
+        (
+            "Workspaces",
+            &[
+                "workspace_split_vertical",
+                "workspace_split_horizontal",
+                "workspace_focus_left",
+                "workspace_focus_right",
+                "workspace_focus_up",
+                "workspace_focus_down",
+            ],
+        ),
+        ("Clipboard", &["copy", "paste"]),
+        (
+            "Navigation",
+            &[
+                "scroll_up",
+                "scroll_down",
+                "scroll_top",
+                "scroll_bottom",
+                "find",
+                "jump_to_failure",
+                "prompt_jump_up",
+                "prompt_jump_down",
+            ],
+        ),
+        (
+            "Application",
+            &["zoom_in", "zoom_out", "zoom_reset", "command_palette", "settings", "new_window"],
+        ),
+        (
+            "Terminal editing",
+            &[
+                "word_left",
+                "word_right",
+                "delete_word_backward",
+                "delete_word_backward_ctrl",
+                "delete_word_forward",
+                "line_start",
+                "line_end",
+            ],
+        ),
+    ];
+
+    /// The order and the grouping of the keybindings page are its layout, so
+    /// they are written out above; a change to how the list is built must
+    /// reproduce them.
+    // @lat: [[test#GPUI Settings Window#The keybindings page lists every action under its section]]
+    #[test]
+    fn the_keybindings_page_keeps_its_sections_and_order() {
+        let page: Vec<(&str, &str)> = crate::settings::model::keybinding_actions()
+            .into_iter()
+            .map(|action| (super::control_section(SettingsPage::Keybindings, action), action))
+            .collect();
+        let expected: Vec<(&str, &str)> = KEYBINDINGS_PAGE
+            .iter()
+            .flat_map(|(section, actions)| actions.iter().map(move |action| (*section, *action)))
+            .collect();
+        assert_eq!(page, expected);
+
+        // And the page offers exactly the actions the config file can hold.
+        let mut offered: Vec<String> =
+            page.iter().map(|(_, action)| (*action).to_owned()).collect();
+        offered.sort();
+        let config = serde_json::to_value(ScribeConfig::default().keybindings).expect("serialize");
+        let mut held: Vec<String> =
+            config.as_object().expect("a table of actions").keys().cloned().collect();
+        held.sort();
+        assert_eq!(offered, held);
+    }
+
     // @lat: [[test#GPUI Settings Window#Server actions run off the UI thread#A result does not replace a newer message]]
     #[gpui::test]
     fn a_toggle_flipped_during_a_keystore_probe_is_answered_by_that_probe(
