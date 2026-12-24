@@ -38,7 +38,7 @@ pre-commit run --all-files   # broader than CI: taplo, RustSec advisories
   modules the client binary never imports; rustc gates protocol variants).
 - Codegen: editing `.impeccable/mocks/beads-board-directions.html`
   requires `just beads-board-contract-gen` + `just beads-board-contract`
-  (not in ready/CI).
+  (the check also runs in `just ready`, pre-commit and CI).
 - E2E (Docker): `just docker-func` / `just docker-visual` to build images,
   then `just e2e-func func/smoke.sh` etc. PR CI blocks on func/smoke,
   session-exit-status, cli-smoke, visual/titlebar; full `just e2e` is
