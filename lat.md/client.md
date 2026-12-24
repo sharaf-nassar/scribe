@@ -4112,7 +4112,11 @@ app still reads as a refusal. A session that is gone is its own code,
 `SessionEnded`, because the link is not: the app returns to that
 computer's list on the same link and says the session ended, where it once
 closed the link and showed "Disconnected". If that link turns out to be
-gone too, leaving the session replaces it. Anything a read loop meets that
+gone too, leaving the session replaces it. A computer that ends the
+connection itself (`ClientError::Shutdown`) is a link that is gone, not a
+refusal: it gives one reason for every way it does so, so the app redials,
+and the dial is what says whether this device is still welcome. Anything a
+read loop meets that
 is not a `Failure` is a fault in the app, such as generated bridge code
 older than its Rust: the link is given up in sight of the user and not
 redialled, and the fault is reported through `FlutterError`, where the loop

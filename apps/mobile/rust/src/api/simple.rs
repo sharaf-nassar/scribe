@@ -191,9 +191,10 @@ impl From<ClientError> for Failure {
 /// catch-all once made it a lost link worded for a developer.
 ///
 /// The client has already dropped its stream by the time it reports a wire,
-/// frame, protocol, TLS, timeout or closed failure, so each keeps a code
-/// that [`link_lost`] counts: input sent over a link that went that way is
-/// reported as unconfirmed, and the app redials.
+/// frame, protocol, TLS, timeout or closed failure, or that the computer
+/// ended the connection, so each keeps a code that [`link_lost`] counts:
+/// input sent over a link that went that way is reported as unconfirmed,
+/// and the app redials.
 fn classify(error: &ClientError) -> (FailureCode, Cow<'static, str>) {
     const UNREADABLE: &str = "That computer sent something this app could not read.";
     let (code, words) = match error {
@@ -215,6 +216,13 @@ fn classify(error: &ClientError) -> (FailureCode, Cow<'static, str>) {
             "Scribe on that computer and this app are versions that cannot work together. Update both.",
         ),
         ClientError::Refused(reason) => (refusal_code(*reason), refusal_sentence(*reason)),
+        // The computer hung up, and its reason is not acted on here. Today
+        // it gives one reason for every way it ends a link, whether this
+        // device was removed or remote access only went away for a moment,
+        // so the app redials as for any link that is gone: a device no
+        // longer welcome is told so when it dials, and any other gets back
+        // in.
+        ClientError::Shutdown(_) => (FailureCode::Closed, "That computer ended the connection."),
         ClientError::UnverifiedHost(_) => {
             (FailureCode::VerifyHost, "Check that computer's identity before connecting.")
         }
@@ -1675,6 +1683,11 @@ mod tests {
             (ClientError::Timeout, FailureCode::Timeout, "in time"),
             (ClientError::Closed, FailureCode::Closed, "is closed"),
             (
+                ClientError::Shutdown(Refusal::AccessRevoked),
+                FailureCode::Closed,
+                "ended the connection",
+            ),
+            (
                 ClientError::Authentication("declined".into()),
                 FailureCode::Authentication,
                 "not approved",
@@ -1704,6 +1717,7 @@ mod tests {
                     | ClientError::Protocol
                     | ClientError::Timeout
                     | ClientError::Closed
+                    | ClientError::Shutdown(_)
             );
             let unverified = matches!(error, ClientError::UnverifiedHost(_));
             let failure = Failure::from(error);
