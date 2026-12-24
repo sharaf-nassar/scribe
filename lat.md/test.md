@@ -2366,7 +2366,12 @@ through both adapters with a failing `python3` shim to prove each emits
 `state_cleared` without parsing the payload. A second Claude run passes a
 relative `--hook-source=dist` and requires every registered command and the
 `statusLine` to name the absolute `dist` directory, while a run with neither
-flag nor variable must fall back to a packaged location. `tests/install/codex-config-fixtures.py`
+flag nor variable must fall back to a packaged location. The two installers
+are deliberately two files rather than one sourced helper, since any packaging
+list that missed the helper would fail every install at `source`; instead the
+harness requires their three shared blocks (the `--hook-source` parsing, the
+Python prelude with its runner, and the agent-skill install apart from its
+heading, skill directory and closing message) to be identical. `tests/install/codex-config-fixtures.py`
 then runs the Codex installer over every directory in
 `tests/install/fixtures/codex/`: a starting `config.toml`/`hooks.json` pair and
 the pair it must leave behind, covering a fresh directory, a trusted third-party
