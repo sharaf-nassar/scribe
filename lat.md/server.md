@@ -358,9 +358,11 @@ The gate's locks are released once the sink is in, and the attach still has a re
 
 #### An attach moves the input generation only to end control
 
-An exclusive attach revokes a session's input authority only when there is control to end. Showing a tab, focusing a pane and reconnecting leave the generation alone, so keys typed before the attach is answered are still written.
+An exclusive attach revokes a session's input authority only when there is control to end. Showing a tab or focusing a pane leaves the generation alone, so keys typed before the attach is answered are still written.
 
 [[crates/scribe-server/src/ipc_server.rs#AttachAuthority#begin_sink_attach]] decides it under the locks that install the sink. It revokes when a phone has a claim on record, when the attach took another connection's sink out, which [[crates/scribe-server/src/ipc_server/output.rs#AttachedSinks#begin_attach]] answers as it does so, or when no window owned the session and the attach is adopting it. A claim is a lease or a petition ([[crates/scribe-server/src/session_control.rs#InputAuthority#has_claim_on_record]]), and a lease that has run out counts until its connection expires it, because its generation still stands. The adoption case covers a phone's claim that was allowed because the session had no desktop sink; clients are told no generation for a session outside their window, so nobody's typing is lost. A shared join never revokes.
+
+The attach after a reconnect's `Hello` revokes nothing either, because the `Hello` already did: an exclusive one runs [[crates/scribe-server/src/ipc_server/mobile_control.rs#desktop_attached]], which moves the generation of every session of the window. That is the only fence for a new connection, for a phone's claim checked before it arrived as much as for its predecessor's input.
 
 The size a phone gave the session ends with its control, so the same step takes the desktop size it had replaced. [[crates/scribe-server/src/attach_flow.rs#resize_for_attach]] drops it when the attach names a grid of its own and applies it before the snapshot otherwise, as for a pane repair, or when the connection loses the session before its size goes in. Left on record, the phone's later release would put that old size over the attach's. The program is also told the desktop's focus again ([[crates/scribe-server/src/ipc_server/mobile_control.rs#refresh_focus_soon]]), on a task of its own so that a program that is not reading does not delay the replay.
 
