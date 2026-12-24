@@ -9179,21 +9179,44 @@ impl TerminalView {
         // A replay queues every pane and the focused session is the newest
         // `SessionCreated`. Let `fill_pending_panes` pair the FIFO launches and
         // panes instead.
-        let replaying = self.restore.is_replaying();
-        if let Some(session_id) =
-            tab_adoption_candidate(replaying, settled.focused, &self.shell.assigned_sessions())
-        {
-            changed |= self.adopt_unplaced_session(session_id, cx);
-        }
+        let (placed, opened) = self.adopt_focused_session(settled, cx);
+        changed |= placed;
         if let Ok(tabs) = self.shared.tabs.lock() {
             changed |= self.shell.sync_tabs(&tabs, cx);
         }
         changed |= self.fill_empty_region_panes(cx);
         changed |= self.fill_pending_panes(cx);
-        changed |= self.align_focus_with_layout(settled, replaying, &live, cx);
+        changed |= self.align_focus_with_layout(settled, opened, &live, cx);
         if changed {
             self.publish_pane_sizes(cx);
             self.report_workspace_tree(cx);
+        }
+    }
+
+    /// Give the focused session a pane if it has none, reporting whether a
+    /// pane took it and, when the reader attached it in this pass as a tab of
+    /// its own, that session.
+    ///
+    /// The second answer is what lets the attach move the window's focus
+    /// ([`Self::align_focus_with_layout`]). It is `None` for a session that
+    /// went into a pane some request queued: a split's answer, or the seed of
+    /// a workspace split, belongs to the pane that asked for it and takes the
+    /// keyboard only while that pane is still the one the window focuses. It
+    /// is `None` during a replay too, whose answers arrive in launch order.
+    fn adopt_focused_session(
+        &mut self,
+        settled: Settled,
+        cx: &mut Context<Self>,
+    ) -> (bool, Option<SessionId>) {
+        let replaying = self.restore.is_replaying();
+        let opened = settled.shown.filter(|_| !replaying);
+        let unplaced =
+            tab_adoption_candidate(replaying, settled.focused, &self.shell.assigned_sessions());
+        let Some(session_id) = unplaced else { return (false, opened) };
+        match self.adopt_unplaced_session(session_id, cx) {
+            Adoption::None => (false, opened),
+            Adoption::QueuedPane => (true, None),
+            Adoption::Tab => (true, opened),
         }
     }
 
@@ -9202,30 +9225,33 @@ impl TerminalView {
     ///
     /// The reader names the session it attached; where that session sits, and
     /// which pane of its tab has focus, only the layout knows. So when the
-    /// focused session is on screen in a pane the window does not focus:
+    /// focused session is not in the pane the window focuses:
     ///
-    /// - If the reader asked for it in this pass and it sits in another
-    ///   region, the attach is a focus move like a tab switch, and that region
-    ///   takes the window's focus. A tab the user opened in a region they
-    ///   were not in used to take the keyboard and leave the focus ring behind.
-    /// - Otherwise the layout decides and the keyboard follows it: a tab that
+    /// - `opened` is the tab the reader attached in this pass, if no queued
+    ///   pane asked for it. When it sits in another region, in that region's
+    ///   focused pane, the attach is a focus move like a tab switch and the
+    ///   region takes the window's focus. A tab the user opened in a region
+    ///   they were not in used to take the keyboard and leave the focus ring
+    ///   behind. A tab whose focused pane is one of its splits does not take
+    ///   the region: that would hand the keyboard to a pane nobody named.
+    /// - Otherwise the layout decides and the keyboard follows it. A tab that
     ///   takes over after an exit is typed into in the pane it last focused,
-    ///   and a replayed window in the pane its snapshot focused. A replay
-    ///   never moves region focus, since its answers arrive in launch order.
+    ///   a replayed window in the pane its snapshot focused, and a split
+    ///   answered after the user moved on just fills its pane.
+    /// - The same holds for a focused session whose pane sits in a tab no
+    ///   region is showing, which cannot be typed into on screen: a split
+    ///   answered after its tab was left, or the tab left behind by a switch
+    ///   to a tab whose pane had no session yet.
     ///
-    /// A focused session that sits in another region without the reader
-    /// having just asked for it is left alone: a workspace split focuses the
-    /// region it opens while that region still waits for its seed session.
-    ///
-    /// A focused session that has a pane in a tab no region is showing cannot
-    /// be typed into where the user can see it, so the keyboard follows the
-    /// layout there too: a split answered after its tab was left, or the tab
-    /// left behind by a switch to a tab whose pane had no session yet. One
-    /// with no pane at all is still owed its adoption and is left alone.
+    /// Following the layout needs a live session in the window's focused
+    /// pane. While that pane is empty nothing changes, which keeps a workspace
+    /// split's new region focused, and the old session typed into, until the
+    /// seed arrives. A focused session with no pane at all is still owed its
+    /// adoption and is left alone.
     fn align_focus_with_layout(
         &mut self,
         settled: Settled,
-        replaying: bool,
+        opened: Option<SessionId>,
         live: &HashSet<SessionId>,
         cx: &mut Context<Self>,
     ) -> bool {
@@ -9233,23 +9259,20 @@ impl TerminalView {
         if self.shell.focused_session(cx) == Some(session_id) {
             return false;
         }
-        let Some((workspace_id, _)) = self.shell.pane_for_session(session_id, cx) else {
+        let Some((workspace_id, pane)) = self.shell.pane_for_session(session_id, cx) else {
             if self.shell.assigned_sessions().contains(&session_id) {
                 self.follow_layout_focus(live, cx);
             }
             return false;
         };
-        let elsewhere = !replaying && workspace_id != self.shell.focused_workspace_id(cx);
-        if elsewhere {
-            let attached_now = settled.shown == Some(session_id);
-            let Some(pane) = self.shell.region_focused_pane(workspace_id).filter(|_| attached_now)
-            else {
-                return false;
-            };
+        let takes_region = opened == Some(session_id)
+            && workspace_id != self.shell.focused_workspace_id(cx)
+            && self.shell.region_focused_pane(workspace_id) == Some(pane);
+        if takes_region {
             self.shell.focus_pane(workspace_id, pane, cx);
         }
         self.follow_layout_focus(live, cx);
-        elsewhere
+        takes_region
     }
 
     /// Type into the session the window's focused pane holds, when it holds a
@@ -9261,20 +9284,22 @@ impl TerminalView {
     }
 
     /// Give a session that has no pane anywhere the pane it belongs in,
-    /// reporting whether one took it.
+    /// reporting which kind of pane took it.
     ///
     /// A split queued the pane that asked for this session; anything else (a
     /// new tab, a reattach, a refocus after an exit) belongs in its own
     /// region's focused pane ([`Self::tab_adoption_pane`]).
-    fn adopt_unplaced_session(&mut self, session_id: SessionId, cx: &mut Context<Self>) -> bool {
-        let pane = self
-            .shell
-            .take_pending_for(session_id, cx)
-            .or_else(|| self.tab_adoption_pane(session_id, cx).map(|(_, pane)| pane));
-        let Some(pane) = pane else { return false };
+    fn adopt_unplaced_session(
+        &mut self,
+        session_id: SessionId,
+        cx: &mut Context<Self>,
+    ) -> Adoption {
+        let queued = self.shell.take_pending_for(session_id, cx);
+        let pane = queued.or_else(|| self.tab_adoption_pane(session_id, cx).map(|(_, pane)| pane));
+        let Some(pane) = pane else { return Adoption::None };
         self.adopt_session(pane, session_id, cx);
         self.follow_session_to_region(pane, session_id, cx);
-        true
+        if queued.is_some() { Adoption::QueuedPane } else { Adoption::Tab }
     }
 
     /// Hand each empty pane the session of the tab whose tree it belongs to.
@@ -20424,6 +20449,17 @@ fn tab_adoption_candidate(
     active.filter(|session| !assigned.contains(session))
 }
 
+/// Where [`TerminalView::adopt_unplaced_session`] put a session.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Adoption {
+    /// No pane could take it yet.
+    None,
+    /// The pane a split, or a workspace split's seed, had queued for it.
+    QueuedPane,
+    /// Its own tab's pane.
+    Tab,
+}
+
 fn active_session_after_pane_reconcile(
     active: Option<SessionId>,
     active_has_tab: bool,
@@ -24866,6 +24902,33 @@ mod tests {
         fn shown_sessions(&self, cx: &mut gpui::TestAppContext) -> HashSet<SessionId> {
             with_view(self.window, cx, |view, cx| view.shell.shown_sessions(cx))
         }
+
+        /// Move pane focus to the pane showing `session_id`, as a click does.
+        fn click(&self, session_id: SessionId, cx: &mut gpui::TestAppContext) {
+            with_view(self.window, cx, |view, view_cx| {
+                let (region, pane) = view.shell.pane_for_session(session_id, view_cx).unwrap();
+                view.shell.focus_pane(region, pane, view_cx);
+                view.focus_pane_session(view_cx);
+            });
+        }
+
+        /// Split the focused pane and return the launch id its create carries.
+        fn split(&mut self, cx: &mut gpui::TestAppContext) -> String {
+            with_view(self.window, cx, |view, view_cx| {
+                assert!(view.split_pane(SplitDirection::Horizontal, None, view_cx));
+            });
+            let mut ids = drain_create_launch_ids(&mut self.exchange.backend);
+            assert_eq!(ids.len(), 1, "expected one create, got {ids:?}");
+            ids.remove(0)
+        }
+
+        fn answer(&mut self, launch_id: &str) -> SessionId {
+            self.runtime.block_on(self.exchange.answer(Some(launch_id)))
+        }
+
+        fn focused_region(&self, cx: &mut gpui::TestAppContext) -> WorkspaceId {
+            with_view(self.window, cx, |view, view_cx| view.shell.focused_workspace_id(view_cx))
+        }
     }
 
     #[gpui::test]
@@ -25067,6 +25130,53 @@ mod tests {
             with_view(rig.window, cx, |view, cx| view.shell.focused_workspace_id(cx));
         assert_eq!(focused_region, region, "the focus ring stayed on the other region");
         assert_eq!(rig.settle(cx), (Some(created), Some(created)), "and it stays there");
+    }
+
+    /// A split's answer belongs to the pane that asked for it. If the user
+    /// has since moved on (to the pane beside it and then to another region,
+    /// or straight to another region) the answer fills that pane and nothing
+    /// else: the focus ring is not pulled back, and the keyboard does not land
+    /// on the split or on the pane beside it.
+    #[gpui::test]
+    fn a_split_answered_after_the_user_moved_on_only_fills_its_pane(cx: &mut gpui::TestAppContext) {
+        for via_sibling in [true, false] {
+            let mut rig = TwoRegionFocus::new(cx);
+            let (shown, focused) = (rig.shown, rig.focused);
+            let stayed = rig.exchange.workspace;
+            let launch = rig.split(cx);
+            if via_sibling {
+                rig.click(focused, cx);
+            }
+            rig.click(shown, cx);
+            let child = rig.answer(&launch);
+
+            assert_eq!(rig.settle(cx), (Some(shown), Some(shown)), "via sibling: {via_sibling}");
+            assert_eq!(rig.focused_region(cx), stayed, "the ring was pulled to the split");
+            assert!(rig.shown_sessions(cx).contains(&child), "the split still got its pane");
+        }
+    }
+
+    /// The reader can attach a tab that is already placed (the tab a session
+    /// list falls back to). Its region takes the window's focus only when the
+    /// attached session is in that region's focused pane; when the tab last
+    /// focused one of its splits, taking the region would hand the keyboard
+    /// to a pane the reader never named.
+    #[gpui::test]
+    fn an_attached_tab_does_not_hand_the_keyboard_to_its_focused_split(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let mut rig = TwoRegionFocus::new(cx);
+        let (shown, focused) = (rig.shown, rig.focused);
+        rig.click(shown, cx);
+        let launch = rig.split(cx);
+        let child = rig.answer(&launch);
+        assert_eq!(rig.settle(cx), (Some(child), Some(child)), "the split has its tab's focus");
+        rig.click(focused, cx);
+        let stayed = rig.focused_region(cx);
+
+        rig.exchange.ctx.shared.focus.post(AttachIntent::Show(shown));
+        assert_eq!(rig.settle(cx), (Some(focused), Some(focused)));
+        assert_eq!(rig.focused_region(cx), stayed);
     }
 
     /// A workspace split focuses the region it opens while that region still
