@@ -6452,6 +6452,20 @@ Live DECCKM and DECPAM sequences set `app_cursor` and `app_keypad`; disabling `k
 
 A GPUI key-up emits the Kitty event-type release through the generic encoder and emits nothing in legacy mode. Root key-up wiring calls this seam directly rather than entering overlays, bindings, share routing, or Codex compatibility.
 
+#### Releases and composed text follow the keyboard owner
+
+One Kitty-reporting session is driven through each keyboard owner with a key release and an IME commit.
+
+The terminal receives both. Vi mode, a modal dialog and a pending share prompt send nothing to the PTY. The find field sends nothing to the PTY and takes the composed text as its query.
+
+#### Vi mode passes modified releases
+
+In vi mode the release of a Control-modified key and of a bound chord still reach the encoder, because vi mode declines both on press.
+
+#### Escape answers a modal before a Beads surface
+
+With a modal dialog up and a transient lane drawer open, Escape dismisses the dialog and leaves the drawer open.
+
 #### Codex Alt Enter fires once on press
 
 The compatibility mapping accepts only an initial Alt+Enter press in a Codex pane: legacy mode emits LF, negotiated Kitty mode emits Shift+Enter CSI-u, and repeat, release, non-Codex, Shift, or Control inputs are declined.
