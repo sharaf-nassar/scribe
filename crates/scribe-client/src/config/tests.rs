@@ -321,11 +321,27 @@ fn the_fail_closed_start_is_announced_once_and_ends_at_the_first_good_load() {
     assert!(notice.contains("Safe settings"), "{notice}");
     assert!(runtime.take_notice().is_none(), "the notice is delivered once");
 
-    // Saving the file while it is still broken changes nothing and is quiet.
-    assert!(!runtime.reload_from(unreadable()).any_changed());
+    // Saving the file while it is still broken changes no setting, but the
+    // user is told the save did not take, with what is wrong with it now. The
+    // reason the status bar holds moves to the new error as well.
+    let still_broken = Err(scribe_common::error::ScribeError::ConfigError {
+        reason: "config parse error: TOML parse error at line 9, column 1\n  |\n".to_owned(),
+    });
+    let plan = runtime.reload_from(still_broken);
+    assert!(plan.file_rejected());
+    assert!(!plan.any_changed());
     assert!(runtime.config().config.terminal.paste_confirmation);
-    assert!(runtime.config().load_failure.is_some());
-    assert!(runtime.take_notice().is_none());
+    assert_eq!(
+        runtime.config().load_failure.as_deref(),
+        Some("config parse error: TOML parse error at line 9, column 1")
+    );
+    assert_eq!(
+        runtime.take_notice().as_deref(),
+        Some(
+            "config.toml still cannot be loaded (config parse error: TOML parse error at line 9, \
+             column 1). Safe settings stay in use."
+        )
+    );
 
     // The first load that succeeds replaces the fallback entirely.
     let repaired = parse("[terminal]\npaste_confirmation = false\n");
@@ -348,10 +364,21 @@ fn a_failed_reload_of_a_good_config_keeps_it_and_is_not_a_fallback() {
 
     assert!(!runtime.reload_from(unreadable()).any_changed());
 
-    // The user's last good settings stay; nothing was tightened or announced.
+    // The user's last good settings stay and nothing was tightened: this is
+    // not a fallback, so the status bar has nothing to hold.
     assert!(!runtime.config().config.terminal.paste_confirmation);
     assert!((runtime.config().config.appearance.font_size - 17.0).abs() < f32::EPSILON);
     assert!(runtime.config().load_failure.is_none());
+    // But the save that did not take is announced, every time it happens.
+    let refused = "config.toml was not reloaded (config parse error: TOML parse error at line 3, \
+                   column 22). Your previous settings stay in use.";
+    assert_eq!(runtime.take_notice().as_deref(), Some(refused));
+    assert!(runtime.reload_from(unreadable()).file_rejected());
+    assert_eq!(runtime.take_notice().as_deref(), Some(refused));
+
+    // A good load after that has nothing to announce: there was no fallback.
+    let good_again = parse("[appearance]\nfont_size = 18.0\n");
+    assert!(runtime.reload_from(Ok(good_again)).font_changed());
     assert!(runtime.take_notice().is_none());
 }
 
