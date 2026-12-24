@@ -27259,7 +27259,7 @@ mod tests {
             pane.with_stream(|_| assert!(!doomed, "a paced burst the parser cannot take"));
             1
         };
-        let is_repaint = |message: &ClientMessage| matches!(message, ClientMessage::RequestSnapshot { session_id } if *session_id == bad);
+        let is_repaint = |message: &ClientMessage| matches!(message, ClientMessage::AttachSessions { session_ids, .. } if *session_ids == [bad]);
         let mut escaped = 0;
         let mut repaints = 0;
         for _ in 0..ipc_bridge::MAX_PANE_REPAIRS + 3 {
