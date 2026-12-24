@@ -30,10 +30,13 @@ fail() {
 #   * A window holding more than one region grows a workspace pill at each
 #     bar's left. Its label carries descenders the tab title does not, so a
 #     crop anchored at the bar's edge measured the pill and read 4.5px low.
+#     The pill heads a project group, whose frame runs on into the open tab:
+#     the pill has a left rule of its own and shares the tab's.
 #   * Tabs cap at 230px, so a lone tab's title sits in the first fraction of
 #     a wide bar and a fixed crop could miss it entirely.
-#   The scan is therefore bounded by the open tab's own two outline rules,
-#   which the pill lies left of and the bare run right of.
+#   The scan is therefore bounded by the open tab's own two outline rules.
+#   They are told from the pill's by what they enclose: the open tab carries
+#   the pane's fill, darker than the strip, and the pill a lifted one.
 title_geometry() {
     local image="$1" bar_top="$2"
     python3 - "$image" "$bar_top" "$TITLEBAR_HEIGHT" "$TITLE_SCAN_WIDTH" <<'PY'
@@ -63,22 +66,31 @@ def dist(a, b):
 def near_gray(c):
     return c[0] > 102 and abs(c[0] - c[1]) < 8 and abs(c[1] - c[2]) < 8
 
+def fill(x0, x1):
+    counts = {}
+    for y in range(bar_h):
+        for x in range(x0, x1):
+            counts[px[(x, y)]] = counts.get(px[(x, y)], 0) + 1
+    return max(counts, key=counts.get)
+
 # The open tab's card wears its pane's outline: two one-pixel vertical rules
 # the full card tall, in a muted gray that passes the title filter. They are
-# chrome, not title ink, but they also bound the title: the open tab is the
-# first card in the bar, so its title lies between the first two rules. A
-# workspace pill to the left and a bare run to the right both fall outside.
+# chrome, not title ink, but they also bound the title, which lies between the
+# first two neighbouring rules that enclose the pane's fill.
 span = {}
 for y in range(bar_h):
     for x in range(width):
         if near_gray(px[(x, y)]):
             span[x] = span.get(x, 0) + 1
 rules = sorted(x for x, n in span.items() if n > 14)
-if len(rules) < 2:
+strip = sum(fill(0, width))
+card = next(((a, b) for a, b in zip(rules, rules[1:])
+             if b - a > 1 and sum(fill(a + 1, b)) < strip), None)
+if card is None:
     print("0 0 0 0 0")
     raise SystemExit
-lo, hi = rules[0] + 1, min(rules[1], rules[0] + 1 + crop_w)
-outline = {px[(x, y)] for x in rules[:2] for y in range(bar_h) if near_gray(px[(x, y)])}
+lo, hi = card[0] + 1, min(card[1], card[0] + 1 + crop_w)
+outline = {px[(x, y)] for x in card for y in range(bar_h) if near_gray(px[(x, y)])}
 
 rows = {}
 for y in range(bar_h):
