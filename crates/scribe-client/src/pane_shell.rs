@@ -53,6 +53,17 @@ use scribe_common::{
     workspace_tree::WorkspaceLeaf,
 };
 
+/// Where one region's tabs are painted.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum TabBarBand {
+    /// In the window's titlebar, over a top-row region: the region's left
+    /// edge and width in grid coordinates. The band's height is the titlebar's.
+    Titlebar { x: f32, width: f32 },
+    /// In the strip a lower region reserves at its own top, in grid
+    /// coordinates.
+    Lower(Rect),
+}
+
 /// Accent used when a region's slot cannot be read back out of the layout,
 /// which only happens if a region is removed between two reads in one frame.
 const FALLBACK_PANE_ACCENT: [f32; 4] = [0.0, 0.8, 0.7, 1.0];
@@ -648,6 +659,10 @@ impl PaneShell {
 
     /// Whether `rect` hangs below the window's top row of regions, and so
     /// carries its own tab bar instead of a titlebar group.
+    ///
+    /// The one definition of a top-row region: reserving the bar, painting
+    /// it, partitioning the strip and every drag hit-test go through this or
+    /// through [`Self::tab_bar_bands`], which is built from it.
     fn is_lower_region(rect: Rect) -> bool {
         rect.y > 0.5
     }
@@ -786,6 +801,32 @@ impl PaneShell {
         self.workspace.read(cx).layout().compute_workspace_rects(viewport)
     }
 
+    /// Where every region's tabs are painted, in tree order: the span of the
+    /// titlebar over a top-row region, or the strip a lower region reserves at
+    /// its own top.
+    pub fn tab_bar_bands(
+        &self,
+        viewport: Rect,
+        tab_bar_height: f32,
+        cx: &App,
+    ) -> Vec<(WorkspaceId, TabBarBand)> {
+        self.workspace
+            .read(cx)
+            .layout()
+            .compute_workspace_rects(viewport)
+            .into_iter()
+            .map(|(workspace_id, rect)| {
+                let band = if Self::is_lower_region(rect) {
+                    let bar = tab_bar_height.min(rect.height);
+                    TabBarBand::Lower(Rect { x: rect.x, y: rect.y, width: rect.width, height: bar })
+                } else {
+                    TabBarBand::Titlebar { x: rect.x, width: rect.width }
+                };
+                (workspace_id, band)
+            })
+            .collect()
+    }
+
     /// The tab-bar strip each lower region reserves at its top, in region
     /// left-to-right, top-to-bottom order.
     pub fn region_bar_rects(
@@ -794,15 +835,11 @@ impl PaneShell {
         tab_bar_height: f32,
         cx: &App,
     ) -> Vec<(WorkspaceId, Rect)> {
-        self.workspace
-            .read(cx)
-            .layout()
-            .compute_workspace_rects(viewport)
+        self.tab_bar_bands(viewport, tab_bar_height, cx)
             .into_iter()
-            .filter(|(_, rect)| Self::is_lower_region(*rect))
-            .map(|(workspace_id, rect)| {
-                let bar = tab_bar_height.min(rect.height);
-                (workspace_id, Rect { x: rect.x, y: rect.y, width: rect.width, height: bar })
+            .filter_map(|(workspace_id, band)| match band {
+                TabBarBand::Lower(rect) => Some((workspace_id, rect)),
+                TabBarBand::Titlebar { .. } => None,
             })
             .collect()
     }

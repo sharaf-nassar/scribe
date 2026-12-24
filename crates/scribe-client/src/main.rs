@@ -2989,6 +2989,16 @@ struct PendingDropFocus {
 /// How long a drop waits for its destination list before giving up focusing.
 const DROP_FOCUS_WINDOW: Duration = Duration::from_secs(5);
 
+/// One region's tab band in window coordinates; see
+/// [`TerminalView::window_tab_bands`].
+#[derive(Debug, Clone, Copy)]
+struct WindowTabBand {
+    workspace_id: WorkspaceId,
+    rect: Rect,
+    /// The band is the region's own bar, not a span of the titlebar.
+    lower: bool,
+}
+
 struct RegionBarData {
     /// The region this bar belongs to, keyed by its (server) workspace.
     workspace_id: WorkspaceId,
@@ -9920,34 +9930,7 @@ impl TerminalView {
     /// Re-evaluate edge arming and zone selection from live pointer + layout.
     fn refresh_workspace_drag(&mut self, window: &Window, cx: &App) {
         let Some(pointer) = self.workspace_drag.pointer() else { return };
-        let viewport = self.pane_viewport();
-        let layout_pointer = self.workspace_drag_layout_point(pointer);
-        let regions = self.shell.workspace_rects(viewport, cx);
-        let dividers = self.shell.workspace_dividers(viewport, cx);
-        let divider_blocked = workspace_layout::hit_test_workspace_divider(
-            &dividers,
-            layout_pointer.x,
-            layout_pointer.y,
-        )
-        .is_some();
-        let bounds = self.root_window_bounds(window);
-        self.workspace_drag_bounds = Some(bounds);
-        self.workspace_drag.update(WorkspaceDragUpdate {
-            window_pointer: pointer,
-            window_bounds: Rect {
-                x: 0.0,
-                y: 0.0,
-                width: f32::from(bounds.size.width),
-                height: f32::from(bounds.size.height),
-            },
-            layout_pointer,
-            regions: &regions,
-            divider_blocked,
-            // A pointer already resolved onto a sibling window is not at this
-            // window's edge to detach; the same release commits a move.
-            tear_enabled: self.shared.caps().has(Cap::WorkspaceTransfer)
-                && self.workspace_drag_external.is_none(),
-        });
+        self.apply_workspace_drag_update(pointer, window, cx);
     }
 
     fn update_workspace_drag(
@@ -9969,15 +9952,25 @@ impl TerminalView {
         }
         let pointer = DragPoint { x: f32::from(position.x), y: f32::from(position.y) };
         self.resolve_external_drop(pointer, window, cx);
+        self.apply_workspace_drag_update(pointer, window, cx);
+        cx.notify();
+    }
+
+    /// Feed the workspace drag one level-triggered update for `pointer`, from
+    /// the live layout.
+    ///
+    /// The one place a drag's inputs are gathered. A pointer move and the
+    /// per-frame re-test both come through here, so a rule about what the
+    /// drag may resolve cannot hold for one and not the other. It did not
+    /// once: only the move withheld the regions under a sibling's preview,
+    /// and the next frame resolved a local zone there again.
+    fn apply_workspace_drag_update(&mut self, pointer: DragPoint, window: &Window, cx: &App) {
         let viewport = self.pane_viewport();
         let layout_pointer = self.workspace_drag_layout_point(pointer);
+        let external = self.workspace_drag_external.is_some();
         // A sibling stacked over this window owns the pointer even inside
         // it, so no local zone may resolve under the sibling's preview.
-        let regions = if self.workspace_drag_external.is_some() {
-            Vec::new()
-        } else {
-            self.shell.workspace_rects(viewport, cx)
-        };
+        let regions = if external { Vec::new() } else { self.shell.workspace_rects(viewport, cx) };
         let dividers = self.shell.workspace_dividers(viewport, cx);
         let divider_blocked = workspace_layout::hit_test_workspace_divider(
             &dividers,
@@ -9989,19 +9982,14 @@ impl TerminalView {
         self.workspace_drag_bounds = Some(bounds);
         self.workspace_drag.update(WorkspaceDragUpdate {
             window_pointer: pointer,
-            window_bounds: Rect {
-                x: 0.0,
-                y: 0.0,
-                width: f32::from(bounds.size.width),
-                height: f32::from(bounds.size.height),
-            },
+            window_bounds: rect_from_window_bounds(bounds),
             layout_pointer,
             regions: &regions,
             divider_blocked,
-            tear_enabled: self.shared.caps().has(Cap::WorkspaceTransfer)
-                && self.workspace_drag_external.is_none(),
+            // A pointer already resolved onto a sibling window is not at this
+            // window's edge to detach; the same release commits a move.
+            tear_enabled: self.shared.caps().has(Cap::WorkspaceTransfer) && !external,
         });
-        cx.notify();
     }
 
     /// Whether this backend measures pointer geometry well enough to target
@@ -10833,62 +10821,66 @@ impl TerminalView {
             .is_some_and(|bar| bar.contains(f32::from(point.x), f32::from(point.y)))
     }
 
-    fn workspace_tab_bar_rect(&self, workspace_id: WorkspaceId, cx: &App) -> Option<Rect> {
+    /// Every region's tab band in window coordinates, in tree order: the
+    /// titlebar's span over a top-row region, or a lower region's own bar.
+    ///
+    /// Every "which tab bar is this" question a drag asks is a lookup here,
+    /// so the answers cannot disagree about which regions are top-row or
+    /// where a band sits.
+    fn window_tab_bands(&self, cx: &App) -> Vec<WindowTabBand> {
         let origin = self.workspace_drag_grid_origin();
-        let viewport = self.pane_viewport();
-        if let Some((_, rect)) = self
-            .shell
-            .region_bar_rects(viewport, self.tab_bar_height, cx)
+        self.shell
+            .tab_bar_bands(self.pane_viewport(), self.tab_bar_height, cx)
             .into_iter()
-            .find(|(candidate, _)| *candidate == workspace_id)
-        {
-            return Some(Rect { x: origin.x + rect.x, y: origin.y + rect.y, ..rect });
-        }
-        let rect = self.shell.workspace_rect(workspace_id, viewport, cx)?;
-        (rect.y <= f32::EPSILON).then_some(Rect {
-            x: origin.x + rect.x,
-            y: 0.0,
-            width: rect.width,
-            height: self.tab_bar_height,
-        })
+            .map(|(workspace_id, band)| match band {
+                pane_shell::TabBarBand::Titlebar { x, width } => WindowTabBand {
+                    workspace_id,
+                    rect: Rect { x: origin.x + x, y: 0.0, width, height: self.tab_bar_height },
+                    lower: false,
+                },
+                pane_shell::TabBarBand::Lower(rect) => WindowTabBand {
+                    workspace_id,
+                    rect: Rect { x: origin.x + rect.x, y: origin.y + rect.y, ..rect },
+                    lower: true,
+                },
+            })
+            .collect()
     }
 
-    fn tab_bar_target(&self, pointer: DragPoint, cx: &App) -> Option<WorkspaceId> {
-        let origin = self.workspace_drag_grid_origin();
-        let viewport = self.pane_viewport();
-        let x = pointer.x - origin.x;
-        if (0.0..=self.tab_bar_height).contains(&pointer.y) {
-            return self
-                .shell
-                .workspace_rects(viewport, cx)
-                .into_iter()
-                .find(|(_, rect)| rect.y <= f32::EPSILON && rect.contains(x, 0.0))
-                .map(|(id, _)| id);
-        }
-        self.shell
-            .region_bar_rects(viewport, self.tab_bar_height, cx)
+    /// Whether `pointer` is at the height of the titlebar strip.
+    fn in_titlebar_band(&self, pointer: DragPoint) -> bool {
+        (0.0..=self.tab_bar_height).contains(&pointer.y)
+    }
+
+    fn workspace_tab_bar_rect(&self, workspace_id: WorkspaceId, cx: &App) -> Option<Rect> {
+        self.window_tab_bands(cx)
             .into_iter()
-            .find(|(_, rect)| rect.contains(x, pointer.y - origin.y))
-            .map(|(id, _)| id)
+            .find(|band| band.workspace_id == workspace_id)
+            .map(|band| band.rect)
+    }
+
+    /// The region whose tab bar is under `pointer`. At the titlebar's height
+    /// only top-row regions are candidates, by their horizontal span.
+    fn tab_bar_target(&self, pointer: DragPoint, cx: &App) -> Option<WorkspaceId> {
+        let in_titlebar = self.in_titlebar_band(pointer);
+        self.window_tab_bands(cx)
+            .into_iter()
+            .find(|band| {
+                if band.lower {
+                    !in_titlebar && band.rect.contains(pointer.x, pointer.y)
+                } else {
+                    let span = band.rect.x..band.rect.x + band.rect.width;
+                    in_titlebar && span.contains(&pointer.x)
+                }
+            })
+            .map(|band| band.workspace_id)
     }
 
     /// The window-local rect of the slot a drop on `target` fills: the
     /// target bar's band, from where the landing gap painted (or the painted
     /// tab boundary when it has not yet), one painted tab wide.
     fn tab_drop_slot_rect(&self, target: TabSubtreeDropTarget, cx: &App) -> Option<Rect> {
-        let origin = self.workspace_drag_grid_origin();
-        let viewport = self.pane_viewport();
-        let lower_bar = self
-            .shell
-            .region_bar_rects(viewport, self.tab_bar_height, cx)
-            .into_iter()
-            .find(|(id, _)| *id == target.workspace_id);
-        let (y, height) = if let Some((_, rect)) = lower_bar {
-            (origin.y + rect.y, rect.height)
-        } else {
-            self.shell.workspace_rect(target.workspace_id, viewport, cx)?;
-            (0.0, self.tab_bar_height)
-        };
+        let Rect { y, height, .. } = self.workspace_tab_bar_rect(target.workspace_id, cx)?;
         let tabs = self.bar_sessions(target.workspace_id);
         let x = self.painted_tabs.landing_left(target.workspace_id, &tabs, target.index)?;
         Some(Rect { x, y, width: drop_gap_width(self.painted_tabs.slot_width(&tabs)), height })
@@ -11033,15 +11025,11 @@ impl TerminalView {
     /// no target and the release silently did nothing.
     fn region_body_tab_subtree_target(&self, pointer: DragPoint, cx: &App) -> Option<WorkspaceId> {
         let local = self.workspace_drag_layout_point(pointer);
-        let (workspace_id, _) =
-            self.shell.workspace_rects(self.pane_viewport(), cx).into_iter().find(
-                |(_, rect)| {
-                    local.x >= rect.x
-                        && local.x <= rect.x + rect.width
-                        && local.y >= rect.y
-                        && local.y <= rect.y + rect.height
-                },
-            )?;
+        let (workspace_id, _) = self
+            .shell
+            .workspace_rects(self.pane_viewport(), cx)
+            .into_iter()
+            .find(|(_, rect)| rect.contains_inclusive(local.x, local.y))?;
         Some(workspace_id)
     }
 
@@ -11135,18 +11123,11 @@ impl TerminalView {
 
     /// Whether `pointer` is over the titlebar strip or any lower region's bar.
     fn point_over_tab_bar(&self, pointer: DragPoint, cx: &App) -> bool {
-        if (0.0..=self.tab_bar_height).contains(&pointer.y) {
-            return true;
-        }
-        let origin = self.workspace_drag_grid_origin();
-        self.shell.region_bar_rects(self.pane_viewport(), self.tab_bar_height, cx).into_iter().any(
-            |(_, rect)| {
-                pointer.x >= origin.x + rect.x
-                    && pointer.x <= origin.x + rect.x + rect.width
-                    && pointer.y >= origin.y + rect.y
-                    && pointer.y <= origin.y + rect.y + rect.height
-            },
-        )
+        self.in_titlebar_band(pointer)
+            || self
+                .window_tab_bands(cx)
+                .into_iter()
+                .any(|band| band.lower && band.rect.contains_inclusive(pointer.x, pointer.y))
     }
 
     /// End the tab drag and let the compositor move the whole window: the
@@ -23870,6 +23851,132 @@ mod tests {
         });
         assert_eq!(tab, vec![session, split], "the split's session went to the dead region");
         assert!(!waiting);
+    }
+
+    /// A window showing one tab whose region has been split once in
+    /// `direction`, so it has two regions.
+    fn two_region_window(
+        direction: SplitDirection,
+        cx: &mut gpui::TestAppContext,
+    ) -> (CreateExchange, WindowHandle<SuspendRouterProbe>) {
+        let exchange = CreateExchange::new();
+        let session = SessionId::new();
+        exchange.ctx.shared.tabs.lock().unwrap().insert_active(TabEntry::new(
+            session,
+            exchange.workspace,
+            "bash".into(),
+        ));
+        *exchange.ctx.shared.active_session.lock().unwrap() = Some(session);
+        let window = suspend_test_window(cx, &exchange.backend);
+        with_view(window, cx, |view, cx| {
+            view.sync_tabs(cx);
+            view.reconcile_panes(cx);
+            view.split_workspace(direction, cx);
+            assert_eq!(view.shell.region_count(cx), 2);
+        });
+        (exchange, window)
+    }
+
+    /// The per-frame re-test obeys the rule a pointer move does: while a
+    /// sibling window stacked over this one owns the pointer, no zone of this
+    /// window resolves under the sibling's preview. Only the move used to
+    /// withhold the regions, so the next frame painted a local zone again.
+    #[gpui::test]
+    fn a_frame_refresh_resolves_no_local_zone_under_a_siblings_preview(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let (_exchange, window) = two_region_window(SplitDirection::Horizontal, cx);
+        window
+            .update(cx, |probe, window, cx| {
+                probe.0.update(cx, |view, cx| {
+                    let rects = view.shell.workspace_rects(view.pane_viewport(), cx);
+                    let [(source, _), (_, other)] = rects.as_slice() else {
+                        panic!("expected two regions, got {rects:?}");
+                    };
+                    let origin = view.workspace_drag_grid_origin();
+                    let pointer = DragPoint {
+                        x: origin.x + other.x + other.width / 2.0,
+                        y: origin.y + other.y + other.height / 2.0,
+                    };
+                    // The root origin is measured once per bounds change and
+                    // cached; seeded, so the headless window is never asked
+                    // for the platform handle it does not have.
+                    view.x11_origin = Some((window.bounds(), window.bounds().origin));
+                    view.workspace_drag.arm(*source);
+                    view.apply_workspace_drag_update(pointer, window, cx);
+                    let local = view.workspace_drag.preview().expect("a zone of the other region");
+
+                    view.workspace_drag_external = Some(ExternalDropTarget {
+                        handle: WindowHandle::new(window.window_handle().window_id()),
+                        window_id: WindowId::new(),
+                        target: local,
+                        name: None,
+                    });
+                    view.refresh_workspace_drag(window, cx);
+                    assert!(view.workspace_drag.is_engaged(), "the drag itself goes on");
+                    assert_eq!(view.workspace_drag.preview(), None);
+
+                    // The sibling lets go of the pointer: the local zone is back.
+                    view.workspace_drag_external = None;
+                    view.refresh_workspace_drag(window, cx);
+                    assert_eq!(view.workspace_drag.preview(), Some(local));
+                });
+            })
+            .unwrap();
+    }
+
+    /// Every drag question about tab bars reads one list of bands, so for a
+    /// stacked window the answers agree: the top region's band is the
+    /// titlebar, the lower region's is its own bar, and a point in a band
+    /// names that band's region whichever helper is asked.
+    #[gpui::test]
+    fn tab_bar_hit_tests_agree_on_every_band_of_a_stacked_window(cx: &mut gpui::TestAppContext) {
+        let (_exchange, window) = two_region_window(SplitDirection::Vertical, cx);
+        with_view(window, cx, |view, cx| {
+            let bands = view.window_tab_bands(cx);
+            let [top, lower] = bands.as_slice() else { panic!("expected two bands: {bands:?}") };
+            assert!(!top.lower && lower.lower);
+            assert!(top.rect.y.abs() < f32::EPSILON, "a top-row region's band is the titlebar");
+            assert!((top.rect.height - view.tab_bar_height).abs() < f32::EPSILON);
+            let bars = view.shell.region_bar_rects(view.pane_viewport(), view.tab_bar_height, cx);
+            assert_eq!(bars.iter().map(|bar| bar.0).collect::<Vec<_>>(), vec![lower.workspace_id]);
+            assert!(lower.rect.y > top.rect.height, "the lower bar sits below the titlebar");
+
+            for band in [top, lower] {
+                let rect = band.rect;
+                let inside = [
+                    DragPoint { x: rect.x + rect.width / 2.0, y: rect.y + rect.height / 2.0 },
+                    // The leading edges belong to the band in every helper.
+                    DragPoint { x: rect.x, y: rect.y },
+                ];
+                for pointer in inside {
+                    assert_eq!(view.tab_bar_target(pointer, cx), Some(band.workspace_id));
+                    assert!(view.point_over_tab_bar(pointer, cx));
+                    assert!(view.point_in_workspace_tab_bar(
+                        point(px(pointer.x), px(pointer.y)),
+                        band.workspace_id,
+                        cx
+                    ));
+                }
+                assert_eq!(view.workspace_tab_bar_rect(band.workspace_id, cx), Some(rect));
+                let slot = view.workspace_tab_bar_rect(band.workspace_id, cx).unwrap();
+                assert!((slot.y - rect.y).abs() < f32::EPSILON);
+            }
+
+            // Between the titlebar and the lower bar there is no tab bar.
+            let between = DragPoint {
+                x: lower.rect.x + lower.rect.width / 2.0,
+                y: f32::midpoint(top.rect.height, lower.rect.y),
+            };
+            assert_eq!(view.tab_bar_target(between, cx), None);
+            assert!(!view.point_over_tab_bar(between, cx));
+            // A pointer clamped to a bar's last pixel is still over a tab bar.
+            let far_corner = DragPoint {
+                x: lower.rect.x + lower.rect.width,
+                y: lower.rect.y + lower.rect.height,
+            };
+            assert!(view.point_over_tab_bar(far_corner, cx));
+        });
     }
 
     // @lat: [[test#GPUI IPC Bridge#Named create answers take their own request]]

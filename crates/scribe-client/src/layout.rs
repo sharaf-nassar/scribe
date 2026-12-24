@@ -79,6 +79,16 @@ impl Rect {
         px >= self.x && px < self.x + self.width && py >= self.y && py < self.y + self.height
     }
 
+    /// Return `true` if the point lies inside this rectangle or on any of its
+    /// edges, the far ones included.
+    ///
+    /// Drag hit-tests use this where [`Self::contains`] would drop a pointer
+    /// clamped to a window's or a band's last pixel.
+    #[must_use]
+    pub fn contains_inclusive(self, px: f32, py: f32) -> bool {
+        px >= self.x && px <= self.x + self.width && py >= self.y && py <= self.y + self.height
+    }
+
     /// Divide this rect into the two sub-rects of a split: the first child
     /// takes `ratio` of the extent along `direction`, the second the rest.
     ///
