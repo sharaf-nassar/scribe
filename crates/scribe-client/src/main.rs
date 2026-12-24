@@ -9216,6 +9216,12 @@ impl TerminalView {
     /// A focused session that sits in another region without the reader
     /// having just asked for it is left alone: a workspace split focuses the
     /// region it opens while that region still waits for its seed session.
+    ///
+    /// A focused session that has a pane in a tab no region is showing cannot
+    /// be typed into where the user can see it, so the keyboard follows the
+    /// layout there too: a split answered after its tab was left, or the tab
+    /// left behind by a switch to a tab whose pane had no session yet. One
+    /// with no pane at all is still owed its adoption and is left alone.
     fn align_focus_with_layout(
         &mut self,
         settled: Settled,
@@ -9228,6 +9234,9 @@ impl TerminalView {
             return false;
         }
         let Some((workspace_id, _)) = self.shell.pane_for_session(session_id, cx) else {
+            if self.shell.assigned_sessions().contains(&session_id) {
+                self.follow_layout_focus(live, cx);
+            }
             return false;
         };
         let elsewhere = !replaying && workspace_id != self.shell.focused_workspace_id(cx);
@@ -9239,10 +9248,16 @@ impl TerminalView {
             };
             self.shell.focus_pane(workspace_id, pane, cx);
         }
+        self.follow_layout_focus(live, cx);
+        elsewhere
+    }
+
+    /// Type into the session the window's focused pane holds, when it holds a
+    /// live one. An empty or still-waiting focused pane changes nothing.
+    fn follow_layout_focus(&self, live: &HashSet<SessionId>, cx: &App) {
         if let Some(laid_out) = self.shell.focused_session(cx).filter(|id| live.contains(id)) {
             self.shared.focus.follow_layout(laid_out);
         }
-        elsewhere
     }
 
     /// Give a session that has no pane anywhere the pane it belongs in,
@@ -24899,6 +24914,98 @@ mod tests {
             assert_eq!(ime.placement.map(|cursor| cursor.col), Some(3));
             assert_eq!(view.pane_frame(shown).map(|live| live.cursor.col), Some(0));
         });
+    }
+
+    /// One region holding the tabs `first` and `second`, both placed, with
+    /// `second` shown and typed into.
+    struct TwoTabs {
+        exchange: CreateExchange,
+        window: WindowHandle<SuspendRouterProbe>,
+        runtime: tokio::runtime::Runtime,
+        second: SessionId,
+    }
+
+    impl TwoTabs {
+        /// `place_second` is whether the second tab has ever been shown, and
+        /// so whether its pane holds its session yet.
+        fn new(cx: &mut gpui::TestAppContext, place_second: bool) -> Self {
+            let runtime =
+                tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+            let exchange = CreateExchange::new();
+            let [first, second] = std::array::from_fn(|_| SessionId::new());
+            let tab = |session| TabEntry::new(session, exchange.workspace, "bash".into());
+            {
+                let mut tabs = exchange.ctx.shared.tabs.lock().unwrap();
+                tabs.insert_active(tab(first));
+                tabs.insert_active(tab(second));
+                tabs.show(first);
+            }
+            exchange.ctx.shared.focus.post(AttachIntent::Show(first));
+            let window = suspend_test_window(cx, &exchange.backend);
+            let rig = Self { exchange, window, runtime, second };
+            with_view(window, cx, |view, view_cx| {
+                view.sync_tabs(view_cx);
+                view.reconcile_panes(view_cx);
+            });
+            if place_second {
+                rig.switch_to(1, cx);
+                rig.switch_to(0, cx);
+            }
+            assert_eq!(rig.focus(cx), (Some(first), Some(first)));
+            rig
+        }
+
+        /// Select the region's tab at `index` the way a tab chord does, then
+        /// run the frame's reconcile pass.
+        fn switch_to(&self, index: usize, cx: &mut gpui::TestAppContext) {
+            let region = self.exchange.workspace;
+            with_view(self.window, cx, |view, view_cx| {
+                view.switch_tab(move |tabs| tabs.select(region, index), view_cx);
+                view.reconcile_panes(view_cx);
+            });
+        }
+
+        /// The session keys reach and the session in the pane the shell focuses.
+        fn focus(&self, cx: &mut gpui::TestAppContext) -> (Option<SessionId>, Option<SessionId>) {
+            with_view(self.window, cx, |view, view_cx| {
+                view.reconcile_panes(view_cx);
+                (view.focused_session(), view.shell.focused_session(view_cx))
+            })
+        }
+    }
+
+    /// A split is asked for in one tab and the user moves to another tab
+    /// before the server answers. The answer fills the pane that asked, in a
+    /// tab that is no longer on screen, and must not take the keyboard there.
+    #[gpui::test]
+    fn a_split_answered_after_its_tab_was_left_does_not_take_the_keyboard(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let mut rig = TwoTabs::new(cx, true);
+        with_view(rig.window, cx, |view, view_cx| {
+            assert!(view.split_pane(SplitDirection::Horizontal, None, view_cx));
+        });
+        let ids = drain_create_launch_ids(&mut rig.exchange.backend);
+        let [launch] = ids.as_slice() else { panic!("expected one create, got {ids:?}") };
+        rig.switch_to(1, cx);
+        assert_eq!(rig.focus(cx), (Some(rig.second), Some(rig.second)));
+
+        let child = rig.runtime.block_on(rig.exchange.answer(Some(launch)));
+        assert_eq!(rig.focus(cx), (Some(rig.second), Some(rig.second)), "keys went off screen");
+        let (assigned, shown) = with_view(rig.window, cx, |view, view_cx| {
+            (view.shell.assigned_sessions(), view.shell.shown_sessions(view_cx))
+        });
+        assert!(assigned.contains(&child) && !shown.contains(&child), "the split kept its pane");
+    }
+
+    /// A tab that has never been shown has a pane and no session in it yet
+    /// (tabs a `SessionList` names that no adopted tree places). Switching to
+    /// it fills the pane on the next pass, and the keyboard goes with it.
+    #[gpui::test]
+    fn switching_to_a_tab_not_yet_placed_moves_the_keyboard_to_it(cx: &mut gpui::TestAppContext) {
+        let rig = TwoTabs::new(cx, false);
+        rig.switch_to(1, cx);
+        assert_eq!(rig.focus(cx), (Some(rig.second), Some(rig.second)));
     }
 
     /// A tab this window opens in a region the user is not in (a project
