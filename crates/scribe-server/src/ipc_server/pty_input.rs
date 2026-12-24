@@ -18,7 +18,8 @@
 //!    A key or a paste then marks its sender as the one driving the session,
 //!    before the bytes go out: the program may copy the moment it reads them,
 //!    and that copy is the sender's (`clipboard_target`). A focus report is
-//!    not typing and marks nobody.
+//!    not typing and marks nobody, and neither is the pointer passing over a
+//!    window whose program tracks all motion ([`is_pointer_motion`]).
 //! 4. **Commit.** Once a byte is out, the rest is written by a task of its
 //!    own, so the caller going away cannot leave half a paste behind. The
 //!    writer is released between chunks so terminal replies keep flowing.
@@ -120,6 +121,41 @@ async fn encode<'a>(handles: &LegacyInputHandles, data: LegacyInputData<'a>) -> 
     }
 }
 
+/// Whether `input` is nothing but reports of the pointer moving with no button
+/// down: one or more of SGR `ESC [ < Cb ; Cx ; Cy M` or legacy `ESC [ M` with
+/// three bytes. Such a button code has the motion bit (32), no wheel or extra
+/// button bit (64, 128), and 3 for "no button"; the modifier bits say nothing.
+///
+/// Anything else beside them, a press, a release, a drag or a turn of the
+/// wheel included, is someone using the window.
+fn is_pointer_motion(input: &[u8]) -> bool {
+    let mut rest = input;
+    while let Some((code, after)) = mouse_report(rest) {
+        if code & !0b1_1100 != 0b10_0011 {
+            return false;
+        }
+        rest = after;
+    }
+    !input.is_empty() && rest.is_empty()
+}
+
+/// Split a leading mouse press-or-motion report off `input`, as its button code
+/// and what follows it.
+fn mouse_report(input: &[u8]) -> Option<(u32, &[u8])> {
+    let body = input.strip_prefix(b"\x1b[")?;
+    if let [b'M', code, _, _, after @ ..] = body {
+        return Some((u32::from(code.checked_sub(32)?), after));
+    }
+    let body = body.strip_prefix(b"<")?;
+    let end = body.iter().position(|byte| *byte == b'M')?;
+    let (fields, after) = (body.get(..end)?, body.get(end + 1..)?);
+    let mut fields = std::str::from_utf8(fields).ok()?.split(';').map(str::parse::<u32>);
+    match (fields.next(), fields.next(), fields.next(), fields.next()) {
+        (Some(Ok(code)), Some(Ok(_)), Some(Ok(_)), None) => Some((code, after)),
+        _ => None,
+    }
+}
+
 /// Write `data` to the session's PTY as one transaction, or write nothing.
 ///
 /// `entitled` is asked once, with the barrier and the writer held. `permit`
@@ -162,7 +198,11 @@ async fn transact<P>(
     entitled: impl Future<Output = bool>,
     mut permit: impl FnMut(&mut Context<'_>) -> Poll<Option<P>>,
 ) -> io::Result<()> {
-    let typing = !matches!(data, LegacyInputData::Focus(_));
+    let typing = match data {
+        LegacyInputData::Key(bytes) => !is_pointer_motion(bytes),
+        LegacyInputData::Paste(_) => true,
+        LegacyInputData::Focus(_) => false,
+    };
     let handoff = Arc::clone(&handles.handoff).lock_owned().await;
     let mut writer = Arc::clone(&handles.writer).lock_owned().await;
     let bytes = encode(handles, data).await;
@@ -216,4 +256,49 @@ async fn transact<P>(
         }
     })
     .await?
+}
+
+#[cfg(test)]
+mod tests {
+    use super::is_pointer_motion;
+
+    // @lat: [[server#Sessions#Clipboard Gating#Who a request goes to]]
+    #[test]
+    fn only_motion_with_no_button_down_is_not_typing() {
+        let motions: [&[u8]; 5] = [
+            b"\x1b[<35;10;4M",
+            // Shift, Alt and Ctrl held.
+            b"\x1b[<63;10;4M",
+            b"\x1b[<35;10;4M\x1b[<35;11;4M",
+            b"\x1b[MC+%",
+            // The three bytes may look like the next report's first.
+            b"\x1b[MC\x1b[\x1b[<35;1;1M",
+        ];
+        for motion in motions {
+            assert!(is_pointer_motion(motion), "{motion:?} marked the typist");
+        }
+        let used: [&[u8]; 15] = [
+            b"",
+            b"x",
+            b"\x1b[A",
+            // Press, release, drag, wheel, an extra button held.
+            b"\x1b[<0;10;4M",
+            b"\x1b[<0;10;4m",
+            b"\x1b[<32;10;4M",
+            b"\x1b[<64;10;4M",
+            b"\x1b[<163;10;4M",
+            b"\x1b[M +%",
+            b"\x1b[M#+%",
+            b"\x1b[M@+%",
+            // Motion and a key, either way round.
+            b"\x1b[<35;10;4Mx",
+            b"x\x1b[<35;10;4M",
+            b"\x1b[<35;10;4M\x1b[<0;10;4M",
+            // Not a report.
+            b"\x1b[<35;10M",
+        ];
+        for input in used {
+            assert!(!is_pointer_motion(input), "{input:?} did not mark the typist");
+        }
+    }
 }

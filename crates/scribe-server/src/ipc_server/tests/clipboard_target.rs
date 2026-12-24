@@ -346,3 +346,48 @@ async fn a_remote_with_the_window_to_itself_is_read_under_the_policy() {
     program.write_all(READ).await.unwrap();
     assert_eq!(taken.asked().await, Asked::Read);
 }
+
+/// The pointer passing over the owning machine's window reaches a program that
+/// tracks it, and does not take the copies: nobody has touched that window.
+// @lat: [[server#Sessions#Clipboard Gating#Who a request goes to]]
+#[tokio::test]
+async fn the_pointer_passing_over_a_window_does_not_take_the_clipboard() {
+    let Adopted { fixture, mut program, mut laptop, mut owner } = adopted(allowing()).await;
+    let report = |data: &[u8]| ClientMessage::KeyInput {
+        session_id: fixture.left_session,
+        data: data.to_vec(),
+        dismisses_attention: false,
+        generation: None,
+    };
+    owner.sends(report(b"\x1b[<35;10;4M")).await;
+    program_reads(&mut program, b"\x1b[<35;10;4M").await;
+    program.write_all(WRITE).await.unwrap();
+    assert_eq!(laptop.asked().await, Asked::Write);
+    assert!(owner.is_left_alone().await);
+
+    owner.sends(report(b"\x1b[<0;10;4M")).await;
+    program.write_all(WRITE).await.unwrap();
+    assert_eq!(owner.asked().await, Asked::Write, "a click is someone using the window");
+}
+
+/// When whoever typed last cannot take a copy or has left, the desktop that
+/// typed before them is driving, and not the window's controller, who never
+/// typed.
+// @lat: [[server#Sessions#Clipboard Gating#Who a request goes to]]
+#[tokio::test]
+async fn a_copy_goes_to_the_typist_before_last_when_the_last_one_leaves() {
+    let Adopted { fixture, mut program, mut laptop, mut owner } = adopted(allowing()).await;
+    let mut passer_by = Controller::joins(&fixture, remote(), ClaimIntent::Plain).await;
+    passer_by.types(fixture.left_session).await;
+    program.write_all(WRITE).await.unwrap();
+    assert_eq!(passer_by.asked().await, Asked::Write);
+
+    passer_by.writer.queue().set_capability(Cap::ClipboardGating, false);
+    program.write_all(WRITE).await.unwrap();
+    assert_eq!(laptop.asked().await, Asked::Write);
+    detach_client_window(passer_by.window_id, &fixture.server, &passer_by.writer, false).await;
+    program.write_all(WRITE).await.unwrap();
+
+    assert_eq!(laptop.asked().await, Asked::Write);
+    assert!(owner.is_left_alone().await, "the controller was picked over a typist");
+}
