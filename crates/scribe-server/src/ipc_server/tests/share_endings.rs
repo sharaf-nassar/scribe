@@ -424,3 +424,61 @@ async fn a_takeover_does_not_change_who_started_a_window() {
     Controller::joins(&started, remote(), ClaimIntent::Plain).await;
     assert!(held_after(started).await, "a takeover made the window the owning machine's");
 }
+
+/// Whether a session is the window's last is asked when the remotes are taken
+/// out, not before: one filed while the close waited its turn keeps the window
+/// open, and them in it.
+// @lat: [[server#Remote Control#Sharing#When the owning machine's view goes]]
+#[tokio::test]
+async fn a_session_filed_while_the_last_one_closes_keeps_the_remotes_in() {
+    let Adopted { fixture, program: _program, mut laptop, owner } = adopted(allowing()).await;
+    let server = fixture.server.clone();
+    let closing = fixture.left_session;
+    server.workspace_manager.write().await.remove_session_from_window(fixture.right_session);
+    told(&mut laptop).await;
+
+    let shares = server.window_shares.write().await;
+    let close = {
+        let (server, writer) = (server.clone(), Arc::clone(&owner.writer));
+        tokio::spawn(async move { handle_close_session(closing, &server, &writer).await })
+    };
+    tokio::time::sleep(SILENCE).await;
+    let mut manager = server.workspace_manager.write().await;
+    manager.assign_session_to_window(laptop.window_id, fixture.right_session);
+    drop(manager);
+    drop(shares);
+    close.await.unwrap();
+
+    assert_eq!(standing(&told(&mut laptop).await), ["exited"]);
+    let window = laptop.window_id;
+    assert!(connection_may_attach(&server.window_shares, window, &laptop.writer).await.is_some());
+}
+
+/// A client from before this branch answers the kill banner by claiming the
+/// window again. The id is dead: the claim lists no sessions, which such a
+/// client takes as its last shell having exited and closes on, and leaves
+/// nothing behind on this machine.
+// @lat: [[server#Remote Control#Sharing#When the owning machine's view goes]]
+#[tokio::test]
+async fn claiming_a_window_that_was_killed_leaves_nothing_behind() {
+    let Adopted { fixture, program: _program, laptop, owner } = adopted(allowing()).await;
+    let window = owner.window_id;
+    owner.sends(ClientMessage::CloseWindow { window_id: window }).await;
+    detach_client_window(window, &fixture.server, &owner.writer, false).await;
+    detach_client_window(window, &fixture.server, &laptop.writer, false).await;
+
+    let mut again = Controller::joins(&fixture, remote(), ClaimIntent::Takeover).await;
+    told(&mut again).await;
+    again.sends(ClientMessage::ListSessions).await;
+    let answer = told(&mut again).await;
+    assert!(
+        matches!(answer.as_slice(), [ServerMessage::SessionList { sessions, .. }] if sessions.is_empty()),
+        "{answer:?}"
+    );
+    detach_client_window(window, &fixture.server, &again.writer, false).await;
+
+    assert!(!fixture.server.window_shares.read().await.contains_key(&window));
+    assert!(fixture.server.live_sessions.read().await.is_empty(), "a session was started for it");
+    let windows = fixture.server.workspace_manager.read().await.window_ids_with_sessions();
+    assert!(!windows.contains(&window));
+}
