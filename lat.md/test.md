@@ -8088,6 +8088,12 @@ An unknown key under each prefix, a value of the wrong shape, and a keybinding a
 
 An edit refused because `config.toml` does not load is reported with the one-line summary of the error: its first line, with nothing the file quoted and no line breaks.
 
+### An edit against the fallback is never written
+
+A settings window that opened while `config.toml` did not load shows the fail-closed settings, and no edit made against that copy reaches the file.
+
+While the file is still broken an edit is refused with one line of the error. Once the file loads, the first edit is still not written: the window adopts the user's table (their own Smart Selection rules, not the fallback's stripped defaults) and asks for the edit again; after that edits proceed. A second test drives `commit` itself and checks the guard answers before the write path does.
+
 ### Leaving a page
 
 Tests that build a real settings window on GPUI's headless test platform and drive the page-change and Escape paths. They stay off every path that writes the config or starts a server action.

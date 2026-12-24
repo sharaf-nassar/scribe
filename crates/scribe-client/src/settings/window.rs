@@ -132,6 +132,16 @@ const PENDING_PAINT_DELAY: Duration = Duration::from_millis(34);
 const UNREADABLE_CONFIG_STATUS: &str = "config.toml could not be read, so safe settings are in \
      use and shown here. Edits cannot be saved until the file is fixed.";
 
+/// The status line once a window that was showing the fallback has read the
+/// user's file.
+const FALLBACK_ENDED_STATUS: &str = "config.toml loads again. This page now shows your settings.";
+
+/// The status line when an edit arrives while the window still shows the
+/// fallback and the file turns out to load: the edit was made against values
+/// that were never the user's, so it is not written.
+const EDIT_AGAINST_FALLBACK_STATUS: &str = "config.toml loads again, and this page now shows \
+     your settings. That edit was made against the safe settings and was not saved: make it again.";
+
 /// Idle window that folds repeated closed theme-preset steps into one write.
 const THEME_PRESET_DEBOUNCE: Duration = Duration::from_millis(250);
 
@@ -369,6 +379,12 @@ pub struct SettingsWindow {
     edit: InputField,
     /// Numeric exact-entry commits when its native input loses focus.
     _edit_blur: Subscription,
+    /// Re-reads the config when the window comes back to the front.
+    _activation: Subscription,
+    /// Whether `config` is what the user's file says. While it is the
+    /// fallback, nothing built from `config` may be written: see
+    /// [`Self::refuse_edit_against_fallback`].
+    config_copy: ConfigCopy,
     edit_original: String,
     /// The control the open edit belongs to. The whole control rather than its
     /// key, because the commit path needs its kind: a color canonicalizes
@@ -415,6 +431,16 @@ pub struct SettingsWindow {
     /// A change is what pulses the thumb — the scroller applies the wheel
     /// itself, so there is no scroll event to hang the pulse off.
     content_scrolled: usize,
+}
+
+/// Where the window's copy of the config came from.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ConfigCopy {
+    /// Read from the user's `config.toml` (or the defaults, with no file).
+    File,
+    /// [`crate::config::fail_closed_config`], because the file did not load
+    /// when this window last read it.
+    Fallback,
 }
 
 struct PresetEntry {
@@ -978,6 +1004,7 @@ impl SettingsWindow {
     /// line, since no edit can be saved until the file loads.
     pub fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
         let loaded = load_config();
+        let config_copy = if loaded.is_ok() { ConfigCopy::File } else { ConfigCopy::Fallback };
         let status = loaded.is_err().then(|| UNREADABLE_CONFIG_STATUS.to_owned());
         let config = loaded.unwrap_or_else(|_| crate::config::fail_closed_config());
         let theme = scribe_common::config::resolve_theme(&config);
@@ -990,6 +1017,15 @@ impl SettingsWindow {
         // unaffected.
         let edit_blur = cx.on_blur(&edit_handle, window, |this, _window, cx| {
             this.save_stepper_edit_on_blur(cx);
+        });
+        // The window keeps its own copy of the config and used to refresh it
+        // only after its own commits. Coming back to the front is when the
+        // file is most likely to have changed under it (the user was in an
+        // editor), so that is when it reads the file again.
+        let activation = cx.observe_window_activation(window, |this, activated, cx| {
+            if activated.is_window_active() {
+                this.refresh_from_disk(cx);
+            }
         });
         let mut settings = Self {
             config,
@@ -1015,6 +1051,8 @@ impl SettingsWindow {
             workspace_root: InputField::new(cx.focus_handle().tab_index(0)),
             edit: InputField::new(edit_handle),
             _edit_blur: edit_blur,
+            _activation: activation,
+            config_copy,
             edit_original: String::new(),
             edit_control: None,
             capture_action: None,
@@ -1202,16 +1240,73 @@ impl SettingsWindow {
     /// state (including any clamping the apply path performed).
     fn reload(&mut self) {
         if let Ok(config) = load_config() {
-            self.colors = SettingsColors::resolve(&config);
-            self.theme = scribe_common::config::resolve_theme(&config);
-            self.config = config;
-            self.smart_rule_index = selected_rule_index(
-                self.smart_rule_index,
-                self.config.terminal.smart_selection.rules.len(),
-            )
-            .unwrap_or(0);
-            self.theme_presets = build_theme_preset_cache();
+            self.adopt_config(config);
         }
+    }
+
+    /// Make `config`, just read from the user's file, the window's copy. This
+    /// is the only way the window stops showing the fallback.
+    fn adopt_config(&mut self, config: ScribeConfig) {
+        self.colors = SettingsColors::resolve(&config);
+        self.theme = scribe_common::config::resolve_theme(&config);
+        self.config = config;
+        self.smart_rule_index = selected_rule_index(
+            self.smart_rule_index,
+            self.config.terminal.smart_selection.rules.len(),
+        )
+        .unwrap_or(0);
+        self.theme_presets = build_theme_preset_cache();
+        self.config_copy = ConfigCopy::File;
+    }
+
+    /// Whether the window's copy is the fail-closed settings and not the
+    /// user's file.
+    fn showing_fallback(&self) -> bool {
+        self.config_copy == ConfigCopy::Fallback
+    }
+
+    /// Read the file again because the window came back to the front. A file
+    /// that still does not load leaves the copy, and the fallback, as it is.
+    fn refresh_from_disk(&mut self, cx: &mut Context<Self>) {
+        let was_showing_fallback = self.showing_fallback();
+        self.reload();
+        if was_showing_fallback && !self.showing_fallback() {
+            self.status = Some(FALLBACK_ENDED_STATUS.to_owned());
+        }
+        cx.notify();
+    }
+
+    /// Stop an edit that was made while the window shows the fallback.
+    ///
+    /// `config` is then the fail-closed settings, not the user's. Most edits
+    /// are harmless to compute from it, but Smart Selection is written as a
+    /// whole table built from the window's copy: an edit there would replace
+    /// the user's rules with the fallback's stripped defaults plus one change.
+    /// The file may also have been repaired since the window last looked, in
+    /// which case a write would now succeed. So while the flag is set no edit
+    /// is written at all. `loaded` is a fresh read of the file: if it loads,
+    /// the window adopts it and asks for the edit again, now against the real
+    /// values; if it does not, the edit is refused with the reason.
+    ///
+    /// Returns the status line to show, or `None` when the window is not
+    /// showing the fallback and the edit may proceed.
+    fn refuse_edit_against_fallback(
+        &mut self,
+        loaded: impl FnOnce() -> Result<ScribeConfig, scribe_common::error::ScribeError>,
+    ) -> Option<String> {
+        if !self.showing_fallback() {
+            return None;
+        }
+        Some(match loaded() {
+            Ok(config) => {
+                self.adopt_config(config);
+                EDIT_AGAINST_FALLBACK_STATUS.to_owned()
+            }
+            Err(error) => format!(
+                "Not saved: config.toml still cannot be read ({}).",
+                crate::config::failure_summary(&error)
+            ),
+        })
     }
 
     fn control_value(&self, key: &str) -> Value {
@@ -1349,6 +1444,11 @@ impl SettingsWindow {
     /// line, which made a saved edit and a rejected one look identical; it now
     /// confirms in the same place a rejection reports.
     fn commit(&mut self, key: &str, value: Value, cx: &mut Context<Self>) -> bool {
+        if let Some(refusal) = self.refuse_edit_against_fallback(load_config) {
+            self.status = Some(refusal);
+            cx.notify();
+            return false;
+        }
         // A false-to-true `pi_integration` edit retries the same best-effort
         // extension setup the packaged startup repair uses (spec 025); a
         // setup failure (e.g. an unmarked collision at the install target)
@@ -9314,6 +9414,92 @@ mod tests {
                 settings.edit_control.is_some(),
             )
         )
+    }
+
+    // @lat: [[test#GPUI Settings Window#An edit against the fallback is never written]]
+    #[gpui::test]
+    fn an_edit_made_while_the_window_shows_the_fallback_is_not_written(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        settings_window(cx)
+            .update(cx, |settings, _window, _window_cx| {
+                // The window opened while config.toml did not load: its copy is
+                // the fail-closed settings, Smart Selection actions stripped.
+                settings.config = crate::config::fail_closed_config();
+                settings.config_copy = super::ConfigCopy::Fallback;
+                let shown = &settings.config.terminal.smart_selection.rules;
+                assert!(shown.iter().all(|rule| rule.actions.is_empty()));
+
+                // The file is still broken: the edit is refused, with one line
+                // of the error and nothing the file quoted.
+                let still_broken = scribe_common::error::ScribeError::ConfigError {
+                    reason: "config parse error: TOML parse error at line 3, column 22\n  |\n3 | \
+                             token = \"s3cr3t\n"
+                        .to_owned(),
+                };
+                let refusal = settings
+                    .refuse_edit_against_fallback(|| Err(still_broken))
+                    .expect("an edit against the fallback is stopped");
+                assert_eq!(
+                    refusal,
+                    "Not saved: config.toml still cannot be read (config parse error: TOML parse \
+                     error at line 3, column 22)."
+                );
+                assert!(settings.showing_fallback());
+
+                // The user repaired the file in an editor; it holds their own
+                // two rules. The edit is still not written: the window takes
+                // their table and asks for the edit again.
+                let mut theirs = ScribeConfig::default();
+                theirs.terminal.smart_selection.rules.truncate(2);
+                if let Some(rule) = theirs.terminal.smart_selection.rules.first_mut() {
+                    "Mine".clone_into(&mut rule.name);
+                }
+                let asked_again = settings
+                    .refuse_edit_against_fallback(move || Ok(theirs))
+                    .expect("the edit was made against values that were never theirs");
+                assert_eq!(asked_again, super::EDIT_AGAINST_FALLBACK_STATUS);
+                assert!(!settings.showing_fallback());
+                let adopted = &settings.config.terminal.smart_selection.rules;
+                assert_eq!(adopted.len(), 2);
+                assert_eq!(adopted.first().map(|rule| rule.name.as_str()), Some("Mine"));
+
+                // From here the copy is the user's, and edits go through
+                // without the file being consulted for this again.
+                assert!(
+                    settings
+                        .refuse_edit_against_fallback(|| panic!("a fresh copy is not re-checked"))
+                        .is_none()
+                );
+            })
+            .expect("settings window");
+    }
+
+    // @lat: [[test#GPUI Settings Window#An edit against the fallback is never written]]
+    #[gpui::test]
+    fn every_commit_is_stopped_before_the_write_path_while_the_fallback_shows(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        settings_window(cx)
+            .update(cx, |settings, _window, window_cx| {
+                settings.config = crate::config::fail_closed_config();
+                settings.config_copy = super::ConfigCopy::Fallback;
+
+                // A key the write path itself would refuse, so this test can
+                // never write a config whichever way the guard behaves.
+                assert!(!settings.commit("nonexistent.key", json!(true), window_cx));
+
+                // The guard answered, not the write path: which of its two
+                // answers depends on whether this machine's config loads.
+                let status = settings.status.clone().unwrap_or_default();
+                assert!(!status.contains("unhandled settings key"), "{status}");
+                if settings.showing_fallback() {
+                    assert!(status.starts_with("Not saved: config.toml still cannot be read"));
+                } else {
+                    assert_eq!(status, super::EDIT_AGAINST_FALLBACK_STATUS);
+                }
+            })
+            .expect("settings window");
     }
 
     // @lat: [[test#GPUI Settings Window#Leaving a page#Every way off a page clears the same things]]

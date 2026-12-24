@@ -566,6 +566,14 @@ The window's transient interaction state is being moved out of loose fields on `
 
 Still loose on the window, for a later pass: the inline edit's control and opening value, the listening shortcut row, the color palette, the closed-preset debounce, and the active-input and selection markers.
 
+### The window's copy of the config
+
+The settings window renders from its own copy of the config, and Smart Selection is written back as a whole table built from that copy, so the copy must never be something other than the user's file when a write happens.
+
+The copy is refreshed after each of the window's own commits and, through [[crates/scribe-client/src/settings/window.rs#SettingsWindow#refresh_from_disk]], whenever the window comes back to the front, which is when the file is most likely to have changed under it.
+
+When `config.toml` does not load, the copy is the client's fail-closed settings ([[client#Config Watching#Startup fallback]]) and the window remembers that. While it does, [[crates/scribe-client/src/settings/window.rs#SettingsWindow#refuse_edit_against_fallback]] stops every commit before the write path: if the file still does not load the edit is refused with the one-line reason, and if it now loads the window adopts it and asks for the edit again instead of writing a table derived from the fallback over the user's rules.
+
 ### Leaving a page
 
 A page changes in two ways, and both clear the same transient UI through [[crates/scribe-client/src/settings/window.rs#SettingsWindow#show_page]]: the status line, an open choice menu with its filter, highlight and preview, an open color palette, a listening shortcut row, and the shared scroller's offset.
