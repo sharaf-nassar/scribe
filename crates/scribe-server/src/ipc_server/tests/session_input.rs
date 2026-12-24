@@ -829,3 +829,188 @@ async fn a_claim_that_waited_across_the_switch_to_sharing_gets_no_lease() {
     assert!(control(phone.read().await).shared);
     finish(phone).await;
 }
+
+fn stamped_key(session_id: SessionId, data: &[u8], generation: u64) -> ClientMessage {
+    ClientMessage::KeyInput {
+        session_id,
+        data: data.to_vec(),
+        dismisses_attention: false,
+        generation: Some(generation),
+    }
+}
+
+impl Phone {
+    /// The desktop window attaches the left session, as showing its tab does.
+    async fn desktop_attach(&self) {
+        let session = self.fixture.left_session;
+        handle_attach_sessions(&[session], &[], &mut self.desktop()).await;
+        let live = &self.fixture.server.live_sessions;
+        assert!(session_attached(live, session, &self.fixture.writer).await, "the attach failed");
+    }
+
+    async fn authority(&self) -> crate::session_control::SharedAuthority {
+        let sessions = self.fixture.server.live_sessions.read().await;
+        Arc::clone(&sessions[&self.fixture.left_session].handles.input_authority)
+    }
+
+    /// The desktop attached and that ended a claim: input stamped `before`
+    /// is dropped, and input stamped with the new generation is written.
+    async fn assert_attach_fenced(&mut self, before: u64) {
+        let session = self.fixture.left_session;
+        let after = self.generation().await;
+        assert!(after > before, "the attach left the generation at {before}");
+        dispatch_message(stamped_key(session, b"stale", before), &mut self.desktop()).await;
+        self.assert_pty_idle();
+        dispatch_message(stamped_key(session, b"fresh", after), &mut self.desktop()).await;
+        assert_eq!(self.pty_bytes(5), b"fresh");
+    }
+}
+
+/// Showing a tab attaches it. With no claim to end, the keys and the paste
+/// typed under the generation the client already had are still written, for a
+/// first attach and for attaching again.
+// @lat: [[server#Server#Sessions#Detach and Reattach#An attach moves the input generation only to end control]]
+#[tokio::test]
+async fn an_attach_that_ends_no_control_keeps_the_input_typed_around_it() {
+    let mut phone = phone(64 * 1024).await;
+    let session_id = phone.fixture.left_session;
+    let before = phone.generation().await;
+    {
+        let sessions = phone.fixture.server.live_sessions.read().await;
+        lock_sinks(&sessions[&session_id].handles.client_writer).detach(&phone.fixture.writer);
+    }
+    for attach in ["first", "again"] {
+        phone.desktop_attach().await;
+        let paste = ClientMessage::PasteInput {
+            session_id,
+            text: "paste".into(),
+            generation: Some(before),
+        };
+        dispatch_message(stamped_key(session_id, b"key", before), &mut phone.desktop()).await;
+        dispatch_message(paste, &mut phone.desktop()).await;
+        assert_eq!(phone.generation().await, before, "{attach}");
+        assert_eq!(phone.pty_bytes(8), b"keypaste", "{attach}");
+    }
+    finish(phone).await;
+}
+
+// @lat: [[server#Server#Sessions#Detach and Reattach#An attach moves the input generation only to end control]]
+#[tokio::test]
+async fn an_attach_ends_a_live_lease_and_fences_the_input_from_before_it() {
+    let mut phone = phone(64 * 1024).await;
+    opt_in(&mut phone.fixture).await;
+    let epoch = phone.ready_claim().await.epoch.unwrap();
+    let during = phone.generation().await;
+
+    phone.desktop_attach().await;
+
+    let held = phone.text(epoch, 1, "phone", false).await;
+    assert!(matches!(held, Response::Refused { reason: Refusal::ControlLost, .. }));
+    phone.assert_attach_fenced(during).await;
+    finish(phone).await;
+}
+
+/// A lease whose time has passed no longer blocks typing, but its generation
+/// stands until its connection expires it. An attach in between ends it like
+/// a live one.
+// @lat: [[server#Server#Sessions#Detach and Reattach#An attach moves the input generation only to end control]]
+#[tokio::test]
+async fn an_attach_ends_a_lease_that_ran_out_and_was_never_expired() {
+    use crate::session_control::{ConnectionId, LEASE_DURATION, permits_legacy_unbroken_at};
+    let mut phone = phone(64 * 1024).await;
+    let authority = phone.authority().await;
+    let claimed = std::time::Instant::now()
+        .checked_sub(LEASE_DURATION + std::time::Duration::from_secs(1))
+        .unwrap();
+    // Not the fixture's own connection, which would expire it itself.
+    authority.lock().unwrap().claim(ConnectionId(7), "tablet".into(), claimed).unwrap();
+    let during = phone.generation().await;
+    assert!(authority.lock().unwrap().holder(std::time::Instant::now()).is_none());
+
+    phone.desktop_attach().await;
+
+    let after = phone.generation().await;
+    assert!(permits_legacy_unbroken_at(&authority, after), "the lease is still on record");
+    phone.assert_attach_fenced(during).await;
+    finish(phone).await;
+}
+
+// @lat: [[server#Server#Sessions#Detach and Reattach#An attach moves the input generation only to end control]]
+#[tokio::test]
+async fn an_attach_ends_a_pending_control_request() {
+    let mut phone = request_and_grant_fixture().await;
+    assert!(control(phone.claim().await).pending());
+    let before = phone.generation().await;
+    let (_, requests) = phone.inventory().await;
+
+    phone.desktop_attach().await;
+
+    // An answer to the prompt the old generation showed grants nothing.
+    let decision = ClientMessage::SessionControlDecision {
+        session_id: phone.fixture.left_session,
+        request_id: requests[0].request_id,
+        accept: true,
+    };
+    dispatch_message(decision, &mut phone.desktop()).await;
+    let authority = phone.authority().await;
+    assert!(authority.lock().unwrap().holder(std::time::Instant::now()).is_none());
+    phone.assert_attach_fenced(before).await;
+    finish(phone).await;
+}
+
+/// An exclusive attach that takes another connection's sink out fences what
+/// that connection had queued. The key is admitted before the takeover and
+/// written after it, with nothing but the generation to stop it.
+// @lat: [[server#Server#Sessions#Detach and Reattach#An attach moves the input generation only to end control]]
+#[tokio::test]
+async fn an_attach_that_displaces_another_connection_fences_its_queued_input() {
+    let mut phone = phone(64 * 1024).await;
+    let session = phone.fixture.left_session;
+    let live = Arc::clone(&phone.fixture.server.live_sessions);
+    let (displaced, _displaced_client) = ci_test_writer();
+    attach_alongside(&live, session, &displaced).await;
+    let before = phone.generation().await;
+    let queued = prepare_key_input(session, (b"queued", Some(before)), false, &live, &displaced)
+        .await
+        .expect("the key is admitted while its connection is attached");
+
+    phone.desktop_attach().await;
+
+    assert!(!session_attached(&live, session, &displaced).await);
+    write_legacy_input(session, queued, LegacyInputData::Key(b"queued")).await;
+    phone.assert_pty_idle();
+    phone.assert_attach_fenced(before).await;
+    finish(phone).await;
+}
+
+/// Input a control change fenced is answered with the inventory that names
+/// the new generation, to its sender alone.
+// @lat: [[server#Server#Sessions#Detach and Reattach#An attach moves the input generation only to end control]]
+#[tokio::test]
+async fn fenced_input_is_answered_with_the_current_inventory() {
+    let mut phone = phone(64 * 1024).await;
+    opt_in(&mut phone.fixture).await;
+    let session_id = phone.fixture.left_session;
+    let before = phone.generation().await;
+    phone.authority().await.lock().unwrap().revoke();
+    let paste =
+        ClientMessage::PasteInput { session_id, text: "stale".into(), generation: Some(before) };
+
+    for stale in [stamped_key(session_id, b"stale", before), paste] {
+        dispatch_message(stale, &mut phone.desktop()).await;
+        let answer = next_frame(&mut phone.fixture.client_read, "the inventory").await;
+        let ServerMessage::SessionControls { generations, .. } = answer else {
+            panic!("expected the inventory, got {answer:?}")
+        };
+        assert_eq!(generations.get(&session_id), Some(&(before + 1)));
+    }
+    phone.assert_pty_idle();
+
+    // Input under the generation it named is written and answered by nothing.
+    dispatch_message(stamped_key(session_id, b"fresh", before + 1), &mut phone.desktop()).await;
+    assert_eq!(phone.pty_bytes(5), b"fresh");
+    dispatch_message(ClientMessage::ListWindows, &mut phone.desktop()).await;
+    let next = next_frame(&mut phone.fixture.client_read, "the window list").await;
+    assert!(matches!(next, ServerMessage::WindowList { .. }), "{next:?}");
+    finish(phone).await;
+}

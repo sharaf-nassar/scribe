@@ -4163,7 +4163,8 @@ existing modal grant/deny prompt; Enter grants and Escape denies through
 share-participant prompt keeps precedence over a session prompt. Modern inventories include every session's generation.
 The sink tags keys and paste with that generation and refuses input while waiting
 for fresh state. The server rejects old generations even after control returns to
-the desktop. Old local servers retain the legacy byte path.
+the desktop, and answers one with the current inventory. Attaching a session that
+no phone or other window controls does not change its generation. Old local servers retain the legacy byte path.
 
 ## Mobile Session Client
 

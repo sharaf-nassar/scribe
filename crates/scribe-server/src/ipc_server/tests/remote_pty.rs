@@ -260,3 +260,30 @@ async fn blocked_input_overflow_disconnects_without_writing_queued_keys() {
     assert!(handoff.try_lock().is_ok());
     assert_eq!(peer.try_read(&mut [0]).unwrap_err().kind(), std::io::ErrorKind::WouldBlock);
 }
+
+/// A tab switch on a slow link: the attach, then what was typed before the
+/// answer to it could arrive, stamped with the generation from before it.
+// @lat: [[server#Server#Sessions#Detach and Reattach#An attach moves the input generation only to end control]]
+#[tokio::test]
+async fn typing_sent_right_behind_an_attach_reaches_the_program() {
+    let fixture = transfer_fixture([None, None]).await;
+    let id = fixture.left_session;
+    let mut peer = capture(&fixture, id).await;
+    let (mut client, _sever, task) = remote_loop(&fixture);
+    let generation = Some(0);
+    for msg in [
+        ClientMessage::AttachSessions { session_ids: vec![id], dimensions: Vec::new() },
+        ClientMessage::KeyInput {
+            session_id: id,
+            data: b"ls".to_vec(),
+            generation,
+            dismisses_attention: false,
+        },
+        ClientMessage::PasteInput { session_id: id, text: "dir".into(), generation },
+    ] {
+        write_message(&mut client, &msg).await.unwrap();
+    }
+    expect_bytes(&mut peer, b"ls\x1b[200~dir\x1b[201~").await;
+    drop(client);
+    timeout(LIMIT, task).await.unwrap().unwrap();
+}

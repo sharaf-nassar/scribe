@@ -197,18 +197,12 @@ async fn attach_one_session(
         info!(session_id = %entry.session_id, "session exited while attach queued; not attaching");
         return false;
     }
-    if !authority.begin_sink_attach(entry.session_id, &entry.client_writer, writer, additive).await
-    {
+    if !authority.begin_sink_attach(entry, writer, additive).await {
         info!(
             session_id = %entry.session_id,
             "connection lost the session while its attach was queued; not attaching"
         );
         return false;
-    }
-    // Sharing has no exclusive phone lease. Advancing the epoch on a join
-    // would invalidate other desktops' keys until the replay finishes.
-    if !additive && still_installed(entry, writer) {
-        entry.input_authority.lock().unwrap_or_else(std::sync::PoisonError::into_inner).revoke();
     }
     let Some(snapshot_commit) = send_attach_replay(entry, writer, live_sessions).await else {
         info!(
@@ -238,8 +232,9 @@ async fn attach_one_session(
 /// takeover, a mode change, the owner leaving or a re-home can come right
 /// behind it and take the sink out again, and from then on this attach is
 /// working for a connection that has lost the session: it must not resize the
-/// session to that connection's geometry, end a phone's lease on its behalf,
-/// or send it the screen. Each of those asks here first.
+/// session to that connection's geometry or send it the screen. Each of those
+/// asks here first. Ending a phone's claim does not need to: the gate does it
+/// in the step that installs the sink.
 fn still_installed(entry: &AttachSessionData, writer: &SharedWriter) -> bool {
     lock_sinks(&entry.client_writer).contains(writer)
 }

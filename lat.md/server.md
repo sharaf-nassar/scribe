@@ -354,7 +354,17 @@ Everything that ends that right changes it under the write side of one of those 
 
 [[crates/scribe-server/src/ipc_server.rs#admit_attached_sessions]] asks once more as the batch is admitted, holding live sessions, window shares and workspace manager read-locked in that order, the order [[crates/scribe-server/src/ipc_server.rs#commit_workspace_move]] takes their write sides. A sink that went in while the connection still had the session is removed there instead of admitted. A create is an attach too and is admitted through the same check, because starting a PTY gives the creator time to lose its window.
 
-The gate's locks are released once the sink is in, and the attach still has a resize, an announcement and a replay build ahead of it. A sever that lands in that stretch takes the sink out, so each later step first asks whether its sink is still on the session ([[crates/scribe-server/src/attach_flow.rs#still_installed]]) and the attach stops when it is not: no lease is revoked, [[crates/scribe-server/src/ipc_server.rs#resize_term_while]] asks with the `Term` held and leaves the grid and the PTY as they were, and neither `SessionCreated` nor `SessionReplay` is sent.
+The gate's locks are released once the sink is in, and the attach still has a resize, an announcement and a replay build ahead of it. A sever that lands in that stretch takes the sink out, so each later step first asks whether its sink is still on the session ([[crates/scribe-server/src/attach_flow.rs#still_installed]]) and the attach stops when it is not: [[crates/scribe-server/src/ipc_server.rs#resize_term_while]] asks with the `Term` held and leaves the grid and the PTY as they were, and neither `SessionCreated` nor `SessionReplay` is sent.
+
+#### An attach moves the input generation only to end control
+
+An exclusive attach revokes a session's input authority only when there is control to end. Showing a tab, focusing a pane and reconnecting leave the generation alone, so keys typed before the attach is answered are still written.
+
+[[crates/scribe-server/src/ipc_server.rs#AttachAuthority#begin_sink_attach]] decides it under the locks that install the sink. It revokes when a phone has a claim on record, when the attach took another connection's sink out, which [[crates/scribe-server/src/ipc_server/output.rs#AttachedSinks#begin_attach]] answers as it does so, or when no window owned the session and the attach is adopting it. A claim is a lease or a petition ([[crates/scribe-server/src/session_control.rs#InputAuthority#has_claim_on_record]]), and a lease that has run out counts until its connection expires it, because its generation still stands. The adoption case covers a phone's claim that was allowed because the session had no desktop sink; clients are told no generation for a session outside their window, so nobody's typing is lost. A shared join never revokes.
+
+The generation used to move on every exclusive attach. The client learns the new one only after the replay, so on a slow link the start of a command typed after a tab switch was dropped without a word.
+
+Input that names another generation is dropped and logged at debug level, and its sender alone is sent the current `SessionControls` ([[crates/scribe-server/src/ipc_server.rs#input_generation_current]]), so a client fenced by a real control change learns the new generation from its first dropped key. A previous generation is never accepted.
 
 #### Lossless Attach
 
@@ -2357,8 +2367,9 @@ Reading, scrolling and unsuccessful writes never acknowledge a prompt.
 
 Viewport reads and accepted input renew a 15-second lease. Idle expiry preserves
 partially received request frames and clears desktop notices. Detach, sever and
-disconnect release only that connection's lease; desktop attachment and session
-moves revoke it. Revocation advances a generation checked after asynchronous
+disconnect release only that connection's lease; a desktop's exclusive attach
+([[server#Server#Sessions#Detach and Reattach#An attach moves the input generation only to end control]])
+and session moves revoke it. Revocation advances a generation checked after asynchronous
 claim-policy reads, so a queued claim cannot resurrect revoked control. An
 unmapped session with desktop sinks refuses claims until ownership is known.
 Legacy focus events cannot override mobile focus.

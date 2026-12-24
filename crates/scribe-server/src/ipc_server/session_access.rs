@@ -90,6 +90,48 @@ pub(super) async fn reclaim_desktop(
 }
 
 pub(super) async fn notify_desktop_window(server: &IpcServerState, window_id: super::WindowId) {
+    let message = inventory(server, window_id).await;
+    let writers: Vec<_> = {
+        let shares = server.window_shares.read().await;
+        shares
+            .get(&window_id)
+            .into_iter()
+            .flat_map(|share| share.participants.values())
+            .filter(|participant| {
+                participant.session_controls == super::SessionControlSupport::Supported
+            })
+            .map(|participant| Arc::clone(&participant.writer))
+            .collect()
+    };
+    for writer in writers {
+        super::send_message(&writer, &message).await;
+    }
+}
+
+/// Send the window's inventory to this connection alone, if it opted in.
+///
+/// For a frame the connection itself caused: a peer that floods stale input
+/// fills its own output queue and not the other participants'.
+pub(super) async fn send_inventory(context: &super::ClientDispatchContext<'_>) {
+    let supported = context
+        .server
+        .window_shares
+        .read()
+        .await
+        .get(&context.window_id)
+        .and_then(|share| share.participant_for_writer(context.writer))
+        .is_some_and(|participant| {
+            participant.session_controls == super::SessionControlSupport::Supported
+        });
+    if supported {
+        let message = inventory(context.server, context.window_id).await;
+        super::send_message(context.writer, &message).await;
+    }
+}
+
+/// Who controls each of the window's sessions and its input generation, with
+/// the open requests and the machine's connected devices.
+async fn inventory(server: &IpcServerState, window_id: super::WindowId) -> super::ServerMessage {
     let ids = server.workspace_manager.read().await.sessions_for_window(window_id);
     let mut generations = std::collections::HashMap::new();
     let mut requests = Vec::new();
@@ -122,22 +164,7 @@ pub(super) async fn notify_desktop_window(server: &IpcServerState, window_id: su
             .collect();
         (holders, connected_devices(server, &sessions, now))
     };
-    let writers: Vec<_> = {
-        let shares = server.window_shares.read().await;
-        shares
-            .get(&window_id)
-            .into_iter()
-            .flat_map(|share| share.participants.values())
-            .filter(|participant| {
-                participant.session_controls == super::SessionControlSupport::Supported
-            })
-            .map(|participant| Arc::clone(&participant.writer))
-            .collect()
-    };
-    let message = super::ServerMessage::SessionControls { holders, generations, requests, devices };
-    for writer in writers {
-        super::send_message(&writer, &message).await;
-    }
+    super::ServerMessage::SessionControls { holders, generations, requests, devices }
 }
 
 /// Every connected phone or tablet with what it may do in its session. The
