@@ -269,7 +269,7 @@ Singleton socket commands are one-line JSON payloads capped at 4 KiB before pars
 
 The standalone window serves that socket through [[crates/scribe-client/src/settings/window.rs#serve_settings_singleton]]. [[crates/scribe-client/src/settings/singleton.rs#start_settings_listener]] runs the accept loop on its own thread, reads a connection only when its peer is the current user, and hands each request to the GPUI thread.
 
-A `focus` request activates the window and re-centres it over the launcher rectangle it carried, the same pair of calls the in-app entry point makes on its retained handle. An unknown command is dropped and the listener keeps serving.
+A `focus` request activates the window and re-centres it over the launcher rectangle it carried, the same pair of calls the in-app entry point makes on its retained handle. An unknown command is dropped and the listener keeps serving. So does a failed `accept` that will pass (out of descriptors, an aborted connection): the thread waits, with a bounded backoff, and accepts again, because a listener that gave up left the socket bound and unread and the next launch opened a second settings process.
 
 That same socket also accepts a `quit` command. The server sends it after a short grace period once the last client disconnects, so the standalone settings window does not outlive the app while still tolerating fast reconnect handoffs. The window flushes a pending theme preset, saves its geometry and quits the process.
 
