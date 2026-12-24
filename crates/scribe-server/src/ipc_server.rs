@@ -12925,25 +12925,22 @@ async fn handle_clipboard_bridge_read_reply(
     send_pty_reply(state, PtyReply::Clipboard(reply)).await;
 }
 
-/// What an OSC 52 read is answered with, decided while the PTY writer is
-/// held: the clipboard's text, or nothing when the session's input authority
-/// has moved on from `generation`. An answer that waited, in the queue or on
+/// Whether an OSC 52 read may still be answered with the clipboard's text,
+/// asked while the PTY writer is held. It may not once the session's input
+/// authority has moved on from `generation`, and is then answered empty. An answer that waited, in the queue or on
 /// the writer, through a phone taking or giving back control cannot inherit
 /// the authority it was requested under.
 ///
 /// A lease that has run out by the clock but has not been expired yet has
 /// not moved the generation, and still refuses: an answer queued while a
 /// phone held the session must not be released by the lease lapsing.
-fn clipboard_reply_text(
+fn clipboard_reply_allowed(
     authority: Option<&crate::session_control::SharedAuthority>,
     generation: Option<u64>,
-    formatter: &ClipboardReplyFormatter,
-    text: &str,
-) -> String {
-    let allowed = authority.zip(generation).is_some_and(|(authority, generation)| {
+) -> bool {
+    authority.zip(generation).is_some_and(|(authority, generation)| {
         crate::session_control::permits_legacy_unbroken_at(authority, generation)
-    });
-    formatter(if allowed { text } else { "" })
+    })
 }
 
 fn update_ai_provider_state(state: &mut PtyReaderState, event: &MetadataEvent) {
@@ -14529,7 +14526,7 @@ mod tests {
 
     /// An OSC 52 answer as one awaited write: sample the authority, take the
     /// writer, decide, write. The reader's queue does the same steps around
-    /// the same [`clipboard_reply_text`] (see `pty_replies`), with the sample
+    /// the same [`clipboard_reply_allowed`] (see `pty_replies`), with the sample
     /// taken when the answer is queued; this is that sequence in the shape
     /// the control-change test in `session_input` drives it.
     async fn write_clipboard_reply(
@@ -14542,7 +14539,8 @@ mod tests {
             authority.lock().unwrap_or_else(std::sync::PoisonError::into_inner).generation()
         });
         let mut writer = writer.lock().await;
-        let response = clipboard_reply_text(authority.as_ref(), generation, formatter, text);
+        let allowed = clipboard_reply_allowed(authority.as_ref(), generation);
+        let response = formatter(if allowed { text } else { "" });
         writer.write_all(response.as_bytes()).await
     }
     use scribe_common::protocol::{CiRunState, CiRunStatus, SessionInfo};
