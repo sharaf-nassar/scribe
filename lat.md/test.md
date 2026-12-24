@@ -6471,7 +6471,7 @@ Four cases lock , the rule that kept `close_tab` and `new_window` unreachable un
 
 Which action fires when a config binds one chord to several is decided by position in the dispatch table, so the whole order is written out in `a_shared_chord_goes_to_the_same_action_it_always_did`.
 
-The test reads the order from the dispatcher: every remaining action is bound to one chord through the config's own key names, the one that fires is recorded and unbound, and so on. Panes come first, then workspaces, then tabs with `new_window` and the AI tabs ahead of `new_tab`, then clipboard, scrollback and zoom, then the palette, settings and find, and last the fixed escape sequences. Because it starts from the keys of `[keybindings]`, it also fails if a key fires nothing or two keys fire the same thing.
+The test reads the order from the dispatcher: every remaining action is bound to one chord through the config's own key names, the one that fires is recorded and unbound, and so on. Panes come first, then workspaces, then tabs with `new_window` and the AI tabs ahead of `new_tab`, then clipboard, scrollback and zoom, then the palette, settings and find, and last the fixed escape sequences. Because it starts from the keys of `[keybindings]`, it also fails if a key fires nothing or two keys fire the same thing. `the_action_table_is_the_dispatch_order_and_covers_the_config` then requires that observed order to be the action table's own, `Bindings::NAMES` in [[crates/scribe-client/src/keybindings.rs]].
 
 In [[crates/scribe-common/src/config.rs]], `keybindings_keep_their_key_names_and_defaults` pins the other half of the format: the 56 key names in order, and off macOS every default chord.
 

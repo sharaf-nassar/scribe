@@ -181,69 +181,112 @@ fn action(key: &str, label: &str) -> Control {
     Control::new(key, label, ControlKind::Action)
 }
 
-/// The canonical keybinding action names, in display order — the full set the
-/// old settings keybindings page exposed and that
+/// The keybindings page: its sections in the order shown, and each section's
+/// actions in the order shown.
+///
+/// An action's name is its key under `[keybindings]`, which is also what
 /// [`crate::settings::apply::apply_config_key`] routes under `keybindings.*`.
+/// The page's order is a layout decision and is not the dispatch order of
+/// [`crate::keybindings::Bindings::NAMES`]; that the two name the same actions
+/// is checked by a test.
+pub const KEYBINDING_SECTIONS: &[(&str, &[&str])] = &[
+    (
+        "Tabs",
+        &[
+            "new_tab",
+            "new_claude_tab",
+            "new_claude_resume_tab",
+            "new_codex_tab",
+            "new_codex_resume_tab",
+            "new_pi_tab",
+            "close_tab",
+            "next_tab",
+            "prev_tab",
+            "select_tab_1",
+            "select_tab_2",
+            "select_tab_3",
+            "select_tab_4",
+            "select_tab_5",
+            "select_tab_6",
+            "select_tab_7",
+            "select_tab_8",
+            "select_tab_9",
+        ],
+    ),
+    (
+        "Panes",
+        &[
+            "split_vertical",
+            "split_horizontal",
+            "close_pane",
+            "cycle_pane",
+            "focus_left",
+            "focus_right",
+            "focus_up",
+            "focus_down",
+            "equalize",
+        ],
+    ),
+    (
+        "Workspaces",
+        &[
+            "workspace_split_vertical",
+            "workspace_split_horizontal",
+            "workspace_focus_left",
+            "workspace_focus_right",
+            "workspace_focus_up",
+            "workspace_focus_down",
+        ],
+    ),
+    ("Clipboard", &["copy", "paste"]),
+    (
+        "Navigation",
+        &[
+            "scroll_up",
+            "scroll_down",
+            "scroll_top",
+            "scroll_bottom",
+            "find",
+            "jump_to_failure",
+            "prompt_jump_up",
+            "prompt_jump_down",
+        ],
+    ),
+    (
+        APPLICATION_SECTION,
+        &["zoom_in", "zoom_out", "zoom_reset", "command_palette", "settings", "new_window"],
+    ),
+    (
+        "Terminal editing",
+        &[
+            "word_left",
+            "word_right",
+            "delete_word_backward",
+            "delete_word_backward_ctrl",
+            "delete_word_forward",
+            "line_start",
+            "line_end",
+        ],
+    ),
+];
+
+/// The section for actions that belong to the application as a whole, and the
+/// answer for a name the page does not list.
+const APPLICATION_SECTION: &str = "Application";
+
+/// The canonical keybinding action names, in display order.
 #[must_use]
 pub fn keybinding_actions() -> Vec<&'static str> {
-    vec![
-        "new_tab",
-        "new_claude_tab",
-        "new_claude_resume_tab",
-        "new_codex_tab",
-        "new_codex_resume_tab",
-        "new_pi_tab",
-        "close_tab",
-        "next_tab",
-        "prev_tab",
-        "select_tab_1",
-        "select_tab_2",
-        "select_tab_3",
-        "select_tab_4",
-        "select_tab_5",
-        "select_tab_6",
-        "select_tab_7",
-        "select_tab_8",
-        "select_tab_9",
-        "split_vertical",
-        "split_horizontal",
-        "close_pane",
-        "cycle_pane",
-        "focus_left",
-        "focus_right",
-        "focus_up",
-        "focus_down",
-        "equalize",
-        "workspace_split_vertical",
-        "workspace_split_horizontal",
-        "workspace_focus_left",
-        "workspace_focus_right",
-        "workspace_focus_up",
-        "workspace_focus_down",
-        "copy",
-        "paste",
-        "scroll_up",
-        "scroll_down",
-        "scroll_top",
-        "scroll_bottom",
-        "find",
-        "jump_to_failure",
-        "prompt_jump_up",
-        "prompt_jump_down",
-        "zoom_in",
-        "zoom_out",
-        "zoom_reset",
-        "command_palette",
-        "settings",
-        "new_window",
-        "word_left",
-        "word_right",
-        "delete_word_backward",
-        "delete_word_backward_ctrl",
-        "delete_word_forward",
-        "line_start",
-        "line_end",
-    ]
+    KEYBINDING_SECTIONS.iter().flat_map(|(_, actions)| actions.iter().copied()).collect()
+}
+
+/// The section heading `action` is shown under on the keybindings page.
+#[must_use]
+pub fn keybinding_section(action: &str) -> &'static str {
+    KEYBINDING_SECTIONS
+        .iter()
+        .find_map(|(section, actions)| actions.contains(&action).then_some(*section))
+        .unwrap_or(APPLICATION_SECTION)
 }
 
 /// The AI assistant states surfaced on the AI page, keyed as the apply path
