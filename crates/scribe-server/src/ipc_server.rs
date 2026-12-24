@@ -10573,18 +10573,23 @@ async fn handle_config_reloaded(server: &IpcServerState) {
     }
     apply_image_master_switch(cfg.images_enabled, &sessions);
     crate::github_ci::set_github_ci_enabled(cfg.github_ci.enabled);
-    let github_ci_changed = server.git_ref_watcher.set_enabled(cfg.github_ci.enabled);
-    let github_ci_cwds: Vec<_> = if github_ci_changed && cfg.github_ci.enabled {
+    // What a watcher started by this reload has to be told about, read while
+    // the registry is held; the switch itself happens after it is released.
+    let github_ci_cwds: Vec<_> = if cfg.github_ci.enabled && !server.git_ref_watcher.is_running() {
         sessions.values().filter_map(|session| session.meta.cwd.clone()).collect()
     } else {
         Vec::new()
     };
     let sessions_len = sessions.len();
     drop(sessions);
+    let github_ci_changed =
+        switch_git_ref_watching(&server.git_ref_watcher, cfg.github_ci.enabled).await;
     apply_reload_to_sessions(&server.session_manager, live_sessions, &cfg).await;
 
-    for cwd in github_ci_cwds {
-        observe_git_repository(&server.git_ref_watcher, &cwd);
+    if github_ci_changed {
+        for cwd in github_ci_cwds {
+            observe_git_repository(&server.git_ref_watcher, &cwd);
+        }
     }
 
     for window in changed_windows {
@@ -14376,6 +14381,24 @@ async fn publish_cwd_report(
 /// lock-free setting rather than the watcher's own mutex. The two differ only
 /// when the watcher could not start, and then `watch_cwd` declines on the
 /// blocking pool.
+/// Bring Git ref watching into line with the reloaded setting and say whether
+/// that changed anything. Switching it off stops the watcher's worker and
+/// waits for it, and the worker may be inside a `git` subprocess: that wait
+/// belongs on the blocking pool, and never under the live-session registry,
+/// where it would hold up every session being created or closed.
+async fn switch_git_ref_watching(
+    git_ref_watcher: &Arc<GitRefWatcherControl>,
+    enabled: bool,
+) -> bool {
+    let git_ref_watcher = Arc::clone(git_ref_watcher);
+    tokio::task::spawn_blocking(move || git_ref_watcher.set_enabled(enabled)).await.unwrap_or_else(
+        |error| {
+            warn!(%error, "switching Git ref watching did not finish");
+            false
+        },
+    )
+}
+
 fn observe_git_repository(git_ref_watcher: &Arc<GitRefWatcherControl>, cwd: &Path) {
     if !crate::github_ci::github_ci_enabled() {
         return;
