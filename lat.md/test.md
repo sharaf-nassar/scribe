@@ -6547,6 +6547,12 @@ Confirms a config carrying every removed appearance key deserializes without err
 
 The test parses the removed-keys TOML into , asserts the live appearance fields (font, font size, theme) parsed correctly, then resolves the full  snapshot and checks the theme, derived chrome colors, and parsed bindings all populate — proving the removed keys are inert and never reach the paint path.
 
+### AI hook setup runs once per installed version
+
+On macOS the client's startup is the only thing that runs the Claude and Codex setup scripts, and it now runs each once for every installed version as well as when the registration has gone missing.
+
+The decision and the stamp that records a successful run are platform-neutral ([[crates/scribe-client/src/hook_setup.rs#setup_is_due]], [[crates/scribe-client/src/hook_setup.rs#repair_if_due]]) so they are tested on every platform. A new version, or the same version from a moved bundle, makes setup due with the registration intact, which is the case the hand-kept check could not see; the same build with its registration intact does not. A run is recorded only when it succeeded, so one version runs once and a failed run is tried again at the next launch; with no state directory to keep a stamp in, only a missing registration runs the setup.
+
 ### A config that cannot be read fails closed
 
 A client given a load error starts on its fail-closed settings, says so once, and returns to the user's settings at the first good load.
