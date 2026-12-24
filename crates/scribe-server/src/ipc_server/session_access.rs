@@ -112,8 +112,11 @@ pub(super) async fn notify_desktop_window(server: &IpcServerState, window_id: su
 /// Send the window's inventory to this connection alone, if it opted in.
 ///
 /// For a frame the connection itself caused: a peer that floods stale input
-/// fills its own output queue and not the other participants'.
+/// fills its own output queue and not the other participants'. Whether it is
+/// still in the window is asked once its turn has come: a connection displaced
+/// while it waited is owed nothing more about the window it lost.
 pub(super) async fn send_inventory(context: &super::ClientDispatchContext<'_>) {
+    let _order = context.server.remote_control.inventory_order.lock().await;
     let supported = context
         .server
         .window_shares
@@ -125,7 +128,6 @@ pub(super) async fn send_inventory(context: &super::ClientDispatchContext<'_>) {
             participant.session_controls == super::SessionControlSupport::Supported
         });
     if supported {
-        let _order = context.server.remote_control.inventory_order.lock().await;
         let message = inventory(context.server, context.window_id).await;
         super::send_message(context.writer, &message).await;
     }
