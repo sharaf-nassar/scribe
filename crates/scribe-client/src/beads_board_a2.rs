@@ -543,6 +543,76 @@ pub(crate) fn queue_items(
     }
 }
 
+/// [`queue_items`]'s mutable twin, for the optimistic drop that moves a card
+/// between two queues before the server's own snapshot lands.
+pub(crate) fn queue_items_mut(
+    snapshot: &mut BeadsBoardSnapshot,
+    queue: BeadsIssueQueue,
+) -> &mut Vec<BeadsBoardItem> {
+    match queue {
+        BeadsIssueQueue::Backlog => &mut snapshot.backlog,
+        BeadsIssueQueue::Ready => &mut snapshot.ready,
+        BeadsIssueQueue::InProgress => &mut snapshot.in_progress,
+        BeadsIssueQueue::Blocked => &mut snapshot.blocked,
+        BeadsIssueQueue::Done => &mut snapshot.done,
+    }
+}
+
+/// The count one queue's head shows, which can exceed the rows the snapshot
+/// carries for it.
+pub(crate) fn queue_total_mut(
+    snapshot: &mut BeadsBoardSnapshot,
+    queue: BeadsIssueQueue,
+) -> &mut u32 {
+    match queue {
+        BeadsIssueQueue::Backlog => &mut snapshot.backlog_total,
+        BeadsIssueQueue::Ready => &mut snapshot.ready_total,
+        BeadsIssueQueue::InProgress => &mut snapshot.in_progress_total,
+        BeadsIssueQueue::Blocked => &mut snapshot.blocked_total,
+        BeadsIssueQueue::Done => &mut snapshot.done_total,
+    }
+}
+
+/// The five queues in rail order, left to right.
+///
+/// Every loop over "each lane" and every step to a neighbouring lane walks
+/// this, so the order is written once. [`queue_position`] is its inverse.
+pub(crate) const QUEUES: [BeadsIssueQueue; 5] = [
+    BeadsIssueQueue::Backlog,
+    BeadsIssueQueue::Ready,
+    BeadsIssueQueue::InProgress,
+    BeadsIssueQueue::Blocked,
+    BeadsIssueQueue::Done,
+];
+
+/// `queue`'s place in [`QUEUES`], counted from Backlog at zero.
+///
+/// An exhaustive match rather than a search of the array, so a new queue is
+/// a compile error here before it can be missing from the rail.
+pub(crate) const fn queue_position(queue: BeadsIssueQueue) -> usize {
+    match queue {
+        BeadsIssueQueue::Backlog => 0,
+        BeadsIssueQueue::Ready => 1,
+        BeadsIssueQueue::InProgress => 2,
+        BeadsIssueQueue::Blocked => 3,
+        BeadsIssueQueue::Done => 4,
+    }
+}
+
+/// The card `issue_id` names and the queue holding it, if this snapshot
+/// carries it at all.
+pub(crate) fn find_card<'a>(
+    snapshot: &'a BeadsBoardSnapshot,
+    issue_id: &str,
+) -> Option<(BeadsIssueQueue, &'a BeadsBoardItem)> {
+    QUEUES.into_iter().find_map(|queue| {
+        queue_items(snapshot, queue)
+            .iter()
+            .find(|card| card.id == issue_id)
+            .map(|card| (queue, card))
+    })
+}
+
 /// A lane's shared epic (A2-S8): `Some` only when every item shares one
 /// parent-epic id, keyed by id (the stable identity) with the already-shared
 /// display name returned. Considers every item this snapshot carries for the
@@ -1036,6 +1106,13 @@ mod tests {
         let fixed = LANES_PADDING_LEFT + LANES_PADDING_RIGHT + RAIL_GAPS + TAB_W * 2.0;
         let pool = 1200.0 - fixed - widths.backlog - widths.ready;
         assert!(close(widths.in_progress, pool));
+    }
+
+    #[test]
+    fn queues_are_listed_in_rail_position_order() {
+        for (position, queue) in QUEUES.into_iter().enumerate() {
+            assert_eq!(queue_position(queue), position, "{queue:?}");
+        }
     }
 
     #[test]

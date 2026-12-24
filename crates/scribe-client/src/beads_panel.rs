@@ -16,14 +16,13 @@ use gpui::{
 };
 use scribe_common::ids::WorkspaceId;
 use scribe_common::protocol::{
-    BeadsBoardItem, BeadsBoardSnapshot, BeadsBoardState, BeadsIssueComment, BeadsIssueDetail,
-    BeadsIssueQueue, BeadsIssueQueueBasis, BeadsIssueWrite, BeadsIssueWriteGuards,
-    BeadsIssueWriteResult,
+    BeadsBoardItem, BeadsBoardState, BeadsIssueComment, BeadsIssueDetail, BeadsIssueQueue,
+    BeadsIssueQueueBasis, BeadsIssueWrite, BeadsIssueWriteGuards, BeadsIssueWriteResult,
 };
 
 use crate::animation::AnimationSettings;
-use crate::beads_board::{BeadsBoardColors, CardDragState, card_drop_verb};
-use crate::beads_board_a2::queue_name;
+use crate::beads_board::{BeadsBoardColors, CardDragState, card_drop_verb, state_snapshot};
+use crate::beads_board_a2::{count_to_f32, find_card, queue_name, queue_position};
 use crate::fonts::TERMINAL_FONT_FAMILY;
 use crate::layout::Rect;
 use crate::settings::window::{utf8_range_to_utf16, utf16_range_to_utf8};
@@ -223,7 +222,7 @@ struct PanelOpenFrame {
 }
 
 /// Place a panel below its board, centered inside its workspace region.
-pub fn panel_geometry(region: Rect, board: Rect, _lane: u8) -> Option<PanelGeometry> {
+pub fn panel_geometry(region: Rect, board: Rect, _lane: BeadsIssueQueue) -> Option<PanelGeometry> {
     let width = PANEL_WIDTH.min(region.width - PANEL_MARGIN * 2.0);
     if width < PANEL_MIN_WIDTH {
         return None;
@@ -241,19 +240,24 @@ pub fn panel_geometry(region: Rect, board: Rect, _lane: u8) -> Option<PanelGeome
     })
 }
 
-pub fn panel_layout(region: Rect, board: Rect, lane: u8, scale: f32) -> Option<PanelLayout> {
+pub fn panel_layout(
+    region: Rect,
+    board: Rect,
+    lane: BeadsIssueQueue,
+    scale: f32,
+) -> Option<PanelLayout> {
     panel_geometry(region, board, lane).map(|geometry| PanelLayout { geometry, scale })
 }
 
 fn panel_open_frame(
     geometry: PanelGeometry,
     board: Rect,
-    lane: u8,
+    lane: BeadsIssueQueue,
     progress: f32,
 ) -> PanelOpenFrame {
     let progress = progress.clamp(0.0, 1.0);
     let lane_width = (board.width - 16.0) / 5.0;
-    let lane_center = board.x + 8.0 + (f32::from(lane) + 0.5) * lane_width;
+    let lane_center = board.x + 8.0 + (count_to_f32(queue_position(lane)) + 0.5) * lane_width;
     let start_width = (lane_width - 16.0).clamp(1.0, geometry.width);
     let start_x = (lane_center - start_width / 2.0)
         .clamp(geometry.x, geometry.x + geometry.width - start_width);
@@ -272,7 +276,7 @@ fn panel_open_animation(settings: AnimationSettings) -> Animation {
 #[derive(Debug, Clone, PartialEq)]
 pub struct BeadsPanel {
     pub card: BeadsBoardItem,
-    pub lane: u8,
+    pub lane: BeadsIssueQueue,
     pub detail: Option<Box<BeadsIssueDetail>>,
 }
 
@@ -500,16 +504,14 @@ fn reason_sentence(reason: &str) -> Option<String> {
     Some(sentence)
 }
 
-const LANE_NAMES: [&str; 5] = ["Backlog", "Ready", "In progress", "Blocked", "Done"];
-
 /// Why the tracker filed a dropped card somewhere other than its target.
-fn placement_reason(lane: u8) -> &'static str {
+fn placement_reason(lane: BeadsIssueQueue) -> &'static str {
     match lane {
-        0 => "Beads doesn’t list it as ready yet.",
-        1 => "Nothing blocks it, so Beads lists it as ready.",
-        2 => "Its status is in progress.",
-        3 => "Another issue is blocking it.",
-        _ => "Its status is closed.",
+        BeadsIssueQueue::Backlog => "Beads doesn’t list it as ready yet.",
+        BeadsIssueQueue::Ready => "Nothing blocks it, so Beads lists it as ready.",
+        BeadsIssueQueue::InProgress => "Its status is in progress.",
+        BeadsIssueQueue::Blocked => "Another issue is blocking it.",
+        BeadsIssueQueue::Done => "Its status is closed.",
     }
 }
 
@@ -1252,7 +1254,7 @@ impl BeadsPanels {
         self.write_enabled
     }
 
-    pub fn open(&mut self, workspace_id: WorkspaceId, card: BeadsBoardItem, lane: u8) {
+    pub fn open(&mut self, workspace_id: WorkspaceId, card: BeadsBoardItem, lane: BeadsIssueQueue) {
         if !self.detail_enabled {
             return;
         }
@@ -1287,7 +1289,7 @@ impl BeadsPanels {
             self.pick_rows.remove(&workspace_id);
             let Some(panel) = self.open.get_mut(&workspace_id) else { return };
             panel.card = card_from_detail(&detail);
-            panel.lane = queue_lane(detail.queue);
+            panel.lane = detail.queue;
             panel.detail = Some(detail);
             return;
         }
@@ -1301,7 +1303,7 @@ impl BeadsPanels {
         };
         self.pick_rows.remove(&workspace_id);
         let Some(panel) = self.open.get_mut(&workspace_id) else { return };
-        panel.lane = queue_lane(detail.queue);
+        panel.lane = detail.queue;
         panel.detail = Some(detail);
     }
 
@@ -1448,9 +1450,11 @@ impl BeadsPanels {
         let guards = detail.map_or_else(
             || BeadsIssueWriteGuards {
                 if_status: match drag.source_lane {
-                    1 => Some("open".into()),
-                    2 => Some("in_progress".into()),
-                    _ => None,
+                    BeadsIssueQueue::Ready => Some("open".into()),
+                    BeadsIssueQueue::InProgress => Some("in_progress".into()),
+                    BeadsIssueQueue::Backlog | BeadsIssueQueue::Blocked | BeadsIssueQueue::Done => {
+                        None
+                    }
                 },
                 if_assignee: None,
             },
@@ -1509,8 +1513,13 @@ impl BeadsPanels {
         );
     }
 
-    pub fn classifier_won(&mut self, workspace_id: WorkspaceId, card: &BeadsBoardItem, lane: u8) {
-        let lane_name = LANE_NAMES.get(usize::from(lane)).copied().unwrap_or("another lane");
+    pub fn classifier_won(
+        &mut self,
+        workspace_id: WorkspaceId,
+        card: &BeadsBoardItem,
+        lane: BeadsIssueQueue,
+    ) {
+        let lane_name = queue_name(lane);
         self.notices.insert(
             workspace_id,
             PanelNotice::at(
@@ -1852,9 +1861,9 @@ impl BeadsPanels {
         }
         let reconciled = matches!(state, BeadsBoardState::Ready { .. })
             && self.reconcile_snapshot(workspace_id, true);
-        let Some(snapshot) = board_snapshot(state) else { return false };
+        let Some(snapshot) = state_snapshot(state) else { return false };
         let Some(panel) = self.open.get_mut(&workspace_id) else { return reconciled };
-        let Some((lane, card)) = snapshot_card(snapshot, &panel.card.id) else { return reconciled };
+        let Some((lane, card)) = find_card(snapshot, &panel.card.id) else { return reconciled };
         let changed = panel.lane != lane || panel.card != *card;
         if changed {
             panel.lane = lane;
@@ -1890,41 +1899,6 @@ impl BeadsPanels {
         self.pending_requests.push_back((workspace_id, issue_id.to_owned()));
         true
     }
-}
-
-fn queue_lane(queue: BeadsIssueQueue) -> u8 {
-    match queue {
-        BeadsIssueQueue::Backlog => 0,
-        BeadsIssueQueue::Ready => 1,
-        BeadsIssueQueue::InProgress => 2,
-        BeadsIssueQueue::Blocked => 3,
-        BeadsIssueQueue::Done => 4,
-    }
-}
-
-fn board_snapshot(state: &BeadsBoardState) -> Option<&BeadsBoardSnapshot> {
-    match state {
-        BeadsBoardState::Loading { cached } => cached.as_ref(),
-        BeadsBoardState::Ready { snapshot, .. } => Some(snapshot),
-        BeadsBoardState::NotDetected | BeadsBoardState::Unavailable { .. } => None,
-    }
-}
-
-pub(crate) fn snapshot_card<'a>(
-    snapshot: &'a BeadsBoardSnapshot,
-    issue_id: &str,
-) -> Option<(u8, &'a BeadsBoardItem)> {
-    [
-        (0, snapshot.backlog.as_slice()),
-        (1, snapshot.ready.as_slice()),
-        (2, snapshot.in_progress.as_slice()),
-        (3, snapshot.blocked.as_slice()),
-        (4, snapshot.done.as_slice()),
-    ]
-    .into_iter()
-    .find_map(|(lane, cards)| {
-        cards.iter().find(|card| card.id == issue_id).map(|card| (lane, card))
-    })
 }
 
 fn card_from_detail(detail: &BeadsIssueDetail) -> BeadsBoardItem {
@@ -3774,6 +3748,7 @@ mod tests {
 
     use crate::animation::AnimationSettings;
     use crate::beads_board::{BODY_CONTRAST, contrast};
+    use crate::beads_board_a2::QUEUES;
     use crate::layout::Rect;
 
     use super::*;
@@ -3844,15 +3819,14 @@ mod tests {
         }
     }
 
-    fn board_with(item: BeadsBoardItem, lane: u8) -> BeadsBoardState {
+    fn board_with(item: BeadsBoardItem, lane: BeadsIssueQueue) -> BeadsBoardState {
         let mut snapshot = BeadsBoardSnapshot::default();
         match lane {
-            0 => snapshot.backlog.push(item),
-            1 => snapshot.ready.push(item),
-            2 => snapshot.in_progress.push(item),
-            3 => snapshot.blocked.push(item),
-            4 => snapshot.done.push(item),
-            _ => panic!("invalid fixture lane"),
+            BeadsIssueQueue::Backlog => snapshot.backlog.push(item),
+            BeadsIssueQueue::Ready => snapshot.ready.push(item),
+            BeadsIssueQueue::InProgress => snapshot.in_progress.push(item),
+            BeadsIssueQueue::Blocked => snapshot.blocked.push(item),
+            BeadsIssueQueue::Done => snapshot.done.push(item),
         }
         BeadsBoardState::Ready { snapshot, stale: false, refresh_error: None }
     }
@@ -3864,7 +3838,7 @@ mod tests {
         let mut panels = BeadsPanels::default();
         panels.set_enabled(true);
         panels.set_write_enabled(true);
-        panels.open(workspace, item(), 1);
+        panels.open(workspace, item(), BeadsIssueQueue::Ready);
         assert_eq!(panels.take_request(), Some((workspace, issue_id.clone())));
         panels.update(workspace, &issue_id, Some(Box::new(issue)));
         (workspace, panels)
@@ -3886,7 +3860,10 @@ mod tests {
             .expect("loaded issue detail")
     }
 
-    fn card_drop(source_lane: u8, target_lane: u8) -> crate::beads_board::CardDragState {
+    fn card_drop(
+        source_lane: BeadsIssueQueue,
+        target_lane: BeadsIssueQueue,
+    ) -> crate::beads_board::CardDragState {
         crate::beads_board::CardDragState {
             workspace_id: WorkspaceId::new(),
             source: item(),
@@ -3924,14 +3901,14 @@ mod tests {
         let board = Rect { x: 100.0, y: 40.0, width: 800.0, height: 178.0 };
 
         assert_eq!(
-            panel_geometry(region, board, 4),
+            panel_geometry(region, board, BeadsIssueQueue::Done),
             Some(PanelGeometry { x: 220.0, y: 222.0, width: 560.0, max_height: 406.0 })
         );
         assert_eq!(
             panel_geometry(
                 Rect { x: 0.0, y: 0.0, width: 420.0, height: 600.0 },
                 Rect { x: 0.0, y: 0.0, width: 420.0, height: 178.0 },
-                0,
+                BeadsIssueQueue::Backlog,
             ),
             None
         );
@@ -3944,7 +3921,7 @@ mod tests {
                 "full window",
                 Rect { x: 0.0, y: 0.0, width: 1310.0, height: 871.0 },
                 Rect { x: 0.0, y: 0.0, width: 1310.0, height: 197.0 },
-                4,
+                BeadsIssueQueue::Done,
                 1.0,
                 375.0,
                 655.0,
@@ -3953,7 +3930,7 @@ mod tests {
                 "right active split at 0.8x",
                 Rect { x: 655.0, y: 0.0, width: 655.0, height: 871.0 },
                 Rect { x: 655.0, y: 0.0, width: 655.0, height: 197.0 },
-                4,
+                BeadsIssueQueue::Done,
                 0.8,
                 702.5,
                 982.5,
@@ -3962,7 +3939,7 @@ mod tests {
                 "resized active region at 1.6x",
                 Rect { x: 200.0, y: 0.0, width: 960.0, height: 871.0 },
                 Rect { x: 200.0, y: 0.0, width: 960.0, height: 197.0 },
-                4,
+                BeadsIssueQueue::Done,
                 1.6,
                 400.0,
                 680.0,
@@ -4001,7 +3978,7 @@ mod tests {
             (
                 "minimum board at 0.8x",
                 Rect { x: 10.0, y: 20.0, width: 800.0, height: 79.8 },
-                0,
+                BeadsIssueQueue::Backlog,
                 0.8,
                 PanelLayout {
                     geometry: PanelGeometry { x: 130.0, y: 103.8, width: 560.0, max_height: 420.0 },
@@ -4011,7 +3988,7 @@ mod tests {
             (
                 "maximum board at 1.6x",
                 Rect { x: 10.0, y: 20.0, width: 800.0, height: 520.0 },
-                4,
+                BeadsIssueQueue::Done,
                 1.6,
                 PanelLayout {
                     geometry: PanelGeometry { x: 130.0, y: 544.0, width: 560.0, max_height: 64.0 },
@@ -4025,17 +4002,22 @@ mod tests {
         }
         let too_narrow = Rect { width: 423.0, ..region };
         let too_narrow_board = Rect { height: 197.0, ..too_narrow };
-        assert!(panel_layout(too_narrow, too_narrow_board, 0, 1.0).is_none());
+        assert!(
+            panel_layout(too_narrow, too_narrow_board, BeadsIssueQueue::Backlog, 1.0).is_none()
+        );
         let floor = Rect { width: 424.0, ..region };
         let floor_board = Rect { height: 197.0, ..floor };
-        let width =
-            panel_layout(floor, floor_board, 0, 1.0).expect("400px panel floor").geometry.width;
+        let width = panel_layout(floor, floor_board, BeadsIssueQueue::Backlog, 1.0)
+            .expect("400px panel floor")
+            .geometry
+            .width;
         assert!((width - 400.0).abs() < f32::EPSILON);
 
         let narrow = Rect { width: crate::beads_board_a2::MIN_BOARD_W, ..region };
         for (height, scale) in [(116.0, 0.8_f32), (116.0, 1.6), (520.0, 1.6)] {
             let board = Rect { height, ..narrow };
-            let layout = panel_layout(narrow, board, 4, scale).expect("narrow panel layout");
+            let layout = panel_layout(narrow, board, BeadsIssueQueue::Done, scale)
+                .expect("narrow panel layout");
             assert!(layout.geometry.x >= narrow.x);
             assert!(layout.geometry.x + layout.geometry.width <= narrow.x + narrow.width);
             assert!(layout.geometry.y >= board.y + board.height);
@@ -4047,8 +4029,8 @@ mod tests {
     fn open_animation_finishes_at_the_asserted_layout_after_120ms() {
         let geometry = PanelGeometry { x: 22.0, y: 221.0, width: 560.0, max_height: 420.0 };
         let board = Rect { x: 10.0, y: 20.0, width: 800.0, height: 197.0 };
-        let start = panel_open_frame(geometry, board, 0, 0.0);
-        let end = panel_open_frame(geometry, board, 0, 1.0);
+        let start = panel_open_frame(geometry, board, BeadsIssueQueue::Backlog, 0.0);
+        let end = panel_open_frame(geometry, board, BeadsIssueQueue::Backlog, 1.0);
         let animation = panel_open_animation(AnimationSettings::resolve_with_env(true, None));
 
         assert!(start.width < geometry.width);
@@ -4063,7 +4045,7 @@ mod tests {
         let workspace = WorkspaceId::new();
         let mut panels = BeadsPanels::default();
         panels.set_enabled(true);
-        panels.open(workspace, item(), 1);
+        panels.open(workspace, item(), BeadsIssueQueue::Ready);
 
         let panel = panels.visible(workspace).expect("loading panel");
         assert_eq!(panel.title(), "Render the read-only detail panel");
@@ -4078,20 +4060,20 @@ mod tests {
         let right = WorkspaceId::new();
         let mut panels = BeadsPanels::default();
         panels.set_enabled(true);
-        panels.open(left, item(), 0);
+        panels.open(left, item(), BeadsIssueQueue::Backlog);
         let mut right_item = item();
         right_item.id = "scribe-right".into();
-        panels.open(right, right_item.clone(), 4);
+        panels.open(right, right_item.clone(), BeadsIssueQueue::Done);
 
         let mut left_detail = detail();
         left_detail.queue = BeadsIssueQueue::InProgress;
         panels.update(left, "scribe-5wh1.4", Some(Box::new(left_detail)));
-        assert_eq!(panels.visible(left).map(|panel| panel.lane), Some(2));
-        assert_eq!(panels.visible(right).map(|panel| panel.lane), Some(4));
+        assert_eq!(panels.visible(left).map(|panel| panel.lane), Some(BeadsIssueQueue::InProgress));
+        assert_eq!(panels.visible(right).map(|panel| panel.lane), Some(BeadsIssueQueue::Done));
 
-        assert!(panels.sync_board(right, &board_with(right_item, 1)));
-        assert_eq!(panels.visible(left).map(|panel| panel.lane), Some(2));
-        assert_eq!(panels.visible(right).map(|panel| panel.lane), Some(1));
+        assert!(panels.sync_board(right, &board_with(right_item, BeadsIssueQueue::Ready)));
+        assert_eq!(panels.visible(left).map(|panel| panel.lane), Some(BeadsIssueQueue::InProgress));
+        assert_eq!(panels.visible(right).map(|panel| panel.lane), Some(BeadsIssueQueue::Ready));
         assert!(panels.dismiss(left));
         assert!(panels.visible(right).is_some());
     }
@@ -4102,8 +4084,8 @@ mod tests {
         let missing_project = WorkspaceId::new();
         let mut panels = BeadsPanels::default();
         panels.set_enabled(true);
-        panels.open(vanished, item(), 0);
-        panels.open(missing_project, item(), 1);
+        panels.open(vanished, item(), BeadsIssueQueue::Backlog);
+        panels.open(missing_project, item(), BeadsIssueQueue::Ready);
 
         panels.update(vanished, "scribe-5wh1.4", None);
         assert!(panels.visible(vanished).is_none());
@@ -4132,7 +4114,7 @@ mod tests {
         let other = WorkspaceId::new();
         let mut panels = BeadsPanels::default();
         panels.set_enabled(true);
-        panels.open(workspace, item(), 1);
+        panels.open(workspace, item(), BeadsIssueQueue::Ready);
 
         assert_eq!(panels.take_request(), Some((workspace, "scribe-5wh1.4".into())));
         panels.update(other, "scribe-5wh1.4", Some(Box::new(detail())));
@@ -4148,7 +4130,7 @@ mod tests {
         let workspace = WorkspaceId::new();
         let mut panels = BeadsPanels::default();
         panels.set_enabled(true);
-        panels.open(workspace, item(), 1);
+        panels.open(workspace, item(), BeadsIssueQueue::Ready);
         panels.update(workspace, "scribe-5wh1.4", Some(Box::new(detail())));
 
         assert!(panels.copy_issue_id(workspace));
@@ -4162,7 +4144,7 @@ mod tests {
         let other = WorkspaceId::new();
         let mut panels = BeadsPanels::default();
         panels.set_enabled(true);
-        panels.open(workspace, item(), 1);
+        panels.open(workspace, item(), BeadsIssueQueue::Ready);
         assert_eq!(panels.take_request(), Some((workspace, "scribe-5wh1.4".into())));
         panels.update(workspace, "scribe-5wh1.4", Some(Box::new(full_detail())));
 
@@ -4189,7 +4171,7 @@ mod tests {
         let panel = panels.visible(workspace).expect("matching reply swaps the panel");
         assert_eq!(panel.card.id, "next-1");
         assert_eq!(panel.card.title, "Dependent work");
-        assert_eq!(panel.lane, 3);
+        assert_eq!(panel.lane, BeadsIssueQueue::Blocked);
         assert_eq!(panel.detail.as_deref().map(|detail| detail.id.as_str()), Some("next-1"));
     }
 
@@ -4198,7 +4180,7 @@ mod tests {
         let workspace = WorkspaceId::new();
         let mut panels = BeadsPanels::default();
         panels.set_enabled(true);
-        panels.open(workspace, item(), 1);
+        panels.open(workspace, item(), BeadsIssueQueue::Ready);
         assert_eq!(panels.take_request(), Some((workspace, "scribe-5wh1.4".into())));
 
         // Retarget before the first request has been answered, so both are
@@ -4226,7 +4208,7 @@ mod tests {
         let workspace = WorkspaceId::new();
         let mut panels = BeadsPanels::default();
         panels.set_enabled(true);
-        panels.open(workspace, item(), 1);
+        panels.open(workspace, item(), BeadsIssueQueue::Ready);
         panels.update(workspace, "scribe-5wh1.4", Some(Box::new(full_detail())));
         assert_eq!(panels.take_request(), Some((workspace, "scribe-5wh1.4".into())));
 
@@ -4247,7 +4229,7 @@ mod tests {
         assert!(!panels.navigate_to_issue(workspace, "flow-node-2"), "no panel to retarget");
         assert_eq!(panels.take_request(), None);
 
-        panels.open(workspace, item(), 1);
+        panels.open(workspace, item(), BeadsIssueQueue::Ready);
         assert_eq!(panels.take_request(), Some((workspace, "scribe-5wh1.4".into())));
         panels.set_enabled(false);
         assert!(!panels.navigate_to_issue(workspace, "flow-node-2"));
@@ -4259,7 +4241,7 @@ mod tests {
         let workspace = WorkspaceId::new();
         let mut panels = BeadsPanels::default();
         panels.set_enabled(true);
-        panels.open(workspace, item(), 1);
+        panels.open(workspace, item(), BeadsIssueQueue::Ready);
         panels.update(workspace, "scribe-5wh1.4", Some(Box::new(full_detail())));
 
         assert!(panels.navigate_to_dependent(workspace, "next-1"));
@@ -4279,7 +4261,7 @@ mod tests {
         let mut panels = BeadsPanels::default();
 
         panels.set_enabled(false);
-        panels.open(workspace, item(), 1);
+        panels.open(workspace, item(), BeadsIssueQueue::Ready);
 
         assert!(panels.visible(workspace).is_none());
         assert_eq!(panels.take_request(), None);
@@ -4746,7 +4728,7 @@ mod tests {
             "an unknown outcome is a warning, not a failure"
         );
         assert!(!panels.claim(workspace), "unknown timeout result blocks another write");
-        panels.sync_board(workspace, &board_with(item(), 1));
+        panels.sync_board(workspace, &board_with(item(), BeadsIssueQueue::Ready));
         assert!(panels.claim(workspace), "authoritative board releases the timeout fence");
 
         let (server_workspace, mut server_panels) = loaded_writable_panels(detail());
@@ -4764,7 +4746,7 @@ mod tests {
         assert_eq!(server_panels.take_board_refresh(), Some(server_workspace));
         assert_eq!(server_panels.take_request(), Some((server_workspace, "scribe-5wh1.4".into())));
         assert!(!server_panels.claim(server_workspace));
-        server_panels.sync_board(server_workspace, &board_with(item(), 1));
+        server_panels.sync_board(server_workspace, &board_with(item(), BeadsIssueQueue::Ready));
         assert!(server_panels.claim(server_workspace));
     }
 
@@ -4817,7 +4799,7 @@ mod tests {
         panels.reconnected();
         assert_eq!(panels.take_board_refresh(), Some(workspace));
 
-        let snapshot = board_with(item(), 1);
+        let snapshot = board_with(item(), BeadsIssueQueue::Ready);
         panels.sync_board(workspace, &snapshot);
         assert_eq!(panels.take_request(), Some((workspace, "scribe-5wh1.4".into())));
         assert!(panels.claim(workspace), "first snapshot releases the unknown write outcome");
@@ -4828,13 +4810,15 @@ mod tests {
 
     #[test]
     fn card_drop_queue_carries_shared_verbs_and_guards() {
-        for source_lane in 0..=2 {
+        for source_lane in
+            [BeadsIssueQueue::Backlog, BeadsIssueQueue::Ready, BeadsIssueQueue::InProgress]
+        {
             let source_status = match source_lane {
-                1 => Some("open"),
-                2 => Some("in_progress"),
+                BeadsIssueQueue::Ready => Some("open"),
+                BeadsIssueQueue::InProgress => Some("in_progress"),
                 _ => None,
             };
-            for target_lane in 0..=4 {
+            for target_lane in QUEUES {
                 let drag = card_drop(source_lane, target_lane);
                 let mut panels = BeadsPanels::default();
                 panels.set_enabled(true);
@@ -4844,7 +4828,7 @@ mod tests {
                 assert_eq!(
                     panels.queue_card_drop(&drag),
                     expected.is_some(),
-                    "source {source_lane} -> target {target_lane} acceptance"
+                    "source {source_lane:?} -> target {target_lane:?} acceptance"
                 );
                 let write = panels.take_write();
                 assert_eq!(write.as_ref().map(|write| &write.verb), expected.as_ref());
@@ -4874,9 +4858,9 @@ mod tests {
         let drag = crate::beads_board::CardDragState {
             workspace_id: workspace,
             source: item(),
-            source_lane: 1,
+            source_lane: BeadsIssueQueue::Ready,
             pointer: crate::beads_board::CardDragPoint { x: 0.0, y: 0.0 },
-            hovered_lane: Some(2),
+            hovered_lane: Some(BeadsIssueQueue::InProgress),
         };
 
         assert!(panels.queue_card_drop(&drag));
@@ -4888,7 +4872,7 @@ mod tests {
 
     #[test]
     fn card_drop_queue_honors_in_flight_and_reconnect_fences() {
-        let mut first = card_drop(1, 2);
+        let mut first = card_drop(BeadsIssueQueue::Ready, BeadsIssueQueue::InProgress);
         let workspace = first.workspace_id;
         let mut panels = BeadsPanels::default();
         panels.set_enabled(true);
@@ -4901,7 +4885,7 @@ mod tests {
         panels.reconnected();
         first.source.id = "scribe-5wh1.5".into();
         assert!(!panels.queue_card_drop(&first), "workspace is awaiting a snapshot");
-        panels.sync_board(workspace, &board_with(item(), 1));
+        panels.sync_board(workspace, &board_with(item(), BeadsIssueQueue::Ready));
         assert!(panels.queue_card_drop(&first), "authoritative snapshot releases the fence");
     }
 
@@ -4910,7 +4894,7 @@ mod tests {
         let workspace = WorkspaceId::new();
         let mut panels = BeadsPanels::default();
 
-        panels.classifier_won(workspace, &item(), 3);
+        panels.classifier_won(workspace, &item(), BeadsIssueQueue::Blocked);
 
         let notice = panels.active_notice(workspace);
         assert_eq!(
@@ -5134,7 +5118,7 @@ mod tests {
         let mut panels = BeadsPanels::default();
         panels.set_enabled(true);
         panels.set_write_enabled(false);
-        panels.open(workspace, item(), 1);
+        panels.open(workspace, item(), BeadsIssueQueue::Ready);
         panels.take_request();
         panels.update(workspace, "scribe-5wh1.4", Some(Box::new(detail())));
         assert!(!panels.write_status(workspace, "closed"));
@@ -5869,7 +5853,7 @@ mod panel_cache_tests {
                 parent_epic_id: None,
                 updated_at: String::new(),
             },
-            lane: 1,
+            lane: BeadsIssueQueue::Ready,
             detail: None,
         }
     }
