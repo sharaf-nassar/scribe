@@ -758,6 +758,7 @@ e2e-all-visual: (_ensure-e2e-image "visual")
         'visual/clipboard-osc52.sh|e2e-visual-clipboard'
         'visual/codex-reattach-size.sh|e2e-visual-codex-reattach'
         'visual/codex-targeted-resume.sh|e2e-visual-codex-targeted-resume'
+        'visual/cold-restart-active-tab.sh|e2e-visual'
         'visual/cold-restart.sh|e2e-visual-cold-restart'
         'visual/color-emoji.sh|e2e-visual-shared'
         'visual/config-fail-closed.sh|e2e-visual'
