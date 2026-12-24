@@ -59,6 +59,7 @@ use scribe_client::terminal_image_scene::{
 };
 use scribe_client::url_detect::{PaneUrlCache, SpanKind};
 use scribe_client::vi_mode::{self, ViMotion};
+use scribe_client::viewport::{LiveRows, ViewportMap};
 use vte::ansi::{Color, CursorShape as TerminalCursorShape, Handler as _};
 
 use crate::session_lifecycle::PromptAnchor;
@@ -179,12 +180,49 @@ pub struct CursorPlacement {
     pub col: usize,
     /// Grid width in columns.
     pub columns: u16,
-    /// Rows in the live screen.
-    pub screen_lines: usize,
-    /// Rows the viewport is scrolled up into scrollback (0 at the bottom).
-    pub display_offset: usize,
-    /// Absolute scrollback row of the topmost visible line.
-    pub viewport_top_abs_row: usize,
+    /// The viewport rows that show the live screen: all of them at the live
+    /// bottom, the split-scroll pin while it is up, and `None` while plain
+    /// scrollback hides the live screen.
+    pub live: Option<LiveSpan>,
+}
+
+/// A run of viewport rows that shows live lines, in the absolute-row space an
+/// IME composition anchors in.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct LiveSpan {
+    /// Viewport row of the first live row.
+    pub first_row: usize,
+    /// Absolute scrollback row that row shows.
+    pub top_abs_row: usize,
+    /// How many rows the run holds.
+    pub rows: usize,
+}
+
+impl LiveSpan {
+    /// Place `live` in absolute rows, given `history` rows of scrollback.
+    ///
+    /// On a nearly empty screen the pin can reach above the oldest line. Those
+    /// leading rows show no line of their own, so the span starts below them.
+    fn new(live: LiveRows, history: usize) -> Self {
+        let above = usize::try_from(live.first_line.unsigned_abs()).unwrap_or(usize::MAX);
+        if live.first_line >= 0 {
+            let top_abs_row = history.saturating_add(above);
+            return Self { first_row: live.first_row, top_abs_row, rows: live.rows };
+        }
+        let skipped = above.saturating_sub(history);
+        Self {
+            first_row: live.first_row.saturating_add(skipped),
+            top_abs_row: history.saturating_sub(above),
+            rows: live.rows.saturating_sub(skipped),
+        }
+    }
+
+    /// The viewport row that shows absolute row `abs_row`, if this run does.
+    #[must_use]
+    pub fn row_of(&self, abs_row: usize) -> Option<usize> {
+        let within = abs_row.checked_sub(self.top_abs_row)?;
+        (within < self.rows).then(|| self.first_row + within)
+    }
 }
 
 /// Immutable grid snapshot consumed by [`crate::terminal_element::TerminalElement`].
@@ -199,6 +237,9 @@ pub struct Content {
     /// the rows above them show scrollback — the split-scroll pin. `0` whenever
     /// split-scroll is inactive, which is the ordinary case.
     pub pin_rows: usize,
+    /// The live grid line the first pinned row shows. Read only while
+    /// [`Self::pin_rows`] is non-zero.
+    pub first_pin_line: i32,
     /// Where the vi / copy-mode cursor sits in this snapshot, or `None` when vi
     /// mode is off or the cursor scrolled out of the painted viewport.
     pub vi_cursor: Option<ViewportPoint>,
@@ -206,6 +247,19 @@ pub struct Content {
     /// viewport. `None` while DECTCEM hides it, vi mode owns the keyboard
     /// cursor, or ordinary scrollback has moved the live cursor off-screen.
     pub shell_cursor: Option<ShellCursor>,
+}
+
+impl Content {
+    /// Which grid line each row of this snapshot shows.
+    #[must_use]
+    pub fn viewport_map(&self) -> ViewportMap {
+        ViewportMap::pinned(
+            self.rows.len(),
+            self.display_offset,
+            self.pin_rows,
+            self.first_pin_line,
+        )
+    }
 }
 
 /// Plain-text views of a snapshot. The paint path consumes cells directly, so
@@ -785,9 +839,10 @@ impl DisplayOnlyTerminal {
             abs_row: anchor.history.saturating_add(anchor.cursor_row),
             col: anchor.cursor_col,
             columns: u16::try_from(self.term.columns()).unwrap_or(u16::MAX),
-            screen_lines: anchor.screen_lines,
-            display_offset: self.display_offset(),
-            viewport_top_abs_row: self.viewport_top_abs(),
+            live: self
+                .viewport_map(self.content.pin_rows)
+                .live_rows()
+                .map(|live| LiveSpan::new(live, anchor.history)),
         }
     }
 
@@ -1040,7 +1095,7 @@ impl DisplayOnlyTerminal {
         let Some(range) = self.selection.range() else {
             return Vec::new();
         };
-        viewport_spans(&range, self.display_offset(), self.content.rows.len(), self.term.columns())
+        viewport_spans(&range, &self.viewport_map(self.content.pin_rows), self.term.columns())
     }
 
     /// Resolve a viewport cell onto the absolute grid line it reads from, which
@@ -1071,12 +1126,10 @@ impl DisplayOnlyTerminal {
     /// the first lookup after the grid moved, so an idle pane pays nothing and
     /// a pointer resting on one cell pays once.
     ///
-    /// The row mapping is the plain `row - display_offset` the scanner itself
-    /// uses, not [`Self::selection_point`]'s split-scroll-aware one, so the
-    /// underline lands on exactly the cells the scan matched. Inside a
-    /// split-scroll pin the two disagree and links under the pinned rows are
-    /// not offered — the scanner has no notion of the pin either, so hit-testing
-    /// them against it would only underline the wrong cells.
+    /// The scanner reads the plain scrolled viewport and has no notion of the
+    /// split-scroll pin, so no link is offered while the pin is up: the lines
+    /// it scanned behind the pin are not on screen, and the pinned lines were
+    /// not scanned.
     #[must_use]
     pub fn link_at(&mut self, at: ViewportPoint) -> Option<HoveredLink> {
         if self.content.pin_rows > 0 {
@@ -1085,14 +1138,13 @@ impl DisplayOnlyTerminal {
         let anchor = self.anchor_at(at)?;
         debug_assert_eq!(self.revalidate_anchor(anchor), Some(at));
         self.urls.refresh(&self.term);
-        let display_offset = grid_i32(self.display_offset());
-        let span = self.urls.url_at(grid_i32(at.row) - display_offset, at.col)?;
+        let viewport = self.viewport_map(self.content.pin_rows);
+        let span = self.urls.url_at(viewport.line_at(at.row), at.col)?;
         let rows = span
             .segments
             .iter()
-            .filter_map(|segment| {
-                let row = usize::try_from(segment.row.saturating_add(display_offset)).ok()?;
-                (row < self.content.rows.len()).then_some(SelectionSpan {
+            .flat_map(|segment| {
+                viewport.rows_showing(segment.row).map(|row| SelectionSpan {
                     row,
                     start_col: segment.col_start,
                     end_col: segment.col_end,
@@ -1122,14 +1174,22 @@ impl DisplayOnlyTerminal {
     /// `[cursor_line - pin_rows + 1, cursor_line]` no matter where the viewport
     /// is scrolled to, which is what keeps an AI tool's prompt composable.
     fn grid_line_for_viewport_row(&self, row: usize) -> i32 {
-        let row = grid_i32(row);
-        let pin_rows = self.content.pin_rows;
-        let top_rows = grid_i32(self.term.screen_lines().saturating_sub(pin_rows));
-        if pin_rows > 0 && row >= top_rows {
-            grid_i32(self.cursor_line()) - grid_i32(pin_rows.saturating_sub(1)) + (row - top_rows)
-        } else {
-            row - grid_i32(self.term.grid().display_offset())
-        }
+        self.viewport_map(self.content.pin_rows).line_at(row)
+    }
+
+    /// The row-to-line mapping of the live grid with `pin_rows` rows pinned.
+    ///
+    /// The one place the pin's anchor is derived: the pinned rows end on the
+    /// shell cursor's line. Hit tests, the snapshot build and the selection
+    /// projection all read the mapping from here.
+    fn viewport_map(&self, pin_rows: usize) -> ViewportMap {
+        let first_pin_line = grid_i32(self.cursor_line()) - grid_i32(pin_rows.saturating_sub(1));
+        ViewportMap::pinned(
+            self.term.screen_lines(),
+            self.display_offset(),
+            pin_rows,
+            first_pin_line,
+        )
     }
 
     /// The live screen row the shell cursor sits on.
@@ -1176,9 +1236,8 @@ impl DisplayOnlyTerminal {
         self.urls.mark_dirty();
         let lines = self.term.screen_lines();
         let columns = self.term.columns();
-        let display_offset = grid_i32(self.display_offset());
         let pin_rows = self.active_pin_rows();
-        let top_rows = lines.saturating_sub(pin_rows);
+        let viewport = self.viewport_map(pin_rows);
 
         // Damage accumulates across skipped publications.
         // ponytail: split-scroll rereads all rows; map both ranges if profiling warrants it.
@@ -1194,7 +1253,6 @@ impl DisplayOnlyTerminal {
             }
             _ => None,
         };
-        let first_pin_line = grid_i32(self.cursor_line()) - grid_i32(pin_rows.saturating_sub(1));
         let rows = (0..lines)
             .map(|row| {
                 let old = self.content.rows.get(row);
@@ -1203,22 +1261,18 @@ impl DisplayOnlyTerminal {
                 {
                     return Arc::clone(old);
                 }
-                let line = if row < top_rows {
-                    grid_i32(row) - display_offset
-                } else {
-                    first_pin_line + grid_i32(row - top_rows)
-                };
-                let cells = Self::read_row(&self.term, line, columns);
+                let cells = Self::read_row(&self.term, viewport.line_at(row), columns);
                 old.filter(|old| old.as_ref() == &cells).map_or_else(|| Arc::new(cells), Arc::clone)
             })
             .collect();
 
-        let vi_cursor = self.viewport_vi_cursor(top_rows, display_offset);
-        let shell_cursor = self.viewport_shell_cursor(lines, columns, pin_rows);
+        let vi_cursor = self.viewport_vi_cursor(&viewport);
+        let shell_cursor = self.viewport_shell_cursor(&viewport, columns);
         self.content = Arc::new(Content {
             rows,
             display_offset: self.display_offset(),
             pin_rows,
+            first_pin_line: if pin_rows > 0 { viewport.line_at(viewport.top_rows()) } else { 0 },
             vi_cursor,
             shell_cursor,
         });
@@ -1234,12 +1288,7 @@ impl DisplayOnlyTerminal {
     /// Ordinary scrollback hides the live cursor. Split-scroll is the
     /// exception: its pinned tail is deliberately live, and `make_content`
     /// places the shell cursor on the pin's final row.
-    fn viewport_shell_cursor(
-        &self,
-        lines: usize,
-        columns: usize,
-        pin_rows: usize,
-    ) -> Option<ShellCursor> {
+    fn viewport_shell_cursor(&self, viewport: &ViewportMap, columns: usize) -> Option<ShellCursor> {
         let mode = self.term.mode();
         if mode.contains(TermMode::VI) || !mode.contains(TermMode::SHOW_CURSOR) {
             return None;
@@ -1253,28 +1302,20 @@ impl DisplayOnlyTerminal {
                 ShellCursorShape::Block
             }
         };
-        let row = if pin_rows > 0 {
-            lines.checked_sub(1)?
-        } else {
-            if self.display_offset() > 0 {
-                return None;
-            }
-            self.cursor_line()
-        };
+        let row = viewport.live_rows()?.row_of(grid_i32(self.cursor_line()))?;
         let col = self.term.grid().cursor.point.column.0;
-        (row < lines && col < columns)
-            .then_some(ShellCursor { point: ViewportPoint { row, col }, shape })
+        (col < columns).then_some(ShellCursor { point: ViewportPoint { row, col }, shape })
     }
 
     /// The vi cursor in viewport coordinates, if it is on a painted scrollback
     /// row. The pin shows live rows, so a vi cursor never lands inside it.
-    fn viewport_vi_cursor(&self, top_rows: usize, display_offset: i32) -> Option<ViewportPoint> {
+    fn viewport_vi_cursor(&self, viewport: &ViewportMap) -> Option<ViewportPoint> {
         if !self.is_vi_mode() {
             return None;
         }
         let cursor = vi_mode::vi_cursor(&self.term);
-        let row = usize::try_from(cursor.row.checked_add(display_offset)?).ok()?;
-        (row < top_rows).then_some(ViewportPoint { row, col: cursor.col })
+        let row = viewport.top_row_showing(cursor.row)?;
+        Some(ViewportPoint { row, col: cursor.col })
     }
 
     /// Read one grid line into display cells, clamped to the addressable range.
@@ -2136,6 +2177,80 @@ mod tests {
         assert!(terminal.set_split_scroll_eligibility(SplitScrollEligibility::default()));
         assert_eq!(terminal.pin_rows(), 0);
         assert_eq!(terminal.content().row_text(7).trim_end(), "l08");
+    }
+
+    // @lat: [[test#GPUI Terminal Viewport#A selection inside the pin highlights the row it copies]]
+    #[gpui::test]
+    fn a_selection_inside_the_pin_highlights_the_row_it_copies() {
+        let mut terminal = terminal_with_numbered_lines(20, 8, 12);
+        terminal.scroll(Scroll::Delta(4));
+        assert!(terminal.set_split_scroll_eligibility(pinned()));
+
+        // Row 3 is the first pinned row and shows the live line `l08`. The
+        // plain offset used to paint this highlight on row 7, over `l12`.
+        terminal.begin_selection(ViewportPoint { row: 3, col: 0 }, SelectionMode::Word);
+        assert_eq!(terminal.selection_text().as_deref(), Some("l08"));
+        assert_eq!(
+            terminal.selection_spans(),
+            [SelectionSpan { row: 3, start_col: 0, end_col: 2 }]
+        );
+
+        // The last pinned row used to project past the bottom and paint nothing.
+        terminal.begin_selection(ViewportPoint { row: 7, col: 0 }, SelectionMode::Word);
+        assert_eq!(terminal.selection_text().as_deref(), Some("l12"));
+        assert_eq!(
+            terminal.selection_spans(),
+            [SelectionSpan { row: 7, start_col: 0, end_col: 2 }]
+        );
+
+        // A drag from the last scrolled row into the pin selects `l03..=l08`.
+        // The lines between them sit behind the pin, so only the two rows that
+        // show a selected line are painted, not the pinned rows below.
+        terminal.begin_selection(ViewportPoint { row: 2, col: 0 }, SelectionMode::Cell);
+        terminal.extend_selection(ViewportPoint { row: 3, col: 2 });
+        assert_eq!(terminal.selection_text().as_deref(), Some("l03\nl04\nl05\nl06\nl07\nl08"));
+        assert_eq!(
+            terminal.selection_spans(),
+            [
+                SelectionSpan { row: 2, start_col: 0, end_col: 19 },
+                SelectionSpan { row: 3, start_col: 0, end_col: 2 },
+            ]
+        );
+    }
+
+    // @lat: [[test#GPUI Terminal Viewport#The pin keeps the live cursor a composition target]]
+    #[gpui::test]
+    fn the_pin_keeps_the_live_cursor_a_composition_target() {
+        let mut terminal = terminal_with_numbered_lines(20, 8, 12);
+        let history = terminal.history_size();
+        let bottom = terminal.cursor_placement();
+        assert_eq!(bottom.live, Some(LiveSpan { first_row: 0, top_abs_row: history, rows: 8 }));
+        assert_eq!(bottom.live.and_then(|live| live.row_of(bottom.abs_row)), Some(7));
+
+        // Plain scrollback hides the live screen, so nothing is composed over it.
+        terminal.scroll(Scroll::Delta(4));
+        assert_eq!(terminal.cursor_placement().live, None);
+
+        // The pin shows the live lines 3..=7 on rows 3..=7 and ends on the
+        // cursor, which is where a composition has to be drawn.
+        assert!(terminal.set_split_scroll_eligibility(pinned()));
+        let pinned_placement = terminal.cursor_placement();
+        let live = pinned_placement.live.expect("the pin is live");
+        assert_eq!(live, LiveSpan { first_row: 3, top_abs_row: history + 3, rows: 5 });
+        assert_eq!(live.row_of(pinned_placement.abs_row), Some(7));
+        assert_eq!(live.row_of(history + 2), None, "a line behind the pin is not on screen");
+    }
+
+    // @lat: [[test#GPUI Terminal Viewport#The pin keeps the live cursor a composition target]]
+    #[test]
+    fn a_pin_reaching_above_the_oldest_line_starts_below_it() {
+        // Five pinned rows on rows 3..=7 that would start two lines above the
+        // only history row: the first row shows no line of its own.
+        let live = LiveRows { first_row: 3, first_line: -2, rows: 5 };
+        let span = LiveSpan::new(live, 1);
+        assert_eq!(span, LiveSpan { first_row: 4, top_abs_row: 0, rows: 4 });
+        assert_eq!(span.row_of(0), Some(4));
+        assert_eq!(LiveSpan::new(live, 6), LiveSpan { first_row: 3, top_abs_row: 4, rows: 5 });
     }
 
     // @lat: [[test#GPUI Terminal Viewport#Vi mode publishes a cursor the paint path can draw]]

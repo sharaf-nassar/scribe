@@ -6757,6 +6757,10 @@ The server reports absolute grid rows including negative scrollback rows, while 
 
  drops matches above and below the viewport, clamps a span to the last painted column, marks exactly the current index, and yields nothing for a degenerate grid.
 
+#### Matches inside the split-scroll pin are painted on their own rows
+
+Three matches are projected through a pinned viewport: one on a scrolled row, one behind the pin, one on a pinned row. Only the two on screen are painted, each on the row that shows its line.
+
 #### Matches recolour the cells they cover
 
 Highlighting has to go through the per-cell resolve step rather than being drawn over the finished grid, because the current match inverts its foreground for contrast.
@@ -7439,6 +7443,24 @@ A URL and a relative path on adjacent rows come back as different [[crates/scrib
 ### Split-scroll pins the live rows under the scrollback
 
 With the eligibility gate open,  makes the snapshot's trailing rows read the live screen anchored on the shell cursor while the rows above stay at the scrolled offset; closing the gate restores one contiguous region.
+
+### A selection inside the pin highlights the row it copies
+
+With the pin up, a word selected on a pinned row is highlighted on that row, and a drag from the last scrolled row into the pin paints only the two rows that show a selected line.
+
+The plain `row + display_offset` projection painted a pinned selection four rows lower, over text it did not copy, and painted nothing for the last pinned row.
+
+### The pin keeps the live cursor a composition target
+
+[[crates/scribe-client/src/terminal.rs#DisplayOnlyTerminal#cursor_placement]] reports the live rows: the whole viewport at the live bottom, none while plainly scrolled, and the pinned rows while split-scroll is up.
+
+The pinned cursor resolves to the last painted row, so the IME overlay and the candidate window have a target there. A pin that would start above the oldest line starts below the rows that show no line of their own.
+
+### Viewport rows map to grid lines and back
+
+[[crates/scribe-client/src/viewport.rs#ViewportMap]] is checked for a plain scrolled viewport, a pinned one, and a pinned one whose two halves show the same line.
+
+A line behind the pin is on no row, a pinned line is on its pinned row whatever the offset, and a line both halves show is on two rows.
 
 ### Vi mode publishes a cursor the paint path can draw
 

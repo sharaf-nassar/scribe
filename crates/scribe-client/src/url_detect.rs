@@ -72,7 +72,7 @@ pub enum SpanKind {
 /// instead of deriving geometry from the span's bounding fields.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct RowSegment {
-    /// Absolute grid row (0 = viewport top, negative = scrollback).
+    /// Grid line (0 = top of the live screen, negative = scrollback).
     pub row: i32,
     /// Column of the first span cell on this row (inclusive).
     pub col_start: usize,
@@ -83,7 +83,7 @@ pub struct RowSegment {
 /// A URL or file path found on the terminal grid.
 #[derive(Clone)]
 pub struct UrlSpan {
-    /// Absolute grid row (0 = viewport top, negative = scrollback).
+    /// Grid line (0 = top of the live screen, negative = scrollback).
     pub row: i32,
     /// Column of the first character of the URL (inclusive).
     pub col_start: usize,

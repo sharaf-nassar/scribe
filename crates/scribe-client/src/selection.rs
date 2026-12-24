@@ -15,6 +15,8 @@ use alacritty_terminal_gpui::grid::Dimensions as _;
 use alacritty_terminal_gpui::index::{Column, Line};
 use alacritty_terminal_gpui::term::cell::{Cell, Flags};
 
+use crate::viewport::ViewportMap;
+
 /// Granularity of a terminal selection.
 ///
 /// Mirrors the winit client's `mouse_state::SelectionMode`; the GPUI client
@@ -115,15 +117,9 @@ impl SelectionRange {
     }
 }
 
-/// Narrow a grid unit count to the `i32` grid-line space
-/// `alacritty_terminal` indexes rows in, saturating rather than wrapping.
-fn selection_grid_i32(units: usize) -> i32 {
-    i32::try_from(units).unwrap_or(i32::MAX)
-}
-
 /// Extract the selected text from the terminal grid.
 ///
-/// Selection rows are **absolute grid lines** (0 = viewport top, negative =
+/// Selection rows are **grid lines** (0 = top of the live screen, negative =
 /// scrollback), matching the `Line` index used by `alacritty_terminal`.
 /// Walks rows from the normalised start to the normalised end, collecting
 /// cell characters.  Trailing spaces on each row are trimmed.  Rows that wrap
@@ -319,43 +315,38 @@ pub struct SelectionSpan {
 
 /// Project a selection onto the painted viewport as one span per visible row.
 ///
-/// `range` is in absolute grid lines (0 = viewport top at offset 0, negative =
-/// scrollback), so a viewport scrolled `display_offset` rows into the
-/// scrollback shows grid line `row - display_offset` at screen row `row`. Rows
-/// outside the `rows` x `cols` viewport are dropped rather than clamped: a
-/// selection that scrolled off screen must paint nothing, not a stripe at the
-/// edge. Returns no spans for an empty selection.
+/// `range` is in grid lines (0 = top of the live screen, negative =
+/// scrollback) and `viewport` says which line each painted row shows, the
+/// split-scroll pin included, so a highlight lands on the row whose text the
+/// selection copies. Rows that show no selected line are dropped rather than
+/// clamped: a selection that scrolled off screen must paint nothing, not a
+/// stripe at the edge. Returns no spans for an empty selection.
 #[must_use]
 pub fn viewport_spans(
     range: &SelectionRange,
-    display_offset: usize,
-    rows: usize,
+    viewport: &ViewportMap,
     cols: usize,
 ) -> Vec<SelectionSpan> {
-    if range.is_empty() || rows == 0 || cols == 0 {
+    if range.is_empty() || cols == 0 {
         return Vec::new();
     }
     let (lo, hi) = range.normalized();
-    let offset = selection_grid_i32(display_offset);
     let last_col = cols.saturating_sub(1);
-    let mut spans = Vec::new();
-    for row in lo.row..=hi.row {
-        let screen = row + offset;
-        if screen < 0 {
-            continue;
-        }
-        let Ok(screen) = usize::try_from(screen) else { continue };
-        if screen >= rows {
-            break;
-        }
-        let start_col = if row == lo.row { lo.col } else { 0 };
-        let end_col = if row == hi.row { hi.col } else { last_col };
-        if start_col > last_col {
-            continue;
-        }
-        spans.push(SelectionSpan { row: screen, start_col, end_col: end_col.min(last_col) });
-    }
-    spans
+    (0..viewport.rows())
+        .filter_map(|screen| {
+            let row = viewport.line_at(screen);
+            if row < lo.row || row > hi.row {
+                return None;
+            }
+            let start_col = if row == lo.row { lo.col } else { 0 };
+            let end_col = if row == hi.row { hi.col } else { last_col };
+            (start_col <= last_col).then(|| SelectionSpan {
+                row: screen,
+                start_col,
+                end_col: end_col.min(last_col),
+            })
+        })
+        .collect()
 }
 
 /// Return the previous logical neighbor for word scanning, crossing into the
@@ -532,8 +523,8 @@ mod tests {
     use vte::ansi::Processor;
 
     use super::{
-        SelectionMode, SelectionPoint, SelectionRange, SelectionSpan, SelectionState, extract_text,
-        line_bounds_at, viewport_spans, word_bounds_at,
+        SelectionMode, SelectionPoint, SelectionRange, SelectionSpan, SelectionState, ViewportMap,
+        extract_text, line_bounds_at, viewport_spans, word_bounds_at,
     };
 
     #[derive(Clone, Copy)]
@@ -727,7 +718,7 @@ mod tests {
         // Rows 0..=2 of a 5-row, 10-column viewport at offset 0.
         let range = SelectionRange::cell(point(0, 3), point(2, 4));
         assert_eq!(
-            viewport_spans(&range, 0, 5, 10),
+            viewport_spans(&range, &ViewportMap::scrolled(5, 0), 10),
             vec![
                 SelectionSpan { row: 0, start_col: 3, end_col: 9 },
                 SelectionSpan { row: 1, start_col: 0, end_col: 9 },
@@ -742,9 +733,9 @@ mod tests {
         // A selection two lines into the scrollback paints nothing at offset 0
         // and lands on the top rows once the viewport is scrolled onto it.
         let range = SelectionRange::cell(point(-2, 0), point(-2, 3));
-        assert!(viewport_spans(&range, 0, 5, 10).is_empty());
+        assert!(viewport_spans(&range, &ViewportMap::scrolled(5, 0), 10).is_empty());
         assert_eq!(
-            viewport_spans(&range, 2, 5, 10),
+            viewport_spans(&range, &ViewportMap::scrolled(5, 2), 10),
             vec![SelectionSpan { row: 0, start_col: 0, end_col: 3 }]
         );
     }
@@ -753,9 +744,9 @@ mod tests {
     #[test]
     fn empty_selection_and_empty_viewport_paint_nothing() {
         let empty = SelectionRange::cell(point(1, 4), point(1, 4));
-        assert!(viewport_spans(&empty, 0, 5, 10).is_empty());
+        assert!(viewport_spans(&empty, &ViewportMap::scrolled(5, 0), 10).is_empty());
         let real = SelectionRange::cell(point(0, 0), point(0, 4));
-        assert!(viewport_spans(&real, 0, 0, 10).is_empty());
-        assert!(viewport_spans(&real, 0, 5, 0).is_empty());
+        assert!(viewport_spans(&real, &ViewportMap::scrolled(0, 0), 10).is_empty());
+        assert!(viewport_spans(&real, &ViewportMap::scrolled(5, 0), 0).is_empty());
     }
 }
