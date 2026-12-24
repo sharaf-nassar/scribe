@@ -1918,10 +1918,13 @@ a malformed value into a panic.
 question from those same widths -- which queue a board-relative point is over
 -- so hit-testing and painting can never disagree about where a track is.
 The module's own `tests::manifest` submodule `include_str!`s the generated
-a2a3-contract.json and asserts every geometry constant still matches it, the
-Rust-side consumer that generated contract was built for; a later bead
-reading A2 or A3 geometry from Rust should follow the same pattern instead of
-re-transcribing mock numbers. `gen-contract.py` grew the drag state's own
+a2a3-contract.json and asserts every geometry and type-size constant still
+matches it, the Rust-side consumer that generated contract was built for; a
+later bead reading A2 or A3 geometry from Rust should follow the same pattern
+instead of re-transcribing mock numbers. The test reads each manifest block
+as an open map and requires its key set to equal the keys it checks plus the
+keys it lists as deliberately unmirrored, so a value the mock gains fails
+`cargo test` until it has a constant or a stated reason not to. `gen-contract.py` grew the drag state's own
 numbers -- the ghost box and the lifted row's opacity -- for exactly that
 reason, rather than letting them be hand-copied out of the mock.
 
