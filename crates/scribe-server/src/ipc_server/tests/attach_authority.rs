@@ -176,3 +176,23 @@ async fn a_creator_that_lost_its_window_is_not_left_attached_to_what_it_created(
     assert!(!has_sink(&fixture.server, id, &creator).await);
     assert!(!session_attached(&fixture.server.live_sessions, id, &creator).await);
 }
+
+/// A re-home ends the attachment of every sink left on the moved session, not
+/// only the participants' it removes. A connection a takeover displaced keeps
+/// its sink on a session the new controller never attached; when that session
+/// moves to another window the sink stays, as it did, and the connection is
+/// no longer attached to it.
+#[tokio::test]
+async fn a_rehome_ends_the_attachment_of_a_sink_no_participant_owns() {
+    let mut fixture = transfer_fixture([None, None]).await;
+    let (displaced, _client) = ci_test_writer();
+    let (id, workspace) = (fixture.left_session, fixture.left_workspace);
+    attach_alongside(&fixture.server.live_sessions, id, &displaced).await;
+    assert!(session_attached(&fixture.server.live_sessions, id, &displaced).await);
+
+    let moved = fixture.run(32, workspace, WindowId::new()).await;
+    assert_eq!(moved, WorkspaceTransferResult::Transferred);
+
+    assert!(has_sink(&fixture.server, id, &displaced).await, "only participants are detached");
+    assert!(!session_attached(&fixture.server.live_sessions, id, &displaced).await);
+}

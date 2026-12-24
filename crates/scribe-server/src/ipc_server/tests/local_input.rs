@@ -583,3 +583,49 @@ async fn a_queued_key_is_dropped_once_another_attach_displaced_its_connection() 
     drop(client);
     assert!(matches!(timeout(LIMIT, task).await.unwrap().unwrap(), LoopExit::Disconnected));
 }
+
+/// `CloseWindow` ends the closing connection's attachment to each session as
+/// it takes them out of the registry, well before it cancels their readers:
+/// the envelope sweep and the `WindowClosed` reply come in between. A key
+/// still queued for one of them is dropped when its turn comes in that gap.
+/// Nothing else would stop it there: the window's share still names its
+/// sender, and a session the close has unmapped counts as owned by any window.
+#[tokio::test]
+async fn a_key_queued_for_a_window_being_closed_is_dropped_before_its_sessions_are_cancelled() {
+    let mut fixture = transfer_fixture([None, None]).await;
+    let id = fixture.left_session;
+    let program = program_input(&fixture, id).await;
+    let (barrier, writer) = {
+        let sessions = fixture.server.live_sessions.read().await;
+        let handles = &sessions[&id].handles;
+        (Arc::clone(&handles.input_handoff), Arc::clone(&handles.pty_write))
+    };
+    let (mut client, task) = local_loop(&fixture);
+
+    let busy_writer = writer.lock().await;
+    send(&mut client, &key(id, b"late")).await;
+    until("the key is waiting on the writer", || barrier.try_lock().is_err()).await;
+
+    // The close takes the sessions, ends this connection's attachment to
+    // them, and then waits for the workspace manager, which is being read.
+    let workspaces = Arc::clone(&fixture.server.workspace_manager);
+    let live_sessions = Arc::clone(&fixture.server.live_sessions);
+    let reading = workspaces.read().await;
+    send(&mut client, &ClientMessage::CloseWindow { window_id: fixture.source_window }).await;
+    until("the close has taken the sessions", || {
+        live_sessions.try_read().is_ok_and(|sessions| sessions.is_empty())
+    })
+    .await;
+    let_the_loop_run().await;
+
+    drop(busy_writer);
+    until("the key's turn has come and gone", || barrier.try_lock().is_ok()).await;
+    assert!(buffered(&program).is_empty(), "a key reached a session its window was closing");
+
+    drop(reading);
+    frame(&mut fixture, |frame| matches!(frame, ServerMessage::WindowClosed { .. }).then_some(()))
+        .await;
+    assert!(buffered(&program).is_empty(), "a key reached a session its window had closed");
+    drop(client);
+    assert!(matches!(timeout(LIMIT, task).await.unwrap().unwrap(), LoopExit::Disconnected));
+}
