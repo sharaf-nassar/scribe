@@ -6470,6 +6470,10 @@ A release whose press never reached the encoder sends nothing: the case of a key
 
 Up is pressed in the terminal and a dialog opens before it comes up. The application still receives the release, exactly once.
 
+##### A release is owed to no other session
+
+A key goes down in one pane and the focus moves to another before it comes up. Neither pane receives the release.
+
 ##### Vi mode pairs a release with its press, not with the modifiers at release
 
 Ctrl+C reaches the application in vi mode, and its release still does after Ctrl is let go first. A swallowed bare key sends no release even with Ctrl held at release, and neither does a bound chord.

@@ -23099,6 +23099,29 @@ mod tests {
         assert_eq!(drain_key_input(&mut backend), [UP_PRESS.to_vec()]);
     }
 
+    // @lat: [[test#GPUI Client Headless Suites#GPUI Negotiated Keyboard Routing#A release follows its press#A release is owed to no other session]]
+    #[gpui::test]
+    fn a_release_is_owed_to_no_other_session(cx: &mut gpui::TestAppContext) {
+        let mut backend = suspend_test_backend();
+        let shared = backend.shared.clone();
+        let window = release_reporting_window(cx, &backend);
+        let none = gpui::Modifiers::default();
+        let other = SessionId::new();
+        press(window, cx, "up", none);
+        with_view(window, cx, |view, _| {
+            // The view moves the focus to another pane, whose application
+            // reports releases too, while the key is still down.
+            let pane = view.pane_for(other).unwrap();
+            pane.with_terminal(|terminal| terminal.feed_output(b"\x1b[>3u"));
+            shared.focus.set_focused(Some(other));
+            assert_eq!(view.focused_session(), Some(other));
+            view.on_key_up(&key_up("up", none));
+        });
+        // The pane that got the press is no longer typed into, and the newly
+        // focused one never saw the key go down.
+        assert_eq!(drain_key_input(&mut backend), [UP_PRESS.to_vec()]);
+    }
+
     // @lat: [[test#GPUI Client Headless Suites#GPUI Negotiated Keyboard Routing#A release follows its press#A forwarded press gets its release whoever owns the keyboard]]
     #[gpui::test]
     fn a_forwarded_press_gets_its_release_whoever_owns_the_keyboard(cx: &mut gpui::TestAppContext) {
