@@ -121,8 +121,9 @@ fn badge_color_value(config: &ScribeConfig, key: &str) -> Option<Value> {
 ///
 /// [`scribe_common::config::KeybindingsConfig`] serializes each action under a
 /// field whose name is exactly the action string the UI keys on, so the combo
-/// list is read by serializing the struct once and indexing it — avoiding a
-/// 50-arm getter that would drift from the apply path's setter.
+/// list is read by serializing the struct once and indexing it. The apply
+/// path's setter writes through the same map, so neither needs a per-action
+/// match that could drift from the other.
 #[must_use]
 pub fn keybinding_combos(config: &ScribeConfig, action: &str) -> Vec<String> {
     let Ok(Value::Object(map)) = serde_json::to_value(&config.keybindings) else {

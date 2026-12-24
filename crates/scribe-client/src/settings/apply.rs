@@ -135,8 +135,7 @@ fn apply_keybindings_key(
         }
         _ => return Err(String::from("keybinding value must be a string or array")),
     };
-    apply_keybinding_field(kb, action, combos);
-    Ok(())
+    apply_keybinding_field(kb, action, combos)
 }
 
 fn apply_workspace_key(
@@ -239,127 +238,34 @@ fn apply_ai_state_key(
     Ok(())
 }
 
-/// Route a keybinding action name + combo list to the correct config field.
+/// Store `combos` as the binding list of the keybinding `action`.
+///
+/// [`scribe_common::config::KeybindingsConfig`] serializes each action under a
+/// field named exactly as the action, which is how
+/// [`super::values::keybinding_combos`] reads a list back. The write goes
+/// through the same map instead of a per-action match, so the reader and the
+/// writer cannot drift apart and a new action needs no arm here.
+///
+/// The struct ignores unknown fields when it deserializes, so inserting a
+/// misspelled action into the map would be dropped without a word. The action
+/// is therefore looked up first and refused if the struct has no such field.
 fn apply_keybinding_field(
     kb: &mut scribe_common::config::KeybindingsConfig,
     action: &str,
     combos: Vec<String>,
-) {
-    use scribe_common::config::KeyComboList;
-    let list = KeyComboList::from_vec(combos);
-    if apply_keybinding_split_and_focus_actions(kb, action, &list) {
-        return;
-    }
-    if apply_keybinding_workspace_actions(kb, action, &list) {
-        return;
-    }
-    if apply_keybinding_tab_actions(kb, action, &list) {
-        return;
-    }
-    if apply_keybinding_editing_actions(kb, action, &list) {
-        return;
-    }
-    tracing::warn!(action, "unhandled keybinding action");
-}
-
-fn apply_keybinding_split_and_focus_actions(
-    kb: &mut scribe_common::config::KeybindingsConfig,
-    action: &str,
-    list: &scribe_common::config::KeyComboList,
-) -> bool {
-    match action {
-        "split_vertical" => kb.split_vertical = list.clone(),
-        "split_horizontal" => kb.split_horizontal = list.clone(),
-        "close_pane" => kb.close_pane = list.clone(),
-        "cycle_pane" => kb.cycle_pane = list.clone(),
-        "focus_left" => kb.focus_left = list.clone(),
-        "focus_right" => kb.focus_right = list.clone(),
-        "focus_up" => kb.focus_up = list.clone(),
-        "focus_down" => kb.focus_down = list.clone(),
-        "equalize" => kb.equalize = list.clone(),
-        "workspace_split_vertical" => kb.workspace_split_vertical = list.clone(),
-        "workspace_split_horizontal" => kb.workspace_split_horizontal = list.clone(),
-        _ => return false,
-    }
-    true
-}
-
-fn apply_keybinding_workspace_actions(
-    kb: &mut scribe_common::config::KeybindingsConfig,
-    action: &str,
-    list: &scribe_common::config::KeyComboList,
-) -> bool {
-    match action {
-        "workspace_focus_left" => kb.workspace_focus_left = list.clone(),
-        "workspace_focus_right" => kb.workspace_focus_right = list.clone(),
-        "workspace_focus_up" => kb.workspace_focus_up = list.clone(),
-        "workspace_focus_down" => kb.workspace_focus_down = list.clone(),
-        _ => return false,
-    }
-    true
-}
-
-fn apply_keybinding_tab_actions(
-    kb: &mut scribe_common::config::KeybindingsConfig,
-    action: &str,
-    list: &scribe_common::config::KeyComboList,
-) -> bool {
-    match action {
-        "new_tab" => kb.new_tab = list.clone(),
-        "new_claude_tab" => kb.new_claude_tab = list.clone(),
-        "new_claude_resume_tab" => kb.new_claude_resume_tab = list.clone(),
-        "new_codex_tab" => kb.new_codex_tab = list.clone(),
-        "new_codex_resume_tab" => kb.new_codex_resume_tab = list.clone(),
-        "new_pi_tab" => kb.new_pi_tab = list.clone(),
-        "close_tab" => kb.close_tab = list.clone(),
-        "next_tab" => kb.next_tab = list.clone(),
-        "prev_tab" => kb.prev_tab = list.clone(),
-        "select_tab_1" => kb.select_tab_1 = list.clone(),
-        "select_tab_2" => kb.select_tab_2 = list.clone(),
-        "select_tab_3" => kb.select_tab_3 = list.clone(),
-        "select_tab_4" => kb.select_tab_4 = list.clone(),
-        "select_tab_5" => kb.select_tab_5 = list.clone(),
-        "select_tab_6" => kb.select_tab_6 = list.clone(),
-        "select_tab_7" => kb.select_tab_7 = list.clone(),
-        "select_tab_8" => kb.select_tab_8 = list.clone(),
-        "select_tab_9" => kb.select_tab_9 = list.clone(),
-        _ => return false,
-    }
-    true
-}
-
-fn apply_keybinding_editing_actions(
-    kb: &mut scribe_common::config::KeybindingsConfig,
-    action: &str,
-    list: &scribe_common::config::KeyComboList,
-) -> bool {
-    match action {
-        "copy" => kb.copy = list.clone(),
-        "paste" => kb.paste = list.clone(),
-        "scroll_up" => kb.scroll_up = list.clone(),
-        "scroll_down" => kb.scroll_down = list.clone(),
-        "scroll_top" => kb.scroll_top = list.clone(),
-        "scroll_bottom" => kb.scroll_bottom = list.clone(),
-        "find" => kb.find = list.clone(),
-        "jump_to_failure" => kb.jump_to_failure = list.clone(),
-        "prompt_jump_up" => kb.prompt_jump_up = list.clone(),
-        "prompt_jump_down" => kb.prompt_jump_down = list.clone(),
-        "zoom_in" => kb.zoom_in = list.clone(),
-        "zoom_out" => kb.zoom_out = list.clone(),
-        "zoom_reset" => kb.zoom_reset = list.clone(),
-        "command_palette" => kb.command_palette = list.clone(),
-        "settings" => kb.settings = list.clone(),
-        "new_window" => kb.new_window = list.clone(),
-        "word_left" => kb.word_left = list.clone(),
-        "word_right" => kb.word_right = list.clone(),
-        "delete_word_backward" => kb.delete_word_backward = list.clone(),
-        "delete_word_backward_ctrl" => kb.delete_word_backward_ctrl = list.clone(),
-        "delete_word_forward" => kb.delete_word_forward = list.clone(),
-        "line_start" => kb.line_start = list.clone(),
-        "line_end" => kb.line_end = list.clone(),
-        _ => return false,
-    }
-    true
+) -> Result<(), String> {
+    let list = scribe_common::config::KeyComboList::from_vec(combos);
+    let Ok(serde_json::Value::Object(mut map)) = serde_json::to_value(&*kb) else {
+        return Err(String::from("keybindings could not be read"));
+    };
+    let Some(slot) = map.get_mut(action) else {
+        return Err(format!("unknown keybinding action: {action}"));
+    };
+    *slot = serde_json::to_value(&list)
+        .map_err(|e| format!("keybinding {action} could not be stored: {e}"))?;
+    *kb = serde_json::from_value(serde_json::Value::Object(map))
+        .map_err(|e| format!("keybinding {action} could not be stored: {e}"))?;
+    Ok(())
 }
 
 /// Apply an optional hex color override: empty string clears it to `None`.

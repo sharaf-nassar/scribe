@@ -7970,7 +7970,7 @@ One table states where an out-of-range value lands for each key the write path b
 
 #### Refused writes
 
-An unknown key under each prefix and a value of the wrong shape are refused and leave the config byte-identical.
+An unknown key under each prefix, a value of the wrong shape, and a keybinding action the config has no field for are refused and leave the config byte-identical.
 
 ### Server actions run off the UI thread
 

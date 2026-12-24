@@ -293,9 +293,11 @@ fn unknown_and_mistyped_writes_are_refused_and_change_nothing() {
         assert_eq!(toml::to_string(&config).expect("serializes"), untouched, "{key} wrote anyway");
     }
 
-    // An action the keybindings table does not have is accepted and ignored.
+    // An action the keybindings table does not have is refused by name. It
+    // used to be logged and reported as saved.
     let mut config = ScribeConfig::default();
-    apply_config_key(&mut config, "keybindings.no_such_action", &json!(["ctrl+alt+x"]))
-        .expect("an unknown action is not refused today");
+    let error = apply_config_key(&mut config, "keybindings.no_such_action", &json!(["ctrl+alt+x"]))
+        .expect_err("an unknown action must not report success");
+    assert_eq!(error, "unknown keybinding action: no_such_action");
     assert_eq!(toml::to_string(&config).expect("serializes"), untouched);
 }
