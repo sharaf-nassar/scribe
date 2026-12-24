@@ -1395,20 +1395,28 @@ impl SettingsWindow {
         applied
     }
 
-    fn select_page(&mut self, page: SettingsPage, window: &mut Window, cx: &mut Context<Self>) {
-        self.flush_theme_preset(cx);
-        if page != self.page {
-            if (self.edit_key().is_some_and(is_smart_control_key) || self.is_active_stepper_edit())
-                && !self.save_inline_edit(cx)
-            {
-                return;
-            }
-            let edit_was_focused = self.edit_handle.is_focused(window);
-            let edit_was_active = self.clear_inline_edit();
-            if (edit_was_focused || edit_was_active) && !self.search_handle.is_focused(window) {
-                window.focus(&self.focus_handle, cx);
-            }
+    /// Save an open Smart Selection or exact-entry edit before its row leaves
+    /// the screen. Returns `false` when the text is still invalid, with the
+    /// rejection left on the row.
+    fn save_edit_before_leaving(&mut self, cx: &mut Context<Self>) -> bool {
+        if self.edit_key().is_some_and(is_smart_control_key) || self.is_active_stepper_edit() {
+            return self.save_inline_edit(cx);
         }
+        true
+    }
+
+    /// Put `page` on screen with nothing of the previous page's transient UI
+    /// left over it.
+    ///
+    /// This is the one list of what a page change clears, shared by every way
+    /// a page can change: a click or key in the contents list
+    /// ([`Self::select_page`]) and a search that no longer matches the page it
+    /// was typed on ([`Self::align_page_to_search`]). The inline editor is the
+    /// caller's to close, because only a deliberate navigation can refuse to
+    /// leave an invalid edit behind. What a page loads when it is first shown
+    /// also stays with the caller: a search keystroke must not start the
+    /// Remote page's trust refresh.
+    fn show_page(&mut self, page: SettingsPage) {
         self.page = page;
         self.status = None;
         // A dropdown belongs to one control on one page; leaving the page must
@@ -1424,6 +1432,21 @@ impl SettingsWindow {
         self.scroll_handle.set_offset(Point::default());
         self.content_scrolled = 0;
         self.pulse_content_scrollbar();
+    }
+
+    fn select_page(&mut self, page: SettingsPage, window: &mut Window, cx: &mut Context<Self>) {
+        self.flush_theme_preset(cx);
+        if page != self.page {
+            if !self.save_edit_before_leaving(cx) {
+                return;
+            }
+            let edit_was_focused = self.edit_handle.is_focused(window);
+            let edit_was_active = self.clear_inline_edit();
+            if (edit_was_focused || edit_was_active) && !self.search_handle.is_focused(window) {
+                window.focus(&self.focus_handle, cx);
+            }
+        }
+        self.show_page(page);
         if self.keyboard_navigation {
             self.focus_index =
                 settings_nav_pages().iter().position(|candidate| *candidate == page).unwrap_or(0);
@@ -2039,23 +2062,25 @@ impl SettingsWindow {
         workspace_root_matches_query(&self.search_query.trim().to_lowercase(), root)
     }
 
+    /// Move to the first page the search still matches, when the current one
+    /// no longer does.
+    ///
+    /// The query has already changed, so unlike a click in the contents list
+    /// this cannot refuse to leave: an open edit that is valid is saved, as it
+    /// is on every other way off its row, and one that is not is dropped with
+    /// the row. The page reset itself is [`Self::show_page`], the same one a
+    /// click runs. The Remote page's first-visit trust refresh is deliberately
+    /// not started from here; this runs on every search keystroke, and the
+    /// page says "use Refresh" until its own action or a direct visit loads it.
     fn align_page_to_search(&mut self, cx: &mut Context<Self>) {
         if !self.page_matches_search(self.page)
             && let Some(page) =
                 settings_nav_pages().into_iter().find(|page| self.page_matches_search(*page))
         {
+            self.flush_theme_preset(cx);
+            self.save_edit_before_leaving(cx);
             self.clear_inline_edit();
-            self.capture_action = None;
-            self.capture_error = None;
-            self.open_color = None;
-            self.clear_choice_menu_state();
-            self.page = page;
-            self.status = None;
-            // Jumping to a different page for a match must rewind the shared
-            // scroller too, or the match lands above the retained offset.
-            self.scroll_handle.set_offset(Point::default());
-            self.content_scrolled = 0;
-            self.pulse_content_scrollbar();
+            self.show_page(page);
             if page == SettingsPage::Updates {
                 self.ensure_releases_loaded(cx);
             }
@@ -2466,12 +2491,11 @@ impl SettingsWindow {
                 self.choice_filter_marked_range = None;
                 self.align_choice_highlight();
             }
+            // The same close every other path uses. Escape used to take only
+            // the open key, which left the hovered preset's preview painted
+            // over the page after the menu that owned it was gone.
             Some(DismissedTransient::ChoiceMenu) => {
-                self.choice_filter_marked_range = None;
-                if self.active_input == Some(NativeInputTarget::ChoiceFilter) {
-                    self.active_input = None;
-                    self.input_selection = NativeInputSelection::Caret;
-                }
+                self.clear_choice_menu_state();
             }
             Some(DismissedTransient::PageSearch) => self.align_page_to_search(cx),
             None => return false,
@@ -9314,6 +9338,117 @@ mod tests {
         let bounds = centered_settings_bounds(anchor, size(px(1040.0), px(720.0)), display);
 
         assert_eq!(bounds.origin, point(px(280.0), px(140.0)));
+    }
+
+    /// A settings window on GPUI's headless test platform. It reads the config
+    /// the way the real window does and the tests below never write one: they
+    /// stay off every path that commits an edit or starts a server action.
+    fn settings_window(cx: &mut gpui::TestAppContext) -> gpui::WindowHandle<super::SettingsWindow> {
+        cx.add_window(super::SettingsWindow::new)
+    }
+
+    /// Leave one of everything a page's transient UI can hold lying around.
+    fn litter_with_transients(settings: &mut super::SettingsWindow) {
+        settings.page = SettingsPage::Colors;
+        settings.status = Some("left over".to_owned());
+        settings.open_choice = Some("theme.preset".to_owned());
+        settings.choice_highlight = Some("custom".to_owned());
+        settings.choice_filter = "sol".to_owned();
+        settings.preview_theme = Some(scribe_common::theme::minimal_dark());
+        settings.open_color = Some("theme.cursor".to_owned());
+        settings.capture_action = Some("copy".to_owned());
+        settings.capture_error = Some("refused".to_owned());
+        settings.content_scrolled = 40;
+    }
+
+    fn transient_state(settings: &super::SettingsWindow) -> String {
+        format!(
+            "{:?}",
+            (
+                settings.page,
+                &settings.status,
+                &settings.open_choice,
+                &settings.choice_highlight,
+                &settings.choice_filter,
+                settings.preview_theme.is_some(),
+                &settings.open_color,
+                &settings.capture_action,
+                &settings.capture_error,
+                settings.content_scrolled,
+                settings.edit_control.is_some(),
+            )
+        )
+    }
+
+    // @lat: [[test#GPUI Settings Window#Leaving a page#Every way off a page clears the same things]]
+    #[gpui::test]
+    fn a_click_and_a_search_leave_a_page_in_the_same_state(cx: &mut gpui::TestAppContext) {
+        let clean = format!(
+            "{:?}",
+            (
+                SettingsPage::Keybindings,
+                None::<String>,
+                None::<String>,
+                None::<String>,
+                String::new(),
+                false,
+                None::<String>,
+                None::<String>,
+                None::<String>,
+                0_usize,
+                false,
+            )
+        );
+
+        let clicked = settings_window(cx)
+            .update(cx, |settings, window, window_cx| {
+                litter_with_transients(settings);
+                settings.select_page(SettingsPage::Keybindings, window, window_cx);
+                transient_state(settings)
+            })
+            .expect("settings window");
+        assert_eq!(clicked, clean);
+
+        let searched = settings_window(cx)
+            .update(cx, |settings, _window, window_cx| {
+                litter_with_transients(settings);
+                // A query the Colors page does not match and Keybindings does.
+                settings.search_query = "keybindings".to_owned();
+                settings.align_page_to_search(window_cx);
+                transient_state(settings)
+            })
+            .expect("settings window");
+        assert_eq!(searched, clean);
+    }
+
+    // @lat: [[test#GPUI Settings Window#Leaving a page#Escape closes the menu's preview with it]]
+    #[gpui::test]
+    fn escape_closes_a_choice_menu_together_with_its_preview(cx: &mut gpui::TestAppContext) {
+        settings_window(cx)
+            .update(cx, |settings, window, window_cx| {
+                settings.page = SettingsPage::Colors;
+                settings.toggle_choice_menu(
+                    "theme.preset",
+                    &[("custom", "Custom")],
+                    window,
+                    window_cx,
+                );
+                assert_eq!(settings.open_choice.as_deref(), Some("theme.preset"));
+                // The pointer rests on a preset row: the page previews it.
+                settings.hover_preview(&scribe_common::theme::minimal_dark(), true, window_cx);
+                settings.choice_highlight = Some("custom".to_owned());
+                assert!(settings.preview_theme.is_some());
+
+                // Escape with an empty filter closes the menu. The row under
+                // the pointer is removed with it and sends no hover-leave, so
+                // the close itself has to drop the preview.
+                assert!(settings.dismiss_transient_state(window_cx));
+                assert!(settings.open_choice.is_none());
+                assert!(settings.preview_theme.is_none(), "the hovered preset is still previewed");
+                assert!(settings.choice_highlight.is_none());
+                assert!(settings.active_input.is_none());
+            })
+            .expect("settings window");
     }
 
     // @lat: [[test#GPUI Settings Window#Shared numeric ranges#A step never moves against its direction]]

@@ -7988,6 +7988,20 @@ One table states where an out-of-range value lands for each key the write path b
 
 An unknown key under each prefix, a value of the wrong shape, and a keybinding action the config has no field for are refused and leave the config byte-identical.
 
+### Leaving a page
+
+Tests that build a real settings window on GPUI's headless test platform and drive the page-change and Escape paths. They stay off every path that writes the config or starts a server action.
+
+#### Every way off a page clears the same things
+
+A window littered with one of each transient ends in the same clean state whether the page changes by a contents-list selection or by a search that stops matching it.
+
+The litter is a status line, an open menu with filter, highlight and preview, an open palette, a listening shortcut row and a scroll offset.
+
+#### Escape closes the menu's preview with it
+
+With the preset menu open and a preset previewed under the pointer, Escape closes the menu and drops the preview and the keyboard highlight. Before the fix the preview stayed painted over the page.
+
 ### Shared numeric ranges
 
 A stepper's range and the range its write path clamps to are one constant, and a step never moves a value against the pressed direction.
