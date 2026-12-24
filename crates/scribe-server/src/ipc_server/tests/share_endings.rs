@@ -373,3 +373,54 @@ async fn a_takeover_ends_the_displaced_remotes_tab_mirror() {
 
     assert!(fixture.server.mirror_streams.lock().await.is_empty(), "the feed outlived it");
 }
+
+/// The remote that started the window left it to the owning machine. Whoever
+/// joins after that is a guest in the owning machine's window, which ends for
+/// it with that machine's client.
+// @lat: [[server#Remote Control#Sharing#When the owning machine's view goes]]
+#[tokio::test]
+async fn a_window_its_starter_left_to_the_owning_machine_is_that_machines() {
+    let Adopted { fixture, program: _program, laptop, owner } = adopted(allowing()).await;
+    detach_client_window(laptop.window_id, &fixture.server, &laptop.writer, false).await;
+    let mut guest = Controller::joins(&fixture, remote(), ClaimIntent::Plain).await;
+    told(&mut guest).await;
+
+    detach_client_window(owner.window_id, &fixture.server, &owner.writer, false).await;
+
+    assert_eq!(standing(&told(&mut guest).await), ["ended: OwnerClosed", "displaced"]);
+}
+
+/// Taking a window over does not make it one the taker started. The owning
+/// machine's own window, taken by a remote and then shared, is still its own;
+/// one a remote started is still that when another remote takes it.
+// @lat: [[server#Remote Control#Sharing#When the owning machine's view goes]]
+#[tokio::test]
+async fn a_takeover_does_not_change_who_started_a_window() {
+    let held_after = |fixture: TransferFixture| {
+        Box::pin(async move {
+            let server = &fixture.server;
+            let mut taker = Controller::joins(&fixture, remote(), ClaimIntent::Takeover).await;
+            let snapshot = SharingSnapshot {
+                mode: scribe_config::SharingMode::FreeForAll,
+                ..SharingSnapshot::default()
+            };
+            *server.remote_control.sharing.lock().unwrap() = snapshot;
+            reconcile_shares_for_mode_change(server, snapshot).await;
+            let owner =
+                Controller::joins(&fixture, ControllerIdentity::Local, ClaimIntent::Join).await;
+            told(&mut taker).await;
+            detach_client_window(owner.window_id, server, &owner.writer, false).await;
+            is_in_the_window(&taker, fixture.left_session).await.0
+        })
+    };
+
+    // The fixture's window is the owning machine's, under take control.
+    let own = transfer_fixture([None, None]).await;
+    assert!(!held_after(own).await, "a takeover made the window the remote's");
+
+    let started = unheld_window(allowing()).await;
+    started.server.remote_control.sharing.lock().unwrap().mode =
+        scribe_config::SharingMode::SingleController;
+    Controller::joins(&started, remote(), ClaimIntent::Plain).await;
+    assert!(held_after(started).await, "a takeover made the window the owning machine's");
+}
