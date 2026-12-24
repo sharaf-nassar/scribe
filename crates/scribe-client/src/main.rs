@@ -23591,11 +23591,17 @@ mod tests {
             backend.sink.key_input(session, b"b".to_vec(), false),
             Err(SinkError::InputNotReady)
         ));
-        let mut remote = shared.remote.lock().unwrap();
-        assert!(remote.displaced().is_none(), "a banner from a dead stream froze the window");
         assert!(
-            matches!(remote.take_action(), Some(queued) if queued.correlation_id == Some(7)),
-            "the automation queue is the window's, not the connection's"
+            shared.remote.lock().unwrap().displaced().is_none(),
+            "a banner from a dead stream froze the window"
+        );
+        // What a remote supervisor does after every attempt: the host failed
+        // the queued action to its caller when the link went, so it is dropped
+        // rather than run on whatever tab is focused after the redial.
+        remote_connection::Recovery::default().retire(&shared);
+        assert!(
+            shared.remote.lock().unwrap().take_action().is_none(),
+            "an action the host already reported as failed outlived its link"
         );
     }
 

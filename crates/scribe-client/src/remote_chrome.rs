@@ -148,11 +148,30 @@ impl RemoteChrome {
     /// Forget what the previous connection said about itself: the lost-control
     /// banner and the sever reason.
     ///
-    /// The peers, the environment and the automation queue are not the
-    /// connection's and are kept. A queued correlated action in particular
-    /// has reserved its slot and still owes its completion report.
+    /// The peers and the environment are the machine's and are kept. The
+    /// automation queue is not touched here either, because this runs before
+    /// every `Hello` on both transports; a remote link that ended drops its
+    /// queue through [`Self::retire_actions`].
     pub fn retire_link(&mut self) {
         self.link = LinkState::default();
+    }
+
+    /// Drop every automation action the ended remote link delivered and the
+    /// foreground has not run yet.
+    ///
+    /// The host fails each outstanding action when the connection that carried
+    /// it goes away, so its caller has already been told the action did not
+    /// happen and may retry it. The foreground does not drain the queue while
+    /// the recovery overlay is up, so an action left here would run after the
+    /// redial, possibly hours later, on whatever tab is focused by then, and
+    /// its completion would be dropped as stale. A reserved slot is a promise
+    /// to the connection that reserved it, not to the next one.
+    pub fn retire_actions(&mut self) {
+        let dropped = self.actions.len();
+        self.actions.clear();
+        if dropped > 0 {
+            tracing::warn!(dropped, "dropped automation actions queued on an ended remote link");
+        }
     }
 
     /// Queue one legacy action for the foreground to execute.
