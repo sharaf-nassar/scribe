@@ -281,3 +281,45 @@ fn a_refusal_reaches_the_phone_as_a_sentence() {
     let shown = auth_error(Some("declined".to_owned())).to_string();
     assert!(shown.contains("not approved"), "{shown}");
 }
+
+/// The frame a computer answers a refused device with, field for field
+/// (`ServerMessage::LanApprovalResult` in scribe-common), the reason being
+/// the word it travels under.
+#[derive(Serialize)]
+#[serde(tag = "type")]
+enum HostReply {
+    LanApprovalResult {
+        approved: bool,
+        refusal: Option<&'static str>,
+        version_mismatch: Option<crate::terminal_images::RemoteProtocolMismatch>,
+    },
+}
+
+async fn refused_with(refusal: Option<&'static str>) -> ClientError {
+    let version_mismatch = (refusal == Some("incompatible_version"))
+        .then(|| crate::terminal_images::RemoteProtocolMismatch::between(0, 7))
+        .flatten();
+    let reply = HostReply::LanApprovalResult { approved: false, refusal, version_mismatch };
+    let mut frame = Vec::new();
+    framing::write(&mut frame, &reply, PREAMBLE_LIMIT).await.unwrap();
+    approve(&mut frame.as_slice()).await.unwrap_err()
+}
+
+/// These five words are every reason a computer refuses with, as scribe-common
+/// pins them (`remote_refusals_travel_under_their_fixed_names`). Each must
+/// reach the person as its own answer, never as "an unexpected response",
+/// with the version details a computer adds read past.
+#[tokio::test]
+async fn every_reason_a_computer_refuses_with_is_understood() {
+    for reason in ["declined", "not_trusted_network", "disabled", "busy"] {
+        let refused = refused_with(Some(reason)).await;
+        assert!(
+            matches!(&refused, ClientError::Authentication(word) if word == reason),
+            "{reason}"
+        );
+    }
+    assert!(matches!(refused_with(Some("incompatible_version")).await, ClientError::Incompatible));
+    // A reason this build has never heard of, or none at all, is not guessed at.
+    assert!(matches!(refused_with(Some("something_newer")).await, ClientError::Protocol));
+    assert!(matches!(refused_with(None).await, ClientError::Protocol));
+}

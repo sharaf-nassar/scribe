@@ -14,7 +14,7 @@ mod session_handles;
 mod session_layout;
 mod session_project;
 
-use scribe_remote_core::bootstrap::{Hello as RemoteHello, Preamble};
+use scribe_remote_core::bootstrap::{Hello as RemoteHello, PREAMBLE_LIMIT, Preamble};
 use std::borrow::Cow;
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::net::{IpAddr, SocketAddr};
@@ -1580,12 +1580,6 @@ const LAN_CONNECTION_CAP: usize = 8;
 /// unbounded handshake work. Independent of the tailnet cap so neither transport
 /// can starve the other.
 const LAN_PENDING_HANDSHAKE_CAP: usize = 64;
-
-/// Hard size cap on the pre-approval `LanHello` preamble frame. The preamble
-/// carries only a version number plus a short string, so a few KiB is ample;
-/// bounding it far below the shared 64 MiB frame budget denies an unauthenticated
-/// dialer a large heap allocation from a forged length prefix.
-const REMOTE_PREAMBLE_MAX_BYTES: u32 = 8 * 1024;
 
 /// Separate deadlines for TLS and the following `LanHello` preamble keep a
 /// silent peer from holding a pending connection slot indefinitely.
@@ -3321,15 +3315,22 @@ async fn arrival_network(accept: &RemoteAccept) -> (String, Option<String>) {
 }
 
 /// Read the mandatory `LanHello` preamble as the first frame after the mutual-TLS
-/// handshake, bounded in size ([`REMOTE_PREAMBLE_MAX_BYTES`]) and time
+/// handshake, bounded in size ([`PREAMBLE_LIMIT`]) and time
 /// ([`REMOTE_HANDSHAKE_TIMEOUT`]). Returns the peer's advertised display name +
-/// `remote_protocol_version`, or `None` for any oversized / malformed /
+/// `remote_protocol_version`, or `None` for any empty / oversized / malformed /
 /// timed-out / EOF first frame (all close bare).
+///
+/// The frame is read by the reader the dialing side writes it with, under the
+/// cap that side declares: deliberately NOT the shared 64 MiB
+/// [`read_frame`] budget, so an unauthenticated dialer's forged length prefix
+/// cannot make the server allocate a large buffer before identity,
+/// authorization, and version are checked. The preamble carries a version
+/// number and a short string, so a few KiB is ample.
 async fn read_preamble<R>(reader: &mut R) -> Option<RemoteHello>
 where
     R: tokio::io::AsyncRead + Unpin,
 {
-    let read = read_bounded_handshake(reader);
+    let read = scribe_remote_core::framing::read::<Preamble, _>(reader, PREAMBLE_LIMIT);
     match tokio::time::timeout(REMOTE_HANDSHAKE_TIMEOUT, read).await {
         Ok(Ok(Preamble::LanHello { device_name, remote_protocol_version, session_profile })) => {
             Some(RemoteHello {
@@ -3537,28 +3538,6 @@ fn enable_tcp_keepalive(stream: &TcpStream, peer_addr: SocketAddr) {
     if let Err(e) = sock.set_tcp_keepalive(&params) {
         debug!(%peer_addr, "failed to tune TCP keepalive on remote connection: {e}");
     }
-}
-
-/// Read one length-prefixed `MessagePack` `ClientMessage` frame under a small
-/// pre-auth size cap ([`REMOTE_PREAMBLE_MAX_BYTES`]) — deliberately NOT the shared
-/// 64 MiB [`read_message`] budget, so an unauthenticated dialer's forged length
-/// prefix cannot make the server allocate a large buffer before identity,
-/// authorization, and version are checked. Same framing/decoding as
-/// [`read_message`], just with the tighter bound.
-async fn read_bounded_handshake<R>(reader: &mut R) -> Result<Preamble, ScribeError>
-where
-    R: tokio::io::AsyncRead + Unpin,
-{
-    use tokio::io::AsyncReadExt as _;
-    let len = reader.read_u32().await.map_err(|e| ScribeError::Io { source: e })?;
-    if len > REMOTE_PREAMBLE_MAX_BYTES {
-        return Err(ScribeError::ProtocolError {
-            reason: format!("remote preamble size {len} exceeds cap {REMOTE_PREAMBLE_MAX_BYTES}"),
-        });
-    }
-    let mut buf = vec![0u8; len as usize];
-    reader.read_exact(&mut buf).await.map_err(|e| ScribeError::Io { source: e })?;
-    rmp_serde::from_slice(&buf).map_err(Into::into)
 }
 
 /// Best-effort final `ServerMessage::RemoteDisconnect` queued for a remote

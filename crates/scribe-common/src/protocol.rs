@@ -3961,6 +3961,49 @@ mod tests {
         );
     }
 
+    /// A phone reads the refusal as a word and matches it itself
+    /// (`scribe_remote_core::client`), and phones in use are not updated with
+    /// the computer. The words a refusal travels under therefore cannot
+    /// change, and a reason added here has to be taught to the phone, whose
+    /// own test lists the same five.
+    #[test]
+    fn remote_refusals_travel_under_their_fixed_names() {
+        #[derive(Deserialize)]
+        struct AsThePhoneReadsIt {
+            r#type: String,
+            approved: bool,
+            refusal: Option<String>,
+        }
+        const NAMES: [(LanRefusal, &str); 5] = [
+            (LanRefusal::Declined, "declined"),
+            (LanRefusal::NotTrustedNetwork, "not_trusted_network"),
+            (LanRefusal::Disabled, "disabled"),
+            (LanRefusal::IncompatibleVersion, "incompatible_version"),
+            (LanRefusal::Busy, "busy"),
+        ];
+        for (refusal, name) in NAMES {
+            // Exhaustive on purpose: a new reason does not compile until it
+            // is named above.
+            match refusal {
+                LanRefusal::Declined
+                | LanRefusal::NotTrustedNetwork
+                | LanRefusal::Disabled
+                | LanRefusal::IncompatibleVersion
+                | LanRefusal::Busy => {}
+            }
+            let reply = ServerMessage::LanApprovalResult {
+                approved: false,
+                refusal: Some(refusal),
+                version_mismatch: None,
+            };
+            let bytes = rmp_serde::to_vec_named(&reply).expect("serialize refusal");
+            let read: AsThePhoneReadsIt = rmp_serde::from_slice(&bytes).expect("read as a phone");
+            assert_eq!(read.r#type, "LanApprovalResult");
+            assert!(!read.approved);
+            assert_eq!(read.refusal.as_deref(), Some(name));
+        }
+    }
+
     /// A window built before the account name went is still running when
     /// its server is upgraded under it, and it gives up its connection on a
     /// frame it cannot decode. These are that window's shapes: every frame
