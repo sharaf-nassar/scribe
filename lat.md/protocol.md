@@ -2,6 +2,18 @@
 
 The IPC protocol defines all messages exchanged between the server and its clients over a Unix domain socket.
 
+## Source Layout
+
+`crates/scribe-common/src/protocol.rs` holds both message enums, the handshake constructors and the small types they share. Topic payloads and their logic live in private child modules.
+
+Each child module is re-exported, so every `scribe_common::protocol::X` path is unchanged.
+
+- `protocol/beads.rs`: Beads board, detail, write and epic-graph payloads.
+- `protocol/ci.rs`: CI run-bar payloads and the shown-head retention rule, with its tests.
+- `protocol/tree.rs`: the wire workspace and pane trees and the in-tree workspace moves, with their tests.
+- `protocol/remote.rs`: Tailscale and LAN peer, refusal and trust payloads.
+- `protocol/tests.rs` and `protocol/tests/*.rs`: the wire-shape tests, one file per topic.
+
 ## Transport
 
 Messages use length-prefixed MessagePack encoding defined in [[crates/scribe-common/src/framing.rs#read_message]].
@@ -129,11 +141,11 @@ The client chunks large pastes into multiple `KeyInput` messages to fit the 4 Ki
 
 `CreateWorkspace` creates a new workspace with the next accent color. `ReportWorkspaceTree` sends the client's current split layout to the server for persistence.
 
-The reported tree's [[crates/scribe-common/src/protocol.rs#WorkspaceTreeNode]] `Leaf` carries per-workspace tab ordering (`session_ids`), per-tab pane layouts (`pane_trees`), and the per-workspace active tab index (`active_tab_index`). Accent colors and names still travel separately in `WorkspaceListEntry` / `WorkspaceNamed`. The active tab index is `#[serde(default)]` so a pre-active-tab-aware handoff envelope degrades to 0 (last-active-tab is then re-asserted on the next client report).
+The reported tree's [[crates/scribe-common/src/protocol/tree.rs#WorkspaceTreeNode]] `Leaf` carries per-workspace tab ordering (`session_ids`), per-tab pane layouts (`pane_trees`), and the per-workspace active tab index (`active_tab_index`). Accent colors and names still travel separately in `WorkspaceListEntry` / `WorkspaceNamed`. The active tab index is `#[serde(default)]` so a pre-active-tab-aware handoff envelope degrades to 0 (last-active-tab is then re-asserted on the next client report).
 
-`WorkspaceTreeNode` also owns pure operations shared by later client and server callers: `extract_workspace` and `insert_workspace_at_edge` re-equalize split ratios by descendant leaf count, while `swap_workspaces` exchanges leaves without changing any ratio or tree shape. [[crates/scribe-common/src/protocol.rs#workspace_tree_contains]] is the shared any-match existence walk — unlike the first-match `workspace_tree_leaf`, a duplicate leaf cannot blind it — and the server's tab-subtree traversals descend by it rather than a private finder of their own. [[crates/scribe-common/src/protocol.rs#active_tab_index_after_departure]] applies the same per-region departure selection after a client tab exit/re-file or a server tab-subtree removal: it preserves a valid shown tab by identity, otherwise selects the departed slot (successor then predecessor), and clamps malformed reported active indices to that surviving slot. Extracting the sole leaf returns the typed `WorkspaceTreeError::SoleWorkspace` refusal.
+`WorkspaceTreeNode` also owns pure operations shared by later client and server callers: `extract_workspace` and `insert_workspace_at_edge` re-equalize split ratios by descendant leaf count, while `swap_workspaces` exchanges leaves without changing any ratio or tree shape. [[crates/scribe-common/src/protocol/tree.rs#workspace_tree_contains]] is the shared any-match existence walk — unlike the first-match `workspace_tree_leaf`, a duplicate leaf cannot blind it — and the server's tab-subtree traversals descend by it rather than a private finder of their own. [[crates/scribe-common/src/protocol/tree.rs#active_tab_index_after_departure]] applies the same per-region departure selection after a client tab exit/re-file or a server tab-subtree removal: it preserves a valid shown tab by identity, otherwise selects the departed slot (successor then predecessor), and clamps malformed reported active indices to that surviving slot. Extracting the sole leaf returns the typed `WorkspaceTreeError::SoleWorkspace` refusal.
 
-The leaf's tab conventions are written once, as inherent methods in [[crates/scribe-common/src/workspace_tree.rs]], so no walker on either side of the socket restates them. The wire shape is untouched: the types and their serde stay in `protocol.rs`.
+The leaf's tab conventions are written once, as inherent methods in [[crates/scribe-common/src/workspace_tree.rs]], so no walker on either side of the socket restates them. The wire shape is untouched: the types and their serde stay in `protocol/tree.rs`, re-exported from `scribe_common::protocol`.
 
 A [[crates/scribe-common/src/workspace_tree.rs#WorkspaceLeaf]] view yields its tabs as [[crates/scribe-common/src/workspace_tree.rs#WireTab]]s, which hides that `pane_trees` may be shorter than `session_ids`, and reads the active tab with an out-of-range index clamped. [[crates/scribe-common/src/workspace_tree.rs#WorkspaceLeafMut]] takes and inserts a tab while keeping the two lists parallel and the active index maintained; a taken tab names every session that moves with it once, the tab's own first when its tree does not name it. [[crates/scribe-common/src/workspace_tree.rs#PaneTreeNode#into_stored]] is the rule that a single-pane tab is stored as `None`. [[crates/scribe-common/src/workspace_tree.rs#PaneTreeNode#fold]] and [[crates/scribe-common/src/workspace_tree.rs#WorkspaceTreeNode#fold]] own the collapse of a split with one surviving side, for a pruned wire tree and for a lowering to another type alike. A workspace id can name several leaves: `leaf` and `leaf_mut` are first-match, and an any-match question walks `leaves`. The client's reconnect pruning and adoption (`pane_shell.rs`), the server's tab moves and tab lookups (`workspace_manager.rs`) and the mobile picker's layout (`ipc_server/session_layout.rs`) all go through these.
 
@@ -251,10 +263,10 @@ The matching `BeadsIssueDetail` server message repeats the workspace and issue
 ids so clients can reject a stale reply. Its optional detail distinguishes a
 vanished issue from a successful read.
 
-[[crates/scribe-common/src/protocol.rs#BeadsIssueDetail]] carries the complete
+[[crates/scribe-common/src/protocol/beads.rs#BeadsIssueDetail]] carries the complete
 bounded record: text fields, labels, people, lifecycle dates, related issues,
 the newest 50 comments and hidden count, plus the server-selected queue and
-[[crates/scribe-common/src/protocol.rs#BeadsIssueQueueBasis|selection basis]].
+[[crates/scribe-common/src/protocol/beads.rs#BeadsIssueQueueBasis|selection basis]].
 The optional parent-epic title comes from the same response's `parent-child`
 dependency, so rendering the panel head needs no additional `bd` process.
 Timestamps stay as the ISO-8601 text returned by `bd`; the protocol does not
@@ -273,10 +285,10 @@ It is bounded separately from the board snapshot: the board caps each queue,
 which would silently hole an epic whose closed members fall past the cap, so the
 graph is assembled from its own epic-scoped pass.
 
-[[crates/scribe-common/src/protocol.rs#BeadsEpicGraph]] carries the epic's id
+[[crates/scribe-common/src/protocol/beads.rs#BeadsEpicGraph]] carries the epic's id
 and title, its closed/total tally for the band, its
-[[crates/scribe-common/src/protocol.rs#BeadsGraphNode|nodes]] and its
-[[crates/scribe-common/src/protocol.rs#BeadsGraphEdge|edges]]. Edges are `blocks`
+[[crates/scribe-common/src/protocol/beads.rs#BeadsGraphNode|nodes]] and its
+[[crates/scribe-common/src/protocol/beads.rs#BeadsGraphEdge|edges]]. Edges are `blocks`
 only — `parent-child` defines epic membership, not adjacency — and satisfied
 edges whose blocker already closed are included, so the graph shows what a node
 waited on rather than only what still blocks it. A node carries just what the
@@ -287,10 +299,10 @@ outright rather than served partial, which is what stops the opened card from
 being cut out of its own graph.
 
 The reply is
-[[crates/scribe-common/src/protocol.rs#BeadsEpicGraphOutcome]], typed rather
+[[crates/scribe-common/src/protocol/beads.rs#BeadsEpicGraphOutcome]], typed rather
 than an `Option` so a refusal carries its reason: `Graph` for an admitted
 graph, `NoGraph` with a
-[[crates/scribe-common/src/protocol.rs#BeadsEpicGraphRefusal|reason]]
+[[crates/scribe-common/src/protocol/beads.rs#BeadsEpicGraphRefusal|reason]]
 (no-epic, cycle, disconnected, external blocker, too-large) for a deliberate
 refusal, and `Unavailable` for a failed read. The client renders none of the
 reasons — every non-`Graph` outcome means the board stays in Lanes — but the
@@ -336,10 +348,10 @@ next board refresh.
 
 `BeadsIssueWrite` carries one workspace-scoped, issue-scoped mutation without exposing `bd` arguments to the client.
 
-[[crates/scribe-common/src/protocol.rs#BeadsIssueWrite]] defines all 14 verbs:
+[[crates/scribe-common/src/protocol/beads.rs#BeadsIssueWrite]] defines all 14 verbs:
 six text fields, priority, type, labels, status with optional defer clearing,
 claim, close, undo, and comment addition.
-[[crates/scribe-common/src/protocol.rs#BeadsIssueWriteGuards]] carries optional
+[[crates/scribe-common/src/protocol/beads.rs#BeadsIssueWriteGuards]] carries optional
 fresh-read status and assignee preconditions separately from the verb.
 
 A mutation requires `expected_project_root` to match the authorized region's
@@ -359,7 +371,7 @@ fields are optional on the named MessagePack wire so older peers can omit or
 ignore them. A result without a root does not establish project correlation.
 
 The correlated
-[[crates/scribe-common/src/protocol.rs#BeadsIssueWriteResult]] returns
+[[crates/scribe-common/src/protocol/beads.rs#BeadsIssueWriteResult]] returns
 `Applied` with a generation, `PreconditionFailed`, or `Failed` with a
 displayable reason and a `timed_out` flag. [[server#Server#Beads issue writes]] owns authorization,
 guarded argv execution, generation fencing, and post-commit publication;
@@ -556,7 +568,7 @@ All three variants honour the attach-time `clipboard_gating` negotiation: the se
 
 ### CI Run State
 
-`CiRunState { repo_root, delta }` carries a bounded full replacement or head-identified clear for one of a repository's active pushed heads. Every delta names its head, so one root can carry up to [[crates/scribe-common/src/protocol.rs#MAX_CI_TRACKED_HEADS]] independent snapshots.
+`CiRunState { repo_root, delta }` carries a bounded full replacement or head-identified clear for one of a repository's active pushed heads. Every delta names its head, so one root can carry up to [[crates/scribe-common/src/protocol/ci.rs#MAX_CI_TRACKED_HEADS]] independent snapshots.
 
 The replacement contains trusted `owner/name`, head SHA, branch, at most 100 per-workflow run id/name/status/conclusion/timestamp entries, queued-to-terminal rollup, and stale overlay. `observed_at_epoch_secs` records the server clock for expiry separately from provider duration. Older snapshots without it use the latest workflow update. Elapsed text and dismissal are derived state, not wire fields.
 
@@ -584,7 +596,7 @@ Initial replay follows `Welcome` before the first `SessionList`. A replayed `Set
 
 The server stores the dismissed `(repo_root, head_sha)`, broadcasts `Cleared { head_sha }` to every capable matching participant, and suppresses that head.
 
-One root can display several concurrent heads, so a root retains a dismissed head per stacked band, bounded by [[crates/scribe-common/src/protocol.rs#MAX_CI_TRACKED_HEADS]]. Another head's updates leave those dismissals untouched; a dismissal ends with its own head's `Cleared`. Clear identity lets clients ignore a delayed clear for an older head instead of erasing its replacement.
+One root can display several concurrent heads, so a root retains a dismissed head per stacked band, bounded by [[crates/scribe-common/src/protocol/ci.rs#MAX_CI_TRACKED_HEADS]]. Another head's updates leave those dismissals untouched; a dismissal ends with its own head's `Cleared`. Clear identity lets clients ignore a delayed clear for an older head instead of erasing its replacement.
 
 `SessionList` returns all sessions grouped by workspace in response to `ListSessions`. Each [[crates/scribe-common/src/protocol.rs#SessionInfo]] carries independent window and icon titles, active AI state, AI provider hint, provider task label, shell basename, session context, CWD, and detected git branch — enough to restore tab ownership and status chrome without post-attach metadata fan-out. A batched `workspaces: Vec<WorkspaceListEntry>` field delivers per-workspace names, accent colors, split direction, and project root paths alongside the session list. `WorkspaceInfo` messages still exist for non-attach flows (session creation, auto-naming).
 
@@ -802,7 +814,7 @@ Repository precedent also left the version unchanged across three earlier remote
 
 The first frame a remote client sends, once mutual TLS is up, MUST be `ClientMessage::LanHello` (device name, protocol version); it carries no window or session data so the owner can decide before anything is revealed (FR-003).
 
-It is the same frame on both transports. The owner answers `ServerMessage::LanApprovalPending` while a device it has not seen waits for its user, then one `ServerMessage::LanApprovalResult { approved, refusal, version_mismatch }` — see [[server#Remote Control#Accept Path]]. Every refusal reaches the dialer as a typed [[crates/scribe-common/src/protocol.rs#LanRefusal]] so distinct UX-002 copy is possible: `Declined` (the owner said no, or did not answer in time), `Disabled` (raced a live disable), `IncompatibleVersion` (with both versions and which side to update in `version_mismatch`), `Busy` (connection cap reached), and `NotTrustedNetwork`. The same enum is the canonical audit taxonomy ([[server#Remote Control#Audit Log]]). A failed TLS handshake or a malformed first frame closes bare with nothing to reply to, which is why transient no-`Hello` connections (update checks, hook events) stay local-only.
+It is the same frame on both transports. The owner answers `ServerMessage::LanApprovalPending` while a device it has not seen waits for its user, then one `ServerMessage::LanApprovalResult { approved, refusal, version_mismatch }` — see [[server#Remote Control#Accept Path]]. Every refusal reaches the dialer as a typed [[crates/scribe-common/src/protocol/remote.rs#LanRefusal]] so distinct UX-002 copy is possible: `Declined` (the owner said no, or did not answer in time), `Disabled` (raced a live disable), `IncompatibleVersion` (with both versions and which side to update in `version_mismatch`), `Busy` (connection cap reached), and `NotTrustedNetwork`. The same enum is the canonical audit taxonomy ([[server#Remote Control#Audit Log]]). A failed TLS handshake or a malformed first frame closes bare with nothing to reply to, which is why transient no-`Hello` connections (update checks, hook events) stay local-only.
 
 Tailscale had a preamble of its own until protocol 14: `RemoteHandshake` over plain TCP, answered by `RemoteHandshakeReply` with a `RemoteRefusal` that included `Unauthorized` (not this machine's Tailscale account) and `IdentityUnavailable` (WhoIs down). All three are gone with the account rule ([[server#Remote Control]]), and `RemoteDisconnect` now carries a `LanRefusal`. A device is named by what it advertises, so `WindowTakenOver`, `ControllerInfo` and `ParticipantInfo` no longer carry a login name beside the device name.
 
@@ -837,7 +849,7 @@ An established desktop uses the existing `ListWindows` and `WindowList` pair as 
 
 `ClientMessage::ListRemotePeers` / `ServerMessage::RemotePeerList { peers }` feed the connect picker from the connecting machine's OWN local server, the only party that talks to tailscaled.
 
-Each [[crates/scribe-common/src/protocol.rs#RemotePeerInfo]] carries a MagicDNS name, a dial address, and an online flag, for every machine on the tailnet: being listed admits nothing, since the machine dialed still approves the device. These are local-socket-only, answered on the connecting client's own local connection on BOTH the pre-`Hello` transient path AND the post-`Hello` frame the live picker session sends ([[crates/scribe-server/src/ipc_server.rs#dispatch_message]] handles it only when the connection is local, `is_remote` false); a remote peer is refused on both paths (a non-`Hello` first frame closes; a post-`Hello` remote sender falls through unhandled), so it cannot enumerate a third machine's tailnet view. The GUI client never speaks LocalAPI directly — the peer list is resolved server-side in [[server#Remote Control#Tailnet Identity]].
+Each [[crates/scribe-common/src/protocol/remote.rs#RemotePeerInfo]] carries a MagicDNS name, a dial address, and an online flag, for every machine on the tailnet: being listed admits nothing, since the machine dialed still approves the device. These are local-socket-only, answered on the connecting client's own local connection on BOTH the pre-`Hello` transient path AND the post-`Hello` frame the live picker session sends ([[crates/scribe-server/src/ipc_server.rs#dispatch_message]] handles it only when the connection is local, `is_remote` false); a remote peer is refused on both paths (a non-`Hello` first frame closes; a post-`Hello` remote sender falls through unhandled), so it cannot enumerate a third machine's tailnet view. The GUI client never speaks LocalAPI directly — the peer list is resolved server-side in [[server#Remote Control#Tailnet Identity]].
 
 ### Local Env Query
 
@@ -885,19 +897,19 @@ The wire contract is `specs/014-lan-remote-control/contracts/lan-protocol.md`. E
 
 LAN peers are found over mDNS/DNS-SD (service `_scribe._tcp.local.`), the control port riding the SRV record and TXT carrying `id`, `protovers`, and `host`. Discovery runs only while LAN access is enabled and the current network is trusted.
 
-`ClientMessage::ListLanPeers` / `ServerMessage::LanPeerList { peers }` feed the connect picker from the connecting machine's OWN local server — the only party that runs mDNS — each a [[crates/scribe-common/src/protocol.rs#LanPeerInfo]] (device id, display name, resolved addresses, port, protocol version). Like 013's `ListRemotePeers` they are local-socket-only, answered on the connecting client's own local connection on BOTH the pre-`Hello` transient path AND the post-`Hello` frame the live picker session sends ([[crates/scribe-server/src/ipc_server.rs#dispatch_message]], gated to local `is_remote` false); a remote peer is refused on both (a non-`LanHello` / non-`RemoteHandshake` first frame closes; a post-`Hello` remote sender is ignored), so it cannot enumerate a third machine's LAN view. Browse filters ignore self (own `id`), dedupe by TXT `id`, drop addresses outside the current LAN subnet, and exclude tailnet/VPN interfaces. The picker retains an advertisement whose TXT `protovers` differs from [[crates/scribe-common/src/protocol.rs#REMOTE_PROTOCOL_VERSION]] as a disabled row naming both versions and the machine to update, so discovery never hides a mismatch before the exact-match gate can explain it (FR-014). Merging a compatible LAN peer with a tailnet peer is a **UX convenience, not a trust boundary**: the two are matched heuristically by machine name/hostname (TXT `host` vs. the tailnet MagicDNS name) because the LAN `device_id = SHA-256(SPKI)` and the tailnet identity are different namespaces (013's `RemotePeerInfo` carries no Scribe device id). A confidently name-matched dual-reachable peer is shown once with the direct LAN path preferred (FR-008); an incompatible LAN row never consumes a usable same-name Tailscale route. See [[client#Remote Control#Connect Picker]].
+`ClientMessage::ListLanPeers` / `ServerMessage::LanPeerList { peers }` feed the connect picker from the connecting machine's OWN local server — the only party that runs mDNS — each a [[crates/scribe-common/src/protocol/remote.rs#LanPeerInfo]] (device id, display name, resolved addresses, port, protocol version). Like 013's `ListRemotePeers` they are local-socket-only, answered on the connecting client's own local connection on BOTH the pre-`Hello` transient path AND the post-`Hello` frame the live picker session sends ([[crates/scribe-server/src/ipc_server.rs#dispatch_message]], gated to local `is_remote` false); a remote peer is refused on both (a non-`LanHello` / non-`RemoteHandshake` first frame closes; a post-`Hello` remote sender is ignored), so it cannot enumerate a third machine's LAN view. Browse filters ignore self (own `id`), dedupe by TXT `id`, drop addresses outside the current LAN subnet, and exclude tailnet/VPN interfaces. The picker retains an advertisement whose TXT `protovers` differs from [[crates/scribe-common/src/protocol.rs#REMOTE_PROTOCOL_VERSION]] as a disabled row naming both versions and the machine to update, so discovery never hides a mismatch before the exact-match gate can explain it (FR-014). Merging a compatible LAN peer with a tailnet peer is a **UX convenience, not a trust boundary**: the two are matched heuristically by machine name/hostname (TXT `host` vs. the tailnet MagicDNS name) because the LAN `device_id = SHA-256(SPKI)` and the tailnet identity are different namespaces (013's `RemotePeerInfo` carries no Scribe device id). A confidently name-matched dual-reachable peer is shown once with the direct LAN path preferred (FR-008); an incompatible LAN row never consumes a usable same-name Tailscale route. See [[client#Remote Control#Connect Picker]].
 
 ### LAN Preamble and Approval
 
 After the mutual-TLS handshake the LAN dialer's FIRST frame is `LanHello` — carrying a display name and protocol version but no window or session data — so the owning side can gate on device approval before anything is revealed (SEC-001).
 
-The cryptographic identity is the pinned TLS client cert (`device_id = SHA-256(SPKI)`, FR-005), NOT `LanHello.device_name`, which is a display label only. A pinned (already-trusted) device proceeds straight to the version gate; an unknown device is held pending the owning user's explicit decision. The owner first sends `ServerMessage::LanApprovalPending` — MUST precede any window data so the dialer can show "waiting for approval on `<peer>`" (FR-014, US2.5) — then raises the prompt on ITS OWN local client via `ServerMessage::LanApprovalRequest { request_id, device_name, fingerprint_words, network_label, name_collision }`; that client replies `ClientMessage::LanApprovalDecision { request_id, approve }` over its local socket (the GUI never handles the remote TLS stream, and both are refused over any remote transport). The terminal outcome is `ServerMessage::LanApprovalResult { approved, refusal }`, whose `refusal` is a typed [[crates/scribe-common/src/protocol.rs#LanRefusal]] present iff `!approved`: `Declined`, `NotTrustedNetwork`, `Disabled`, `IncompatibleVersion`, or `Busy` — the canonical UX-002 copy and audit taxonomy. On approve the server writes a trusted-device pin and proceeds to the 013 attach flow; on decline/timeout it reveals nothing. There is NO `IdentityChanged` refusal: a reinstalled peer presents a new, unpinned `device_id` and is a normal unknown device, with `name_collision` flagging a reused display name as an informational hint only (never a trust key).
+The cryptographic identity is the pinned TLS client cert (`device_id = SHA-256(SPKI)`, FR-005), NOT `LanHello.device_name`, which is a display label only. A pinned (already-trusted) device proceeds straight to the version gate; an unknown device is held pending the owning user's explicit decision. The owner first sends `ServerMessage::LanApprovalPending` — MUST precede any window data so the dialer can show "waiting for approval on `<peer>`" (FR-014, US2.5) — then raises the prompt on ITS OWN local client via `ServerMessage::LanApprovalRequest { request_id, device_name, fingerprint_words, network_label, name_collision }`; that client replies `ClientMessage::LanApprovalDecision { request_id, approve }` over its local socket (the GUI never handles the remote TLS stream, and both are refused over any remote transport). The terminal outcome is `ServerMessage::LanApprovalResult { approved, refusal }`, whose `refusal` is a typed [[crates/scribe-common/src/protocol/remote.rs#LanRefusal]] present iff `!approved`: `Declined`, `NotTrustedNetwork`, `Disabled`, `IncompatibleVersion`, or `Busy` — the canonical UX-002 copy and audit taxonomy. On approve the server writes a trusted-device pin and proceeds to the 013 attach flow; on decline/timeout it reveals nothing. There is NO `IdentityChanged` refusal: a reinstalled peer presents a new, unpinned `device_id` and is a normal unknown device, with `name_collision` flagging a reused display name as an informational hint only (never a trust key).
 
 ### LAN Trust and Discovery Helpers
 
 Settings and the connect flow manage LAN trust by talking to their OWN local server — the only party that owns mDNS, the device identity, and the trust stores. These helpers are local-socket-only, refused over any remote transport.
 
-`ClientMessage::ListTrustedDevices` / `ServerMessage::TrustedDeviceList { devices }` list approved peers as [[crates/scribe-common/src/protocol.rs#TrustedDeviceInfo]] (name, fingerprint words, hex device id, approval time); `ClientMessage::RevokeTrustedDevice { device_id }` removes a pin and severs only that device's live LAN connection (FR-010). `ClientMessage::ListTrustedNetworks` / `ServerMessage::TrustedNetworkList { networks, current_trusted }` list [[crates/scribe-common/src/protocol.rs#TrustedNetworkInfo]] and whether the current network is among them (driving the active/dormant status line, UX-004); `ClientMessage::AddCurrentNetworkTrusted` marks the current network trusted (acked, or errored when it cannot be fingerprinted) and `ClientMessage::RemoveTrustedNetwork { id }` removes one (going dormant if it was the current network). `ClientMessage::GetLanEnv` / `ServerMessage::LanEnv` report THIS machine's own device fingerprint (word list + hex, for the optional out-of-band MITM compare, FR-006) and whether the current network is addable. `ClientMessage::GetLanDialIdentity` / `ServerMessage::LanDialIdentity { available, cert_der, private_key_pkcs8_der }` hand a co-located connecting `scribe-client` THIS machine's own device identity (public cert + sealed `PKCS#8` key) so the dialer builds its mutual-TLS identity without reading the OS keyring from a different binary — the server is the SOLE keychain accessor (macOS legacy `SecKeychain` per-binary ACLs deny a cross-binary key read); the reply carries private key material and, like the other helpers, never crosses a remote transport. The owning-side resolution lives in [[server#Remote Control#LAN Trust Management]] and the settings consumer is [[settings#Config Application#Local Network Keys]].
+`ClientMessage::ListTrustedDevices` / `ServerMessage::TrustedDeviceList { devices }` list approved peers as [[crates/scribe-common/src/protocol/remote.rs#TrustedDeviceInfo]] (name, fingerprint words, hex device id, approval time); `ClientMessage::RevokeTrustedDevice { device_id }` removes a pin and severs only that device's live LAN connection (FR-010). `ClientMessage::ListTrustedNetworks` / `ServerMessage::TrustedNetworkList { networks, current_trusted }` list [[crates/scribe-common/src/protocol/remote.rs#TrustedNetworkInfo]] and whether the current network is among them (driving the active/dormant status line, UX-004); `ClientMessage::AddCurrentNetworkTrusted` marks the current network trusted (acked, or errored when it cannot be fingerprinted) and `ClientMessage::RemoveTrustedNetwork { id }` removes one (going dormant if it was the current network). `ClientMessage::GetLanEnv` / `ServerMessage::LanEnv` report THIS machine's own device fingerprint (word list + hex, for the optional out-of-band MITM compare, FR-006) and whether the current network is addable. `ClientMessage::GetLanDialIdentity` / `ServerMessage::LanDialIdentity { available, cert_der, private_key_pkcs8_der }` hand a co-located connecting `scribe-client` THIS machine's own device identity (public cert + sealed `PKCS#8` key) so the dialer builds its mutual-TLS identity without reading the OS keyring from a different binary — the server is the SOLE keychain accessor (macOS legacy `SecKeychain` per-binary ACLs deny a cross-binary key read); the reply carries private key material and, like the other helpers, never crosses a remote transport. The owning-side resolution lives in [[server#Remote Control#LAN Trust Management]] and the settings consumer is [[settings#Config Application#Local Network Keys]].
 
 ## Screen Snapshots
 
