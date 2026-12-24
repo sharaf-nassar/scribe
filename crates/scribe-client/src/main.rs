@@ -17853,15 +17853,16 @@ fn run_settings() {
         AnimationSettings::resolve(animations).apply_to_app(cx);
         app_shortcuts::register(cx);
         cx.on_action(|_: &Quit, cx| cx.quit());
-        // The handle is only useful to a caller that can be asked twice; this
-        // process exists to show one settings window and exit with it.
-        open_settings_window(cx, anchor);
+        // The singleton socket is this process's second entry point: a later
+        // `--settings` launch asks the window to come forward over it, and the
+        // server asks it to quit.
+        let window = open_settings_window(cx, anchor);
+        scribe_client::settings::serve_settings_singleton(listener, window, cx);
         cx.activate(true);
     });
 
-    // Hold the singleton guards for the window's lifetime, then clean up.
+    // The socket owns the singleton for the window's lifetime; remove it last.
     singleton::cleanup_socket(&socket_path);
-    drop(listener);
 }
 
 fn open_claimed_window(

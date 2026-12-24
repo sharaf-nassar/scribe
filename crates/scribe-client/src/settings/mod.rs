@@ -6,8 +6,9 @@
 //! and one-shot server-request logic is unchanged so no editable setting or
 //! update/release action regresses. [`singleton`] absorbs the
 //! `settings.lock`/`settings.sock` singleton (a second `--settings` launch hands
-//! focus to the running window instead of opening a duplicate), and [`state`]
-//! persists window geometry across restarts. [`model`] describes the eleven pages
+//! focus to the running window instead of opening a duplicate, and the window
+//! serves that socket through [`serve_settings_singleton`]), and [`state`]
+//! persists window geometry, written when the window closes. [`model`] describes the eleven pages
 //! and their controls declaratively, [`values`] reads current config values back
 //! for rendering, and [`window`] lowers all of it onto a GPUI view.
 //!
@@ -27,7 +28,9 @@ pub mod state;
 pub mod values;
 pub mod window;
 
-pub use window::{SettingsWindow, open_settings_window, recenter_settings_window};
+pub use window::{
+    SettingsWindow, open_settings_window, recenter_settings_window, serve_settings_singleton,
+};
 
 #[cfg(test)]
 mod parity_tests {
