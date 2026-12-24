@@ -321,34 +321,26 @@ fn highlight_on(
 
 /// Return the scroll needed to reveal `match_row` in the active viewport.
 ///
-/// Server match rows share Alacritty's grid coordinate space: the live screen
-/// begins at zero and scrollback rows are negative. The viewport is therefore
-/// `-display_offset..rows-display_offset`; a match outside it lands at the
-/// viewport's middle row, matching the retired winit client's find navigation.
+/// Server match rows are grid lines: the live screen begins at zero and
+/// scrollback rows are negative. A match is in view when some painted row
+/// shows its line, which `viewport` answers with the split-scroll pin taken
+/// into account: a line behind the pinned rows is not on screen, though the
+/// plain offset range says it is. A match out of view lands on the middle of
+/// the scrolled rows, matching the retired winit client's find navigation.
 #[must_use]
 pub fn scroll_delta_to_current_match(
     match_row: i32,
-    rows: usize,
+    viewport: &ViewportMap,
     history_size: usize,
-    display_offset: usize,
 ) -> Option<Scroll> {
-    if rows == 0 {
+    if viewport.rows() == 0 || viewport.rows_showing(match_row).next().is_some() {
         return None;
     }
 
-    let offset = i32::try_from(display_offset).unwrap_or(i32::MAX);
-    let visible_top = offset.saturating_neg();
-    let visible_bottom =
-        i32::try_from(rows.saturating_sub(1)).unwrap_or(i32::MAX).saturating_sub(offset);
-    if (visible_top..=visible_bottom).contains(&match_row) {
-        return None;
-    }
-
-    let target_row = i32::try_from(rows.saturating_sub(1)).unwrap_or(i32::MAX) / 2;
-    let target_offset = target_row
-        .saturating_sub(match_row)
-        .clamp(0, i32::try_from(history_size).unwrap_or(i32::MAX));
-    let delta = target_offset.saturating_sub(offset);
+    let to_i32 = |rows: usize| i32::try_from(rows).unwrap_or(i32::MAX);
+    let target_row = to_i32(viewport.top_rows().saturating_sub(1)) / 2;
+    let target_offset = target_row.saturating_sub(match_row).clamp(0, to_i32(history_size));
+    let delta = target_offset.saturating_sub(to_i32(viewport.display_offset()));
     (delta != 0).then_some(Scroll::Delta(delta))
 }
 
@@ -1763,6 +1755,31 @@ mod overlay_tests {
         assert_eq!(view.read_with(cx, |o, _| o.current_index()), 1);
     }
 
+    // @lat: [[test#GPUI Client Headless Suites#Find overlay#A match behind the split-scroll pin is scrolled into view]]
+    #[test]
+    fn a_match_behind_the_pin_is_scrolled_into_view() {
+        use crate::viewport::ViewportMap;
+        // Eight rows scrolled four up, the last five pinned to lines 3..=7:
+        // rows 0..=2 show lines -4..=-2, and lines -1..=2 sit behind the pin.
+        let pinned = ViewportMap::pinned(8, 4, 5, 3);
+        for line in [-4, -2, 3, 7] {
+            assert!(scroll_delta_to_current_match(line, &pinned, 40).is_none(), "line {line}");
+        }
+        // The plain offset range -4..=3 calls line -1 visible. It is not on
+        // screen, so it is brought to the middle of the three scrolled rows.
+        assert!(pinned.rows_showing(-1).next().is_none());
+        let Some(Scroll::Delta(delta)) = scroll_delta_to_current_match(-1, &pinned, 40) else {
+            panic!("a hidden match must scroll");
+        };
+        let offset = usize::try_from(4 + delta).expect("a forward offset");
+        assert_eq!(ViewportMap::pinned(8, offset, 5, 3).rows_showing(-1).collect::<Vec<_>>(), [1]);
+
+        // Without a pin nothing changes: in range is in view.
+        let plain = ViewportMap::scrolled(8, 4);
+        assert!(scroll_delta_to_current_match(-1, &plain, 40).is_none());
+        assert!(matches!(scroll_delta_to_current_match(-9, &plain, 40), Some(Scroll::Delta(8))));
+    }
+
     // @lat: [[test#GPUI Client Headless Suites#Find overlay#Matches inside the split-scroll pin are painted on their own rows]]
     #[gpui::test]
     fn matches_inside_the_pin_are_painted_on_their_own_rows(cx: &mut TestAppContext) {
@@ -1823,9 +1840,8 @@ mod overlay_tests {
                 scroll_delta_to_current_match(
                     view.read_with(cx, |overlay, _| overlay.current_match_row())
                         .expect("current match"),
-                    4,
+                    &crate::viewport::ViewportMap::scrolled(4, 0),
                     8,
-                    0,
                 ),
                 Some(Scroll::Delta(5))
             ),

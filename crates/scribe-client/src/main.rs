@@ -13287,9 +13287,8 @@ impl TerminalView {
                 pane.with_terminal(|terminal| {
                     scroll_delta_to_current_match(
                         match_row,
-                        terminal.content().rows.len(),
+                        &terminal.content().viewport_map(),
                         terminal.history_size(),
-                        terminal.display_offset(),
                     )
                 })
             })

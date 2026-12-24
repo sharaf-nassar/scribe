@@ -63,6 +63,12 @@ impl ViewportMap {
         self.rows
     }
 
+    /// How far the scrolled rows are above the live bottom.
+    #[must_use]
+    pub fn display_offset(&self) -> usize {
+        self.display_offset
+    }
+
     /// How many leading rows show the scrolled viewport rather than the pin.
     #[must_use]
     pub fn top_rows(&self) -> usize {

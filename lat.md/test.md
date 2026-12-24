@@ -6803,6 +6803,10 @@ The server reports absolute grid rows including negative scrollback rows, while 
 
 Three matches are projected through a pinned viewport: one on a scrolled row, one behind the pin, one on a pinned row. Only the two on screen are painted, each on the row that shows its line.
 
+#### A match behind the split-scroll pin is scrolled into view
+
+With the pin up, a current match on a line behind the pinned rows is not on screen although the plain offset range covers it. Cycling to it scrolls it onto the middle scrolled row; matches on a scrolled or pinned row scroll nothing.
+
 #### Matches recolour the cells they cover
 
 Highlighting has to go through the per-cell resolve step rather than being drawn over the finished grid, because the current match inverts its foreground for contrast.
