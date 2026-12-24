@@ -350,6 +350,23 @@ async fn a_remote_with_the_window_to_itself_is_read_under_the_policy() {
     assert_eq!(taken.asked().await, Asked::Read);
 }
 
+/// Wait until the left session's terminal has taken in whether its program
+/// tracks all pointer motion.
+async fn program_tracks_motion(fixture: &TransferFixture, wanted: bool) {
+    use alacritty_terminal::term::TermMode;
+    let term = {
+        let sessions = fixture.server.live_sessions.read().await;
+        Arc::clone(&sessions[&fixture.left_session].handles.term)
+    };
+    tokio::time::timeout(std::time::Duration::from_secs(3), async {
+        while term.lock().await.mode().contains(TermMode::MOUSE_MOTION) != wanted {
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("the terminal never took the mode in");
+}
+
 /// The pointer passing over the owning machine's window reaches a program that
 /// tracks it, and does not take the copies: nobody has touched that window.
 // @lat: [[server#Sessions#Clipboard Gating#Who a request goes to]]
@@ -362,6 +379,8 @@ async fn the_pointer_passing_over_a_window_does_not_take_the_clipboard() {
         dismisses_attention: false,
         generation: None,
     };
+    program.write_all(b"\x1b[?1003h").await.unwrap();
+    program_tracks_motion(&fixture, true).await;
     owner.sends(report(b"\x1b[<35;10;4M")).await;
     program_reads(&mut program, b"\x1b[<35;10;4M").await;
     program.write_all(WRITE).await.unwrap();
@@ -371,6 +390,14 @@ async fn the_pointer_passing_over_a_window_does_not_take_the_clipboard() {
     owner.sends(report(b"\x1b[<0;10;4M")).await;
     program.write_all(WRITE).await.unwrap();
     assert_eq!(owner.asked().await, Asked::Write, "a click is someone using the window");
+
+    // A program that asked for no motion is sent none by a pointer, so the
+    // same bytes are something typed.
+    program.write_all(b"\x1b[?1003l").await.unwrap();
+    program_tracks_motion(&fixture, false).await;
+    laptop.sends(report(b"\x1b[<35;10;4M")).await;
+    program.write_all(WRITE).await.unwrap();
+    assert_eq!(laptop.asked().await, Asked::Write);
 }
 
 /// When whoever typed last cannot take a copy or has left, the desktop that
