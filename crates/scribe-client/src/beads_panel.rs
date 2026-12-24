@@ -1356,6 +1356,22 @@ impl BeadsPanels {
         self.pending_requests.pop_front()
     }
 
+    /// The oldest queued detail request for a workspace in `live`.
+    ///
+    /// A request for any other workspace stays queued. Only a frame knows
+    /// whether that region is gone or just not adopted yet, so only
+    /// [`Self::retain_regions`] drops it.
+    pub fn take_request_in(
+        &mut self,
+        live: &HashSet<WorkspaceId>,
+    ) -> Option<(WorkspaceId, String)> {
+        let index = self
+            .pending_requests
+            .iter()
+            .position(|(workspace_id, _)| live.contains(workspace_id))?;
+        self.pending_requests.remove(index)
+    }
+
     fn queue_edit(&mut self, intent: BeadsEditIntent) -> bool {
         if self.open.get(&intent.workspace_id).is_none_or(|panel| panel.card.id != intent.issue_id)
         {
@@ -1523,6 +1539,17 @@ impl BeadsPanels {
     }
 
     pub fn take_write(&mut self) -> Option<PanelWriteIntent> {
+        self.take_write_at(Instant::now())
+    }
+
+    /// The oldest queued write for a workspace in `live`, put in flight like
+    /// [`Self::take_write`]. A write for any other workspace stays queued, for
+    /// the reason [`Self::take_request_in`] gives.
+    pub fn take_write_in(&mut self, live: &HashSet<WorkspaceId>) -> Option<PanelWriteIntent> {
+        let index =
+            self.pending_writes.iter().position(|write| live.contains(&write.workspace_id))?;
+        let write = self.pending_writes.remove(index)?;
+        self.pending_writes.push_front(write);
         self.take_write_at(Instant::now())
     }
 

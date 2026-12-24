@@ -345,6 +345,18 @@ impl BeadsBoards {
         self.flow_requests.pop_front()
     }
 
+    /// The oldest queued epic-graph request for a workspace in `live`. A
+    /// request for any other workspace stays queued until a frame retires its
+    /// region or adopts it.
+    pub fn take_flow_request_in(
+        &mut self,
+        live: &HashSet<WorkspaceId>,
+    ) -> Option<(WorkspaceId, String)> {
+        let index =
+            self.flow_requests.iter().position(|(workspace_id, _)| live.contains(workspace_id))?;
+        self.flow_requests.remove(index)
+    }
+
     /// Apply one epic-graph reply against the live fence.
     ///
     /// Returns whether the strip changed. A reply is honoured only while a
