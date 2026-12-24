@@ -322,6 +322,9 @@ pub struct PaneShell {
     /// Which launch each live session answers, as last handed over by the
     /// view; see [`Self::set_launch_reports`].
     reported_launches: HashMap<SessionId, String>,
+    /// Whether a session or tab with no reported launch may still be paired
+    /// by arrival order. False once the server is known to name its answers.
+    pairs_in_arrival_order: bool,
     /// Launches the server refused, until the reconcile pass retires what
     /// they had queued here.
     refused_launches: Vec<String>,
@@ -367,6 +370,7 @@ impl PaneShell {
             orphaned_tab_roots: HashSet::new(),
             promoted_tabs: Vec::new(),
             reported_launches: HashMap::new(),
+            pairs_in_arrival_order: true,
             refused_launches: Vec::new(),
             adopted_server_workspace: false,
             pending_workspaces: VecDeque::new(),
@@ -992,8 +996,17 @@ impl PaneShell {
     /// Hand over which launch each live session answers, as the reader has
     /// recorded it from the server (`SessionCreated.create_launch_id`, or a
     /// `SessionList`). Every pairing below prefers it to arrival order.
-    pub fn set_launch_reports(&mut self, launches: HashMap<SessionId, String>) {
+    ///
+    /// `names_answers` says the server is known to name every create it
+    /// answers. A session it reports without a launch is then not an answer to
+    /// anything this window queued, and is paired with nothing.
+    pub fn set_launch_reports(
+        &mut self,
+        launches: HashMap<SessionId, String>,
+        names_answers: bool,
+    ) {
         self.reported_launches = launches;
+        self.pairs_in_arrival_order = !names_answers;
     }
 
     /// Whether `pane` is still part of the layout.
@@ -1022,13 +1035,14 @@ impl PaneShell {
     /// A session whose launch id the server reported takes the pane queued
     /// under that launch, wherever it sits, and none when no pane waits on it:
     /// it is then a new tab or a reattach and must not land in a pane some
-    /// other request queued. Only a session nothing is known about falls back
-    /// to the head of the queue, as every session once did. Launch ids are
-    /// minted per request; should two queued panes share one, the older goes
-    /// first.
+    /// other request queued. A session nothing is known about falls back to
+    /// the head of the queue, as every session once did, unless the server
+    /// names its answers: then it is not an answer and takes none. Launch ids
+    /// are minted per request; should two queued panes share one, the older
+    /// goes first.
     pub fn take_pending_for(&mut self, session_id: SessionId, cx: &App) -> Option<PaneId> {
         let Some(launch_id) = self.reported_launches.get(&session_id) else {
-            return self.take_pending(cx);
+            return if self.pairs_in_arrival_order { self.take_pending(cx) } else { None };
         };
         let index =
             self.pending.iter().position(|pane| self.pending_names.get(pane) == Some(launch_id))?;
@@ -1333,7 +1347,8 @@ impl PaneShell {
     /// A tab whose launch id the server reported takes the root restored for
     /// that launch and no other, so a refused or unanswered root cannot shift
     /// every later tab onto its neighbour's tree. A tab nothing is known about
-    /// takes the oldest, as every tab once did.
+    /// takes the oldest, as every tab once did, unless the server names its
+    /// answers.
     fn take_restored_root(
         &mut self,
         workspace_id: WorkspaceId,
@@ -1347,7 +1362,8 @@ impl PaneShell {
                     .position(|root| self.tab_root_names.get(root) == Some(launch_id))?;
                 roots.remove(index)?
             }
-            None => roots.pop_front()?,
+            None if self.pairs_in_arrival_order => roots.pop_front()?,
+            None => return None,
         };
         self.tab_root_names.remove(&placeholder);
         Some(placeholder)
@@ -2315,6 +2331,46 @@ mod tests {
         shell.assign_session(pane, session_id, cx);
         settle(shell, strip, cx);
         session_id
+    }
+
+    /// A queued pane goes to the session that answers its launch. A session
+    /// with no reported launch takes the head of the queue only while the
+    /// server is not known to name its answers.
+    // @lat: [[test#GPUI IPC Bridge#Named create answers take their own request]]
+    #[gpui::test]
+    fn a_queued_pane_is_taken_by_name_and_by_order_only_from_a_server_that_names_nothing(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        cx.update(|cx| {
+            let (mut shell, _strip, _workspace_id, _tab) = seeded_shell(cx);
+            let pane = shell.split_focused_pane(SplitDirection::Vertical, cx).unwrap();
+            shell.name_pending_launch("split");
+            let (answer, new_tab, stranger) =
+                (SessionId::new(), SessionId::new(), SessionId::new());
+            let reports =
+                || HashMap::from([(answer, "split".to_owned()), (new_tab, "tab".to_owned())]);
+
+            // A naming server: neither a tab that answers another launch nor a
+            // session it reports no launch for may take the split's pane.
+            shell.set_launch_reports(reports(), true);
+            assert_eq!(shell.take_pending_for(new_tab, cx), None);
+            assert_eq!(shell.take_pending_for(stranger, cx), None);
+            assert!(shell.has_pending());
+
+            // A server that has named nothing yet: arrival order, as before.
+            shell.set_launch_reports(reports(), false);
+            assert_eq!(
+                shell.take_pending_for(new_tab, cx),
+                None,
+                "a known launch never falls back"
+            );
+            assert_eq!(shell.take_pending_for(answer, cx), Some(pane));
+            assert!(!shell.has_pending());
+
+            let other = shell.split_focused_pane(SplitDirection::Vertical, cx).unwrap();
+            shell.name_pending_launch("other");
+            assert_eq!(shell.take_pending_for(stranger, cx), Some(other));
+        });
     }
 
     /// The bug this shell shape exists to fix: `ctrl+shift+\` must add a pane to
