@@ -6531,7 +6531,7 @@ The test parses the removed-keys TOML into , asserts the live appearance fields 
 
 A client given a load error starts on its fail-closed settings, says so once, and returns to the user's settings at the first good load.
 
-Paste confirmation and the clipboard focus gate are on, both clipboard modes deny, every Smart Selection rule is kept with no action, and appearance and keybindings are the defaults. The recorded reason is the error's first line with nothing the file quoted. A missing file is not a failure and keeps the permissive defaults. A further failed reload is quiet and changes nothing; a failed reload of a good config keeps that config and is not a fallback.
+Paste confirmation and the clipboard focus gate are on, both clipboard modes deny, every Smart Selection rule is kept with no action, and appearance and keybindings are the defaults. The recorded reason is the error's first line with nothing the file quoted. A missing file is not a failure and keeps the permissive defaults. A further failed reload changes no setting, updates the recorded reason to the current error and is announced; a failed reload of a good config keeps that config, is not a fallback, and is announced each time it happens.
 
 A reload treats a file that exists with nothing in it as one it could not read (a missing file and a directory are not that), keeps the config in force with its strict settings, and marks the plan as rejected.
 
@@ -7795,6 +7795,12 @@ that nothing committed.
 ## GPUI Status Bar
 
 Unit tests for , the ported window-status-bar segment model, proving connection/pane feedback and every parity segment (command/env glyphs, sparklines, labels, remote/share surfaces, update CTA) builds correctly without a live window.
+
+### The config-fallback mark covers the window's own fallback
+
+The status bar shows one warning mark while this window is on the client's fail-closed settings, the same mark the server's fallback notice uses.
+
+With only the window on its fallback the tooltip is one line carrying the window's reason and what is restricted; with both active there is still one mark and the tooltip lists each notice on its own line. The accessibility label names each side that is active.
 
 ### OSC 8 hover replaces and restores the live left group
 

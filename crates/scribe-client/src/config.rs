@@ -365,9 +365,12 @@ impl ClientConfig {
             Ok(new_config) => self.reload(new_config),
             Err(error) => {
                 tracing::warn!("config reload failed, keeping current config: {error}");
-                let load_failure = self.load_failure.take();
+                // Still on the fallback: keep that, and say what is wrong with
+                // the file now rather than what was wrong when the window
+                // started.
+                let still_failing = self.load_failure.take().map(|_| failure_summary(&error));
                 let plan = self.reload(self.config.clone());
-                self.load_failure = load_failure;
+                self.load_failure = still_failing;
                 plan.rejected()
             }
         }
@@ -457,13 +460,25 @@ pub struct ConfigRuntime {
     _watcher: Option<RecommendedWatcher>,
     seen: u64,
     /// Something the user should be told, once: that the window started on
-    /// fail-closed settings, or that their own are back.
+    /// fail-closed settings, that a reload was refused, or that their own
+    /// settings are back.
     notice: Option<String>,
 }
 
 /// What the window says when it starts on [`fail_closed_config`].
 fn fail_closed_notice(reason: &str) -> String {
     format!("config.toml was not loaded ({reason}). Safe settings are in use until it is fixed.")
+}
+
+/// What the window says when a reload could not read the file. The config in
+/// force did not change, which is the user's own unless the window is still
+/// on the fail-closed one it started with.
+fn reload_refused_notice(reason: &str, fail_closed: bool) -> String {
+    if fail_closed {
+        format!("config.toml still cannot be loaded ({reason}). Safe settings stay in use.")
+    } else {
+        format!("config.toml was not reloaded ({reason}). Your previous settings stay in use.")
+    }
 }
 
 /// What the window says when a reload ends the fail-closed state.
@@ -560,15 +575,22 @@ impl ConfigRuntime {
         self.take_pending().then(|| self.reload_from(load_for_reload()))
     }
 
-    /// Apply the result of a reload, noting for the user when it ends a
-    /// fail-closed start. The seam behind [`Self::poll_reload`].
+    /// Apply the result of a reload, noting for the user when the file was
+    /// refused and when a good load ends a fail-closed start. The seam behind
+    /// [`Self::poll_reload`].
     pub fn reload_from(
         &mut self,
         loaded: Result<ScribeConfig, scribe_common::error::ScribeError>,
     ) -> ConfigReloadPlan {
         let was_fail_closed = self.config.load_failure.is_some();
+        let refused = loaded.as_ref().err().map(failure_summary);
         let plan = self.config.reload_from(loaded);
-        if was_fail_closed && self.config.load_failure.is_none() {
+        if let Some(reason) = refused {
+            // A toast per refused save: the file on disk is not what is
+            // running, and without this an edit with a typo looks like an
+            // edit that did nothing.
+            self.notice = Some(reload_refused_notice(&reason, was_fail_closed));
+        } else if was_fail_closed {
             self.notice = Some(RESTORED_NOTICE.to_owned());
         }
         plan

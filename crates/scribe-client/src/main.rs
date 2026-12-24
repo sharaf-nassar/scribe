@@ -14822,6 +14822,7 @@ impl TerminalView {
                 last_command_status: None,
                 env_status: session.and_then(|chrome| chrome.env_status.as_ref()),
                 config_fallback: config_fallback.as_deref(),
+                client_config_fallback: self.config.config().load_failure.as_deref(),
                 session_count,
                 remote: RemoteStatusData { enabled: remote_enabled, controllers },
                 share_presence: self.shared.share.lock().ok().and_then(|share| share.presence()),
