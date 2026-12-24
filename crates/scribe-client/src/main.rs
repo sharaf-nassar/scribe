@@ -14631,7 +14631,7 @@ impl TerminalView {
     /// types; legacy mode and every other Kitty flag continue to swallow them.
     ///
     /// A release is forwarded only when the press of the same key was sent to
-    /// this pane ([`Self::release_is_owed`]). Whoever owns the keyboard when
+    /// this pane ([`Self::owed_release`]). Whoever owns the keyboard when
     /// the key comes up does not matter: an application that saw a key go down
     /// sees it come up, and one that never saw the press (an overlay, a
     /// binding, vi mode, the Beads editor or the suspend guard consumed it)
@@ -14640,10 +14640,10 @@ impl TerminalView {
         // One read of the focused session, for the same reason as on a press.
         let session = self.focused_session();
         let mode = self.focused_terminal_mode(session);
-        if !self.release_is_owed(session, event, mode) {
+        let Some(release) = self.owed_release(session, event, mode) else {
             return;
-        }
-        if let (Some(session), Some(bytes)) = (session, encode_key_up(event, mode)) {
+        };
+        if let (Some(session), Some(bytes)) = (session, encode_key_up(&release, mode)) {
             self.send_session_key_bytes(session, bytes);
         }
     }
@@ -23219,6 +23219,31 @@ mod tests {
         // The pane that got the press is no longer typed into, and the newly
         // focused one never saw the key go down.
         assert_eq!(drain_key_input(&mut backend), [UP_PRESS.to_vec()]);
+    }
+
+    // @lat: [[test#GPUI Client Headless Suites#GPUI Negotiated Keyboard Routing#A release follows its press#A shifted symbol released after Shift still pairs]]
+    #[gpui::test]
+    fn a_shifted_symbol_released_after_shift_still_pairs(cx: &mut gpui::TestAppContext) {
+        let mut backend = suspend_test_backend();
+        let window = release_reporting_window(cx, &backend);
+        let none = gpui::Modifiers::default();
+        // Shift+1 goes down named `!`. Shift is let go first, so the key comes
+        // up named `1`.
+        press(window, cx, "!", none);
+        with_view(window, cx, |view, _| view.on_key_up(&key_up("1", none)));
+        let sent = drain_key_input(&mut backend);
+        let [pressed, released] = sent.as_slice() else {
+            panic!("a press and its release: {sent:?}");
+        };
+        // The release names the key the application saw go down: `!` is 33.
+        assert_eq!(pressed.as_slice(), b"!");
+        assert_eq!(released.as_slice(), b"\x1b[33;1:3u");
+
+        // With another key held as well, the two names may be two keys.
+        press(window, cx, "!", none);
+        press(window, cx, "up", none);
+        with_view(window, cx, |view, _| view.on_key_up(&key_up("1", none)));
+        assert_eq!(drain_key_input(&mut backend).len(), 2, "two presses and no release");
     }
 
     // @lat: [[test#GPUI Client Headless Suites#GPUI Negotiated Keyboard Routing#A release follows its press#A mirror pairs releases the same way]]

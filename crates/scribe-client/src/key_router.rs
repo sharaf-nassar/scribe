@@ -8,7 +8,7 @@
 
 use super::TerminalView;
 use scribe_client::input::{KeyInput, TerminalMode};
-use scribe_client::keybindings::translate_key_action;
+use scribe_client::keybindings::{translate_key_action, us_shift_counterpart};
 use scribe_common::ids::SessionId;
 
 /// The surface typed input belongs to, highest precedence first.
@@ -104,8 +104,9 @@ impl TerminalView {
         self.keys.forwarded.sent(Some(session), &event.keystroke.key, reports_releases);
     }
 
-    /// Whether `event` releases a key whose press `session`'s PTY got, where
-    /// `session` is the focused session the caller read once for this event.
+    /// The release to encode when `event` releases a key whose press
+    /// `session`'s PTY got, where `session` is the focused session the caller
+    /// read once for this event. `None` when nothing is owed.
     ///
     /// A release follows its press, not the keyboard owner at the time it
     /// arrives: it is forwarded when the application saw the key go down and
@@ -113,17 +114,17 @@ impl TerminalView {
     /// vi mode, the Beads editor, the suspend guard). `mode` is the pane's
     /// keyboard mode now; an application that no longer reports releases is
     /// owed none.
-    pub(super) fn release_is_owed(
+    pub(super) fn owed_release(
         &mut self,
         session: Option<SessionId>,
         event: &gpui::KeyUpEvent,
         mode: TerminalMode,
-    ) -> bool {
+    ) -> Option<gpui::KeyUpEvent> {
         if !mode.kitty.report_event_types() {
             self.keys.forwarded.clear();
-            return false;
+            return None;
         }
-        self.keys.forwarded.take_release(session, &event.keystroke.key)
+        self.keys.forwarded.release_for(session, event)
     }
 
     /// Whether the keyboard owner, or the session it types into, changed
@@ -146,10 +147,18 @@ const MAX_FORWARDED_PRESSES: usize = 32;
 
 /// Keys whose press was sent to a PTY and whose release it is still owed.
 ///
-/// Keyed by the name GPUI gives the key itself (`c`, `up`, `enter`), which
-/// does not change with the modifiers held, so letting go of Ctrl before the
-/// letter still pairs. GPUI exposes no keycode; a key whose name does change
-/// between press and release is treated as never pressed.
+/// Keyed by the name GPUI gives the key itself (`c`, `up`, `enter`). For
+/// letters and named keys that does not change with the modifiers held, so
+/// letting go of Ctrl before the letter still pairs.
+///
+/// GPUI exposes no keycode, and on Linux it names a digit or symbol key by
+/// the glyph it produces with the modifiers held at that event: Shift+1 goes
+/// down as `!` and, with Shift let go first, comes up as `1`.
+/// [`Self::release_for`] pairs those two in the one case that is safe. Every
+/// other renamed key is treated as never pressed and its release is dropped,
+/// which leaves the application with a held key: a shifted symbol released
+/// while a second key is held, a glyph a non-US layout puts on Shift, a
+/// third-level (`AltGr`) glyph, and a keypad key across a Num Lock change.
 #[derive(Debug, Default)]
 pub struct ForwardedPresses {
     /// The session the presses went to. A release is owed to no other.
@@ -201,6 +210,50 @@ impl ForwardedPresses {
         let Some(index) = self.position(key) else { return false };
         self.keys.remove(index);
         true
+    }
+
+    /// The release to encode for `event`, when `session` is owed one.
+    ///
+    /// Usually the event itself. When the released name is owed nothing and
+    /// the only key that is owed is the other glyph of the same US-layout key
+    /// (`1` and `!`), they are taken to be one key whose name changed with
+    /// Shift, and the release is given the name the application saw go down.
+    ///
+    /// The fallback needs exactly one key owed. On other layouts the two
+    /// glyphs can sit on different keys (AZERTY has `!` on a key of its own
+    /// and `1` on Shift+`&`), so with a second key held the pair could be two
+    /// different keys; then nothing is paired.
+    pub(super) fn release_for(
+        &mut self,
+        session: Option<SessionId>,
+        event: &gpui::KeyUpEvent,
+    ) -> Option<gpui::KeyUpEvent> {
+        if self.take_release(session, &event.keystroke.key) {
+            return Some(event.clone());
+        }
+        let recorded = self.take_renamed(&event.keystroke.key)?;
+        let mut keystroke = event.keystroke.clone();
+        keystroke.key = recorded;
+        keystroke.key_char = None;
+        Some(gpui::KeyUpEvent { keystroke })
+    }
+
+    /// Take the one owed key when it is the US-layout Shift counterpart of
+    /// `released`, returning the name it was recorded under.
+    fn take_renamed(&mut self, released: &str) -> Option<String> {
+        let [owed] = self.keys.as_slice() else { return None };
+        let mut released_glyphs = released.chars();
+        let mut owed_glyphs = owed.chars();
+        let (Some(released_glyph), None) = (released_glyphs.next(), released_glyphs.next()) else {
+            return None;
+        };
+        let (Some(owed_glyph), None) = (owed_glyphs.next(), owed_glyphs.next()) else {
+            return None;
+        };
+        if us_shift_counterpart(released_glyph) != Some(owed_glyph) {
+            return None;
+        }
+        self.keys.pop()
     }
 
     /// Forget every owed release: the window lost the keyboard, or the
@@ -264,6 +317,36 @@ mod tests {
         owed.sent(first, "up", true);
         owed.sent(second, "down", true);
         assert!(!owed.take_release(first, "up"));
+
+        // A digit or symbol key is named by the glyph it produces, so Shift+1
+        // goes down as `!` and comes up as `1` when Shift is let go first.
+        let release = |key: &str| gpui::KeyUpEvent {
+            keystroke: gpui::Keystroke {
+                modifiers: gpui::Modifiers::default(),
+                key: key.into(),
+                key_char: Some(key.into()),
+            },
+        };
+        let mut renamed = ForwardedPresses::default();
+        renamed.sent(first, "!", true);
+        let paired = renamed.release_for(first, &release("1")).expect("the same key");
+        assert_eq!((paired.keystroke.key.as_str(), paired.keystroke.key_char), ("!", None));
+        assert!(renamed.release_for(first, &release("1")).is_none(), "owed once");
+        // The other direction: `1` goes down, Shift is pressed, `!` comes up.
+        renamed.sent(first, "1", true);
+        assert_eq!(
+            renamed.release_for(first, &release("!")).map(|up| up.keystroke.key),
+            Some("1".into())
+        );
+        // With a second key held the two glyphs may be two keys: no pairing.
+        renamed.sent(first, "!", true);
+        renamed.sent(first, "a", true);
+        assert!(renamed.release_for(first, &release("1")).is_none());
+        assert!(renamed.take_release(first, "!"), "the held key is still owed its own release");
+        // A glyph another layout puts on Shift is not the US counterpart.
+        let mut other_layout = ForwardedPresses::default();
+        other_layout.sent(first, "\"", true);
+        assert!(other_layout.release_for(first, &release("2")).is_none());
 
         // The oldest press is dropped once the bound is reached.
         let mut full = ForwardedPresses::default();

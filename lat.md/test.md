@@ -6474,6 +6474,10 @@ Up is pressed in the terminal and a dialog opens before it comes up. The applica
 
 A key goes down in one pane and the focus moves to another before it comes up. Neither pane receives the release.
 
+##### A shifted symbol released after Shift still pairs
+
+Shift+1 goes down named `!` and comes up named `1`. The release is sent, named as the key that went down. With a second key held as well, nothing is paired.
+
 ##### A mirror pairs releases the same way
 
 Through the mirror's key path, a key the session saw go down gets one release, and neither a bound chord the mirror drops nor the guarded Ctrl+Z sends one.
@@ -6484,7 +6488,9 @@ Ctrl+C reaches the application in vi mode, and its release still does after Ctrl
 
 ##### The owed set is bounded and per session
 
-[[crates/scribe-client/src/key_router.rs#ForwardedPresses]] pairs by key name whatever its case, owes nothing in a mode that reports no releases, voids an earlier press when the key goes down again, owes one session nothing for another's presses, and drops the oldest key past its bound.
+[[crates/scribe-client/src/key_router.rs#ForwardedPresses]] is checked on its own, without a window.
+
+It pairs a renamed shifted symbol only when it is the one key owed and never across another layout's glyphs. It pairs by key name whatever its case, owes nothing in a mode that reports no releases, voids an earlier press when the key goes down again, owes one session nothing for another's presses, and drops the oldest key past its bound.
 
 #### A composition ends with the owner it started under
 
