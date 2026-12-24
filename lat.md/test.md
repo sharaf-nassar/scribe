@@ -6478,6 +6478,22 @@ Enter, Tab, and Backspace each emit their Kitty CSI-u codepoint under report-all
 
 An associated-text payload containing printable Unicode plus C0/C1 controls retains only printable scalar values in the CSI-u text field.
 
+### Grid pointer gestures
+
+Headless regressions for [[crates/scribe-client/src/main.rs#TerminalView#end_grid_gesture]], driven through the grid's own press, move and release handlers.
+
+#### A selection released off the grid stops following the pointer
+
+A selection is dragged, the button comes up below the grid band, and the pointer moves on with no button held. The selection keeps the span it had at the release, and the next output drops it because the drag guard was cleared.
+
+#### A forwarded press released off the grid is paired
+
+With button-event tracking on, a press is forwarded and the button comes up off the grid. The application receives exactly the press and its release at the same cell, and no drag report for the bare move that follows.
+
+#### A release off the grid ends every chrome gesture
+
+A pane-divider, workspace-divider, scrollbar-thumb, jump-control and link gesture each end on a release off the grid, and none sends anything to the PTY.
+
 ### GPUI keybindings dispatch
 
 Verifies the ported  parser and  dispatch so no configured shortcut regresses across the GPUI cutover.
