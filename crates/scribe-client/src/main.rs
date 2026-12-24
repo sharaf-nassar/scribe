@@ -1519,6 +1519,60 @@ fn prepare_pane_bounds(
     }
 }
 
+/// The pane publications one frame paints from, frozen by
+/// [`TerminalView::capture_pane_frames`].
+///
+/// A frame reads every pane exactly once, here, so output that arrives while
+/// the frame is being assembled cannot give two parts of it different grid
+/// states, and a paint never queues behind a VTE parse. It is a value the
+/// frame owns and hands to whatever paints from it, so which read a helper
+/// uses, this one or the live publication, is in its signature rather than in
+/// when it happens to be called. A pane with no publication yet stays absent
+/// for the whole frame.
+#[derive(Default)]
+struct FrameSnapshot {
+    /// The session in the pane the shell focuses: where this frame paints the
+    /// cursor, the IME anchor, the selection and a Ctrl-hovered link. It is
+    /// the layout's answer, not [`TerminalView::focused_session`]'s, so the
+    /// frame is consistent with the focus ring it draws.
+    focused: Option<SessionId>,
+    frames: HashMap<SessionId, Arc<PaneFrame>>,
+}
+
+impl FrameSnapshot {
+    /// The frozen publication of one session's pane.
+    fn frame(&self, session_id: SessionId) -> Option<&Arc<PaneFrame>> {
+        self.frames.get(&session_id)
+    }
+
+    /// The frozen publication of the focused pane.
+    fn focused_frame(&self) -> Option<&Arc<PaneFrame>> {
+        self.frame(self.focused?)
+    }
+
+    /// The grid one session's pane paints this frame.
+    fn content(&self, session_id: SessionId) -> Option<Arc<Content>> {
+        self.frame(session_id).map(|frame| frame_content(frame))
+    }
+
+    /// The focused pane's selection projected onto the painted viewport.
+    ///
+    /// Served from the published projection, so the spans and the cells they
+    /// mark come out of the same grid state and neither read waits on a parse.
+    fn selection_spans(&self) -> Vec<SelectionSpan> {
+        self.focused_frame().map(|frame| frame.selection_spans.clone()).unwrap_or_default()
+    }
+}
+
+/// The painted grid of one publication.
+fn frame_content(frame: &PaneFrame) -> Arc<Content> {
+    debug_assert!(
+        frame.image_scene.definitions.len()
+            <= usize::try_from(ImageLimits::V1.max_images_per_session).unwrap_or(usize::MAX)
+    );
+    Arc::clone(&frame.content)
+}
+
 /// Everything the *focused* pane alone gets for one frame.
 ///
 /// The platform has one input-method slot and one focused shell cursor.
@@ -1526,6 +1580,14 @@ fn prepare_pane_bounds(
 struct FocusedPanePaint {
     ime: ImePaint,
     cursor: CursorPaint,
+}
+
+/// What one frame hands the grid band: the publications it paints from and
+/// the two inputs resolved against them before any element is built.
+struct GridPaint<'a> {
+    frame: &'a FrameSnapshot,
+    ime: ImePaint,
+    link: Option<LinkUnderlinePaint>,
 }
 
 struct LinkUnderlinePaint {
@@ -2448,8 +2510,6 @@ struct TerminalView {
     /// One projected-GPU-bounded source cache shared by every pane in this view.
     image_cache: Rc<RefCell<GpuiImageCache>>,
     pane_content_views: HashMap<PaneId, Entity<terminal_element::PaneContentView>>,
-    render_frames: Option<HashMap<SessionId, Arc<PaneFrame>>>,
-    render_focused_session: Option<SessionId>,
     last_chrome_frame: Instant,
     visible_ai_sessions: HashMap<WorkspaceId, Vec<SessionId>>,
     /// This frame's AI border colour per region, read again by the tab
@@ -3517,8 +3577,6 @@ impl TerminalView {
             shell: PaneShell::new(chrome.accent, cx),
             image_cache: Rc::new(RefCell::new(GpuiImageCache::new())),
             pane_content_views: HashMap::new(),
-            render_frames: None,
-            render_focused_session: None,
             last_chrome_frame: Instant::now(),
             visible_ai_sessions: HashMap::new(),
             ai_borders: HashMap::new(),
@@ -3719,13 +3777,10 @@ impl TerminalView {
     /// composition begun after the shell moved the cursor still lands on the
     /// right line, and one already under way stays pinned while output scrolls
     /// underneath it.
-    fn sync_ime(&mut self, cx: &mut Context<Self>) -> ImePaint {
+    fn sync_ime(&mut self, frame: &FrameSnapshot, cx: &mut Context<Self>) -> ImePaint {
         // Read off the published projection rather than the grid: this runs on
         // every paint, and a paint must never queue behind a VTE parse.
-        let placement = self
-            .focused_session()
-            .and_then(|session_id| self.pane_frame(session_id))
-            .map(|frame| frame.cursor);
+        let placement = frame.focused_frame().map(|focused| focused.cursor);
         let preedit = self.ime.update(cx, |ime, _| {
             if let Some(placement) = placement {
                 ime.set_anchor(placement.abs_row, placement.col);
@@ -4512,30 +4567,28 @@ impl TerminalView {
         Some(self.shared.panes.lock().ok()?.pane(session_id))
     }
 
-    /// The session the focused pane is showing.
+    /// The session keystrokes reach: the one the focused pane is showing.
+    ///
+    /// Always the live answer of [`SessionFocus`]. A frame paints against the
+    /// focus its [`FrameSnapshot`] captured instead.
     fn focused_session(&self) -> Option<SessionId> {
-        if self.render_frames.is_some() {
-            return self.render_focused_session;
-        }
         self.shared.focus.current()
     }
 
-    /// The published render projection for one session's pane.
+    /// The live published render projection for one session's pane.
     ///
-    /// Every per-frame read goes through here rather than through the pane's
-    /// own lock: a paint must never queue behind a VTE parse.
+    /// Event handlers and ticks read here rather than through the pane's own
+    /// lock, so they never queue behind a VTE parse. A frame reads its
+    /// [`FrameSnapshot`] instead.
     fn pane_frame(&self, session_id: SessionId) -> Option<Arc<PaneFrame>> {
-        if let Some(frames) = &self.render_frames {
-            return frames.get(&session_id).cloned();
-        }
         self.shared.panes.lock().ok()?.frame(session_id)
     }
 
     /// Freeze one publication per placement before assembling any paint inputs.
     /// Missing panes remain missing for this render, even if output arrives mid-render.
-    fn capture_pane_frames(&mut self, cx: &App) {
+    fn capture_pane_frames(&mut self, cx: &App) -> FrameSnapshot {
         self.sync_split_scroll();
-        self.render_focused_session = self.shell.focused_session(cx);
+        let focused = self.shell.focused_session(cx);
         let viewport = self.pane_viewport();
         let placements = if viewport.width > 0.0 && viewport.height > 0.0 {
             self.shell.placements(viewport, self.tab_bar_height, cx)
@@ -4553,15 +4606,14 @@ impl TerminalView {
                 .chain(mirrored)
                 .collect();
         }
-        self.render_frames = Some(
-            placements
-                .into_iter()
-                .filter_map(|placement| {
-                    let session = placement.session_id?;
-                    Some((session, self.shared.panes.lock().ok()?.frame(session)?))
-                })
-                .collect(),
-        );
+        let frames = placements
+            .into_iter()
+            .filter_map(|placement| {
+                let session = placement.session_id?;
+                Some((session, self.pane_frame(session)?))
+            })
+            .collect();
+        FrameSnapshot { focused, frames }
     }
 
     /// Move the display viewport and repaint.
@@ -5697,9 +5749,7 @@ impl TerminalView {
     /// all. Copying from a plain shell pane is never rewritten.
     fn copy_text_options(&self) -> CopyTextOptions {
         let ai_session_active = self
-            .shared
-            .focus
-            .current()
+            .focused_session()
             .and_then(|session_id| {
                 let ai = self.shared.ai.lock().ok()?;
                 ai.tracker.provider_for_session(session_id)
@@ -5799,7 +5849,7 @@ impl TerminalView {
     /// ungated for the same reason. Bracketed-paste markers are honoured so an
     /// editor that asked for them still sees the drop as pasted text.
     fn handle_dropped_paths(&mut self, paths: &[std::path::PathBuf], cx: &mut Context<Self>) {
-        let Some(session_id) = self.shared.focus.current() else {
+        let Some(session_id) = self.focused_session() else {
             tracing::debug!("a file was dropped on a window with no focused pane");
             return;
         };
@@ -5831,7 +5881,7 @@ impl TerminalView {
     /// server's `KeyInput` size limit accepts and wrapped in the DEC 2004
     /// markers when the application asked for them.
     fn deliver_paste(&self, text: &str, bracketed: bool, target: Option<SessionId>) {
-        let active = || self.shared.focus.current();
+        let active = || self.focused_session();
         let Some(session_id) = target.or_else(active) else { return };
         match self.sink.atomic_paste(session_id, text) {
             Ok(true) => {
@@ -6003,17 +6053,6 @@ impl TerminalView {
         #[cfg(target_os = "linux")]
         clipboard::set_primary(&mut self.clipboard.handle, &raw, options);
         cx.notify();
-    }
-
-    /// The focused pane's selection projected onto the painted viewport.
-    ///
-    /// Served from the published projection, so the spans and the cells they
-    /// mark come out of the same grid state and neither read waits on a parse.
-    fn selection_spans(&self) -> Vec<SelectionSpan> {
-        self.focused_session()
-            .and_then(|session_id| self.pane_frame(session_id))
-            .map(|frame| frame.selection_spans.clone())
-            .unwrap_or_default()
     }
 
     // -----------------------------------------------------------------------
@@ -6532,7 +6571,7 @@ impl TerminalView {
     /// [`WindowLifecycle::focus_change`] collapses them into one gained/lost
     /// pair, dropping the report entirely when nothing actually moved.
     fn report_focus(&mut self) {
-        let session = self.shared.focus.current();
+        let session = self.focused_session();
         let Ok(mut lifecycle) = self.shared.lifecycle.lock() else {
             return;
         };
@@ -6567,7 +6606,7 @@ impl TerminalView {
         }
         let bells = std::mem::take(&mut *queued);
         drop(queued);
-        let focused = self.shared.focus.current();
+        let focused = self.focused_session();
         let updating = self.shared.update.lock().is_ok_and(|update| update.version().is_some());
         self.bell.update(cx, |controller, ctx| {
             if let Some(session_id) = focused {
@@ -6619,7 +6658,7 @@ impl TerminalView {
             }
             std::mem::take(&mut *queued)
         };
-        let focused_session = self.shared.focus.current();
+        let focused_session = self.focused_session();
         let window_focused =
             self.shared.lifecycle.lock().is_ok_and(|lifecycle| lifecycle.window_active());
 
@@ -8415,7 +8454,7 @@ impl TerminalView {
         if self.shell.is_server_workspace(focused) {
             return Some(focused);
         }
-        let attached = self.shared.focus.current();
+        let attached = self.focused_session();
         let tabs = self.shared.tabs.lock().ok()?;
         attached
             .and_then(|session_id| tabs.workspace_of(session_id))
@@ -8800,7 +8839,7 @@ impl TerminalView {
         }
         // The pane holding the window's attached session keeps focus, so the
         // reader's own reattach and this rebuild agree on the active pane.
-        let active = self.shared.focus.current();
+        let active = self.focused_session();
         if let Some(session_id) = active
             && let Some((workspace_id, pane)) = self.shell.pane_for_session(session_id, cx)
         {
@@ -9225,17 +9264,10 @@ impl TerminalView {
         tracing::info!(%session_id, %target, "moved a session into another workspace region");
     }
 
-    /// The last painted frame of `session_id`'s grid, or `None` when nothing
-    /// has ever reached that pane.
+    /// The live published grid of `session_id`'s pane, or `None` when nothing
+    /// has ever reached that pane. A frame paints [`FrameSnapshot::content`].
     fn pane_content(&self, session_id: SessionId) -> Option<Arc<Content>> {
-        self.pane_frame(session_id).map(|frame| {
-            debug_assert!(
-                frame.image_scene.definitions.len()
-                    <= usize::try_from(ImageLimits::V1.max_images_per_session)
-                        .unwrap_or(usize::MAX)
-            );
-            Arc::clone(&frame.content)
-        })
+        self.pane_frame(session_id).map(|frame| frame_content(&frame))
     }
 
     /// Resolve one animated AI border colour per workspace for this frame.
@@ -9268,12 +9300,13 @@ impl TerminalView {
 
     fn terminal_images_paint(
         &self,
+        frame: &FrameSnapshot,
         session_id: Option<SessionId>,
         active_sessions: Rc<HashSet<SessionId>>,
     ) -> TerminalImagesPaint {
-        let scene = session_id.and_then(|id| self.pane_frame(id)).map_or_else(
+        let scene = session_id.and_then(|id| frame.frame(id)).map_or_else(
             || Arc::new(CommittedImageScene::default()),
-            |frame| Arc::clone(&frame.image_scene),
+            |published| Arc::clone(&published.image_scene),
         );
         TerminalImagesPaint {
             session_id,
@@ -9426,6 +9459,7 @@ impl TerminalView {
     /// pick their pane by position rather than by focus.
     fn render_panes(
         &mut self,
+        frame: &FrameSnapshot,
         focused: FocusedPanePaint,
         link: Option<LinkUnderlinePaint>,
         cx: &mut Context<Self>,
@@ -9448,7 +9482,7 @@ impl TerminalView {
         // borrows `self` immutably. The state has to outlive the element (the
         // fade is a wall-clock animation across frames), so it lives here and
         // the element only borrows a handle.
-        let selection_spans = self.selection_spans();
+        let selection_spans = frame.selection_spans();
         let (mut ime, mut link, opacity) = (Some(ime), link, self.opacity);
         // Identical for every pane, so it is built once and cloned in: the
         // clone is an `Rgba`, an `Arc` bump, and an `f32`.
@@ -9467,8 +9501,8 @@ impl TerminalView {
             .map(|(pane_ix, placement)| {
                 let session_id = placement.session_id;
                 let image_paint =
-                    self.terminal_images_paint(session_id, Rc::clone(&active_sessions));
-                let content = session_id.and_then(|s| self.pane_content(s)).unwrap_or_default();
+                    self.terminal_images_paint(frame, session_id, Rc::clone(&active_sessions));
+                let (content, jump_button) = self.placement_grid(frame, &placement, cx);
                 let accent = self.region_accent(placement.workspace_id, cx);
                 let border = pane_border(&placement, idle_border, accent, opacity);
                 let mut pane = pane_card(&placement, viewport, colors.background, border);
@@ -9502,7 +9536,7 @@ impl TerminalView {
                 .with_annotation(annotations.get(&placement.pane_id).cloned())
                 .with_terminal_images(image_paint)
                 .with_cursor(placement.focused.then_some(cursor))
-                .with_scrollbar(placement.session_id.and_then(|s| self.scrollbar_paint(s)))
+                .with_scrollbar(placement.session_id.and_then(|s| self.scrollbar_paint(frame, s)))
                 .with_jump_button_pressed(placement.session_id == self.pressed_jump_button())
                 .with_ime(placement.focused.then(|| ime.take()).flatten());
                 // A pane still waiting on its session paints skeleton bars
@@ -9512,7 +9546,7 @@ impl TerminalView {
                 } else {
                     pane_skeleton(self.chrome.status_bar_text, self.animations(), pane_ix)
                 };
-                let pane = self.compose_pane_content(pane, grid_el, &placement, cx);
+                let pane = self.compose_pane_content(pane, (grid_el, jump_button), &placement, cx);
                 let mut pane = Self::attach_wheel(pane, &placement, cx);
                 if let Some(color) = ai_border {
                     pane = pane.child(ai_pane_border(color));
@@ -9565,7 +9599,23 @@ impl TerminalView {
         }))
     }
 
-    /// Stack a pane's grid and its optional prompt strip inside the pane div.
+    /// The grid one placement paints this frame, and the jump-to-bottom
+    /// control that floats over it when that grid is scrolled back.
+    fn placement_grid(
+        &self,
+        frame: &FrameSnapshot,
+        placement: &PanePlacement,
+        cx: &Context<Self>,
+    ) -> (Arc<Content>, Option<gpui::AnyElement>) {
+        let published = placement.session_id.and_then(|session_id| frame.content(session_id));
+        let jump_button = placement.session_id.zip(published.as_ref()).and_then(|(id, content)| {
+            self.jump_button_accessibility(id, placement.rect.width, content, cx)
+        });
+        (published.unwrap_or_default(), jump_button)
+    }
+
+    /// Stack a pane's grid, the jump control over it and its optional prompt
+    /// strip inside the pane div.
     ///
     /// The prompt strip is pane chrome: it renders inside the pane that runs
     /// the AI session, above or below that pane's grid per
@@ -9573,7 +9623,7 @@ impl TerminalView {
     fn compose_pane_content(
         &self,
         pane: gpui::Div,
-        grid: impl IntoElement,
+        (grid, jump_button): (gpui::AnyElement, Option<gpui::AnyElement>),
         placement: &pane_shell::PanePlacement,
         cx: &Context<Self>,
     ) -> gpui::Div {
@@ -9586,11 +9636,6 @@ impl TerminalView {
                 let actions = self.prompt_bar_actions(session_id, placement.rect.width, cx);
                 prompt_bar::render(&model, &colors, &metrics, actions).into_any_element()
             });
-        let jump_button = placement.session_id.and_then(|session_id| {
-            self.pane_content(session_id).and_then(|content| {
-                self.jump_button_accessibility(session_id, placement.rect.width, &content, cx)
-            })
-        });
         // Find searches only the focused pane's scrollback
         // (`send_search_request` targets `shared.focus`), so the
         // overlay mounts here rather than on the window root: `grid_slot` is
@@ -12508,10 +12553,14 @@ impl TerminalView {
     /// to describe, so there is nothing to draw. The marks are cloned out of
     /// the shared store rather than borrowed because the drain writes them from
     /// another thread and the element outlives this call.
-    fn scrollbar_paint(&self, session_id: SessionId) -> Option<ScrollbarPaint> {
+    fn scrollbar_paint(
+        &self,
+        frame: &FrameSnapshot,
+        session_id: SessionId,
+    ) -> Option<ScrollbarPaint> {
         let state = Rc::clone(self.scrollbars.panes.get(&session_id)?);
-        let frame = self.pane_frame(session_id)?;
-        let metrics = frame.metrics;
+        let published = frame.frame(session_id)?;
+        let metrics = published.metrics;
         // The ticks are placed against this frame's history, so the marks are
         // first moved past the rows the grid had evicted when it was captured.
         let marks = self
@@ -12519,7 +12568,7 @@ impl TerminalView {
             .prompt_marks
             .lock()
             .map(|mut marks| {
-                marks.settle_evictions(session_id, frame.evictions);
+                marks.settle_evictions(session_id, published.evictions);
                 marks.marks(session_id).to_vec()
             })
             .unwrap_or_default();
@@ -12900,7 +12949,7 @@ impl TerminalView {
         if query.is_empty() {
             return;
         }
-        let Some(session_id) = self.shared.focus.current() else {
+        let Some(session_id) = self.focused_session() else {
             tracing::debug!("find query typed with no attached pane; nothing to search");
             return;
         };
@@ -12927,7 +12976,7 @@ impl TerminalView {
     /// Best-effort: the server drops the same snapshot on the session's next
     /// output, so a dropped release costs memory until then and nothing else.
     fn send_search_closed(&self) {
-        let Some(session_id) = self.shared.focus.current() else {
+        let Some(session_id) = self.focused_session() else {
             return;
         };
         if let Err(error) = self.sink.search_closed(session_id) {
@@ -13202,9 +13251,7 @@ impl TerminalView {
         let terminal_config = &self.config.config().config.terminal;
         let scroll_pin_enabled = terminal_config.scroll.scroll_pin;
         let ai_provider_enabled = self
-            .shared
-            .focus
-            .current()
+            .focused_session()
             .and_then(|session_id| {
                 let ai = self.shared.ai.lock().ok()?;
                 ai.tracker.provider_for_session(session_id)
@@ -13297,6 +13344,17 @@ impl TerminalView {
     /// after output, scroll, or resize, while ordinary motion inside one cell
     /// never repeats the URL scan.
     fn refresh_osc8_hover(&mut self, position: Point<Pixels>) -> bool {
+        self.refresh_osc8_hover_from(position, None)
+    }
+
+    /// [`Self::refresh_osc8_hover`] against a named read of the panes: the
+    /// frame being painted when it passes its snapshot, the live publication
+    /// for a pointer move that passes none.
+    fn refresh_osc8_hover_from(
+        &mut self,
+        position: Point<Pixels>,
+        frame: Option<&FrameSnapshot>,
+    ) -> bool {
         let Some(session_id) = self.pane_at(position) else {
             return self.osc8_hover.clear();
         };
@@ -13306,8 +13364,9 @@ impl TerminalView {
         let Some(cell) = cell_at(bounds, &self.font, position) else {
             return self.osc8_hover.clear();
         };
-        let Some(content) = self.pane_frame(session_id).map(|frame| Arc::clone(&frame.content))
-        else {
+        let published = frame
+            .map_or_else(|| self.pane_frame(session_id), |frame| frame.frame(session_id).cloned());
+        let Some(content) = published.map(|published| Arc::clone(&published.content)) else {
             return self.osc8_hover.clear();
         };
         let key = Osc8HoverCell {
@@ -13344,10 +13403,20 @@ impl TerminalView {
     fn link_at(&self, position: Point<gpui::Pixels>) -> Option<HoveredLink> {
         let bounds = self.focused_grid_bounds()?;
         let cell = cell_at(bounds, &self.font, position)?;
-        if self.render_frames.is_some() {
-            return self.focused_pane()?.try_read(|terminal| terminal.link_at(cell))?;
-        }
         self.with_focused_grid(|terminal| terminal.link_at(cell))?
+    }
+
+    /// [`Self::link_at`] for the frame being painted: resolved against the
+    /// pane that frame focuses, and without waiting on a parse. A paint that
+    /// cannot take the pane's lock at once draws no underline this frame.
+    fn frame_link_at(
+        &self,
+        frame: &FrameSnapshot,
+        position: Point<gpui::Pixels>,
+    ) -> Option<HoveredLink> {
+        let session_id = frame.focused?;
+        let cell = cell_at(self.pane_grid_bounds(session_id)?, &self.font, position)?;
+        self.pane_for(session_id)?.try_read(|terminal| terminal.link_at(cell))?
     }
 
     /// Open the link under a Ctrl+click, reporting whether there was one.
@@ -13584,7 +13653,7 @@ impl TerminalView {
     /// The `\(path)` / `\(user)` / `\(host)` values a smart-selection action
     /// parameter interpolates against, read from the server-reported chrome.
     fn action_expansion_values(&self) -> ActionExpansionValues {
-        let cwd = self.shared.focus.current().and_then(|session_id| {
+        let cwd = self.focused_session().and_then(|session_id| {
             let metadata = self.shared.chrome_metadata.lock().ok()?;
             let cwd = metadata.session(session_id)?.cwd.as_ref()?;
             Some(cwd.to_string_lossy().into_owned())
@@ -14168,7 +14237,7 @@ impl TerminalView {
         let Some(bytes) = bytes else { return };
 
         tracing::debug!(key = %event.keystroke.key, "encoding a keystroke for the PTY");
-        if let Some(session_id) = self.shared.focus.current()
+        if let Some(session_id) = self.focused_session()
             && let Ok(mut ai) = self.shared.ai.lock()
         {
             ai.tracker.clear_attention_states(session_id);
@@ -14328,7 +14397,7 @@ impl TerminalView {
 
     /// Enqueue already-encoded bytes for the attached pane.
     fn send_key_bytes(&self, bytes: Vec<u8>) {
-        let session_id = self.shared.focus.current();
+        let session_id = self.focused_session();
         let Some(session_id) = session_id else {
             return;
         };
@@ -14371,7 +14440,7 @@ impl TerminalView {
             .lock()
             .map(|tabs| tabs.entries().map(|entry| entry.session_id).collect())
             .unwrap_or_default();
-        let focused = self.shared.focus.current();
+        let focused = self.focused_session();
         scribe_common::perf_probe::record_sessions(sessions, focused);
     }
 }
@@ -14761,7 +14830,7 @@ impl TerminalView {
         left_budget_cols: usize,
     ) -> status_bar::StatusBarModel {
         let connected = self.shared.connected.load(Ordering::Acquire);
-        let active_session = self.shared.focus.current();
+        let active_session = self.focused_session();
         // The tab strip is the only place the window's live session count and
         // the attached pane's workspace are both known, and it is a different
         // lock from the metadata store, so resolve the count and the id (a
@@ -15120,8 +15189,7 @@ impl TerminalView {
     /// without disturbing the display-only elements inside it.
     fn render_grid(
         &mut self,
-        ime: ImePaint,
-        link: Option<LinkUnderlinePaint>,
+        GridPaint { frame, ime, link }: GridPaint<'_>,
         window: &Window,
         cx: &mut Context<Self>,
     ) -> gpui::AnyElement {
@@ -15132,7 +15200,7 @@ impl TerminalView {
                 && (!appearance.cursor_blink || self.focus.cursor_blink.visible),
             shape: appearance.cursor_shape,
         };
-        let panes = self.render_panes(FocusedPanePaint { ime, cursor }, link, cx);
+        let panes = self.render_panes(frame, FocusedPanePaint { ime, cursor }, link, cx);
         let dividers = self.render_dividers(cx);
         let region_bars = self.render_region_tab_bars(window, cx);
         let ci_bars = self.render_ci_run_bars(cx);
@@ -16227,17 +16295,17 @@ impl Render for TerminalView {
         // affected PTYs exactly the rows their strips leave visible.
         // Per-session no-change checks inside make this idempotent.
         self.publish_pane_sizes(cx);
-        self.capture_pane_frames(cx);
-        let ime = self.sync_ime(cx);
+        let frame = self.capture_pane_frames(cx);
+        let ime = self.sync_ime(&frame, cx);
         let modifiers = window.modifiers();
         let pointer = window.mouse_position();
         let bare_hover = !modifiers.modified();
         if bare_hover {
-            self.refresh_osc8_hover(pointer);
+            self.refresh_osc8_hover_from(pointer, Some(&frame));
         }
         let hover = bare_hover.then(|| self.osc8_hover.preview.clone()).flatten();
         let link = if modifiers.secondary() {
-            self.focused_session().zip(self.link_at(pointer)).map(|(session_id, link)| {
+            frame.focused.zip(self.frame_link_at(&frame, pointer)).map(|(session_id, link)| {
                 LinkUnderlinePaint { session_id, rows: link.rows, style: None }
             })
         } else {
@@ -16247,9 +16315,7 @@ impl Render for TerminalView {
                 style: Some(self.osc8_hover_underline_style()),
             })
         };
-        let grid = self.render_grid(ime, link, window, cx);
-        self.render_frames = None;
-        self.render_focused_session = None;
+        let grid = self.render_grid(GridPaint { frame: &frame, ime, link }, window, cx);
         let status_bar =
             self.render_status_bar(hover.as_ref().map(|preview| preview.uri.as_str()), window, cx);
         let share = self.build_share_overlay();
@@ -24117,6 +24183,28 @@ mod tests {
         assert_eq!(rig.settle(cx), (Some(hidden), Some(hidden)), "nothing is re-applied");
     }
 
+    /// A frame paints against the focus its snapshot captured from the
+    /// layout, while keystrokes follow [`SessionFocus`]. The two differ for the
+    /// frame in which the reader's attach has not been settled yet, and each
+    /// reader names the one it means.
+    #[gpui::test]
+    fn a_frame_paints_the_layouts_focus_while_keys_follow_the_focused_session(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let rig = TwoRegionFocus::new(cx);
+        let (shown, focused) = (rig.shown, rig.focused);
+        rig.exchange.ctx.shared.focus.post(AttachIntent::Show(shown));
+        with_view(rig.window, cx, |view, cx| {
+            view.pane_for(focused).unwrap().with_terminal(|terminal| terminal.feed_output(b"abc"));
+            let frame = view.capture_pane_frames(cx);
+            assert_eq!(frame.focused, Some(focused), "the frame follows the focus ring");
+            assert_eq!(view.focused_session(), Some(shown), "keys follow the reader's attach");
+            let ime = view.sync_ime(&frame, cx);
+            assert_eq!(ime.placement.map(|cursor| cursor.col), Some(3));
+            assert_eq!(view.pane_frame(shown).map(|live| live.cursor.col), Some(0));
+        });
+    }
+
     /// The reader used to make every attached session the one typed into. A
     /// tab another client opened in a region the user was not in then took
     /// the keystrokes while the focus ring stayed where it was.
@@ -26212,8 +26300,7 @@ mod tests {
                     signal.visible.lock().unwrap().clear();
                     while signal.wake.notified().now_or_never().is_some() {}
                     let before = signal.generation.load(Ordering::Acquire);
-                    view.capture_pane_frames(cx);
-                    let frozen = view.pane_frame(session).unwrap();
+                    let frozen = view.capture_pane_frames(cx).frame(session).cloned().unwrap();
                     // Pause root assembly after capture but before surfaces are prepared.
                     // The producer publishes its final bytes in exactly that gap.
                     let producer = Arc::clone(&signal);
@@ -26236,13 +26323,11 @@ mod tests {
                         signal.wake.notified().now_or_never().is_some(),
                         "late commit must wake a parked renderer"
                     );
-                    view.render_frames = None;
-                    view.capture_pane_frames(cx);
+                    let next = view.capture_pane_frames(cx);
                     assert_eq!(
-                        view.pane_frame(session).unwrap().content.row_text(0).trim_end(),
+                        next.frame(session).unwrap().content.row_text(0).trim_end(),
                         "before final"
                     );
-                    view.render_frames = None;
                 });
             })
             .unwrap();
