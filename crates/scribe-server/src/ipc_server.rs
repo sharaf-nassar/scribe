@@ -678,13 +678,6 @@ impl WindowShare {
         self.controller_participant().map(|p| &p.identity)
     }
 
-    /// The window's OSC 52 clipboard-gating bit: the current controller's
-    /// per-participant capability (byte-identical to the retired per-window map in
-    /// `SingleController` mode).
-    fn clipboard_gating(&self) -> bool {
-        self.controller_participant().is_some_and(|p| p.caps().has(Cap::ClipboardGating))
-    }
-
     /// Whether `writer` is still the window's registered controller — the feature
     /// 013 `Arc::ptr_eq` identity-token guard, now resolved through the share.
     fn is_controlled_by(&self, writer: &SharedWriter) -> bool {
@@ -905,10 +898,9 @@ struct StartSessionIds {
 /// State needed by the PTY reader task, extracted from `ManagedSession`.
 struct PtyReaderState {
     session_id: SessionId,
-    /// Window this session belongs to. Used by the OSC 52 gating arms to
-    /// look up the attached client's `clipboard_gating` capability bit
-    /// (spec 010 C7) without re-reading the workspace manager on every
-    /// event.
+    /// The window this session was started in: the fallback of
+    /// [`session_route_window`] for a session the workspace manager never
+    /// mapped.
     window_id: WindowId,
     child_pid: u32,
     pty_read: ReadHalf<scribe_pty::async_fd::AsyncPtyFd>,
@@ -941,8 +933,8 @@ struct PtyReaderState {
     workspace_manager: Arc<RwLock<WorkspaceManager>>,
     live_sessions: LiveSessionRegistry,
     git_ref_watcher: Arc<GitRefWatcherControl>,
-    /// Feature 015 (T006): the per-window share registry, read for the window
-    /// controller's spec-010 clipboard-gating capability bit.
+    /// Feature 015 (T006): the per-window share registry, read for who an OSC
+    /// 52 request goes to ([`clipboard_target`]).
     window_shares: WindowShares,
     /// Per-session OSC 52 gating state (spec 010 E3). Wave 2 only uses
     /// `outstanding_prompt` + `policy`; the burst-reuse fields land later.
@@ -1325,7 +1317,7 @@ use crate::clipboard_state::{ClipboardBurstState, ClipboardReplyFormatter};
 /// every metadata pass.
 ///
 /// An answer carries the connection it came from. A prompt and a bridge read
-/// are each sent to one connection, the window's controller, and only that
+/// are each sent to one connection ([`clipboard_target`]), and only that
 /// connection may answer: a `PromptId` is a process-wide counter, so the id
 /// alone proves nothing about who is replying.
 pub enum ClipboardCommand {
@@ -4014,9 +4006,8 @@ async fn detach_sessions(live_sessions: &LiveSessionRegistry, writer: &SharedWri
     let sessions = live_sessions.read().await;
     for (id, session) in sessions.iter() {
         detach_one_session(session, *id, writer);
-        // Every session, not only the ones it had a sink on: an OSC 52 prompt
-        // goes to the window's controller whether or not the controller has
-        // attached the session that raised it.
+        // Every session, not only the ones it had a sink on now: one may have
+        // left a prompt behind when it lost the sink some other way.
         tell_clipboard_addressee_gone(session, writer);
     }
 }
@@ -7068,14 +7059,14 @@ async fn prepare_key_input(
         return None;
     }
 
-    prepare_legacy_input(session_id, dismisses_attention, generation, live_sessions).await
+    prepare_legacy_input(session_id, dismisses_attention, generation, (live_sessions, writer)).await
 }
 
 async fn prepare_legacy_input(
     session_id: SessionId,
     dismisses_attention: bool,
     generation: Option<u64>,
-    live_sessions: &LiveSessionRegistry,
+    (live_sessions, writer): (&LiveSessionRegistry, &SharedWriter),
 ) -> Option<LegacyInputHandles> {
     let mut sessions = live_sessions.write().await;
     let session = sessions.get_mut(&session_id)?;
@@ -7095,10 +7086,14 @@ async fn prepare_legacy_input(
     if dismisses_attention {
         dismiss_persisted_attention_state(session);
     }
-    Some(legacy_input_handles(session, current))
+    Some(legacy_input_handles(session, current, writer))
 }
 
-fn legacy_input_handles(session: &LiveSession, generation: u64) -> LegacyInputHandles {
+fn legacy_input_handles(
+    session: &LiveSession,
+    generation: u64,
+    writer: &SharedWriter,
+) -> LegacyInputHandles {
     LegacyInputHandles {
         exit: Arc::clone(&session.handles.exit_gate),
         generation,
@@ -7108,6 +7103,7 @@ fn legacy_input_handles(session: &LiveSession, generation: u64) -> LegacyInputHa
         term: Arc::clone(&session.handles.term),
         tty: Arc::clone(&session.handles.resize_fd),
         sinks: Arc::clone(&session.handles.client_writer),
+        sender: Arc::clone(writer),
     }
 }
 
@@ -7135,7 +7131,8 @@ async fn prepare_paste_input(
     if !session_attached(&context.server.live_sessions, session_id, context.writer).await {
         return None;
     }
-    prepare_legacy_input(session_id, true, generation, &context.server.live_sessions).await
+    let from = (&context.server.live_sessions, context.writer);
+    prepare_legacy_input(session_id, true, generation, from).await
 }
 
 /// Write one dispatched key or paste through the session's input
@@ -7177,7 +7174,7 @@ async fn prepare_focus_event(
         session.handles.input_authority.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
     authority
         .permits(None, std::time::Instant::now())
-        .then(|| legacy_input_handles(session, authority.generation()))
+        .then(|| legacy_input_handles(session, authority.generation(), writer))
 }
 
 /// Send CSI focus events to PTY sessions that have DECSET 1004 enabled.
@@ -11729,15 +11726,6 @@ async fn handle_session_event(
     }
 }
 
-/// Read the cached `clipboard_gating` capability bit for this session's
-/// window (spec 010 C7). Returns `false` when no client is attached or the
-/// attached client did not advertise support; the caller treats that path
-/// as a headless deny per research decision 7.
-async fn client_clipboard_gating(state: &PtyReaderState) -> bool {
-    let window_id = clipboard_route_window(state).await;
-    state.window_shares.read().await.get(&window_id).is_some_and(WindowShare::clipboard_gating)
-}
-
 /// The window a session-initiated route belongs to NOW.
 ///
 /// [`PtyReaderState`]'s `window_id` is the owner the reader started under, and
@@ -11763,29 +11751,74 @@ async fn clipboard_route_window(state: &PtyReaderState) -> WindowId {
     session_route_window(&state.workspace_manager, state.session_id, state.window_id).await
 }
 
-/// Whether *any* client writer is currently attached to this session. Used
-/// in tandem with `client_clipboard_gating` to gate OSC 52 prompt and bridge
-/// dispatch — both checks must succeed before a `ServerMessage::Clipboard*`
-/// variant goes on the wire.
-fn session_has_attached_client(state: &PtyReaderState) -> bool {
-    !lock_sinks(&state.handles.client_writer).is_empty()
+/// Whether `writer`'s connection may be sent an OSC 52 frame for a session of
+/// `share`'s window whose sinks are `sinks`: it belongs to the share, is
+/// attached to the session, and said in its `Hello` that it handles them.
+/// Belonging to a share is also being allowed to type in it, in either mode.
+fn may_receive_clipboard(
+    share: &WindowShare,
+    sinks: &AttachedSinks,
+    writer: &SharedWriter,
+) -> bool {
+    share_connection_is_attached(share, writer)
+        && sinks.is_attached(writer)
+        && writer.caps().has(Cap::ClipboardGating)
 }
 
-/// Feature 015 (T030, D7/FR-013): route a session-initiated OSC 52 request to the
-/// window's one controller, which in a shared window is the owning machine — this
-/// is exactly `controller_participant`, and it is the same participant whose
-/// `clipboard_gating` bit [`client_clipboard_gating`] already checked. A default-safe route: an
-/// unattended viewer never gets a surprise clipboard prompt. Sends to ONE sink, not
-/// the participant fan-out; a no-op when the window has no share.
+/// Run `ask` over the share of the window this session is in now and the
+/// session's sinks, or return `None` when the window has no share.
 ///
-async fn send_clipboard_to_target(state: &PtyReaderState, msg: &ServerMessage) {
-    if let Some(writer) = clipboard_target(state).await {
-        send_message(&writer, msg).await;
-    }
+/// Both are held for the whole of `ask`, in the order `window_shares` then the
+/// sinks, which nothing takes the other way round. A connection leaves its
+/// share before it is told so, so a frame queued from inside `ask` is ahead of
+/// the notice that displaces its receiver and never behind it.
+async fn with_clipboard_route<T>(
+    state: &PtyReaderState,
+    ask: impl FnOnce(&WindowShare, &AttachedSinks) -> Option<T>,
+) -> Option<T> {
+    let window_id = clipboard_route_window(state).await;
+    let shares = state.window_shares.read().await;
+    ask(shares.get(&window_id)?, &lock_sinks(&state.handles.client_writer))
 }
 
-/// The burst-window decision for `op`, if the connection that made it is the
-/// one a request raised now would be sent to.
+/// The one connection an OSC 52 request raised now goes to.
+///
+/// It is the connection driving the session: of those that may receive it
+/// ([`may_receive_clipboard`]), the one that most recently typed into the
+/// session. A program copies because someone told it to, and the copy belongs
+/// on the clipboard of the machine they told it from; a program that asks for
+/// the clipboard is pasting for that same person. Without this the owning
+/// machine, whose client opens a window a remote desktop created, took every
+/// copy its remote user made.
+///
+/// When nobody who may receive it has typed, it is the window's controller
+/// under the same conditions. `None` when there is nobody: the request then
+/// takes the headless path instead of waiting for an answer that cannot come.
+///
+/// A phone is never the target. It is not a participant of any window and its
+/// protocol has no clipboard frame, so what it types moves nothing here.
+async fn clipboard_target(state: &PtyReaderState) -> Option<SharedWriter> {
+    with_clipboard_route(state, |share, sinks| {
+        let may_receive = |writer: &&SharedWriter| may_receive_clipboard(share, sinks, writer);
+        let driving = sinks.typists().into_iter().find(may_receive);
+        driving.or_else(|| share.controller_writer().filter(may_receive)).cloned()
+    })
+    .await
+}
+
+/// Queue the OSC 52 frame `msg` to `to`, if it may still receive one. Asked
+/// again here because `to` was chosen, or answered a prompt, a moment ago and
+/// may have been displaced or detached since. Returns whether it was queued.
+async fn send_clipboard(state: &PtyReaderState, to: &SharedWriter, msg: &ServerMessage) -> bool {
+    with_clipboard_route(state, |share, sinks| {
+        may_receive_clipboard(share, sinks, to).then(|| to.send(msg))
+    })
+    .await
+    .unwrap_or(false)
+}
+
+/// The burst-window decision for `op`, if `target`, which a request raised now
+/// would be sent to, is the connection that made it.
 ///
 /// The cache spares one user a prompt per request of a burst. It is not a
 /// grant that passes with the window: when a remote controller allowed a
@@ -11793,43 +11826,54 @@ async fn send_clipboard_to_target(state: &PtyReaderState, msg: &ServerMessage) {
 /// reused the peer's "allow" and was sent to the owner as a bridge read,
 /// whose clipboard reached the program unasked. A decision made by anyone
 /// but the present addressee is dropped, and the request prompts.
-///
-/// Returned with that connection, which is where what it allows is sent.
-async fn reusable_clipboard_decision(
+fn reusable_clipboard_decision(
     state: &mut PtyReaderState,
+    target: &SharedWriter,
     op: scribe_common::protocol::ClipboardOp,
-) -> Option<(scribe_common::protocol::ClipboardDecision, SharedWriter)> {
+) -> Option<scribe_common::protocol::ClipboardDecision> {
     let cached = state.clipboard_burst.reusable_decision(op)?;
-    let target = clipboard_target(state).await;
-    if let Some(target) = target
-        && is_clipboard_addressee(&state.clipboard_decided_by, &target)
-    {
-        return Some((cached, target));
+    if is_clipboard_addressee(&state.clipboard_decided_by, target) {
+        return Some(cached);
     }
     forget_clipboard_decision(state);
     None
 }
 
 /// The "always" answer that stands for a request raised now, if there is
-/// one: the request would be put to a remote controller, and that device has
-/// answered "always" for `op` before ([`DeviceAlways`]).
+/// one: the request would be put to `target`, a remote desktop, and that
+/// device has answered "always" for `op` before ([`DeviceAlways`]).
 ///
 /// Whoever else the request would go to, the owning machine after it took
 /// the window back or a different device, gets nothing from this and is
 /// asked under the session's own mode, as if the answer had never been
 /// given. The device's answer is about its own clipboard and is never spent
-/// on another's. Returned with the connection, which is where what it allows
-/// is sent.
+/// on another's.
 ///
 /// [`DeviceAlways`]: crate::clipboard_state::DeviceAlways
-async fn standing_clipboard_decision(
+fn standing_clipboard_decision(
     state: &PtyReaderState,
+    target: &SharedWriter,
     op: scribe_common::protocol::ClipboardOp,
-) -> Option<(scribe_common::protocol::ClipboardDecision, SharedWriter)> {
-    let target = clipboard_target(state).await?;
-    let device = target.remote_device()?;
-    let decision = state.clipboard_burst.device_always.decision_for(&device, op)?;
-    Some((decision, target))
+) -> Option<scribe_common::protocol::ClipboardDecision> {
+    state.clipboard_burst.device_always.decision_for(&target.remote_device()?, op)
+}
+
+/// End a prompt that waits on a connection other than `target`, which the
+/// next request goes to.
+///
+/// A session has one prompt at a time and later requests wait behind it for
+/// its answer. That answer is about the clipboard of the connection it was
+/// sent to, so it can neither decide for `target` nor may someone who walked
+/// away from a prompt keep `target`'s requests waiting. The prompt is denied
+/// once, as when its connection leaves.
+async fn supersede_prompt_for_another(state: &mut PtyReaderState, target: &SharedWriter) {
+    let waits_on_another = state
+        .pending_clipboard_prompt
+        .as_ref()
+        .is_some_and(|prompt| !is_clipboard_addressee(&prompt.addressee, target));
+    if waits_on_another {
+        deny_pending_prompt(state).await;
+    }
 }
 
 /// A resolved OSC 52 decision and the connection it speaks for: the one that
@@ -11839,7 +11883,9 @@ async fn standing_clipboard_decision(
 /// own clipboard is the one it decided about, and the window's controller can
 /// change between the decision and its use: resolving the controller again
 /// at that point sent one connection's "allow" to another's clipboard. `to`
-/// is `None` when nobody is left to send to, which is always a denial.
+/// is `None` when nobody is left to send to, which is always a denial. A
+/// connection that lost the session between its answer and its use is sent
+/// nothing ([`send_clipboard`]).
 #[derive(Clone, Copy)]
 struct ClipboardVerdict<'a> {
     decision: scribe_common::protocol::ClipboardDecision,
@@ -11860,17 +11906,6 @@ impl<'a> ClipboardVerdict<'a> {
 fn forget_clipboard_decision(state: &mut PtyReaderState) {
     state.clipboard_burst.last_decision = None;
     state.clipboard_decided_by = std::sync::Weak::new();
-}
-
-/// The connection a session-initiated OSC 52 request goes to: the controller
-/// of the window the session is in now, if that window has one. A prompt or
-/// a bridge read is sent to it and records it as the only connection whose
-/// answer is taken; with nobody to ask, the request takes the headless path
-/// instead of waiting for an answer that cannot come.
-async fn clipboard_target(state: &PtyReaderState) -> Option<SharedWriter> {
-    let window_id = clipboard_route_window(state).await;
-    let shares = state.window_shares.read().await;
-    shares.get(&window_id).and_then(|share| share.controller_writer().cloned())
 }
 
 /// Handle an OSC 52 `ClipboardStore` event (spec 010 contract C4 write arm).
@@ -11915,61 +11950,51 @@ async fn handle_clipboard_store(
         return;
     }
 
-    let headless = !session_has_attached_client(state) || !client_clipboard_gating(state).await;
-
-    match policy.write_mode {
-        ClipboardMode::Deny => {}
-        ClipboardMode::Allow => {
-            if headless {
-                return;
-            }
-            send_clipboard_to_target(
-                state,
-                &ServerMessage::ClipboardBridgeWrite {
-                    session_id: state.session_id,
-                    selection,
-                    payload: text,
-                },
-            )
-            .await;
-        }
-        ClipboardMode::Prompt => {
-            if headless {
-                return;
-            }
-            handle_clipboard_store_prompt(state, selection, text).await;
-        }
+    if policy.write_mode == ClipboardMode::Deny {
+        return;
     }
+    // Nobody to serve it: headless, and a headless write is dropped.
+    let Some(target) = clipboard_target(state).await else { return };
+    if policy.write_mode == ClipboardMode::Prompt {
+        handle_clipboard_store_prompt(state, &target, selection, text).await;
+        return;
+    }
+    let write = ServerMessage::ClipboardBridgeWrite {
+        session_id: state.session_id,
+        selection,
+        payload: text,
+    };
+    send_clipboard(state, &target, &write).await;
 }
 
-/// Prompt-mode dispatch for an OSC 52 write (spec 010 FR-016 / FR-017):
-/// defer onto the bounded queue when a same-op prompt is open, reuse the
+/// Prompt-mode dispatch for an OSC 52 write that goes to `target` (spec 010
+/// FR-016 / FR-017): defer onto the bounded queue when a same-op prompt is open, reuse the
 /// cached decision when still within the burst window, otherwise open a
 /// fresh prompt. Extracted from [`handle_clipboard_store`] to keep both
 /// functions inside the line-count / cognitive-complexity budgets.
 async fn handle_clipboard_store_prompt(
     state: &mut PtyReaderState,
+    target: &SharedWriter,
     selection: scribe_common::protocol::ClipboardSelection,
     text: String,
 ) {
     use scribe_common::protocol::ClipboardOp;
 
-    if let Some((decision, target)) = standing_clipboard_decision(state, ClipboardOp::Write).await {
-        let verdict = ClipboardVerdict { decision, to: Some(&target) };
-        apply_clipboard_write_decision(state, verdict, selection, text);
+    if let Some(decision) = standing_clipboard_decision(state, target, ClipboardOp::Write) {
+        let verdict = ClipboardVerdict { decision, to: Some(target) };
+        apply_clipboard_write_decision(state, verdict, selection, text).await;
         return;
     }
+    supersede_prompt_for_another(state, target).await;
     if state.clipboard_burst.outstanding_prompt.is_some() {
         defer_clipboard_write_during_prompt(state, selection, text);
         return;
     }
-    if let Some((decision, target)) = reusable_clipboard_decision(state, ClipboardOp::Write).await {
-        let verdict = ClipboardVerdict { decision, to: Some(&target) };
-        apply_clipboard_write_decision(state, verdict, selection, text);
+    if let Some(decision) = reusable_clipboard_decision(state, target, ClipboardOp::Write) {
+        let verdict = ClipboardVerdict { decision, to: Some(target) };
+        apply_clipboard_write_decision(state, verdict, selection, text).await;
         return;
     }
-    // Nobody to ask: headless, and a headless write is dropped.
-    let Some(target) = clipboard_target(state).await else { return };
     let request_id = allocate_prompt_id();
     let preview = clipboard_write_preview(&text);
     let prompt = ServerMessage::ClipboardPromptRequest {
@@ -11979,8 +12004,11 @@ async fn handle_clipboard_store_prompt(
         selection,
         preview: Some(preview),
     };
-    send_message(&target, &prompt).await;
-    let addressee = Arc::downgrade(&target);
+    // It lost the session just now: nobody was asked and the write is dropped.
+    if !send_clipboard(state, target, &prompt).await {
+        return;
+    }
+    let addressee = Arc::downgrade(target);
     state.clipboard_burst.outstanding_prompt = Some(request_id);
     state.pending_clipboard_prompt = Some(PendingClipboardPrompt {
         request_id,
@@ -12052,59 +12080,48 @@ async fn handle_clipboard_load(
     // FR-013 / research decision 7: a denied or headless read short-
     // circuits to an empty OSC 52 reply so the PTY-side program does not
     // see clipboard contents.
-    let headless = !session_has_attached_client(state) || !client_clipboard_gating(state).await;
-
-    match policy_read {
-        ClipboardMode::Deny => {
-            queue_empty_pty_reply(state, &formatter);
-        }
-        ClipboardMode::Allow => {
-            if headless {
-                queue_empty_pty_reply(state, &formatter);
-                return;
-            }
-            forward_clipboard_read(state, selection, formatter).await;
-        }
-        ClipboardMode::Prompt => {
-            if headless {
-                queue_empty_pty_reply(state, &formatter);
-                return;
-            }
-            handle_clipboard_load_prompt(state, selection, formatter).await;
-        }
+    let target = match policy_read {
+        ClipboardMode::Deny => None,
+        ClipboardMode::Allow | ClipboardMode::Prompt => clipboard_target(state).await,
+    };
+    let Some(target) = target else {
+        queue_empty_pty_reply(state, &formatter);
+        return;
+    };
+    if policy_read == ClipboardMode::Prompt {
+        handle_clipboard_load_prompt(state, &target, selection, formatter).await;
+    } else {
+        forward_clipboard_read_to(state, &target, selection, formatter).await;
     }
 }
 
-/// Prompt-mode dispatch for an OSC 52 read (spec 010 FR-016 / FR-017):
-/// defer onto the bounded queue when a same-op prompt is open, reuse the
+/// Prompt-mode dispatch for an OSC 52 read that goes to `target` (spec 010
+/// FR-016 / FR-017): defer onto the bounded queue when a same-op prompt is open, reuse the
 /// cached decision when still within the burst window, otherwise open a
 /// fresh prompt. Mirror of [`handle_clipboard_store_prompt`].
 async fn handle_clipboard_load_prompt(
     state: &mut PtyReaderState,
+    target: &SharedWriter,
     selection: scribe_common::protocol::ClipboardSelection,
     formatter: ClipboardReplyFormatter,
 ) {
     use scribe_common::protocol::ClipboardOp;
 
-    if let Some((decision, target)) = standing_clipboard_decision(state, ClipboardOp::Read).await {
-        let verdict = ClipboardVerdict { decision, to: Some(&target) };
+    if let Some(decision) = standing_clipboard_decision(state, target, ClipboardOp::Read) {
+        let verdict = ClipboardVerdict { decision, to: Some(target) };
         apply_clipboard_read_decision(state, verdict, selection, formatter).await;
         return;
     }
+    supersede_prompt_for_another(state, target).await;
     if state.clipboard_burst.outstanding_prompt.is_some() {
         defer_clipboard_read_during_prompt(state, selection, &formatter);
         return;
     }
-    if let Some((decision, target)) = reusable_clipboard_decision(state, ClipboardOp::Read).await {
-        let verdict = ClipboardVerdict { decision, to: Some(&target) };
+    if let Some(decision) = reusable_clipboard_decision(state, target, ClipboardOp::Read) {
+        let verdict = ClipboardVerdict { decision, to: Some(target) };
         apply_clipboard_read_decision(state, verdict, selection, formatter).await;
         return;
     }
-    // Nobody to ask: headless, and a headless read is answered empty.
-    let Some(target) = clipboard_target(state).await else {
-        queue_empty_pty_reply(state, &formatter);
-        return;
-    };
     let request_id = allocate_prompt_id();
     let prompt = ServerMessage::ClipboardPromptRequest {
         session_id: state.session_id,
@@ -12113,8 +12130,13 @@ async fn handle_clipboard_load_prompt(
         selection,
         preview: None,
     };
-    send_message(&target, &prompt).await;
-    let addressee = Arc::downgrade(&target);
+    // It lost the session just now: nobody was asked, and the program is
+    // answered empty.
+    if !send_clipboard(state, target, &prompt).await {
+        queue_empty_pty_reply(state, &formatter);
+        return;
+    }
+    let addressee = Arc::downgrade(target);
     state.clipboard_burst.outstanding_prompt = Some(request_id);
     state.pending_clipboard_prompt = Some(PendingClipboardPrompt {
         request_id,
@@ -12126,24 +12148,10 @@ async fn handle_clipboard_load_prompt(
     });
 }
 
-/// Ask the window's controller for its clipboard, and park `formatter` for
-/// the reply under a fresh id together with who was asked. With nobody to
-/// ask, the program is answered empty at once, as on any headless read.
-async fn forward_clipboard_read(
-    state: &mut PtyReaderState,
-    selection: scribe_common::protocol::ClipboardSelection,
-    formatter: ClipboardReplyFormatter,
-) {
-    let Some(target) = clipboard_target(state).await else {
-        queue_empty_pty_reply(state, &formatter);
-        return;
-    };
-    forward_clipboard_read_to(state, &target, selection, formatter);
-}
-
 /// Ask `target` for its clipboard, and park `formatter` for the reply under a
-/// fresh id together with who was asked.
-fn forward_clipboard_read_to(
+/// fresh id together with who was asked. If it lost the session just now the
+/// program is answered empty at once, as on any headless read.
+async fn forward_clipboard_read_to(
     state: &mut PtyReaderState,
     target: &SharedWriter,
     selection: scribe_common::protocol::ClipboardSelection,
@@ -12155,7 +12163,10 @@ fn forward_clipboard_read_to(
         request_id,
         selection,
     };
-    target.send(&request);
+    if !send_clipboard(state, target, &request).await {
+        queue_empty_pty_reply(state, &formatter);
+        return;
+    }
     let addressee = Arc::downgrade(target);
     state.pending_clipboard_reads.insert(request_id, PendingClipboardRead { formatter, addressee });
 }
@@ -12168,7 +12179,7 @@ fn forward_clipboard_read_to(
 /// is dropped, and everything deferred behind the prompt is resolved the same
 /// way. The denial is not recorded for burst reuse, because nobody decided
 /// it, and a decision that connection did make is forgotten, so the next
-/// request prompts whoever controls the window then.
+/// request prompts whoever it goes to then.
 async fn handle_clipboard_addressee_gone(
     state: &mut PtyReaderState,
     writer: &std::sync::Weak<ClientSink>,
@@ -12188,14 +12199,19 @@ async fn handle_clipboard_addressee_gone(
     if state.clipboard_decided_by.ptr_eq(writer) {
         forget_clipboard_decision(state);
     }
-    if !state.pending_clipboard_prompt.as_ref().is_some_and(|p| p.addressee.ptr_eq(writer)) {
-        return;
+    if state.pending_clipboard_prompt.as_ref().is_some_and(|p| p.addressee.ptr_eq(writer)) {
+        deny_pending_prompt(state).await;
     }
+}
+
+/// Resolve the open prompt, and everything deferred behind it, as denied once
+/// by nobody in particular.
+async fn deny_pending_prompt(state: &mut PtyReaderState) {
     let Some(pending) = state.pending_clipboard_prompt.take() else { return };
     debug!(
         session_id = %state.session_id,
         request_id = ?pending.request_id,
-        "OSC 52 prompt denied: the connection it was sent to can no longer answer",
+        "OSC 52 prompt denied: the connection it was sent to left or is no longer driving",
     );
     let denied = ClipboardVerdict {
         decision: scribe_common::protocol::ClipboardDecision::DenyOnce,
@@ -12253,7 +12269,7 @@ fn queue_empty_pty_reply(state: &mut PtyReaderState, formatter: &ClipboardReplyF
 /// the size-cap check. Used by the burst-reuse fast path and by
 /// `handle_clipboard_prompt_response`'s drain loop. An allowed write goes to
 /// the clipboard of the connection the decision speaks for.
-fn apply_clipboard_write_decision(
+async fn apply_clipboard_write_decision(
     state: &PtyReaderState,
     verdict: ClipboardVerdict<'_>,
     selection: scribe_common::protocol::ClipboardSelection,
@@ -12261,11 +12277,9 @@ fn apply_clipboard_write_decision(
 ) {
     // Deny: silent drop (no host clipboard mutation, no PTY reply).
     let Some(to) = verdict.allowed_to() else { return };
-    to.send(&ServerMessage::ClipboardBridgeWrite {
-        session_id: state.session_id,
-        selection,
-        payload,
-    });
+    let write =
+        ServerMessage::ClipboardBridgeWrite { session_id: state.session_id, selection, payload };
+    send_clipboard(state, to, &write).await;
 }
 
 /// Apply a resolved decision to a Read request. On Allow, sends a
@@ -12279,7 +12293,7 @@ async fn apply_clipboard_read_decision(
     formatter: ClipboardReplyFormatter,
 ) {
     if let Some(to) = verdict.allowed_to() {
-        forward_clipboard_read_to(state, to, selection, formatter);
+        forward_clipboard_read_to(state, to, selection, formatter).await;
     } else {
         // Deny: PTY-side program sees an empty OSC 52 reply (UX-002).
         send_pty_reply(state, PtyReply::Bytes(formatter("").into_bytes())).await;
@@ -12411,7 +12425,7 @@ async fn apply_pending_prompt_decision(
     match pending.op {
         ClipboardOp::Write => {
             if let Some(payload) = pending.write_payload {
-                apply_clipboard_write_decision(state, verdict, pending.selection, payload);
+                apply_clipboard_write_decision(state, verdict, pending.selection, payload).await;
             }
         }
         ClipboardOp::Read => {
@@ -12445,7 +12459,8 @@ async fn drain_pending_for_prompt(state: &mut PtyReaderState, verdict: Clipboard
         match deferred.op {
             ClipboardOp::Write => {
                 if let Some(payload) = deferred.payload_for_write {
-                    apply_clipboard_write_decision(state, verdict, deferred.selection, payload);
+                    apply_clipboard_write_decision(state, verdict, deferred.selection, payload)
+                        .await;
                 }
             }
             ClipboardOp::Read => {
@@ -14066,6 +14081,7 @@ mod tests {
     mod agent_compat;
     mod attach_authority;
     mod ci_delivery;
+    mod clipboard_target;
     mod config_applied;
     mod local_input;
     mod reader_panic;

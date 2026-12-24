@@ -196,6 +196,11 @@ struct AttachedSink {
     /// installed; the connection may address the session only while this is
     /// set. See [`AttachedSinks::is_attached`].
     admitted: bool,
+    /// When this sink's connection last typed into the session, on the set's
+    /// own clock ([`AttachedSinks::note_typed`]); `0` if it has not. It lives
+    /// and dies with the sink, so a connection that lost the session is not
+    /// remembered as the one driving it.
+    typed: u64,
     /// A committed trim can reach fan-out after the replay that included it.
     replayed_through: u64,
     /// Set while this sink's image scene is not known to match the session's:
@@ -221,6 +226,8 @@ struct AttachedSink {
 #[derive(Default)]
 pub struct AttachedSinks {
     sinks: Vec<AttachedSink>,
+    /// The highest [`AttachedSink::typed`] given out so far.
+    typed_clock: u64,
     // Only full replacements serialize. The PTY reader never takes this lock.
     pub(crate) replay_order: Arc<Mutex<()>>,
 }
@@ -245,6 +252,7 @@ impl AttachedSinks {
             writer,
             state: SinkState::Live,
             admitted: false,
+            typed: 0,
             replayed_through: 0,
             owes_image_replay: false,
         });
@@ -259,11 +267,14 @@ impl AttachedSinks {
     /// re-point (replace the set).
     ///
     /// A connection that was already attached stays attached while its sink is
-    /// replaced, so the input it queued before re-attaching is still its own.
+    /// replaced, so the input it queued before re-attaching is still its own,
+    /// and so is its place among those who typed.
     /// A connection attaching for the first time is not attached until the
     /// caller [`admit`](AttachedSinks::admit)s it after the replay.
     pub(super) fn begin_attach(&mut self, writer: &SharedWriter, additive: bool) {
         let admitted = self.is_attached(writer);
+        let typed =
+            self.sinks.iter().find(|s| Arc::ptr_eq(&s.writer, writer)).map_or(0, |s| s.typed);
         if !additive {
             self.sinks.clear();
         }
@@ -272,6 +283,7 @@ impl AttachedSinks {
             writer: Arc::clone(writer),
             state: SinkState::Buffering(BufferedFrames::default()),
             admitted,
+            typed,
             replayed_through: 0,
             // An attaching sink knows nothing about this session's image scene
             // until the combined replay hands it one.
@@ -443,6 +455,24 @@ impl AttachedSinks {
         };
         sink.admitted = true;
         true
+    }
+
+    /// Record that `writer`'s connection is typing into the session now. A
+    /// no-op when it has no sink here.
+    pub(super) fn note_typed(&mut self, writer: &SharedWriter) {
+        let Some(sink) = self.sinks.iter_mut().find(|s| Arc::ptr_eq(&s.writer, writer)) else {
+            return;
+        };
+        self.typed_clock += 1;
+        sink.typed = self.typed_clock;
+    }
+
+    /// The attached connections that have typed into the session, the most
+    /// recent first.
+    pub(super) fn typists(&self) -> Vec<&SharedWriter> {
+        let mut typed: Vec<_> = self.sinks.iter().filter(|s| s.admitted && s.typed > 0).collect();
+        typed.sort_by_key(|sink| std::cmp::Reverse(sink.typed));
+        typed.into_iter().map(|sink| &sink.writer).collect()
     }
 
     /// End `writer`'s attachment and leave its sink in place, for a session
@@ -1349,6 +1379,7 @@ mod tests {
         let client_writer = Arc::new(std::sync::Mutex::new(AttachedSinks {
             sinks: vec![AttachedSink {
                 admitted: true,
+                typed: 0,
                 writer: Arc::new(ClientSink::new(queue.clone())),
                 state: SinkState::Live,
                 replayed_through: 0,

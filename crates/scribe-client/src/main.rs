@@ -6369,8 +6369,13 @@ impl TerminalView {
 
     /// The same, addressed to a named pane: the wheel reports against whichever
     /// pane the pointer is over, which is not necessarily the focused one.
+    ///
+    /// A passive window sends none, as it sends no keys: the pointer passing
+    /// over a window that opened by itself is nobody using it, and to the
+    /// server input is what says whose clipboard the session's copies are for.
+    /// A press is not lost to this, since it ends the passive state first.
     fn send_pty_bytes_to(&self, session_id: SessionId, kind: &'static str, bytes: Vec<u8>) {
-        if bytes.is_empty() {
+        if bytes.is_empty() || self.passive_since.is_some() {
             return;
         }
         // The escaped payload is the scripted E2E's oracle: it is the only way
@@ -23555,6 +23560,7 @@ mod tests {
                         }
                         view.handle_root_key_down(&key_down("z", ctrl), window, view_cx);
                         view.commit_ime_text("x".into(), view_cx);
+                        view.send_pty_bytes("motion", b"m".to_vec());
                         view.keyboard_owner()
                     })
                 })
@@ -23566,7 +23572,7 @@ mod tests {
 
         // Once someone here uses it, it types like any other window.
         assert_eq!(type_into(cx, false), KeyboardOwner::Terminal);
-        assert_eq!(drain_key_input(&mut backend), [b"\x1a".to_vec(), b"x".to_vec()]);
+        assert_eq!(drain_key_input(&mut backend), [b"\x1a".to_vec(), b"x".to_vec(), b"m".to_vec()]);
     }
 
     /// A window whose focused session's application asked for Kitty release
@@ -26638,6 +26644,60 @@ mod tests {
                 RemotePickerProbe::Failure(LanConnectOutcome::ConnectionFailure)
             ));
         }
+    }
+
+    /// Read `frames` as a window of another machine called `workstation` would
+    /// after its `Welcome`, and return that window.
+    fn remote_window_told(frames: &[ServerMessage]) -> PreparedWindowBackend {
+        let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        let mut backend = suspend_test_backend();
+        let target = Arc::new(RemoteTarget {
+            recovery: remote_connection::Recovery::default(),
+            peer: OnceLock::new(),
+            opening_zoom: ZoomState::default(),
+            route: PeerTransport::Lan,
+            host: "192.0.2.1".into(),
+            port: 46062,
+            label: "workstation".into(),
+            disconnect: Notify::new(),
+        });
+        backend.shared.remote_target = Some(Arc::clone(&target));
+        backend.ipc.shared.remote_target = Some(target);
+        let mut told = vec![test_welcome(backend.ipc.window_claim().unwrap())];
+        told.extend_from_slice(frames);
+        let ended = runtime.block_on(async {
+            let bytes = framed(&told).await;
+            let watch = remote_connection::LinkWatch::default();
+            run_reader(bytes.as_slice(), reader_ctx(&backend.ipc, false), &watch, None).await
+        });
+        assert!(ended.is_err(), "the stream ended");
+        backend
+    }
+
+    /// A copy made in a session of another machine is put on this machine's
+    /// clipboard: a remote window queues it for the same foreground write a
+    /// local one does, and answers a paste from the same clipboard.
+    // @lat: [[client#GPUI Client Spike#Clipboard Wiring]]
+    #[test]
+    fn a_remote_window_serves_the_hosts_clipboard_frames_itself() {
+        use scribe_common::protocol::{ClipboardSelection, PromptId};
+        let session_id = SessionId::new();
+        let selection = ClipboardSelection::Clipboard;
+        let backend = remote_window_told(&[
+            ServerMessage::ClipboardBridgeWrite { session_id, selection, payload: "copied".into() },
+            ServerMessage::ClipboardBridgeReadRequest {
+                session_id,
+                request_id: PromptId(7),
+                selection,
+            },
+        ]);
+        assert_eq!(
+            backend.shared.clipboard.lock().unwrap().drain_jobs(),
+            [
+                BridgeJob::Write { selection, payload: "copied".into() },
+                BridgeJob::Read { request_id: PromptId(7), selection },
+            ]
+        );
     }
 
     /// Everything one connection was told, then a redial. The handshake that
