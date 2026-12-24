@@ -1844,9 +1844,9 @@ same tabs are drop targets, and the release that lands one belongs to
 [[crates/scribe-client/src/main.rs#TerminalView#release_board]] on the grid
 band underneath them, which the deeper stop would preempt. Nothing leaks by
 it, because that release pairs with a press the dragged row already
-swallowed, and `release_board` and
-[[crates/scribe-client/src/main.rs#TerminalView#forward_mouse_release]] each
-consume it before the terminal can see it.
+swallowed: `release_board` ends the drag, and
+[[crates/scribe-client/src/main.rs#TerminalView#forward_mouse_release]] sends
+a release only for a press it forwarded.
 [[test#Test Harness#GPUI Client Headless Suites#Beads collapsed-lane hover and pin]]
 pins every state transition above the paint layer; like
 `ledger_lane`/`lane_head`/`ledger_row` beside it, the paint layer itself has
@@ -3821,9 +3821,13 @@ well as on motion, with no second timer.
 
 A left press over the grid is claimed by one consumer, and `pointer.drag` records which: a selection, an opened link, the jump control, a pane divider, a workspace divider or a scrollbar thumb.
 
-Pointer motion is routed by that value. [[crates/scribe-client/src/main.rs#TerminalView#end_grid_gesture]] takes it on the left release, and it runs for a release over the grid band and for one anywhere else (the titlebar, the status bar, an overlay, outside the window). A drag therefore cannot stay armed and follow the next bare pointer motion. A selection released off the grid settles like any other, copy-on-select included.
+Pointer motion is routed by that value. [[crates/scribe-client/src/main.rs#TerminalView#end_grid_gesture]] takes it on the left release. It is called from one window-level listener that [[crates/scribe-client/src/main.rs#TerminalView#gesture_end_probe]] registers in paint for the capture phase, with no hover test. The grid band's own `on_mouse_up` fires only while the band is hovered and the event bubbles to it, and `on_mouse_up_out` only while it is not hovered, so a child inside the band that stops the release (the find box, a Beads lane control) used to leave the gesture armed. A selection settles like any other wherever the button comes up, copy-on-select included.
 
-A forwarded mouse report and a Beads board gesture are tracked beside the gesture, because a forwarded button can be held while the left button selects. A release that lands off the focused pane still ends a forwarded press: [[crates/scribe-client/src/main.rs#TerminalView#forward_mouse_release]] reports it at the last cell the application was told about. A release off the grid reaches the reporter only when a forwarded press is outstanding.
+A release can also be lost outright: a compositor grab, a Wayland pointer leave mid-drag, or the window losing the pointer. Pointer motion with no button down while a press is recorded, and a window deactivation, both end the gesture through [[crates/scribe-client/src/main.rs#TerminalView#abandon_grid_gestures]]. A selection ended that way is not copied.
+
+Presses forwarded to a mouse-tracking application are tracked beside the gesture, per button and with the session they went to, because a forwarded button can be held while the left button selects. [[crates/scribe-client/src/main.rs#TerminalView#forward_mouse_release]] sends a release only for a button whose press was forwarded, so the release of a focus click, of a chrome gesture or of a Shift-press selection is never reported, and one button's release never ends another's press. The release goes to the session that got the press even after the focus has moved, at the cell under the pointer when that is in its pane and otherwise at the last cell it was told about. Middle and right buttons go through the same listener, so they are released off the grid too.
+
+A Beads board gesture still ends in `release_board` on the band's own listeners: a board control that stops the release keeps it by design while no card is in flight.
 
 #### GPUI Rebuild Golden Oracle
 
