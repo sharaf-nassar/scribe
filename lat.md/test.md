@@ -4134,6 +4134,14 @@ The vi-mode phase asserts three things, because the mode is only correct if all 
 
 Split-scroll needs both halves of its gate, so the phase posts a real `state_changed` event through `scribe-hook-helper` to make the client believe the pane is a Claude Code session, then pages up and requires the reported `pin_rows` to be non-zero. Finally a right-click over a viewport filled with URLs must log `smart selection matched` naming the `URI` rule, which only the live context-menu path can write.
 
+#### A selection in the split-scroll pin is painted on its own row
+
+`tests/e2e/visual/split-scroll-selection.sh` pins an AI pane's live tail with split-scroll, double-clicks a word on the last pinned row, and requires the highlight to be painted on that row.
+
+With the pin up, the bottom rows show live lines while the rows above show history, so a painted row and the grid line on it no longer differ by one offset. The selection model holds the right line either way, which is why only pixels show the defect: before the viewport map the highlight was painted several rows away from the click, or not at all. The script turns `terminal.scroll_pin` on by hot reload, marks the shared session as an AI pane through the hook helper, and scrolls back until the client logs a non-zero `pin_rows`.
+
+It then finds the lowest text row in the grid, double-clicks 30 px into it, and diffs the capture before and after. Everything that changed in the left of the grid must fit in one text row (at most 40 px tall) and contain the clicked point. It runs on the shared-pane rig through the generic `just e2e-visual`.
+
 #### A selection drag ends wherever the button is released
 
 `tests/e2e/visual/selection-release.sh` drags a selection, releases the button somewhere the grid band's own listeners do not hear it, and requires a bare pointer move afterwards to leave the grid unchanged.
