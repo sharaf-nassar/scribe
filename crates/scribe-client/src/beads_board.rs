@@ -3715,11 +3715,16 @@ fn row_key_move(
         .on_key_down(key_handler)
 }
 
-/// Queue and, if accepted, optimistically apply one completed keyboard move
-/// through the exact `queue_card_drop`/`apply_card_drop` pair
-/// `TerminalView::release_board` already calls for a pointer drop, so a
-/// keyboard drop is never a second write path.
-fn apply_drop(
+/// Queue one completed card move and, if the write queue accepts it, paint
+/// it in its target lane at once.
+///
+/// The only place the two halves of a drop are paired. A pointer release
+/// (`TerminalView::release_board`) and a keyboard drop ([`row_key_handler`])
+/// both end here, so neither is a second write path and the order is written
+/// once: the panel store's guarded queue decides, and only an accepted move
+/// reaches the board store's optimistic overlay. The two stores are locked
+/// one after the other, never together.
+pub fn commit_card_drop(
     boards: &std::sync::Arc<std::sync::Mutex<BeadsBoards>>,
     panels: &std::sync::Arc<std::sync::Mutex<BeadsPanels>>,
     drag: CardDragState,
@@ -3735,7 +3740,7 @@ fn apply_drop(
 
 /// [`row_key_move`]'s keyboard wiring for A2-I6: Space arms the move on
 /// this eligible row, Left/Right step its target lane, Enter or Space drop
-/// it through [`apply_drop`], and Escape cancels with no write and
+/// it through [`commit_card_drop`], and Escape cancels with no write and
 /// restores focus.
 ///
 /// While armed this row owns every key, not only the five above -- the same
@@ -3776,7 +3781,7 @@ fn row_key_handler(
                 let drag = guard.take_key_move(workspace_id);
                 drop(guard);
                 if let Some(drag) = drag {
-                    apply_drop(&boards, &panels, drag);
+                    commit_card_drop(&boards, &panels, drag);
                 }
             }
             "escape" => {
@@ -4820,6 +4825,40 @@ mod tests {
 
         boards.end_card_drag();
         assert!(boards.card_drag_ghost(1.0).is_none());
+    }
+
+    /// The pairing a pointer release and a keyboard drop share: the write
+    /// queue decides, and only a move it accepts is painted in its target.
+    #[test]
+    fn a_card_drop_reaches_the_board_only_when_the_write_queue_accepts_it() {
+        let workspace = WorkspaceId::new();
+        let boards = std::sync::Arc::new(std::sync::Mutex::new(BeadsBoards::default()));
+        let panels = std::sync::Arc::new(std::sync::Mutex::new(BeadsPanels::default()));
+        let _ = boards
+            .lock()
+            .expect("board store")
+            .update(workspace, drag_snapshot(BeadsIssueQueue::Ready));
+        let lane = || board_card_lane(&boards.lock().expect("board store"), workspace);
+        let claim = || drag_state(workspace, BeadsIssueQueue::Ready, BeadsIssueQueue::InProgress);
+
+        commit_card_drop(&boards, &panels, claim());
+        assert_eq!(lane(), Some(BeadsIssueQueue::Ready), "writes are off, so nothing moves");
+        assert!(panels.lock().expect("panel store").take_write().is_none());
+
+        {
+            let mut panels = panels.lock().expect("panel store");
+            panels.set_enabled(true);
+            panels.set_write_enabled(true);
+        }
+        let refused = drag_state(workspace, BeadsIssueQueue::Ready, BeadsIssueQueue::Backlog);
+        commit_card_drop(&boards, &panels, refused);
+        assert_eq!(lane(), Some(BeadsIssueQueue::Ready), "Backlog is never a drop target");
+        assert!(panels.lock().expect("panel store").take_write().is_none());
+
+        commit_card_drop(&boards, &panels, claim());
+        assert_eq!(lane(), Some(BeadsIssueQueue::InProgress));
+        let write = panels.lock().expect("panel store").take_write();
+        assert_eq!(write.map(|write| write.verb), Some(BeadsIssueWrite::Claim));
     }
 
     #[test]

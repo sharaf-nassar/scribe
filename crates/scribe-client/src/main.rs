@@ -40,6 +40,7 @@ use scribe_client::animation::AnimationSettings;
 use scribe_client::app_shortcuts::{self, CloseWindow, Quit};
 use scribe_client::beads_board::{
     BEADS_BOARD_GRIP, BeadsBoardColors, BeadsBoardRender, BeadsBoards, BoardStrip, HoverSource,
+    commit_card_drop,
 };
 use scribe_client::beads_board_a2::{self, RailState};
 use scribe_client::beads_flow::FlowBandControl;
@@ -12490,14 +12491,7 @@ impl TerminalView {
                 (card || resize, drag)
             });
         if let Some(drag) = drag {
-            let accepted = self
-                .shared
-                .beads_panels
-                .lock()
-                .is_ok_and(|mut panels| panels.queue_card_drop(&drag));
-            if accepted && let Ok(mut boards) = self.shared.beads_boards.lock() {
-                boards.apply_card_drop(drag);
-            }
+            commit_card_drop(&self.shared.beads_boards, &self.shared.beads_panels, drag);
         }
         if released {
             cx.notify();
