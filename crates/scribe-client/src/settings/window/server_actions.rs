@@ -126,6 +126,41 @@ impl ActionsInFlight {
     pub(super) fn finish(&mut self, kind: ServerActionKind) {
         *self.slot(kind) = None;
     }
+
+    fn pending_lines(&self) -> impl Iterator<Item = &str> {
+        [&self.trust, &self.keystore, &self.update_check].into_iter().filter_map(Option::as_deref)
+    }
+
+    /// Whether an action of `kind` has a worker running.
+    pub(super) fn is_running(&self, kind: ServerActionKind) -> bool {
+        match kind {
+            ServerActionKind::Trust => self.trust.is_some(),
+            ServerActionKind::Keystore => self.keystore.is_some(),
+            ServerActionKind::UpdateCheck => self.update_check.is_some(),
+        }
+    }
+
+    /// Whether `line` is what the status bar shows on behalf of an action that
+    /// is still running: its pending line, or the answer to a refused click.
+    pub(super) fn is_waiting_line(&self, line: &str) -> bool {
+        self.pending_lines().any(|pending| line == pending || line == busy_line(pending))
+    }
+}
+
+/// What a click is told when an action of the same kind is still running,
+/// given that action's pending line.
+pub(super) fn busy_line(running: &str) -> String {
+    format!("{running} Try again when this has finished.")
+}
+
+/// Whether an action that has just finished may write the status line.
+///
+/// It may when the line is still its own (the pending line it was started
+/// under, or the answer a refused click got while it ran) or when there is no
+/// line at all. Anything else was written after this action started, by
+/// something newer, and stays.
+pub(super) fn completion_owns_status(current: Option<&str>, pending: &str) -> bool {
+    current.is_none_or(|line| line == pending || line == busy_line(pending))
 }
 
 /// The feature-014 LAN trust state the Remote page renders, read from the
@@ -342,6 +377,54 @@ mod tests {
         in_flight.finish(ServerActionKind::Trust);
         in_flight.begin(&action(&remove)).expect("the finished kind is free again");
         assert!(in_flight.begin(&action(CHECK_FOR_UPDATES_ACTION)).is_err());
+    }
+
+    // @lat: [[test#GPUI Settings Window#Server actions run off the UI thread#A result does not replace a newer message]]
+    #[test]
+    fn a_finished_action_writes_the_status_only_while_the_line_is_still_its_own() {
+        use super::{busy_line, completion_owns_status};
+
+        let update = action(CHECK_FOR_UPDATES_ACTION).pending;
+        let keystore = ServerAction::keystore_probe().pending;
+
+        // Its own pending line, the answer to a click refused on its account,
+        // or an empty line: the result goes up.
+        assert!(completion_owns_status(Some(&update), &update));
+        assert!(completion_owns_status(Some(&busy_line(&update)), &update));
+        assert!(completion_owns_status(None, &update));
+
+        // Anything written since is newer and stays: another action's pending
+        // line or result, an edit that was or was not saved.
+        assert!(!completion_owns_status(Some(&keystore), &update));
+        assert!(!completion_owns_status(Some(&busy_line(&keystore)), &update));
+        assert!(!completion_owns_status(
+            Some("Environment persistence stays off — the login keychain is locked"),
+            &update
+        ));
+        assert!(!completion_owns_status(Some("Font size was not saved — disk full"), &update));
+        assert!(!completion_owns_status(Some("Saved Font size."), &update));
+    }
+
+    // @lat: [[test#GPUI Settings Window#Server actions run off the UI thread#A result does not replace a newer message]]
+    #[test]
+    fn a_waiting_line_is_recognised_only_while_its_action_runs() {
+        use super::busy_line;
+
+        let mut in_flight = ActionsInFlight::default();
+        let update = action(CHECK_FOR_UPDATES_ACTION);
+        assert!(!in_flight.is_running(ServerActionKind::UpdateCheck));
+        assert!(!in_flight.is_waiting_line(&update.pending));
+
+        in_flight.begin(&update).expect("nothing is running yet");
+        assert!(in_flight.is_running(ServerActionKind::UpdateCheck));
+        assert!(!in_flight.is_running(ServerActionKind::Keystore));
+        assert!(in_flight.is_waiting_line(&update.pending));
+        assert!(in_flight.is_waiting_line(&busy_line(&update.pending)));
+        assert!(!in_flight.is_waiting_line("Saved Font size."));
+        assert!(!in_flight.is_waiting_line(&ServerAction::keystore_probe().pending));
+
+        in_flight.finish(ServerActionKind::UpdateCheck);
+        assert!(!in_flight.is_waiting_line(&update.pending));
     }
 
     // @lat: [[test#GPUI Settings Window#Server actions run off the UI thread#One action of a kind at a time]]
