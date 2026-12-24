@@ -38,6 +38,7 @@ async fn a_reader_that_panics_ends_its_session_through_the_exit_funnel() {
             live_sessions: &live_sessions,
             git_ref_watcher: &Arc::new(GitRefWatcherControl::new(false)),
             window_shares: &shares,
+            session_manager: &manager,
         },
     ))
     .await;
