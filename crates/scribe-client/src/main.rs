@@ -1360,6 +1360,32 @@ enum GridDrag {
     ScrollbarThumb(SessionId),
 }
 
+/// Button presses forwarded to a mouse-tracking application, each owed a
+/// release.
+///
+/// A release is sent for a button only while it is in `held`, so a release
+/// whose press went elsewhere (a focus click, a chrome control, a Shift-press
+/// selection) never reaches the application, and one button's release never
+/// ends another's press.
+#[derive(Default)]
+struct ForwardedButtons {
+    /// The session the presses went to. Their releases go there too, even
+    /// after the focus has moved to another pane.
+    session: Option<SessionId>,
+    /// Held buttons, oldest first. Motion reports carry the newest.
+    held: Vec<MouseButton>,
+}
+
+/// One forwarded button's release, as much as is known about it.
+struct ForwardedRelease {
+    button: MouseButton,
+    /// Where the button came up, or `None` when no release event was seen.
+    position: Option<Point<Pixels>>,
+    modifiers: gpui::Modifiers,
+    /// The last cell the application was told about.
+    last_cell: Option<(u16, u16)>,
+}
+
 /// Revision-guarded click geometry retained across the opener wait.
 #[derive(Clone)]
 struct LinkOpenAnchor {
@@ -2420,10 +2446,10 @@ struct NotificationSurfaces {
 struct PointerState {
     clicks: MouseClickState,
     drag: GridDrag,
-    /// The button currently forwarded to the application, or `None` when no
-    /// forwarded press is outstanding. Mode 1002 gates drag motion on it, and
-    /// the reported Cb carries this exact button rather than a hardcoded Left.
-    report_button: Option<MouseButton>,
+    /// The presses forwarded to a mouse-tracking application that it is still
+    /// owed a release for. Mode 1002 gates drag motion on them, and the
+    /// reported Cb carries the newest of them rather than a hardcoded Left.
+    reported: ForwardedButtons,
     /// The cell the last motion report named, for xterm's "reported only if the
     /// pointer has moved to a different character cell" de-duplication.
     report_cell: Option<(u16, u16)>,
@@ -2457,7 +2483,7 @@ impl Default for PointerState {
         Self {
             clicks: MouseClickState::new(),
             drag: GridDrag::Idle,
-            report_button: None,
+            reported: ForwardedButtons::default(),
             report_cell: None,
             prompt_hover: None,
             jump_hover: None,
@@ -6325,50 +6351,88 @@ impl TerminalView {
         if bytes.is_empty() {
             return false;
         }
-        self.pointer.report_button = Some(event.button);
+        let session = self.focused_session();
+        if self.pointer.reported.session != session {
+            // Presses held for another pane end there before this one begins.
+            self.release_forwarded_buttons();
+            self.pointer.reported.session = session;
+        }
+        self.pointer.reported.held.retain(|held| *held != event.button);
+        self.pointer.reported.held.push(event.button);
         self.pointer.report_cell = Some((col, row));
         self.send_pty_bytes("press", bytes);
         true
     }
 
-    /// Forward a button release to a mouse-tracking application.
+    /// Forward a button release to the application its press was forwarded to.
     ///
-    /// A physical button-up always ends the forwarded press, even when the
-    /// release itself cannot be forwarded (the application turned tracking off
-    /// mid-drag, or Shift is held now) — otherwise the next pointer move would
-    /// report a phantom drag with a button the user is no longer holding.
-    fn forward_mouse_release(&mut self, event: &MouseUpEvent) -> bool {
-        if self.card_drag_owns_pointer() {
-            self.pointer.report_button = None;
-            self.pointer.report_cell = None;
-            return true;
-        }
-        let modes = self.focused_mouse_modes();
-        let was_forwarded = self.pointer.report_button.take().is_some();
-        let last_cell = self.pointer.report_cell.take();
-        if !modes.forwards_buttons(event.modifiers.shift) {
-            return false;
-        }
-        // A forwarded press is answered even when the button comes up off the
-        // pane (over a neighbour, a margin, or outside the grid band): the
-        // release is reported at the last cell the application was told about,
-        // so it never waits on a button that is no longer held.
-        let cell = self.report_cell(event.position).or(last_cell.filter(|_| was_forwarded));
-        let Some((col, row)) = cell else {
-            return was_forwarded;
+    /// Nothing is sent for a button whose press was not forwarded. A physical
+    /// button-up always ends the forwarded press, even when the release itself
+    /// cannot be forwarded (the application turned tracking off mid-drag, or
+    /// Shift is held now) — otherwise the next pointer move would report a
+    /// phantom drag with a button the user is no longer holding.
+    fn forward_mouse_release(&mut self, event: &MouseUpEvent) {
+        let reported = &mut self.pointer.reported;
+        let Some(index) = reported.held.iter().position(|held| *held == event.button) else {
+            return;
         };
+        reported.held.remove(index);
+        let last_cell = self.pointer.report_cell;
+        if self.pointer.reported.held.is_empty() {
+            self.pointer.report_cell = None;
+        }
+        let release = ForwardedRelease {
+            button: event.button,
+            position: Some(event.position),
+            modifiers: event.modifiers,
+            last_cell,
+        };
+        self.send_forwarded_release(&release);
+    }
+
+    /// End every forwarded press with no release event to go by: the button-up
+    /// was never delivered, or the window lost the pointer.
+    fn release_forwarded_buttons(&mut self) {
+        let last_cell = self.pointer.report_cell.take();
+        for button in std::mem::take(&mut self.pointer.reported.held) {
+            let modifiers = gpui::Modifiers::default();
+            self.send_forwarded_release(&ForwardedRelease {
+                button,
+                position: None,
+                modifiers,
+                last_cell,
+            });
+        }
+    }
+
+    /// Report one forwarded button's release to the session its press went to.
+    ///
+    /// The release is reported at the cell under the pointer when that is in
+    /// the session's pane, and otherwise at the last cell the application was
+    /// told about (the button came up over a neighbour, a margin, an overlay,
+    /// or outside the grid band), so it never waits on a button that is no
+    /// longer held.
+    fn send_forwarded_release(&self, release: &ForwardedRelease) {
+        let Some(session) = self.pointer.reported.session else { return };
+        if self.card_drag_owns_pointer() {
+            return;
+        }
+        let modes = self.session_mouse_modes(session);
+        if !modes.forwards_buttons(release.modifiers.shift) {
+            return;
+        }
+        let under_pointer = release
+            .position
+            .and_then(|position| self.report_cell_in(self.pane_grid_bounds(session)?, position));
+        let Some((col, row)) = under_pointer.or(release.last_cell) else { return };
         let bytes = mouse_reporting::encode_mouse_release(
-            event.button,
+            release.button,
             col,
             row,
-            event.modifiers,
+            release.modifiers,
             modes.encoding,
         );
-        if bytes.is_empty() {
-            return was_forwarded;
-        }
-        self.send_pty_bytes("release", bytes);
-        true
+        self.send_pty_bytes_to(session, "release", bytes);
     }
 
     /// Forward pointer motion to a mouse-tracking application.
@@ -6387,7 +6451,10 @@ impl TerminalView {
         let Some(cell) = self.report_cell(event.position) else {
             return false;
         };
-        let held = self.pointer.report_button;
+        // A button held for another pane is not a drag in this one.
+        let reported = &self.pointer.reported;
+        let held =
+            reported.held.last().copied().filter(|_| reported.session == self.focused_session());
         if !mouse_reporting::should_report_mouse_motion(
             modes.motion(),
             held.is_some(),
@@ -12599,6 +12666,11 @@ impl TerminalView {
     }
 
     fn move_over_grid(&mut self, event: &MouseMoveEvent, cx: &mut Context<Self>) {
+        // Motion with no button down while a press is recorded as held: the
+        // release was never delivered.
+        if event.pressed_button.is_none() && self.grid_gesture_held() {
+            self.abandon_grid_gestures(cx);
+        }
         if matches!(self.pointer.drag, GridDrag::JumpButton(_)) {
             return;
         }
@@ -12635,48 +12707,84 @@ impl TerminalView {
         self.extend_selection(event.position, cx);
     }
 
-    /// End whichever gesture the matching left press started.
+    /// End whatever the press of `event`'s button started.
     ///
-    /// Runs for every left release: one over the grid band (`over_grid`), and
-    /// one anywhere else: the titlebar, the status bar, an overlay, outside
-    /// the window. The gesture is taken here and nowhere else, so none can stay
-    /// armed and follow the next bare pointer motion.
-    fn end_grid_gesture(&mut self, event: &MouseUpEvent, over_grid: bool, cx: &mut Context<Self>) {
-        let gesture = std::mem::replace(&mut self.pointer.drag, GridDrag::Idle);
-        // Before any early return, and for every release over the grid: a
-        // Shift-drag selection over a mouse-tracking application can end with
-        // this same release claimed by `forward_mouse_release` below (Shift let
-        // go before the button, or an unmodified release once tracking owns the
-        // pointer). Clearing the drag guard only on the settled path would
-        // leave it stuck set and permanently block a later repaint from
-        // dropping the selection this gesture leaves behind.
-        if over_grid || matches!(gesture, GridDrag::Selecting) {
-            self.with_focused_grid(DisplayOnlyTerminal::end_selection_drag);
-        }
-        match gesture {
-            GridDrag::JumpButton(_) => {
-                cx.notify();
-                return;
-            }
-            // The press already opened a link, so this release belongs to a
-            // gesture that is over. Forwarding it would hand a mouse-tracking
-            // application a release with no press.
-            GridDrag::Link | GridDrag::PaneDivider(_) | GridDrag::WorkspaceDivider(_) => return,
-            GridDrag::ScrollbarThumb(session_id) => {
-                self.release_scrollbar(session_id, cx);
-                return;
-            }
-            GridDrag::Selecting | GridDrag::Idle => {}
-        }
-        // Elsewhere, the reporter is asked only to end a press it forwarded: a
-        // click on the titlebar is not a release the application should see.
-        let report = over_grid || self.pointer.report_button.is_some();
-        if self.release_board(cx) || (report && self.forward_mouse_release(event)) {
+    /// Called for every button release the window sees, from one capture-phase
+    /// listener ([`Self::gesture_end_probe`]). It does not depend on which
+    /// element is under the pointer, so a release over the titlebar, over an
+    /// overlay, outside the window, or over a child that stops the event (the
+    /// find box) ends the gesture all the same. Running it twice is harmless:
+    /// the second call finds nothing held.
+    ///
+    /// A forwarded press gets its release whichever button it was; the left
+    /// button also ends the client's own gesture. A selection settles like any
+    /// other wherever the button comes up, copy-on-select included.
+    fn end_grid_gesture(&mut self, event: &MouseUpEvent, cx: &mut Context<Self>) {
+        self.forward_mouse_release(event);
+        if event.button != MouseButton::Left {
             return;
         }
-        if matches!(gesture, GridDrag::Selecting) {
-            self.finish_selection(cx);
+        match std::mem::replace(&mut self.pointer.drag, GridDrag::Idle) {
+            GridDrag::Selecting => {
+                self.with_focused_grid(DisplayOnlyTerminal::end_selection_drag);
+                self.finish_selection(cx);
+            }
+            GridDrag::JumpButton(_) => cx.notify(),
+            GridDrag::ScrollbarThumb(session_id) => self.release_scrollbar(session_id, cx),
+            // The press already opened a link, or a divider was dragged: the
+            // gesture is over and the release means nothing more.
+            GridDrag::Link
+            | GridDrag::PaneDivider(_)
+            | GridDrag::WorkspaceDivider(_)
+            | GridDrag::Idle => {}
         }
+    }
+
+    /// End every held gesture with no release to go by.
+    ///
+    /// A button-up can be lost: a compositor grab, a Wayland pointer leave
+    /// mid-drag, or the window losing the pointer to another one. Pointer
+    /// motion with no button down and a window deactivation both prove the
+    /// button is no longer held. A selection keeps what it reached but is not
+    /// copied, because the release that would have settled it was never seen.
+    fn abandon_grid_gestures(&mut self, cx: &mut Context<Self>) {
+        self.release_forwarded_buttons();
+        match std::mem::replace(&mut self.pointer.drag, GridDrag::Idle) {
+            GridDrag::Selecting => {
+                self.with_focused_grid(DisplayOnlyTerminal::end_selection_drag);
+            }
+            GridDrag::JumpButton(_) => cx.notify(),
+            GridDrag::ScrollbarThumb(session_id) => self.release_scrollbar(session_id, cx),
+            GridDrag::Link
+            | GridDrag::PaneDivider(_)
+            | GridDrag::WorkspaceDivider(_)
+            | GridDrag::Idle => {}
+        }
+    }
+
+    /// Whether a press is recorded as still held: a client gesture, or a
+    /// button forwarded to an application.
+    fn grid_gesture_held(&self) -> bool {
+        !matches!(self.pointer.drag, GridDrag::Idle) || !self.pointer.reported.held.is_empty()
+    }
+
+    /// The window-level listener that ends grid gestures.
+    ///
+    /// Registered in paint, for the capture phase and with no hover test.
+    /// The grid band's own `on_mouse_up` fires only while the band is hovered
+    /// and the event bubbles to it, and its `on_mouse_up_out` only while it is
+    /// not hovered; a child inside the band that stops the release (the find
+    /// box, a Beads lane control) leaves neither to fire.
+    fn gesture_end_probe(cx: &mut Context<Self>) -> gpui::AnyElement {
+        let handle = cx.weak_entity();
+        let on_release = move |event: &MouseUpEvent, phase, _: &mut Window, app: &mut App| {
+            if phase == gpui::DispatchPhase::Capture {
+                handle.update(app, |view, view_cx| view.end_grid_gesture(event, view_cx)).ok();
+            }
+        };
+        canvas(|_, _, _| {}, move |_, (), window, _| window.on_mouse_event(on_release))
+            .absolute()
+            .into_any_element()
     }
 
     /// Let go of either board gesture, reporting whether one was held.
@@ -14333,6 +14441,8 @@ impl TerminalView {
             // A key released while another window has the keyboard is never
             // reported here, so nothing is owed for the ones still held.
             self.keys.forwarded.clear();
+            // The same goes for a mouse button held over the grid.
+            self.abandon_grid_gestures(cx);
             return;
         }
         if let Some(guard) = self.x11_focus.as_mut() {
@@ -15376,6 +15486,7 @@ impl TerminalView {
             // Keep the exposed pane margins continuous with the tab strip.
             .bg(surface(self.chrome.tab_bar_bg, self.opacity))
             .child(self.grid_area_probe(cx))
+            .child(Self::gesture_end_probe(cx))
             .children(panes)
             .children(region_bars)
             .children(ci_bars)
@@ -15403,16 +15514,19 @@ impl TerminalView {
                 view.move_over_grid(event, ctx);
             }))
             .on_mouse_exit(cx.listener(Self::forget_pointer_position))
+            // Grid gestures and forwarded presses end in `gesture_end_probe`,
+            // which sees every release. The board's own gestures end here: a
+            // board control that stops the release keeps it, by design.
             .on_mouse_up(
                 MouseButton::Left,
-                cx.listener(|view, event: &MouseUpEvent, _window, ctx| {
-                    view.end_grid_gesture(event, true, ctx);
+                cx.listener(|view, _: &MouseUpEvent, _window, ctx| {
+                    view.release_board(ctx);
                 }),
             )
             .on_mouse_up_out(
                 MouseButton::Left,
-                cx.listener(|view, event: &MouseUpEvent, _window, ctx| {
-                    view.end_grid_gesture(event, false, ctx);
+                cx.listener(|view, _: &MouseUpEvent, _window, ctx| {
+                    view.release_board(ctx);
                 }),
             )
             // Middle click is the X11 primary-selection paste, and it is a
@@ -15434,22 +15548,6 @@ impl TerminalView {
                         return;
                     }
                     view.open_context_menu(event.position, ctx);
-                }),
-            )
-            // Middle and right releases exist only for the reporter: they carry
-            // no client-side gesture, but an application in mode 1002 needs the
-            // button-up that ends its drag, and the tracked button has to be
-            // dropped either way.
-            .on_mouse_up(
-                MouseButton::Middle,
-                cx.listener(|view, event: &MouseUpEvent, _window, _ctx| {
-                    view.forward_mouse_release(event);
-                }),
-            )
-            .on_mouse_up(
-                MouseButton::Right,
-                cx.listener(|view, event: &MouseUpEvent, _window, _ctx| {
-                    view.forward_mouse_release(event);
                 }),
             )
             .into_any_element()
@@ -22646,6 +22744,16 @@ mod tests {
         window: &mut Window,
         app: &mut App,
     ) -> Entity<SuspendRouterProbe> {
+        let view = test_terminal_view(backend, window, app);
+        app.new(|_| SuspendRouterProbe(view))
+    }
+
+    /// The real view over a test backend, with a detached default config.
+    fn test_terminal_view(
+        backend: &PreparedWindowBackend,
+        window: &mut Window,
+        app: &mut App,
+    ) -> Entity<TerminalView> {
         let runtime = WindowRuntime {
             seed: WindowSeed {
                 terminal_size: TerminalSize::default(),
@@ -22658,7 +22766,7 @@ mod tests {
             )),
             x11_focus: (None, None),
         };
-        let view = app.new(|ctx| {
+        app.new(|ctx| {
             TerminalView::new_with_runtime(
                 backend.shared.clone(),
                 backend.sink.clone(),
@@ -22666,8 +22774,7 @@ mod tests {
                 window,
                 ctx,
             )
-        });
-        app.new(|_| SuspendRouterProbe(view))
+        })
     }
 
     fn suspend_test_window(
@@ -23206,7 +23313,7 @@ mod tests {
             view.move_over_grid(&pointer_move(cell_centre(view, 5, 0), held), view_cx);
             let dragged = pane.frame().unwrap().selection_spans.clone();
 
-            view.end_grid_gesture(&left_release_off_the_grid(), false, view_cx);
+            view.end_grid_gesture(&left_release_off_the_grid(), view_cx);
             view.move_over_grid(&pointer_move(cell_centre(view, 9, 0), None), view_cx);
             let after_release = pane.frame().unwrap().selection_spans.clone();
 
@@ -23230,9 +23337,9 @@ mod tests {
             // Button-event tracking with SGR coordinates.
             pane.with_terminal(|terminal| terminal.feed_output(b"\x1b[?1002h\x1b[?1006h"));
             view.press_grid(&left_press(cell_centre(view, 3, 2)), view_cx);
-            view.end_grid_gesture(&left_release_off_the_grid(), false, view_cx);
+            view.end_grid_gesture(&left_release_off_the_grid(), view_cx);
             view.move_over_grid(&pointer_move(cell_centre(view, 7, 2), None), view_cx);
-            assert!(view.pointer.report_button.is_none());
+            assert!(view.pointer.reported.held.is_empty());
         });
         // One press and its release at the same cell, and no drag report for
         // the bare move that follows.
@@ -23270,7 +23377,7 @@ mod tests {
                 GridDrag::Link,
             ] {
                 view.pointer.drag = gesture;
-                view.end_grid_gesture(&left_release_off_the_grid(), false, view_cx);
+                view.end_grid_gesture(&left_release_off_the_grid(), view_cx);
                 assert!(matches!(view.pointer.drag, GridDrag::Idle));
                 let over_grid = cell_centre(view, 9, 9);
                 assert!(!view.drag_divider(over_grid, view_cx), "a divider drag stayed armed");
@@ -23278,6 +23385,238 @@ mod tests {
             }
         });
         assert!(drain_key_input(&mut backend).is_empty(), "a chrome release reached the PTY");
+    }
+
+    /// The grid's release listener beside a child that stops the left press
+    /// and release it is given, the way the find box and the Beads lane
+    /// controls do. The child covers the top-left 300x100 of the window.
+    struct ReleaseSwallowProbe(Entity<TerminalView>);
+
+    impl Render for ReleaseSwallowProbe {
+        fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+            let listener = self.0.update(cx, |_, view_cx| TerminalView::gesture_end_probe(view_cx));
+            let swallow = div()
+                .absolute()
+                .left(px(0.))
+                .top(px(0.))
+                .w(px(300.))
+                .h(px(100.))
+                .on_mouse_down(MouseButton::Left, |_, _, app| app.stop_propagation())
+                .on_mouse_up(MouseButton::Left, |_, _, app| app.stop_propagation());
+            div().size_full().child(listener).child(swallow)
+        }
+    }
+
+    // @lat: [[test#GPUI Client Headless Suites#Grid pointer gestures#A release a child swallows still ends the gesture]]
+    #[gpui::test]
+    fn a_release_a_child_swallows_still_ends_the_gesture(cx: &mut gpui::TestAppContext) {
+        let mut backend = suspend_test_backend();
+        let session = focused_test_session(&backend);
+        let window = cx.update(|app| {
+            app.open_window(WindowOptions::default(), |window, app| {
+                let view = test_terminal_view(&backend, window, app);
+                app.new(|_| ReleaseSwallowProbe(view))
+            })
+            .unwrap()
+        });
+        let over_the_child = point(px(40.), px(40.));
+        // A selection drag and a left press forwarded to the application.
+        window
+            .update(cx, |probe, _, app| {
+                probe.0.update(app, |view, _| {
+                    let band = Bounds::new(point(px(0.), px(0.)), size(px(800.), px(600.)));
+                    view.geometry
+                        .pane_bounds
+                        .insert(session, Rc::new(std::cell::Cell::new(Some(band))));
+                    let pane = view.pane_for(session).unwrap();
+                    pane.with_terminal(|terminal| terminal.feed_output(b"\x1b[?1002h\x1b[?1006h"));
+                    assert!(view.forward_mouse_press(&left_press(over_the_child)));
+                    view.pointer.drag = GridDrag::Selecting;
+                });
+            })
+            .unwrap();
+        cx.update_window(window.into(), |_, window, app| window.draw(app).clear()).unwrap();
+        assert_eq!(drain_key_input(&mut backend).len(), 1, "the press was forwarded");
+
+        // The real dispatch: the child stops the release in the bubble phase.
+        let mut visual = gpui::VisualTestContext::from_window(window.into(), cx);
+        visual.simulate_mouse_up(over_the_child, MouseButton::Left, gpui::Modifiers::default());
+        window
+            .update(cx, |probe, _, app| {
+                let view = probe.0.read(app);
+                assert!(matches!(view.pointer.drag, GridDrag::Idle), "the drag stayed armed");
+                assert!(view.pointer.reported.held.is_empty(), "the button stayed reported");
+            })
+            .unwrap();
+        let sent = drain_key_input(&mut backend);
+        assert_eq!(sent.len(), 1, "the application got exactly its release: {sent:?}");
+        assert!(sent[0].ends_with(b"m"), "an SGR release ends in `m`: {sent:?}");
+    }
+
+    fn button_press(button: MouseButton, position: Point<Pixels>) -> MouseDownEvent {
+        MouseDownEvent { button, ..left_press(position) }
+    }
+
+    fn button_release(button: MouseButton, position: Point<Pixels>) -> MouseUpEvent {
+        MouseUpEvent { button, position, modifiers: gpui::Modifiers::default(), click_count: 1 }
+    }
+
+    /// A pointer test window whose application tracks button events and drags
+    /// with SGR coordinates.
+    fn mouse_tracking_window(
+        cx: &mut gpui::TestAppContext,
+        backend: &PreparedWindowBackend,
+    ) -> (WindowHandle<SuspendRouterProbe>, SessionId) {
+        let (window, session) = pointer_test_window(cx, backend);
+        with_view(window, cx, |view, _| {
+            let pane = view.pane_for(session).unwrap();
+            pane.with_terminal(|terminal| terminal.feed_output(b"\x1b[?1002h\x1b[?1006h"));
+        });
+        (window, session)
+    }
+
+    // @lat: [[test#GPUI Client Headless Suites#Grid pointer gestures#Each forwarded button gets its own release]]
+    #[gpui::test]
+    fn each_forwarded_button_gets_its_own_release(cx: &mut gpui::TestAppContext) {
+        let mut backend = suspend_test_backend();
+        let (window, _) = mouse_tracking_window(cx, &backend);
+        with_view(window, cx, |view, view_cx| {
+            let cell = cell_centre(view, 3, 2);
+            let off_grid = left_release_off_the_grid().position;
+            // A right press is forwarded and comes up over the status bar. A
+            // left release in between belongs to no forwarded press.
+            assert!(view.forward_mouse_press(&button_press(MouseButton::Right, cell)));
+            view.end_grid_gesture(&left_release_off_the_grid(), view_cx);
+            view.end_grid_gesture(&button_release(MouseButton::Right, off_grid), view_cx);
+        });
+        assert_eq!(
+            drain_key_input(&mut backend),
+            [b"\x1b[<2;4;3M".to_vec(), b"\x1b[<2;4;3m".to_vec()]
+        );
+
+        with_view(window, cx, |view, view_cx| {
+            let cell = cell_centre(view, 3, 2);
+            // A middle click during a left hold leaves the left button held:
+            // the drag that follows is still a left drag, and it still ends.
+            view.press_grid(&left_press(cell), view_cx);
+            assert!(view.forward_mouse_press(&button_press(MouseButton::Middle, cell)));
+            view.end_grid_gesture(&button_release(MouseButton::Middle, cell), view_cx);
+            let held = Some(MouseButton::Left);
+            view.move_over_grid(&pointer_move(cell_centre(view, 5, 2), held), view_cx);
+            view.end_grid_gesture(
+                &button_release(MouseButton::Left, cell_centre(view, 5, 2)),
+                view_cx,
+            );
+        });
+        assert_eq!(
+            drain_key_input(&mut backend),
+            [
+                b"\x1b[<0;4;3M".to_vec(),
+                b"\x1b[<1;4;3M".to_vec(),
+                b"\x1b[<1;4;3m".to_vec(),
+                b"\x1b[<32;6;3M".to_vec(),
+                b"\x1b[<0;6;3m".to_vec(),
+            ]
+        );
+    }
+
+    // @lat: [[test#GPUI Client Headless Suites#Grid pointer gestures#A forwarded release goes to the pane that got the press]]
+    #[gpui::test]
+    fn a_forwarded_release_goes_to_the_pane_that_got_the_press(cx: &mut gpui::TestAppContext) {
+        let mut backend = suspend_test_backend();
+        let shared = backend.shared.clone();
+        let (window, pressed_in) = mouse_tracking_window(cx, &backend);
+        let other = SessionId::new();
+        with_view(window, cx, |view, view_cx| {
+            // A second pane to the right, whose application also tracks the mouse.
+            let beside = Bounds::new(point(px(800.), px(0.)), size(px(800.), px(600.)));
+            view.geometry.pane_bounds.insert(other, Rc::new(std::cell::Cell::new(Some(beside))));
+            let pane = view.pane_for(other).unwrap();
+            pane.with_terminal(|terminal| terminal.feed_output(b"\x1b[?1002h\x1b[?1006h"));
+
+            view.press_grid(&left_press(cell_centre(view, 3, 2)), view_cx);
+            // A focus chord moves the focus while the button is held.
+            shared.focus.set_focused(Some(other));
+            let in_the_other = point(px(900.), px(300.));
+            view.move_over_grid(&pointer_move(in_the_other, Some(MouseButton::Left)), view_cx);
+            view.end_grid_gesture(&button_release(MouseButton::Left, in_the_other), view_cx);
+        });
+        let sent: Vec<_> = drain_outbound(&mut backend)
+            .into_iter()
+            .filter_map(|message| match message {
+                ClientMessage::KeyInput { session_id, data, .. } => Some((session_id, data)),
+                _ => None,
+            })
+            .collect();
+        // The other pane sees neither a drag nor a release for a press it never
+        // got; the first pane gets its release at the cell it last heard of.
+        assert_eq!(
+            sent,
+            [(pressed_in, b"\x1b[<0;4;3M".to_vec()), (pressed_in, b"\x1b[<0;4;3m".to_vec())]
+        );
+    }
+
+    // @lat: [[test#GPUI Client Headless Suites#Grid pointer gestures#A lost release ends the gesture on the next bare move]]
+    #[gpui::test]
+    fn a_lost_release_ends_the_gesture_on_the_next_bare_move(cx: &mut gpui::TestAppContext) {
+        let mut backend = suspend_test_backend();
+        let (window, session) = mouse_tracking_window(cx, &backend);
+        with_view(window, cx, |view, view_cx| {
+            // A forwarded press whose button-up never arrives.
+            view.press_grid(&left_press(cell_centre(view, 3, 2)), view_cx);
+            view.move_over_grid(&pointer_move(cell_centre(view, 7, 2), None), view_cx);
+            assert!(view.pointer.reported.held.is_empty());
+            // And one the window loses the pointer under.
+            view.press_grid(&left_press(cell_centre(view, 3, 2)), view_cx);
+            view.update_window_activation(false, view_cx);
+            assert!(view.pointer.reported.held.is_empty());
+        });
+        assert_eq!(
+            drain_key_input(&mut backend),
+            [
+                b"\x1b[<0;4;3M".to_vec(),
+                b"\x1b[<0;4;3m".to_vec(),
+                b"\x1b[<0;4;3M".to_vec(),
+                b"\x1b[<0;4;3m".to_vec(),
+            ]
+        );
+
+        // A selection drag with a lost release stops following the pointer.
+        let (before, after) = with_view(window, cx, |view, view_cx| {
+            let pane = view.pane_for(session).unwrap();
+            pane.with_terminal(|terminal| terminal.feed_output(b"\x1b[?1002l selectable text"));
+            view.press_grid(&left_press(cell_centre(view, 1, 0)), view_cx);
+            let held = Some(MouseButton::Left);
+            view.move_over_grid(&pointer_move(cell_centre(view, 5, 0), held), view_cx);
+            let before = pane.frame().unwrap().selection_spans.clone();
+            view.move_over_grid(&pointer_move(cell_centre(view, 9, 0), None), view_cx);
+            assert!(matches!(view.pointer.drag, GridDrag::Idle));
+            (before, pane.frame().unwrap().selection_spans.clone())
+        });
+        assert_eq!(before, [SelectionSpan { row: 0, start_col: 1, end_col: 5 }]);
+        assert_eq!(after, before, "a bare pointer move extended the selection");
+    }
+
+    // @lat: [[test#GPUI Client Headless Suites#Grid pointer gestures#A release with no forwarded press is not reported]]
+    #[gpui::test]
+    fn a_release_with_no_forwarded_press_is_not_reported(cx: &mut gpui::TestAppContext) {
+        let mut backend = suspend_test_backend();
+        let (window, _) = mouse_tracking_window(cx, &backend);
+        with_view(window, cx, |view, view_cx| {
+            let cell = cell_centre(view, 3, 2);
+            // The release of a click that only focused the pane: nothing was
+            // forwarded for it, so nothing is released.
+            view.end_grid_gesture(&button_release(MouseButton::Left, cell), view_cx);
+
+            // Shift takes the pointer back for a selection. Letting Shift go
+            // before the button does not turn its release into a report.
+            let shift = gpui::Modifiers { shift: true, ..Default::default() };
+            view.press_grid(&MouseDownEvent { modifiers: shift, ..left_press(cell) }, view_cx);
+            assert!(matches!(view.pointer.drag, GridDrag::Selecting));
+            view.end_grid_gesture(&button_release(MouseButton::Left, cell), view_cx);
+            assert!(matches!(view.pointer.drag, GridDrag::Idle));
+        });
+        assert!(drain_key_input(&mut backend).is_empty(), "a release with no press was reported");
     }
 
     #[test]

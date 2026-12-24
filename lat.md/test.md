@@ -6514,6 +6514,28 @@ With button-event tracking on, a press is forwarded and the button comes up off 
 
 A pane-divider, workspace-divider, scrollbar-thumb, jump-control and link gesture each end on a release off the grid, and none sends anything to the PTY.
 
+#### A release a child swallows still ends the gesture
+
+A real mouse-up is dispatched over a child that stops the left press and release, as the find box does. The selection drag ends and the application gets exactly the release of its forwarded press.
+
+This is the only test here that goes through GPUI's dispatch; with the listener in the bubble phase it fails with the drag still armed.
+
+#### Each forwarded button gets its own release
+
+A forwarded right press comes up off the grid and is released; a left release in between is not reported. A middle click during a left hold leaves the left button held, so the drag that follows is a left drag and ends with a left release.
+
+#### A forwarded release goes to the pane that got the press
+
+A press is forwarded in one pane, the focus moves to another, and the button comes up there. The first pane gets its release at the last cell it heard of; the other sees neither a drag nor a release.
+
+#### A lost release ends the gesture on the next bare move
+
+A forwarded press whose button-up never arrives is released by the next motion with no button down, and by a window deactivation. A selection drag in the same situation stops following the pointer.
+
+#### A release with no forwarded press is not reported
+
+With mouse tracking on, the release of a click that forwarded nothing sends nothing, and neither does the release of a Shift-press selection once Shift is let go.
+
 ### GPUI keybindings dispatch
 
 Verifies the ported  parser and  dispatch so no configured shortcut regresses across the GPUI cutover.
@@ -6761,7 +6783,7 @@ Reusing the [[test#GPUI Client Headless Suites#Find overlay#Pointer controls dri
 
 The overlay's mouse-down stop kept a click from reaching the grid's press handler; nothing kept the matching mouse-up from bubbling there instead (scribe-uu2y), leaking a release to a mouse-tracking application that never saw the press.
 
-The overlay paints inside the pane's own `grid_slot`, so the leaked release still resolves to a real cell and reaches [[crates/scribe-client/src/main.rs#TerminalView#forward_mouse_release]], which cannot tell a leaked release from one whose press it actually forwarded — a mouse-tracking application (vim, htop, tmux) would see a button go up it was never told went down.
+The overlay paints inside the pane's own `grid_slot`, so the leaked release still resolves to a real cell and reached [[crates/scribe-client/src/main.rs#TerminalView#forward_mouse_release]], which at the time could not tell a leaked release from one whose press it actually forwarded — a mouse-tracking application (vim, htop, tmux) would see a button go up it was never told went down. The reporter now sends a release only for a press it forwarded, so the overlay's stop is a second guard rather than the only one.
 
 The test wraps the same `grid_slot`-shaped probe [[test#GPUI Client Headless Suites#Find overlay#Pointer controls drive the same transitions as the key table]] uses in an outer container standing in for the workspace's own press/release gate, recording every press and release that reaches it. A click on the box's plain chrome and on each of the three controls reaches neither handler, while a press-move-release gesture that starts and ends clear of the overlay still records both — proving the fix does not swallow a real in-grid drag. The box's own stop covers the whole row, so it alone is enough to pass this assertion; the control-level stop added alongside it (search.rs's `find_control`) only becomes load-bearing if the box's is ever scoped down, which is why the fix keeps both rather than relying on either alone.
 

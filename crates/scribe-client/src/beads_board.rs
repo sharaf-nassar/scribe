@@ -2905,9 +2905,9 @@ fn drag_target_edge(color: Rgba) -> AnyElement {
 /// swallowing the release here would strand the drag instead of dropping it,
 /// on the collapsed Done tab above all. The pairing still holds while it is
 /// suspended: the press this release matches was swallowed by the row that
-/// armed the drag, not by this control, and `release_board` consumes the
-/// release before the terminal sees it (`forward_mouse_release` swallows it a
-/// second time for the same reason).
+/// armed the drag, not by this control, and `release_board` ends the drag
+/// (`forward_mouse_release` sends a release only for a press it forwarded,
+/// and this press was never forwarded).
 fn swallows_release(drag: Option<&CardDragPaint>) -> bool {
     drag.is_none()
 }
