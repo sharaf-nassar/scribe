@@ -1393,3 +1393,37 @@ async fn an_attach_does_not_resize_under_a_phone_that_took_control_again() {
         finish(phone).await;
     }
 }
+
+/// Taking the size to restore and applying it are one turn in the session's
+/// replay order, which an attach holds while it resizes. The attach here is
+/// the test holding the order: the restore must not have started, and what
+/// the attach leaves stands.
+// @lat: [[server#Server#Sessions#Detach and Reattach#An attach moves the input generation only to end control]]
+#[tokio::test]
+async fn a_restore_waits_for_an_attach_that_is_under_way() {
+    let (phone, _) = phone_at_its_own_size().await;
+    let server = phone.fixture.server.clone();
+    let session = phone.fixture.left_session;
+    let authority = phone.authority().await;
+    let order = {
+        let sessions = server.live_sessions.read().await;
+        Arc::clone(&lock_sinks(&sessions[&session].handles.client_writer).replay_order)
+    };
+    let attaching = order.lock().await;
+    authority.lock().unwrap().revoke();
+    let restore = mobile_control::after_control_change(&server, session);
+    tokio::pin!(restore);
+    let early = tokio::time::timeout(std::time::Duration::from_millis(100), &mut restore).await;
+    assert!(early.is_err(), "the restore did not wait");
+    assert_eq!(phone.winsize(), (40, 10));
+
+    let now = std::time::Instant::now();
+    assert!(authority.lock().unwrap().take_geometry_restore(now).is_some(), "already taken");
+    let wide = TerminalSize { cols: 140, rows: 50, ..DESKTOP };
+    apply_session_resize(session, wide, &server.live_sessions).await;
+    drop(attaching);
+    restore.await;
+
+    assert_eq!(phone.winsize(), (140, 50));
+    finish(phone).await;
+}

@@ -266,22 +266,49 @@ pub(super) async fn desktop_attached(server: &IpcServerState, window: WindowId) 
 /// (`attach_flow`), and leaves no override behind for a later call here.
 pub(super) async fn after_control_change(server: &IpcServerState, session: SessionId) {
     refresh_focus(&server.live_sessions, session).await;
-    let restore = {
-        let sessions = server.live_sessions.read().await;
-        sessions.get(&session).and_then(|live| {
-            live.handles
-                .input_authority
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .take_geometry_restore(Instant::now())
-        })
-    };
-    if let Some(size) = restore
-        && super::apply_session_resize(session, size, &server.live_sessions).await
-    {
-        super::note_unpaced_resize_apply(session, &server.live_sessions).await;
+    if restore_desktop_size(&server.live_sessions, session).await {
         super::broadcast_post_resize_snapshot(session, &server.live_sessions).await;
     }
+}
+
+/// Take the desktop size an ended override owes and apply it. Returns whether
+/// the grid moved.
+///
+/// Both happen under the session's replay order, which an attach holds from
+/// before it installs its sink until its replay is out. Taken without it, an
+/// old size could be applied after the attach's own. It is let go before the
+/// caller's repaint, which takes it again.
+///
+/// The order is not taken when nothing is owed, which is nearly always. A
+/// workspace move ends here for every session it moved and must not wait for
+/// an attach over that. Nothing can come to be owed in between: only a phone
+/// in control records a size, and the end of its control ends here again.
+async fn restore_desktop_size(
+    live_sessions: &super::LiveSessionRegistry,
+    session: SessionId,
+) -> bool {
+    let Ok(target) = target(live_sessions, session).await else { return false };
+    let owed = target
+        .authority
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .owes_geometry_restore(Instant::now());
+    if !owed {
+        return false;
+    }
+    let order = Arc::clone(&super::lock_sinks(&target.sinks).replay_order);
+    let _order = order.lock().await;
+    let restore = target
+        .authority
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .take_geometry_restore(Instant::now());
+    let Some(size) = restore else { return false };
+    let moved = super::apply_session_resize(session, size, live_sessions).await;
+    if moved {
+        super::note_unpaced_resize_apply(session, live_sessions).await;
+    }
+    moved
 }
 
 /// [`refresh_focus`] on a task of its own, for an attach: a program that is

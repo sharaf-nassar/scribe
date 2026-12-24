@@ -242,6 +242,12 @@ impl InputAuthority {
         }
     }
 
+    /// Whether [`Self::take_geometry_restore`] has a size to hand back.
+    #[must_use]
+    pub fn owes_geometry_restore(&self, now: Instant) -> bool {
+        self.geometry.is_some() && self.holder(now).is_none()
+    }
+
     /// Once control has ended, hand back the size the desktop should regain.
     pub fn take_geometry_restore(&mut self, now: Instant) -> Option<TerminalSize> {
         if self.holder(now).is_some() {
