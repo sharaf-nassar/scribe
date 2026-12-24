@@ -6533,6 +6533,8 @@ A client given a load error starts on its fail-closed settings, says so once, an
 
 Paste confirmation and the clipboard focus gate are on, both clipboard modes deny, every Smart Selection rule is kept with no action, and appearance and keybindings are the defaults. The recorded reason is the error's first line with nothing the file quoted. A missing file is not a failure and keeps the permissive defaults. A further failed reload is quiet and changes nothing; a failed reload of a good config keeps that config and is not a fallback.
 
+A reload treats a file that exists with nothing in it as one it could not read (a missing file and a directory are not that), keeps the config in force with its strict settings, and marks the plan as rejected.
+
 ### Config live reload
 
 A scripted reload confirms that edits to theme, font, tab/status geometry, and keybindings reapply live without a restart, backing the `ConfigReloaded` parity row.

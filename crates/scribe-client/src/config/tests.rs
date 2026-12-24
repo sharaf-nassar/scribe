@@ -354,3 +354,34 @@ fn a_failed_reload_of_a_good_config_keeps_it_and_is_not_a_fallback() {
     assert!(runtime.config().load_failure.is_none());
     assert!(runtime.take_notice().is_none());
 }
+
+// @lat: [[test#GPUI Client Headless Suites#A config that cannot be read fails closed]]
+#[test]
+fn a_reload_reads_a_truncated_file_as_one_it_could_not_read() {
+    let dir = std::env::temp_dir().join(format!("scribe-config-truncated-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).expect("scratch dir");
+    let file = dir.join("config.toml");
+
+    // No file at all is the fresh-install case, not a truncation.
+    assert!(!super::is_empty_file(&file));
+    std::fs::write(&file, "").expect("truncate");
+    assert!(super::is_empty_file(&file));
+    std::fs::write(&file, "[terminal]\npaste_confirmation = true\n").expect("write");
+    assert!(!super::is_empty_file(&file));
+    // A directory is not a file with nothing in it.
+    assert!(!super::is_empty_file(&dir));
+    drop(std::fs::remove_dir_all(&dir));
+
+    // What the reload then does with it: the config in force stays, strict
+    // setting included, and the plan says the file was not read.
+    let strict = parse("[terminal]\npaste_confirmation = true\n");
+    let mut runtime = ConfigRuntime::detached(ClientConfig::from_config(strict));
+    let truncated = Err(scribe_common::error::ScribeError::ConfigError {
+        reason: "config.toml is empty".to_owned(),
+    });
+    let plan = runtime.reload_from(truncated);
+    assert!(plan.file_rejected());
+    assert!(!plan.any_changed());
+    assert!(runtime.config().config.terminal.paste_confirmation);
+    assert!(runtime.config().load_failure.is_none());
+}
