@@ -13,7 +13,12 @@ void main() {
       addTearDown(dial.dispose);
       await expectLater(
         dial.connect(
-          options: const ConnectionOptions(host: '', port: 0, tailnet: false),
+          options: const ConnectionOptions(
+            host: '',
+            port: 0,
+            tailnet: false,
+            deviceName: 'Test phone',
+          ),
         ),
         throwsA(
           isA<Failure>().having(
@@ -30,6 +35,7 @@ void main() {
             host: '127.0.0.1',
             port: 1,
             tailnet: true,
+            deviceName: 'Test phone',
           ),
         ),
         throwsA(

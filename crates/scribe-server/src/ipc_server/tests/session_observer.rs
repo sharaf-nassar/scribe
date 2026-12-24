@@ -517,7 +517,7 @@ async fn attached_phone(transport: Transport) -> AttachedPhone {
         let (socket, peer) = listener.accept().await.unwrap();
         handle_remote_client(socket, peer, accept).await;
     });
-    let mut viewer = Observer::lan(address, phone, Some(host_id)).await.unwrap();
+    let mut viewer = Observer::lan(address, phone, Some(host_id), "Pixel 9").await.unwrap();
     assert_eq!(viewer.sessions().await.unwrap().len(), 2);
     viewer.attach(fixture.left_session.to_full_string()).await.unwrap();
     let frame = viewer.frame(0, false).await.unwrap();

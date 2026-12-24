@@ -369,6 +369,12 @@ interface DeviceApi {
    */
   fun vpnActive(): Boolean
   fun appVersion(): AppVersion
+  /**
+   * What the phone is called. A computer shows it when it asks its owner
+   * to approve this phone and beside what the phone has open. It may be
+   * empty where the phone tells an app nothing.
+   */
+  fun deviceName(): String
 
   companion object {
     /** The codec used by DeviceApi. */
@@ -459,6 +465,21 @@ interface DeviceApi {
           channel.setMessageHandler { _, reply ->
             val wrapped: List<Any?> = try {
               listOf(api.appVersion())
+            } catch (exception: Throwable) {
+              DevicePigeonUtils.wrapError(exception)
+            }
+            reply.reply(wrapped)
+          }
+        } else {
+          channel.setMessageHandler(null)
+        }
+      }
+      run {
+        val channel = BasicMessageChannel<Any?>(binaryMessenger, "dev.flutter.pigeon.scribe_mobile.DeviceApi.deviceName$separatedMessageChannelSuffix", codec)
+        if (api != null) {
+          channel.setMessageHandler { _, reply ->
+            val wrapped: List<Any?> = try {
+              listOf(api.deviceName())
             } catch (exception: Throwable) {
               DevicePigeonUtils.wrapError(exception)
             }

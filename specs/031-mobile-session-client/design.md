@@ -248,6 +248,7 @@ agents. Nothing leaves the phone until Insert (as typed) or Send (with Enter).
 Text with line breaks is sent as a paste.
 
 Paste still previews the clipboard and warns about line breaks before sending.
+An iPhone sends one line without the preview, since iOS has already asked.
 
 Resizing the session to the phone stays an explicit menu action that states
 the size it will use and that the computer's size returns on release.

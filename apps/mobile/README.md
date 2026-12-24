@@ -73,7 +73,8 @@ calls `cargo expand`, which this Rust needs at
 `cargo install cargo-expand --version 1.0.112 --locked`. The second, Pigeon, turns
 `pigeons/device.dart` into the Dart caller and the Kotlin and Swift interfaces
 for what the app asks of the phone (saved state, the network search, the VPN
-check, its version); rerun it after changing that file. CI runs both and
+check, its version, what the phone is called); rerun it after changing that
+file. CI runs both and
 fails if the committed output is not what they produce.
 
 The app's Rust side is its own Cargo workspace, so the repository's `just`
@@ -140,9 +141,15 @@ Mac, with `ios/simulator-test.sh <simulator> integration_test/device_test.dart`
 and `python3 run-device-test.py --simulator <simulator>`, which are what the
 job ran. The iPhone side lives in
 `ios/Runner/Device.swift` (Keychain storage, the Bonjour search, the tailnet
-check) and `ios/Runner/PrivacyCover.swift`. Nothing is signed or distributed
-yet: there is no App Store Connect record, and the app has not run on a real
-iPhone. It does not update itself; the App Store would.
+check, the phone's name) and `ios/Runner/PrivacyCover.swift`. Nothing is signed
+or distributed yet: there is no App Store Connect record, and the app has not
+run on a real iPhone. It does not update itself; the App Store would.
+
+An iPhone differs from Android in two things a tester will notice, both
+described in `lat.md/client.md`: it can tell the computer only that it is an
+"iPhone" or "iPad", where Android sends the name its owner gave the phone, and
+it sends a paste of one line without the preview, because iOS has already
+asked; text with a line break is previewed on both.
 
 ## Demo computer
 
@@ -182,6 +189,16 @@ short screen recording of the app connected to a real computer:
 > (to find the computer), shows six words to compare with the computer's
 > screen, and waits for the user to approve the phone on the computer. The
 > attached recording shows that flow.
+>
+> To protect terminal content, the app shows a blank dark screen while the
+> iPhone's screen is being recorded or mirrored, and in the app switcher.
+> Single screenshots work. This is intended, like a banking app.
+
+Because of that cover, the recording cannot be made with the iPhone's own
+screen recorder: film the phone and the computer's screen with a second
+camera, which also shows the six words matching on both. The listing text,
+the answers App Store Connect asks for and the screenshots it needs are in
+`APP-STORE.md`; the privacy policy is `PRIVACY.md`.
 
 ## Release
 

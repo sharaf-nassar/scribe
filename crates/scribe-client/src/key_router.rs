@@ -22,6 +22,10 @@ pub enum KeyboardOwner {
     DisconnectDialog,
     /// The reconnect overlay of a recovering remote window.
     Reconnect,
+    /// Nobody here has used this window yet: it opened on its own to show a
+    /// window another device created. It takes no keys and no composed text,
+    /// so it cannot type into that device's shell.
+    Passive,
     /// A remote controller holds this window.
     Displaced,
     /// A phone's request for control is waiting for an answer.
@@ -48,6 +52,8 @@ impl TerminalView {
             KeyboardOwner::DisconnectDialog
         } else if self.remote_recovering() {
             KeyboardOwner::Reconnect
+        } else if self.passive_since.is_some() {
+            KeyboardOwner::Passive
         } else if self.window_displaced() {
             KeyboardOwner::Displaced
         } else if self.share_prompt_pending() {

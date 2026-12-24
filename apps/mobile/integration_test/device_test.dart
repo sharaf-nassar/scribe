@@ -56,15 +56,18 @@ void main() {
     expect(await device.loadState(), [1, 2, 3]);
   }, timeout: _patience);
 
-  testWidgets('the phone names its version and answers about a VPN', (
-    tester,
-  ) async {
-    final version = await device.appVersion();
-    expect(version.name, matches(RegExp(r'^\d+\.\d+\.\d+')));
-    expect(version.code, greaterThan(0));
-    // Either answer is right; it must answer.
-    await device.vpnActive();
-  }, timeout: _patience);
+  testWidgets(
+    'the phone names itself and its version and answers about a VPN',
+    (tester) async {
+      final version = await device.appVersion();
+      expect(version.name, matches(RegExp(r'^\d+\.\d+\.\d+')));
+      expect(version.code, greaterThan(0));
+      expect((await device.deviceName()).trim(), isNotEmpty);
+      // Either answer is right; it must answer.
+      await device.vpnActive();
+    },
+    timeout: _patience,
+  );
 
   testWidgets('a search of the network answers within its window', (
     tester,

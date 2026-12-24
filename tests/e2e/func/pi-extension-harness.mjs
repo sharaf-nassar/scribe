@@ -49,6 +49,7 @@ const originalEnv = {
   SCRIBE_HOOK_SOCK: process.env.SCRIBE_HOOK_SOCK,
   SCRIBE_SESSION_ID: process.env.SCRIBE_SESSION_ID,
   PI_SUBAGENT_CHILD: process.env.PI_SUBAGENT_CHILD,
+  PI_CLIPBOARD_OSC52: process.env.PI_CLIPBOARD_OSC52,
   FAKE_HELPER_LOG: process.env.FAKE_HELPER_LOG,
   FAKE_HELPER_SLEEP_MS: process.env.FAKE_HELPER_SLEEP_MS,
 };
@@ -289,7 +290,9 @@ async function testStartupAndDuplicateGuard() {
   setHarnessEnv(logPath);
   const first = new FakeExtensionAPI();
   const duplicate = new FakeExtensionAPI();
+  delete process.env.PI_CLIPBOARD_OSC52;
   extensionFactory(first);
+  assert.equal(process.env.PI_CLIPBOARD_OSC52, "1", "a Scribe pane must opt Pi into OSC 52 copies");
   extensionFactory(duplicate);
   assert.equal(duplicate.handlers.size, 0, "duplicate load must not register handlers");
 

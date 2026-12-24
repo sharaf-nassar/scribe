@@ -64,7 +64,7 @@ use scribe_client::clipboard_cleanup::{self, CopyTextOptions};
 use scribe_client::color::TerminalColors as CellColors;
 use scribe_client::command_palette::{
     CommandPaletteColors, CommandPaletteEntry, CommandPaletteEvent, CommandPaletteView,
-    PaletteAction, WorkspaceMoveTarget, build_entries, tab_move_entries,
+    PaletteAction, PalettePage, WorkspaceMoveTarget, build_entries, tab_move_entries,
 };
 use scribe_client::config::{ConfigChangeSignal, ConfigReloadPlan, ConfigRuntime};
 use scribe_client::context_menu::{
@@ -148,6 +148,7 @@ use scribe_client::url_detect::{self, OpenObservation, OpenSpawnResult, SpanKind
 use scribe_client::vi_mode::ViMotion;
 use scribe_client::window_chrome;
 use scribe_client::window_lifecycle::{ExitReason, FocusReport, WindowLifecycle};
+use scribe_client::window_manager::{self, WindowPlace};
 use scribe_client::window_state::{
     NIL_MONITOR_ID, ObservedWindowState, WindowGeometry, WindowRegistry, WindowState,
     clamp_geometry_to_layout, geometry_from_bounds, geometry_size_is_sane, logical_px_to_i32,
@@ -298,6 +299,9 @@ thread_local! {
     static RECENT_TERMINAL_WINDOW: RefCell<Option<WindowHandle<TerminalView>>> = const {
         RefCell::new(None)
     };
+    /// Windows this process already opened on its own, so one that failed to
+    /// open, or whose local view was later displaced, is never opened twice.
+    static ADOPTED_WINDOWS: RefCell<HashSet<WindowId>> = RefCell::new(HashSet::new());
     static TERMINAL_FOCUS_REPORTER: RefCell<Option<TerminalFocusReporter>> = const {
         RefCell::new(None)
     };
@@ -893,6 +897,8 @@ struct ConnectionScoped {
 #[derive(Clone)]
 struct Shared {
     remote_target: Option<Arc<RemoteTarget>>,
+    /// The window this backend's first `Hello` asks for, if it names one.
+    claim: Option<WindowId>,
     /// One display grid per session the window shows in a pane. The IPC drain
     /// writes each batch into the grid of the session it names; the render pass
     /// reads back the grid belonging to each pane's session.
@@ -1267,6 +1273,10 @@ const X11_FOCUS_POLL_INTERVAL: Duration = Duration::from_millis(100);
 /// window list when it is due, raising a LAN device-approval prompt the reader
 /// parked, and performing the OSC 52 clipboard work it queued.
 const WINDOW_LIFECYCLE_TICK: Duration = Duration::from_millis(200);
+
+/// How long after a window opens on its own an activation still counts as the
+/// window manager focusing a new window rather than the user coming to it.
+const PASSIVE_SETTLE: Duration = Duration::from_secs(1);
 
 /// How long a layout or geometry change must settle before it is written to
 /// disk. A drag-resize emits a bounds change per frame and a split re-reports
@@ -2863,6 +2873,19 @@ struct TerminalView {
     /// When the window list was last polled, throttling the `ListWindows` send
     /// to [`WINDOW_LIST_POLL_INTERVAL`].
     last_window_list_poll: Instant,
+    /// The `WindowList` reply this window last checked for windows to adopt.
+    adoption_checked: u64,
+    /// When this machine opened this window on its own to show one another
+    /// device created; `None` once someone here uses it, and for every other
+    /// window. Until then it reports no pane sizes and takes no keys: a shared
+    /// grid is the smallest view's, so a window nobody here is looking at must
+    /// not shrink the terminal of the person working in it, and a window that
+    /// appeared under someone's hands must not type into that person's shell.
+    passive_since: Option<Instant>,
+    /// The window to hand activation back to the first time this one is
+    /// activated, so a window that opened on its own does not keep the focus
+    /// it was given just for appearing.
+    return_focus: Option<gpui::AnyWindowHandle>,
     /// Last request sent while a pinned Beads board was visible and focused.
     last_beads_poll: Instant,
     // Held to keep the redraw poll alive; dropping the view cancels the task.
@@ -3821,6 +3844,9 @@ impl TerminalView {
             bell,
             notifications,
             last_window_list_poll: Instant::now(),
+            adoption_checked: 0,
+            passive_since: None,
+            return_focus: None,
             last_beads_poll: Instant::now(),
             _refresh_task: drivers.1,
             _config_task: drivers.2,
@@ -3924,6 +3950,7 @@ impl TerminalView {
             }
             owner @ (KeyboardOwner::DisconnectDialog
             | KeyboardOwner::Reconnect
+            | KeyboardOwner::Passive
             | KeyboardOwner::Displaced
             | KeyboardOwner::SharePrompt
             | KeyboardOwner::Dialog
@@ -5096,6 +5123,10 @@ impl TerminalView {
             PaletteAction::MoveTabToNewWindow => self.move_tab_to_new_window(cx),
             PaletteAction::MoveTabToWindow { target_window, target_workspace } => {
                 self.move_tab_to_window(target_window, target_workspace, cx);
+            }
+            PaletteAction::OpenWindowManager => self.open_window_manager(cx),
+            PaletteAction::SwitchToWindow { window, take_control } => {
+                self.switch_to_window(window, take_control, cx);
             }
         }
     }
@@ -7139,7 +7170,9 @@ impl TerminalView {
         self.poll_sibling_windows(cx);
         self.poll_workspace_transfers(cx);
         self.apply_workspace_move_feedback(cx);
-        self.poll_window_list();
+        self.poll_window_list(cx);
+        self.adopt_remote_windows(window, cx);
+        self.refresh_window_manager(cx);
         self.poll_beads_board(window);
         self.poll_lan_approval(cx);
         self.dismiss_retired_consent(cx);
@@ -8017,20 +8050,286 @@ impl TerminalView {
 
     /// Re-poll the server's window list when it is due.
     ///
-    /// Gated on `remote.enabled` exactly like the winit client: the reply only
-    /// feeds the status bar's owning-machine remote-control summary, which is
-    /// not rendered at all while remote control is off.
-    fn poll_window_list(&mut self) {
-        if self.shared.remote_target.is_some() || !self.config.config().config.remote.enabled {
+    /// The reply has two consumers, and the poll runs only while one of them is
+    /// on screen: the status bar's owning-machine remote-control summary, which
+    /// is not rendered while `remote.enabled` is off, and the window manager.
+    fn poll_window_list(&mut self, cx: &App) {
+        let wanted = self.config.config().config.remote.enabled || self.window_manager_open(cx);
+        if !wanted || self.last_window_list_poll.elapsed() < WINDOW_LIST_POLL_INTERVAL {
             return;
         }
-        if self.last_window_list_poll.elapsed() < WINDOW_LIST_POLL_INTERVAL {
+        self.request_window_list();
+    }
+
+    /// Ask the local server for its window list now, restarting the poll clock.
+    fn request_window_list(&mut self) {
+        if self.shared.remote_target.is_some() {
             return;
         }
         self.last_window_list_poll = Instant::now();
         if let Err(error) = self.sink.list_windows() {
             tracing::warn!(%error, "window list poll dropped: IPC writer closed");
         }
+    }
+
+    /// Whether the palette is showing its window-manager page.
+    fn window_manager_open(&self, cx: &App) -> bool {
+        self.command_palette
+            .as_ref()
+            .is_some_and(|palette| palette.read(cx).page() == PalettePage::Windows)
+    }
+
+    /// This window's server-assigned id, once `Welcome` has named it.
+    fn own_window_id(&self) -> Option<WindowId> {
+        self.shared.lifecycle.lock().ok().and_then(|lifecycle| lifecycle.window_id())
+    }
+
+    /// The server window this view stands for: the one `Welcome` named, or
+    /// until then the one it asked for, so a window still handshaking is
+    /// already known to be open here and is not opened a second time.
+    fn hosted_window_id(&self) -> Option<WindowId> {
+        self.own_window_id().or(self.shared.claim)
+    }
+
+    /// Every other terminal window this process hosts, by its server window id.
+    fn sibling_windows(&self, cx: &App) -> Vec<(WindowId, WindowHandle<TerminalView>)> {
+        let own_handle = self.gpui_window.window_id();
+        cx.windows()
+            .into_iter()
+            .filter(|handle| handle.window_id() != own_handle)
+            .filter_map(|handle| handle.downcast::<TerminalView>())
+            .filter_map(|handle| Some((handle.read(cx).ok()?.hosted_window_id()?, handle)))
+            .collect()
+    }
+
+    /// The title of the tab this window's focused region shows, which is what
+    /// the window manager calls a window none of whose workspaces has a name.
+    fn shown_tab_title(&self, cx: &App) -> Option<String> {
+        let tab = self.shell.region_shown_session(self.shell.focused_workspace_id(cx))?;
+        self.rendered_tabs
+            .entries()
+            .find(|entry| entry.session_id == tab)
+            .map(|entry| entry.display_title().to_owned())
+    }
+
+    /// The window manager's rows, from the server's latest window list.
+    ///
+    /// That reply can predate a window this process only just opened, and is
+    /// empty until the first one lands, so this window and its siblings are
+    /// always listed even when the server has not named them yet.
+    fn window_manager_entries(&self, cx: &App) -> Vec<CommandPaletteEntry> {
+        let own = self.own_window_id();
+        let siblings = self.sibling_windows(cx);
+        let here: Vec<WindowId> = siblings.iter().map(|(id, _)| *id).collect();
+        let mut shown_tabs: Vec<(WindowId, String)> = siblings
+            .iter()
+            .filter_map(|(id, handle)| Some((*id, handle.read(cx).ok()?.shown_tab_title(cx)?)))
+            .collect();
+        if let (Some(own), Some(title)) = (own, self.shown_tab_title(cx)) {
+            shown_tabs.push((own, title));
+        }
+        let mut windows = self
+            .shared
+            .lifecycle
+            .lock()
+            .map(|lifecycle| lifecycle.windows().to_vec())
+            .unwrap_or_default();
+        for window_id in own.into_iter().chain(here.iter().copied()) {
+            if !windows.iter().any(|window| window.window_id == window_id) {
+                windows.push(WindowInfo {
+                    window_id,
+                    session_count: 0,
+                    connected: true,
+                    workspace_names: Vec::new(),
+                    controller: None,
+                    participants: Vec::new(),
+                    mode: None,
+                    participant_count: 0,
+                });
+            }
+        }
+        window_manager::window_entries(&windows, own, &here, &shown_tabs)
+    }
+
+    // @lat: [[client#GPUI Overlays#Window Manager]]
+    /// Turn the palette to the window manager: every window the server holds,
+    /// including ones this machine is not showing.
+    fn open_window_manager(&mut self, cx: &mut Context<Self>) {
+        if self.shared.remote_target.is_some() {
+            return;
+        }
+        self.context_menu = None;
+        self.request_window_list();
+        let entries = self.window_manager_entries(cx);
+        let selected = window_manager::initial_selection(&entries, self.own_window_id());
+        let palette = self.show_palette(PalettePage::Windows, entries, cx);
+        palette.update(cx, |view, ctx| view.select_index(selected, ctx));
+        tracing::info!("opened the window manager");
+    }
+
+    // @lat: [[client#GPUI Overlays#Window Manager#Remote-created windows open here]]
+    /// Open here every window that only other devices have open.
+    ///
+    /// A window created from a remote session has no local client, so this
+    /// machine never showed it and never saved it: a restart lost it for good.
+    /// Opening it makes it an ordinary local window that is on screen and in
+    /// the restore snapshots. Only the process that owns the terminal singleton
+    /// does this, so several client processes cannot each open the same one.
+    fn adopt_remote_windows(&mut self, window: &Window, cx: &mut Context<Self>) {
+        let Ok(lifecycle) = self.shared.lifecycle.lock() else { return };
+        let replies = lifecycle.window_lists();
+        if replies == self.adoption_checked {
+            return;
+        }
+        self.adoption_checked = replies;
+        let (own, windows) = (lifecycle.window_id(), lifecycle.windows().to_vec());
+        drop(lifecycle);
+        let owner = TERMINAL_FOCUS_REPORTER
+            .with(|reporter| matches!(*reporter.borrow(), Some(TerminalFocusReporter::Owner(_))));
+        if !owner
+            || own.is_none()
+            || self.shared.remote_target.is_some()
+            || !self.config.config().config.remote.enabled
+        {
+            return;
+        }
+        let siblings = self.sibling_windows(cx);
+        let here: Vec<WindowId> = siblings.iter().map(|(id, _)| *id).collect();
+        // The window that has the keyboard now keeps it.
+        let active = if window.is_window_active() {
+            Some(self.gpui_window)
+        } else {
+            siblings
+                .iter()
+                .find(|(_, handle)| {
+                    handle.update(cx, |_, sibling, _| sibling.is_window_active()).unwrap_or(false)
+                })
+                .map(|(_, handle)| gpui::AnyWindowHandle::from(*handle))
+        };
+        for remote in window_manager::windows_to_adopt(&windows, own, &here) {
+            let window_id = remote.window_id;
+            if !ADOPTED_WINDOWS.with(|adopted| adopted.borrow_mut().insert(window_id)) {
+                continue;
+            }
+            let Some(opened) = open_server_window(cx, self.terminal_size, window_id, false) else {
+                tracing::warn!(%window_id, "could not open a window another device created");
+                continue;
+            };
+            drop(opened.update(cx, |view, _, ctx| {
+                view.passive_since = Some(Instant::now());
+                view.return_focus = active;
+                // It has not been given the keyboard by anyone yet.
+                view.update_window_activation(false, ctx);
+            }));
+            tracing::info!(%window_id, "adopted a window another device opened");
+            self.push_toast(window_manager::adoption_notice(remote), cx);
+        }
+    }
+
+    /// Start reporting this window's pane sizes and taking keys, on the first
+    /// click in it or the first time the user comes to it: from then on someone
+    /// here is using it, and it is a participant in the share like any other.
+    fn end_passive_view(&mut self, cx: &mut Context<Self>) {
+        if self.passive_since.take().is_some() {
+            tracing::info!("an adopted window is in use; reporting its pane sizes");
+            self.publish_pane_sizes(cx);
+        }
+    }
+
+    /// Keep an open window manager's rows in step with the server's list.
+    fn refresh_window_manager(&mut self, cx: &mut Context<Self>) {
+        if !self.window_manager_open(cx) {
+            return;
+        }
+        let Some(palette) = self.command_palette.clone() else { return };
+        let entries = self.window_manager_entries(cx);
+        palette.update(cx, |view, ctx| view.refresh_entries(entries, ctx));
+    }
+
+    /// Act on a confirmed window-manager row.
+    ///
+    /// The row was built from a list that may be seconds old, so where the
+    /// window is open is resolved again here: a window this process hosts is
+    /// raised directly, one another Scribe process hosts is raised through the
+    /// server, and one this machine is not showing is opened here.
+    fn switch_to_window(
+        &mut self,
+        window_id: WindowId,
+        take_control: bool,
+        cx: &mut Context<Self>,
+    ) {
+        let own = self.own_window_id();
+        if Some(window_id) == own {
+            return;
+        }
+        let sibling = self.sibling_windows(cx).into_iter().find(|(id, _)| *id == window_id);
+        if let Some((_, handle)) = sibling
+            && handle.update(cx, |_, window, _| window.activate_window()).is_ok()
+        {
+            tracing::info!(%window_id, "window manager raised a window");
+            return;
+        }
+        let listed = self.shared.lifecycle.lock().ok().and_then(|lifecycle| {
+            lifecycle.windows().iter().find(|window| window.window_id == window_id).cloned()
+        });
+        let Some(listed) = listed else {
+            self.push_toast("That window is no longer open".into(), cx);
+            return;
+        };
+        let takeover = match window_manager::window_place(&listed, own, &[]) {
+            WindowPlace::Current => return,
+            WindowPlace::Open => {
+                Self::raise_window_elsewhere(window_id, cx);
+                return;
+            }
+            // An exclusive window has one controller, so showing it here means
+            // taking it; the displaced device keeps its one-action reclaim.
+            WindowPlace::Remote { shared } => !shared,
+            WindowPlace::Background => false,
+        };
+        if takeover && !take_control {
+            // The row did not say it would take the window from another device,
+            // so it must not: show the list again with what Enter now means.
+            self.push_toast("Another device now controls that window".into(), cx);
+            self.open_window_manager(cx);
+            return;
+        }
+        if open_server_window(cx, self.terminal_size, window_id, takeover).is_some() {
+            tracing::info!(%window_id, takeover, "window manager opened a window");
+        } else {
+            self.push_toast("Couldn't open that window".into(), cx);
+        }
+    }
+
+    /// Raise a window another Scribe process on this machine is showing.
+    ///
+    /// Restored windows can each live in their own process, where no handle
+    /// reaches them. The server routes a focus to whichever client holds the
+    /// window, and a focus raises its window even when it names no session.
+    fn raise_window_elsewhere(window_id: WindowId, cx: &mut Context<Self>) {
+        let request = gpui_tokio::Tokio::spawn(
+            cx,
+            remote_dial::transient_local_request(ClientMessage::DispatchAction {
+                window_id: Some(window_id),
+                action: AutomationAction::FocusSession { session_id: SessionId::new() },
+            }),
+        );
+        cx.spawn(async move |view, app| {
+            match request.await {
+                Ok(Ok(ServerMessage::ActionDispatched { .. })) => {
+                    tracing::info!(%window_id, "window manager raised a window in another process");
+                    return;
+                }
+                reply => {
+                    tracing::warn!(%window_id, ?reply, "window manager could not raise a window");
+                }
+            }
+            view.update(app, |view, ctx| {
+                view.push_toast("Couldn't switch to that window".into(), ctx);
+            })
+            .ok();
+        })
+        .detach();
     }
 
     fn poll_beads_board(&mut self, window: &Window) {
@@ -8294,8 +8593,10 @@ impl TerminalView {
         // PTY resize and replay the session at its current — last known,
         // correct — size (the same contract the Codex reattach uses). The
         // deferred entry makes the first settled publish announce the real
-        // grid even where the cache would have skipped it.
-        if self.restore.size_restore_in_flight() {
+        // grid even where the cache would have skipped it. A window that opened
+        // on its own says nothing for the same reason it publishes nothing:
+        // its size is not a vote in the share until someone here uses it.
+        if self.restore.size_restore_in_flight() || self.passive_since.is_some() {
             let result = self
                 .sink
                 .attach_sessions(vec![session_id], vec![TerminalSize::default()])
@@ -8913,7 +9214,7 @@ impl TerminalView {
         // on startup. Hold every announcement until the assert resolves; the
         // render loop calls back each frame, so the first settled frame
         // publishes the real grids exactly once.
-        if self.restore.size_restore_in_flight() {
+        if self.restore.size_restore_in_flight() || self.passive_since.is_some() {
             return;
         }
         let cell_width = self.font.cell_width();
@@ -13210,7 +13511,14 @@ impl TerminalView {
             entries.extend(tab_move_entries(&move_targets));
         }
         if let Some(target) = &self.shared.remote_target {
-            entries.retain(|entry| entry.action != PaletteAction::OpenRemoteConnect);
+            // Both rows act on this machine's own server, which a remote
+            // window is not connected to.
+            entries.retain(|entry| {
+                !matches!(
+                    entry.action,
+                    PaletteAction::OpenRemoteConnect | PaletteAction::OpenWindowManager
+                )
+            });
             entries.push(CommandPaletteEntry::new(
                 format!("Disconnect remote window: {}…", target.label),
                 PaletteAction::DisconnectRemote,
@@ -13226,8 +13534,22 @@ impl TerminalView {
         for entry in &mut entries {
             entry.set_shortcut(&self.config.config().config.keybindings);
         }
+        // The window manager is one row away, so its list is asked for now and
+        // has arrived by the time that row can be confirmed.
+        self.request_window_list();
+        self.show_palette(PalettePage::Commands, entries, cx);
+    }
+
+    /// Mount the palette overlay on `page` and subscribe to its confirm/dismiss
+    /// events, so a choice or an outside click tears the overlay down.
+    fn show_palette(
+        &mut self,
+        page: PalettePage,
+        entries: Vec<CommandPaletteEntry>,
+        cx: &mut Context<Self>,
+    ) -> Entity<CommandPaletteView> {
         let colors = CommandPaletteColors::from(&self.chrome);
-        let palette = cx.new(|cx| CommandPaletteView::new(colors, entries, cx));
+        let palette = cx.new(|cx| CommandPaletteView::new(colors, page, entries, cx));
         cx.subscribe(&palette, |this, _palette, event: &CommandPaletteEvent, ctx| {
             // Tear the overlay down first: a routed action may raise another
             // overlay (a dialog, the palette again), and clearing afterwards
@@ -13239,8 +13561,9 @@ impl TerminalView {
             }
         })
         .detach();
-        self.command_palette = Some(palette);
+        self.command_palette = Some(palette.clone());
         cx.notify();
+        palette
     }
 
     fn append_tab_switch_entries(&self, entries: &mut Vec<CommandPaletteEntry>) {
@@ -13427,6 +13750,9 @@ impl TerminalView {
         cx: &mut Context<Self>,
     ) {
         let action = match event.keystroke.key.as_str() {
+            // A held Enter must not run a second row: the window manager opens
+            // from one, already highlighting a window to switch to or take.
+            "enter" if event.is_held => return,
             "enter" => {
                 palette.update(cx, CommandPaletteView::confirm);
                 return;
@@ -14290,6 +14616,7 @@ impl TerminalView {
             self.keyboard_owner(),
             KeyboardOwner::DisconnectDialog
                 | KeyboardOwner::Reconnect
+                | KeyboardOwner::Passive
                 | KeyboardOwner::Displaced
                 | KeyboardOwner::SharePrompt
                 | KeyboardOwner::RemotePicker
@@ -14336,6 +14663,10 @@ impl TerminalView {
                 }
             }
             KeyboardOwner::Reconnect => self.answer_reconnect_key(event),
+            // Swallowed: the capture listener stops the press before it gets
+            // here, and this arm keeps it from the bindings and the PTY if a
+            // press ever arrives another way.
+            KeyboardOwner::Passive => {}
             KeyboardOwner::Displaced => self.handle_displaced_key(event, cx),
             // A phone's pending request for control is a full-window modal: it
             // is answered before anything else reaches a binding, an overlay,
@@ -14496,6 +14827,14 @@ impl TerminalView {
     /// debounce rather than eating the keystroke that follows a real refocus.
     fn on_activation(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let active = window.is_window_active();
+        if active && let Some(previous) = self.return_focus.take() {
+            // This window opened on its own and was activated only for
+            // appearing; whoever was typing keeps the keyboard.
+            cx.defer(move |app| {
+                drop(previous.update(app, |_, earlier, _| earlier.activate_window()));
+            });
+            return;
+        }
         if !active {
             self.cancel_workspace_drag(window, cx);
             self.cancel_tab_subtree_drag(window, cx);
@@ -14503,6 +14842,12 @@ impl TerminalView {
         self.update_window_activation(active, cx);
         if !active {
             return;
+        }
+        // Coming to a window that opened on its own is using it. The window
+        // manager's own activation of a new window lands well inside the settle
+        // time, so it is not mistaken for that.
+        if self.passive_since.is_some_and(|since| since.elapsed() > PASSIVE_SETTLE) {
+            self.end_passive_view(cx);
         }
         if let Some(handle) = window.window_handle().downcast::<TerminalView>() {
             RECENT_TERMINAL_WINDOW.with(|recent| recent.replace(Some(handle)));
@@ -16522,6 +16867,10 @@ impl TerminalView {
                 ctx.stop_propagation();
                 return;
             }
+            if owner == KeyboardOwner::Passive {
+                ctx.stop_propagation();
+                return;
+            }
             view.dismiss_link_annotations(ctx);
             if matches!(owner, KeyboardOwner::RemotePicker | KeyboardOwner::Palette) {
                 ctx.stop_propagation();
@@ -16529,6 +16878,7 @@ impl TerminalView {
             }
         }))
         .capture_any_mouse_down(cx.listener(|view, _: &MouseDownEvent, _window, ctx| {
+            view.end_passive_view(ctx);
             view.dismiss_link_annotations(ctx);
         }))
         .on_scroll_wheel(cx.listener(|view, _: &ScrollWheelEvent, _window, ctx| {
@@ -17119,7 +17469,14 @@ impl WindowBackend {
 #[derive(Clone, Copy)]
 enum LocalJoinIntent {
     Plain,
+    /// The `SCRIBE_JOIN_WINDOW` launch: a second view of a window another
+    /// local process owns.
     Join,
+    /// The window manager opening a window this machine's server holds. It
+    /// sets the same wire bit as `Join`, so a window only other devices are
+    /// attached to is joined rather than answered with a different one, but
+    /// this is the owning user's own view and keeps the owner's controls.
+    Adopt,
 }
 
 struct PreparedWindowBackend {
@@ -17170,13 +17527,14 @@ fn prepare_window_backend(
         window;
     let remote_target = RemoteTarget::from_env().map(Arc::new);
     let ci_owner_controls =
-        matches!(join_intent, LocalJoinIntent::Plain) && remote_target.is_none();
+        !matches!(join_intent, LocalJoinIntent::Join) && remote_target.is_none();
     let Some(process_shutdown) = PROCESS_SHUTDOWN.get().map(Arc::clone) else {
         tracing::error!("terminal backend opened before shutdown handler installation");
         std::process::abort();
     };
     let shared = Shared {
         remote_target,
+        claim,
         panes: Arc::new(Mutex::new(PaneGrids::new(usize::from(COLUMNS), usize::from(ROWS)))),
         attached: Arc::new(Mutex::new(HashSet::new())),
         generation: Arc::new(RedrawSignal::default()),
@@ -18125,6 +18483,39 @@ fn open_claimed_window(
     )
 }
 
+/// Open a window the server holds but this machine is not showing, for the
+/// window manager or because another device created it.
+///
+/// The claim joins a window other devices share. `takeover` is for a window one
+/// device controls exclusively, where the server would otherwise answer a local
+/// claim with a different window: it marks this connection's one handshake as a
+/// reclaim, exactly as the displaced banner does.
+fn open_server_window(
+    cx: &mut App,
+    terminal_size: TerminalSize,
+    window_id: WindowId,
+    takeover: bool,
+) -> Option<WindowHandle<TerminalView>> {
+    let prepared = prepare_window_backend(
+        terminal_size,
+        WindowBackend { join_intent: LocalJoinIntent::Adopt, ..WindowBackend::claimed(window_id) },
+    );
+    prepared.shared.reclaim.store(takeover, Ordering::Release);
+    let mut cold_start = ColdStart::for_window(Some(window_id));
+    // The user asked to see this window now. A record saved while it was
+    // minimized or on another desktop would hide it again from its first frame.
+    if let Some(geometry) = cold_start.geometry.as_mut() {
+        geometry.state = geometry.effective_state();
+        geometry.desktop = None;
+    }
+    let mut opened = None;
+    prepared.launch_if_opened(|prepared| {
+        opened = open_window(cx, &prepared.shared, &prepared.sink, terminal_size, cold_start);
+        opened.is_some()
+    });
+    opened
+}
+
 fn open_window(
     cx: &mut App,
     shared: &Shared,
@@ -18693,6 +19084,8 @@ where
     // a newer server's answer while reconnecting to an older one.
     begin_connection(ctx);
 
+    let join_window = !matches!(ctx.join_intent, LocalJoinIntent::Plain);
+
     // Write the connection handshake directly before draining the shared
     // outbound queue. A reconnect may have queued UI work while no stream was
     // alive; allowing that work ahead of `Hello` would violate the protocol.
@@ -18706,8 +19099,7 @@ where
             // Clipboard* frame, which is what made the whole surface dead.
             clipboard_gating: true,
             takeover,
-            join_window: matches!(&transport, Transport::Local(_))
-                && matches!(ctx.join_intent, LocalJoinIntent::Join),
+            join_window: matches!(&transport, Transport::Local(_)) && join_window,
             // Spec 020: terminal images are on by default, so this announces
             // the complete v1 renderer unless the user set
             // `terminal.images.enabled = false`. A capable viewer latches the
@@ -18740,6 +19132,13 @@ where
     )
     .await
     .map_err(|error| error.to_string())?;
+    // An adopted window is an ordinary local window once its claim is on the
+    // wire, so only that handshake joins. A redial that still joined could seat
+    // this client beside its own dying connection, whose teardown ends the
+    // share. A claim that never left keeps the intent for the next dial.
+    if matches!(ctx.join_intent, LocalJoinIntent::Adopt) {
+        ctx.join_intent = LocalJoinIntent::Plain;
+    }
     write_message(&mut writer, &ClientMessage::ListSessions)
         .await
         .map_err(|error| error.to_string())?;
@@ -23135,6 +23534,39 @@ mod tests {
         });
         assert_eq!(share_prompt, KeyboardOwner::SharePrompt);
         assert!(drain_key_input(&mut backend).is_empty(), "a share prompt leaked to the PTY");
+    }
+
+    // @lat: [[client#GPUI Overlays#Window Manager#A passive window takes no keys or composed text]]
+    #[gpui::test]
+    fn a_passive_window_takes_no_keys_or_composed_text(cx: &mut gpui::TestAppContext) {
+        let mut backend = suspend_test_backend();
+        focused_test_session(&backend);
+        let window = suspend_test_window(cx, &backend);
+        let ctrl = gpui::Modifiers { control: true, ..Default::default() };
+        // A press and an IME commit, and who owned the keyboard for them.
+        let type_into = |app: &mut gpui::TestAppContext, passive: bool| {
+            window
+                .update(app, |probe, window, ctx| {
+                    probe.0.update(ctx, |view, view_cx| {
+                        if passive {
+                            view.passive_since = Some(Instant::now());
+                        } else {
+                            view.end_passive_view(view_cx);
+                        }
+                        view.handle_root_key_down(&key_down("z", ctrl), window, view_cx);
+                        view.commit_ime_text("x".into(), view_cx);
+                        view.keyboard_owner()
+                    })
+                })
+                .unwrap()
+        };
+
+        assert_eq!(type_into(cx, true), KeyboardOwner::Passive);
+        assert!(drain_key_input(&mut backend).is_empty(), "a passive window typed into the PTY");
+
+        // Once someone here uses it, it types like any other window.
+        assert_eq!(type_into(cx, false), KeyboardOwner::Terminal);
+        assert_eq!(drain_key_input(&mut backend), [b"\x1a".to_vec(), b"x".to_vec()]);
     }
 
     /// A window whose focused session's application asked for Kitty release

@@ -269,12 +269,17 @@ class ConnectionOptions {
   final Credential? credential;
   final String? fingerprint;
 
+  /// What the phone is called. The computer shows it when it asks its
+  /// owner to approve this phone and beside what the phone has open.
+  final String deviceName;
+
   const ConnectionOptions({
     required this.host,
     required this.port,
     required this.tailnet,
     this.credential,
     this.fingerprint,
+    required this.deviceName,
   });
 
   @override
@@ -283,7 +288,8 @@ class ConnectionOptions {
       port.hashCode ^
       tailnet.hashCode ^
       credential.hashCode ^
-      fingerprint.hashCode;
+      fingerprint.hashCode ^
+      deviceName.hashCode;
 
   @override
   bool operator ==(Object other) =>
@@ -294,7 +300,8 @@ class ConnectionOptions {
           port == other.port &&
           tailnet == other.tailnet &&
           credential == other.credential &&
-          fingerprint == other.fingerprint;
+          fingerprint == other.fingerprint &&
+          deviceName == other.deviceName;
 }
 
 class ControlState {

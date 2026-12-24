@@ -120,7 +120,8 @@ with nothing on offer.
 It requires state of exactly the limit to come back as written and a later
 save to replace it, one byte more to be refused with the invalid-state code
 leaving the earlier state intact, a version of the usual shape with a
-positive build number, an answer about the VPN, and a search that answers
+positive build number, a name for the phone that is not blank, an answer
+about the VPN, and a search that answers
 within its window with at most the limit of well-formed addresses. Where the
 machine running it advertises a service (`dns-sd -R` on a Mac), the search must
 find it and resolve it to an IPv4 address and its port.
@@ -289,7 +290,9 @@ The portable client must verify a saved host key before sending session data, on
 
 `crates/scribe-remote-core/src/client/tests.rs` uses a real local mutual-TLS peer.
 Unknown and changed pins close before any LAN preamble; a matching pin proceeds
-through approval and session welcome. Dropping a reply invalidates the connection,
+through approval and session welcome, announcing the name it was given with the
+space around it trimmed. A blank name is announced as "Scribe mobile" and a
+long one is cut to 64 characters. Dropping a reply invalidates the connection,
 so subsequent requests cannot silently reappear on a new link. Each RPC owns its
 stream while awaiting I/O; cancellation drops it and clears cached input control.
 The phone's
@@ -338,7 +341,9 @@ tests `apps/mobile/test/keys_test.dart` and `notices_test.dart` cover the key
 lowering and the bundled license entries. `terminal_input_test.dart` drives the
 direct keyboard: committed text, one Backspace per removed character, Enter
 from an action or a line break, composing text held back, a cursor move turned
-into arrow keys and the padding restored after it is consumed.
+into arrow keys and the padding restored after it is consumed. It also holds
+the paste preview to its rule: only an iPhone sends one pasted line without
+asking, and a line break of either kind is previewed everywhere.
 `viewport_test.dart` checks that a drag walks a tall screen before asking for
 history, that a sideways drag pans without asking for anything, that "Live"
 returns, and that only a real pinch changes text size. `screens_test.dart`
@@ -2648,6 +2653,9 @@ A second load of the extension registers no handlers, and the first load's
 `session_start` clears the task label before it announces `idle_prompt` — the
 order that leaves a reattached pane without a stale label.
 
+The first load also sets an unset `PI_CLIPBOARD_OSC52` to `1`
+([[server#Server#Hook Channel#Pi Extension Adapter#Clipboard over a remote attach]]).
+
 ### Input sources and order
 
 Interactive and RPC input each emit processing, prompt, and task label in that
@@ -4347,6 +4355,26 @@ Exiting is asserted as process death rather than as a screenshot, because the wh
 The Docker visual probe requires EWMH reactivation to emit `FocusChanged.gained` and a second CSI focus-in after Claude Code 2.1.228 restores DECSET 1004.
 
 The bounded raw-PTY stand-in reproduces Claude's exact alternate-screen suspend and restore order. It stops reading while blurred, requests the original XID, and restores immediately; the wire tap proves the client repaired its focus state, while the probe proves the server delivered the resulting `ESC[I` to the application.
+
+### Window manager
+
+`tests/e2e/visual/window-manager.sh` reaches every kind of row through the real palette and asserts each outcome on the wire or the X server. `just e2e-visual-window-manager` runs it.
+
+Its headers declare the wire tap and seed no config ([[test#Test Harness#E2E Recipe Contract#Scripts declare their own rig]]). Remote control stays off so the run proves the [[client#GPUI Overlays#Window Manager|manager]] asks for the window list on its own. Phases 1 to 3 are real end to end. The harness daemon's window stands in for a window in another Scribe process, and phase 1 requires the `DispatchAction` naming it and the server's `ActionDispatched`. Stopping the daemon leaves that window with a running session and no client, and phase 2 requires a `Hello` claiming it with `join_window`, an `AttachSessions` for its session, and a second mapped window. Phase 3 raises the first window from the second and checks X11 activation.
+
+A container has no second machine, so phases 4 and 5 inject the `WindowList` a remote-held window would produce. The injection follows a real poll so the next one cannot overwrite it, and the query is typed first to keep only the screenshot and Enter inside that interval. The shared window must be claimed with `takeover: false` and the exclusive one with `takeover: true`. No `KeyInput` may leave the client during the run.
+
+### Remote-created windows open here
+
+`tests/e2e/visual/remote-window-adopt.sh` proves the owning machine opens a window only another device has, without disturbing either user. `just e2e-visual-remote-window-adopt` runs it.
+
+Its headers declare the wire tap and `remote-window-adopt-config.toml`, which turns remote control on and shares windows ([[test#Test Harness#E2E Recipe Contract#Scripts declare their own rig]]).
+
+The harness daemon reports no workspace tree, and a window with one is attached through a different path, the one a real remote-created window takes. Setup therefore has a real client join the daemon's window once to report a tree, then replaces it with the plain client under test, which owns the singleton. Without that step the test passed against a build whose opened window still reported its size.
+
+Only the `WindowList` reply naming a remote-only window is injected; the claim, the share, the attach and the snapshot are real ([[client#GPUI Overlays#Window Manager#Remote-created windows open here]]). Each window polls on its own clock and a real reply replaces an injected one, so the notice is repeated until the client logs the adoption. Phase 1 lets two real polls pass and requires that the harness daemon's window, which this machine already shows, is not claimed. Phase 2 requires exactly one join claim for a remote-only window, a second mapped window, and X11 activation back on the first.
+
+Phase 3 minimizes both windows so nothing of Scribe's is active, then names the daemon's window, which holds a real session. The opened window joins the real share and keeps the focus the window manager gives it, yet typed keys produce no `KeyInput` and no `Resize` leaves for that session. Phase 4 requires a restore snapshot with a launch and an index entry for the window. Phase 5 clicks in it and requires the `Resize`, then a `KeyInput`, which also proves the earlier zero counts were not a matcher that could never match.
 
 ### Client relaunch handling
 

@@ -357,6 +357,10 @@ protocol DeviceApi {
   /// before dialling one, so the app can say what to turn on.
   func vpnActive() throws -> Bool
   func appVersion() throws -> AppVersion
+  /// What the phone is called. A computer shows it when it asks its owner
+  /// to approve this phone and beside what the phone has open. It may be
+  /// empty where the phone tells an app nothing.
+  func deviceName() throws -> String
 }
 
 /// Generated setup class from Pigeon to handle messages through the `binaryMessenger`.
@@ -448,6 +452,22 @@ class DeviceApiSetup {
       }
     } else {
       appVersionChannel.setMessageHandler(nil)
+    }
+    /// What the phone is called. A computer shows it when it asks its owner
+    /// to approve this phone and beside what the phone has open. It may be
+    /// empty where the phone tells an app nothing.
+    let deviceNameChannel = FlutterBasicMessageChannel(name: "dev.flutter.pigeon.scribe_mobile.DeviceApi.deviceName\(channelSuffix)", binaryMessenger: binaryMessenger, codec: codec)
+    if let api = api {
+      deviceNameChannel.setMessageHandler { _, reply in
+        do {
+          let result = try api.deviceName()
+          reply(wrapResult(result))
+        } catch {
+          reply(wrapError(error))
+        }
+      }
+    } else {
+      deviceNameChannel.setMessageHandler(nil)
     }
   }
 }

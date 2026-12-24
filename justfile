@@ -467,6 +467,14 @@ e2e-visual-terminal-links: (e2e-visual "visual/terminal-links.sh")
 # on, and the run relaunches the client twice so it needs a longer budget.
 e2e-visual-window-lifecycle: (e2e-visual "visual/window-lifecycle.sh")
 
+# Run the window-manager E2E through the wire tap, which records the claims the
+# client makes and injects the window list a remote-held window would produce.
+e2e-visual-window-manager: (e2e-visual "visual/window-manager.sh")
+
+# Run the remote-window adoption E2E through the wire tap, with remote control
+# on and windows shared so the client may join the window it is told about.
+e2e-visual-remote-window-adopt: (e2e-visual "visual/remote-window-adopt.sh")
+
 # Run the cold-restart restore E2E against the real client. No wire tap: the run
 # restarts the real server, and the tap renames the socket `scribe-test server`
 # addresses. It kills the client, cold-restarts the server, and relaunches, so
@@ -783,6 +791,7 @@ e2e-all-visual: (_ensure-e2e-image "visual")
         'visual/refused-claim.sh|e2e-visual-refused-claim'
         'visual/relaunch-focus.sh|e2e-visual-relaunch-focus'
         'visual/remote-control.sh|e2e-visual-remote-control'
+        'visual/remote-window-adopt.sh|e2e-visual-remote-window-adopt'
         'visual/restore-child-focus-recency.sh|e2e-visual-restore-child-focus-recency'
         'visual/scrollbar.sh|e2e-visual-scrollbar'
         'visual/selection-release.sh|e2e-visual'
@@ -819,6 +828,7 @@ e2e-all-visual: (_ensure-e2e-image "visual")
         'visual/update-trigger.sh|e2e-visual-update'
         'visual/window-chrome-bands.sh|e2e-visual-chrome-bands'
         'visual/window-lifecycle.sh|e2e-visual-window-lifecycle'
+        'visual/window-manager.sh|e2e-visual-window-manager'
         'visual/window-resize.sh|e2e-visual-window-resize'
         'visual/workspace-cross-window.sh|e2e-visual-workspace-cross-window'
         'visual/workspace-drag-palette.sh|e2e-visual-workspace-drag-palette'

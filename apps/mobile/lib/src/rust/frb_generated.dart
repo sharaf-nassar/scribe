@@ -1401,14 +1401,15 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
   ConnectionOptions dco_decode_connection_options(dynamic raw) {
     // Codec=Dco (DartCObject based), see doc to use other codecs
     final arr = raw as List<dynamic>;
-    if (arr.length != 5)
-      throw Exception('unexpected arr length: expect 5 but see ${arr.length}');
+    if (arr.length != 6)
+      throw Exception('unexpected arr length: expect 6 but see ${arr.length}');
     return ConnectionOptions(
       host: dco_decode_String(arr[0]),
       port: dco_decode_u_16(arr[1]),
       tailnet: dco_decode_bool(arr[2]),
       credential: dco_decode_opt_box_autoadd_credential(arr[3]),
       fingerprint: dco_decode_opt_String(arr[4]),
+      deviceName: dco_decode_String(arr[5]),
     );
   }
 
@@ -2154,12 +2155,14 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
     var var_tailnet = sse_decode_bool(deserializer);
     var var_credential = sse_decode_opt_box_autoadd_credential(deserializer);
     var var_fingerprint = sse_decode_opt_String(deserializer);
+    var var_deviceName = sse_decode_String(deserializer);
     return ConnectionOptions(
       host: var_host,
       port: var_port,
       tailnet: var_tailnet,
       credential: var_credential,
       fingerprint: var_fingerprint,
+      deviceName: var_deviceName,
     );
   }
 
@@ -3092,6 +3095,7 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
     sse_encode_bool(self.tailnet, serializer);
     sse_encode_opt_box_autoadd_credential(self.credential, serializer);
     sse_encode_opt_String(self.fingerprint, serializer);
+    sse_encode_String(self.deviceName, serializer);
   }
 
   @protected

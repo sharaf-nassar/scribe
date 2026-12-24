@@ -1,5 +1,6 @@
 import 'dart:async';
 
+import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 
@@ -12,6 +13,13 @@ import 'terminal_input.dart';
 import 'terminal_view.dart';
 import 'theme.dart';
 import 'widgets.dart';
+
+/// Whether a paste is shown for confirming before it is sent. iOS asks its
+/// own question before it hands over a clipboard another app filled, and one
+/// line runs nothing until Enter, so asking again there repeats the question.
+bool confirmsPaste(String text) =>
+    defaultTargetPlatform != TargetPlatform.iOS ||
+    text.contains(RegExp(r'[\n\r]'));
 
 /// One session, full screen: watch it, and type straight into it where the
 /// computer shares it or after taking control.
@@ -120,6 +128,10 @@ class _TerminalScreenState extends State<TerminalScreen> {
     if (!mounted || !_link.canType) return;
     final problem = pasteProblem(text: text);
     if (problem != null) return _link.report(problem);
+    if (!confirmsPaste(text)) {
+      await _link.sendPaste(text);
+      return;
+    }
     final lines = '\n'.allMatches(text).length + 1;
     final confirmed = await showModalBottomSheet<bool>(
       context: context,

@@ -375,6 +375,27 @@ class DeviceApi {
     ;
     return pigeonVar_replyValue! as AppVersion;
   }
+
+  /// What the phone is called. A computer shows it when it asks its owner
+  /// to approve this phone and beside what the phone has open. It may be
+  /// empty where the phone tells an app nothing.
+  Future<String> deviceName() async {
+    final pigeonVar_channelName = 'dev.flutter.pigeon.scribe_mobile.DeviceApi.deviceName$pigeonVar_messageChannelSuffix';
+    final pigeonVar_channel = BasicMessageChannel<Object?>(
+      pigeonVar_channelName,
+      pigeonChannelCodec,
+      binaryMessenger: pigeonVar_binaryMessenger,
+    );
+    final Future<Object?> pigeonVar_sendFuture = pigeonVar_channel.send(null);
+    final pigeonVar_replyList = await pigeonVar_sendFuture as List<Object?>?;
+    final Object? pigeonVar_replyValue = _extractReplyValueOrThrow(
+        pigeonVar_replyList,
+        pigeonVar_channelName,
+        isNullValid: false,
+    )
+    ;
+    return pigeonVar_replyValue! as String;
+  }
 }
 
 /// Asked only of Android, which lets an app install its own update. An

@@ -8,9 +8,9 @@ use scribe_common::protocol::{AutomationAction, WorkspaceMoveOperation, Workspac
 use scribe_common::theme::minimal_dark;
 
 use super::{
-    CommandPaletteColors, CommandPaletteEvent, CommandPaletteView, PaletteAction,
-    WorkspaceMoveTarget, base_entries, build_entries, filter_entries, profile_entries,
-    tab_move_entries, workspace_move_entries,
+    CommandPaletteColors, CommandPaletteEntry, CommandPaletteEvent, CommandPaletteView,
+    PaletteAction, PaletteBadge, PalettePage, WorkspaceMoveTarget, base_entries, build_entries,
+    filter_entries, profile_entries, tab_move_entries, workspace_move_entries,
 };
 use crate::layout::FocusDirection;
 use crate::workspace_drag::swap_hint_text;
@@ -125,7 +125,11 @@ fn each_eligible_window_offers_one_edge_insert_and_one_explained_swap() {
     // offered on a single-window desktop.
     assert!(workspace_move_entries(&[]).is_empty());
     let full = build_entries(None, &[], None, &[named]);
-    assert_eq!(full.iter().filter(|entry| entry.detail.is_some()).count(), 1);
+    let explained_moves = full.iter().filter(|entry| {
+        matches!(entry.action, PaletteAction::MoveWorkspaceToWindow { .. })
+            && entry.detail.is_some()
+    });
+    assert_eq!(explained_moves.count(), 1);
 }
 
 // @lat: [[client#GPUI Overlays#Palette profile rows tag the active profile]]
@@ -160,7 +164,7 @@ fn palette(
 ) -> (Entity<CommandPaletteView>, Arc<Mutex<Vec<CommandPaletteEvent>>>) {
     let colors = CommandPaletteColors::from(&minimal_dark().chrome);
     let entries = build_entries(Some("1.2.3"), &["work".to_owned()], Some("work"), &[]);
-    let view = cx.new(|cx| CommandPaletteView::new(colors, entries, cx));
+    let view = cx.new(|cx| CommandPaletteView::new(colors, PalettePage::Commands, entries, cx));
     let log = Arc::new(Mutex::new(Vec::new()));
     let sink = Arc::clone(&log);
     cx.update(|app| {
@@ -232,4 +236,70 @@ fn confirm_on_empty_filter_is_a_noop(cx: &mut TestAppContext) {
         view.confirm(cx);
     });
     assert!(log.lock().unwrap().is_empty());
+}
+
+fn window_row(label: &str, badge: &str) -> CommandPaletteEntry {
+    let mut row = CommandPaletteEntry::new(
+        label,
+        PaletteAction::SwitchToWindow { window: WindowId::new(), take_control: false },
+    );
+    row.badge = Some(PaletteBadge { text: badge.to_owned(), accent: false });
+    row
+}
+
+// @lat: [[client#GPUI Overlays#Window Manager#The palette reaches the window manager by any of its verbs]]
+#[test]
+fn the_palette_reaches_the_window_manager_by_any_of_its_verbs() {
+    let entries = base_entries();
+    for query in ["window manager", "switch window", "open window", "take over"] {
+        assert!(
+            filter_entries(&entries, query)
+                .iter()
+                .any(|entry| entry.action == PaletteAction::OpenWindowManager),
+            "{query:?} must reach the window manager"
+        );
+    }
+    // A window row is found by its state tag as well as its title.
+    let rows = [window_row("musee", "Open"), window_row("landing", "Remote")];
+    let remote = filter_entries(&rows, "remote");
+    assert_eq!(remote.len(), 1);
+    assert_eq!(remote[0].label, "landing");
+}
+
+// @lat: [[client#GPUI Overlays#Window Manager#A refresh keeps the query and the highlighted window]]
+#[gpui::test]
+fn a_refresh_keeps_the_query_and_the_highlighted_window(cx: &mut TestAppContext) {
+    let colors = CommandPaletteColors::from(&minimal_dark().chrome);
+    let (first, second) = (window_row("alpha", "Open"), window_row("beta", "Open"));
+    let rows = vec![first.clone(), second.clone()];
+    let view = cx.new(|cx| CommandPaletteView::new(colors, PalettePage::Windows, rows, cx));
+    view.update(cx, |view, cx| {
+        assert_eq!(view.page(), PalettePage::Windows);
+        view.select_index(1, cx);
+        // A window appears above the highlighted one: Enter must still mean it.
+        let arrival = window_row("aardvark", "Remote");
+        view.refresh_entries(vec![arrival.clone(), first.clone(), second.clone()], cx);
+        assert_eq!(view.filtered()[view.selected_index()].action, second.action);
+
+        view.push_str("a", cx);
+        view.next_item(cx);
+        view.refresh_entries(vec![first.clone(), second.clone()], cx);
+        assert_eq!(view.query(), "a", "a refresh must not clear what the user typed");
+        assert_eq!(view.filtered()[view.selected_index()].action, first.action);
+
+        // The highlighted window changed state: the highlight stays on it, and
+        // Enter now carries what the row says.
+        let mut taken = first.clone();
+        if let PaletteAction::SwitchToWindow { take_control, .. } = &mut taken.action {
+            *take_control = true;
+        }
+        view.refresh_entries(vec![second.clone(), taken.clone()], cx);
+        assert_eq!(view.filtered()[view.selected_index()].action, taken.action);
+
+        // The highlighted window went away: the highlight stays in range.
+        view.refresh_entries(vec![second.clone()], cx);
+        assert_eq!(view.selected_index(), 0);
+        view.select_index(9, cx);
+        assert_eq!(view.selected_index(), 0);
+    });
 }
