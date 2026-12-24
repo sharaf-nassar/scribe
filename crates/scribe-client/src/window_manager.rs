@@ -90,6 +90,28 @@ pub fn window_place(window: &WindowInfo, own: Option<WindowId>, here: &[WindowId
 /// Longest tab title a row shows before it is cut, so one row stays one line.
 const TAB_TITLE_CHARS: usize = 60;
 
+/// The windows the owning machine opens on its own: ones only other devices
+/// have open, where this machine can join without taking anything from them.
+///
+/// A window a device controls exclusively is left alone, because showing it
+/// here would take it away, and so is a background window: nothing says its own
+/// client is not simply reconnecting.
+pub fn windows_to_adopt<'a>(
+    windows: &'a [WindowInfo],
+    own: Option<WindowId>,
+    here: &'a [WindowId],
+) -> impl Iterator<Item = &'a WindowInfo> {
+    windows.iter().filter(move |window| {
+        window_place(window, own, here) == (WindowPlace::Remote { shared: true })
+    })
+}
+
+/// The notice the owning machine shows when it opens a window on its own.
+#[must_use]
+pub fn adoption_notice(window: &WindowInfo) -> String {
+    format!("Opened a window from {}", remote_devices(window).join(", "))
+}
+
 /// The row title: the window's workspace names. A window with none is titled by
 /// the tab it shows when this process hosts it (what its titlebar reads), and
 /// by its id otherwise, since the server lists no tab titles.
@@ -362,6 +384,29 @@ mod tests {
         // A window this process just opened has no server row yet.
         let pending = WindowInfo { session_count: 0, ..sibling };
         assert_eq!(window_entries(&[pending], None, &[], &[])[0].detail, None);
+    }
+
+    // @lat: [[client#GPUI Overlays#Window Manager#Only shared remote windows are adopted]]
+    #[test]
+    fn only_shared_remote_windows_are_adopted() {
+        let own = window(&["scribe"], 3);
+        let sibling = window(&["musee"], 2);
+        let shared_remote = remote_only(&["landing"], &["laptop-2"], SharingMode::FreeForAll);
+        let exclusive_remote =
+            remote_only(&["route"], &["laptop-2"], SharingMode::SingleController);
+        let detached = background(&["scratch"], 1);
+        let windows = [own.clone(), sibling, shared_remote.clone(), exclusive_remote, detached];
+        let adopt = |here: &[WindowId]| -> Vec<WindowId> {
+            windows_to_adopt(&windows, Some(own.window_id), here)
+                .map(|window| window.window_id)
+                .collect()
+        };
+        // Joining an exclusive window would take it; a background one may have
+        // a client of its own on the way back.
+        assert_eq!(adopt(&[]), [shared_remote.window_id]);
+        // Once this process hosts it, it is not opened again.
+        assert_eq!(adopt(&[shared_remote.window_id]), []);
+        assert_eq!(adoption_notice(&shared_remote), "Opened a window from laptop-2");
     }
 
     // @lat: [[client#GPUI Overlays#Window Manager#Unnamed windows take their shown tab's title]]

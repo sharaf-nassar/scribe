@@ -81,6 +81,7 @@ pub struct WindowLifecycle {
     exit: Option<ExitReason>,
     controllers: Vec<ControllerInfo>,
     windows: Vec<WindowInfo>,
+    window_lists: u64,
     window_active: bool,
     focus: Option<SessionId>,
     siblings: Vec<WindowId>,
@@ -98,6 +99,7 @@ impl Default for WindowLifecycle {
             exit: None,
             controllers: Vec::new(),
             windows: Vec::new(),
+            window_lists: 0,
             window_active: true,
             focus: None,
             siblings: Vec::new(),
@@ -247,6 +249,7 @@ impl WindowLifecycle {
         let controllers: Vec<ControllerInfo> =
             windows.iter().filter_map(|window| window.controller.clone()).collect();
         self.windows = windows;
+        self.window_lists += 1;
         if controllers == self.controllers {
             return false;
         }
@@ -259,6 +262,13 @@ impl WindowLifecycle {
     #[must_use]
     pub fn windows(&self) -> &[WindowInfo] {
         &self.windows
+    }
+
+    /// How many `WindowList` replies have arrived, so a consumer that acts on
+    /// each reply once can tell a new one from the one it already handled.
+    #[must_use]
+    pub const fn window_lists(&self) -> u64 {
+        self.window_lists
     }
 
     /// Remote peers controlling windows on this machine, newest reply wins.

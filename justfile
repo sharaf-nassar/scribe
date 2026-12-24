@@ -457,6 +457,11 @@ e2e-visual-window-lifecycle: e2e-visual-image-current
 e2e-visual-window-manager: e2e-visual-image-current
     docker run --rm --network none {{ gpu_flags }} -e TEST_TIMEOUT=300 -e SCRIBE_SHARE_TAP=1 -v ./tests/e2e:/tests:ro {{ e2e_output }} scribe-test-visual /tests/visual/window-manager.sh
 
+# Run the remote-window adoption E2E through the wire tap, with remote control
+# on and windows shared so the client may join the window it is told about.
+e2e-visual-remote-window-adopt: e2e-visual-image-current
+    docker run --rm --network none {{ gpu_flags }} -e TEST_TIMEOUT=300 -e SCRIBE_SHARE_TAP=1 -e SCRIBE_EXTRA_CONFIG="$(cat tests/e2e/visual/remote-window-adopt-config.toml)" -v ./tests/e2e:/tests:ro {{ e2e_output }} scribe-test-visual /tests/visual/remote-window-adopt.sh
+
 # Run the cold-restart restore E2E against the real client. No wire tap: the run
 # restarts the real server, and the tap renames the socket `scribe-test server`
 # addresses. It kills the client, cold-restarts the server, and relaunches, so
@@ -814,6 +819,7 @@ e2e-all-visual: (_ensure-e2e-image "visual")
         'visual/refused-claim.sh|e2e-visual-refused-claim'
         'visual/relaunch-focus.sh|e2e-visual-relaunch-focus'
         'visual/remote-control.sh|e2e-visual-remote-control'
+        'visual/remote-window-adopt.sh|e2e-visual-remote-window-adopt'
         'visual/restore-child-focus-recency.sh|e2e-visual-restore-child-focus-recency'
         'visual/scrollbar.sh|e2e-visual-scrollbar'
         'visual/server-lifecycle.sh|e2e-visual-server-lifecycle'

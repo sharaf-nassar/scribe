@@ -3152,7 +3152,7 @@ Selection wraps across all matches. Enter runs the highlighted action, including
 
 The palette's `Window manager…` row turns it into a list of every window the local server holds, including windows this machine is not showing. Enter raises a window that is on screen and opens one that is not.
 
-A window another device created from the [[client#Remote Control#Connect Picker|connect picker]] never had a local client, and a local client reopens unattached windows only during its startup handshake. Before this list such a window could not be reached from the owning machine while Scribe was running.
+A window another device created from the [[client#Remote Control#Connect Picker|connect picker]] never had a local client, and a local client reopens unattached windows only during its startup handshake. Before this list such a window could not be reached from the owning machine while Scribe was running. One made while windows are shared now [[client#GPUI Overlays#Window Manager#Remote-created windows open here|opens here by itself]]; the list is how the rest are reached.
 
 [[crates/scribe-client/src/window_manager.rs#window_place]] sorts each `WindowInfo` into one of four places. No protocol field says "a local client is attached", so it is derived: `participant_count` counts everyone and `participants` lists only other devices. A window this process hosts counts as open even when the server names a remote controller, because a window another device took over is still on screen offering reclaim.
 
@@ -3179,6 +3179,28 @@ Taking a window from another device is only ever done by a row that said so. Eac
 A remote desktop window has no such row: its process is not connected to this machine's server, and the connect picker already lists the host's windows.
 
 `tests/e2e/visual/window-manager.sh` drives every row through the real palette: see [[test#Test Harness#Visual E2E Tests#Window manager]].
+
+#### Remote-created windows open here
+
+When another device creates a window, the owning machine opens it too, so it is on screen here and in the restore snapshots. Without this a restart of the machine destroyed it, because nothing local had ever saved it.
+
+Cold-restart restore replays only what a local client wrote down ([[client#GPUI Client Spike#Cold Restart Restore]]), and a window made from a remote session had no local client. [[crates/scribe-client/src/main.rs#TerminalView#adopt_remote_windows]] checks each `WindowList` reply once and opens every window [[crates/scribe-client/src/window_manager.rs#windows_to_adopt]] names through the same [[crates/scribe-client/src/main.rs#open_server_window]] claim the list uses. It runs only while `remote.enabled` is set, which is also what keeps the window-list poll going.
+
+Only windows in a shared mode are opened. A window a device controls exclusively cannot be shown here without taking it, so it stays a **Remote** row for the user to take deliberately. A background window is not opened either: its own client may simply be reconnecting, and claiming it first would hand that client a different window.
+
+Only the process that owns the terminal singleton adopts, so an owner and its restore children cannot each open the same window. Each window id is tried once per process, which stops a failed open from retrying every poll.
+
+The opened window is passive until someone here uses it. A shared grid is the smallest attached view's ([[server#Remote Control#Sharing]]), so a window nobody is looking at would otherwise shrink the terminal of the person working remotely: until its first click, or the first time the user comes to it, [[crates/scribe-client/src/main.rs#TerminalView#publish_pane_sizes]] reports nothing for it and [[crates/scribe-client/src/main.rs#TerminalView#stream_session]] attaches with no grid. The second matters as much as the first: rebuilding the layout from the server's workspace tree attaches every visible pane, and a window a remote client made always has a tree. It also takes no keys in that state, so a window that appears under someone's hands cannot type into the remote user's shell.
+
+It does not keep the focus it was given for appearing. The window that was active when it opened is activated again from [[crates/scribe-client/src/main.rs#TerminalView#on_activation]]. An activation within one second of opening is taken to be the window manager's, not the user's. The window that did the opening shows a toast naming the device.
+
+From then on it is an ordinary local window. The local client is the share's owner, so quitting Scribe here ends the share for the other device, and Kill Window ends its sessions.
+
+`tests/e2e/visual/remote-window-adopt.sh` covers it: see [[test#Test Harness#Visual E2E Tests#Remote-created windows open here]].
+
+#### Only shared remote windows are adopted
+
+Of this window, a sibling, a shared remote window, an exclusively controlled one and a background one, only the shared remote window is chosen, and not once this process hosts it.
 
 #### Window places follow who is attached
 

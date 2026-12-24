@@ -4057,6 +4057,16 @@ Remote control stays off so the run proves the [[client#GPUI Overlays#Window Man
 
 A container has no second machine, so phases 4 and 5 inject the `WindowList` a remote-held window would produce. The injection follows a real poll so the next one cannot overwrite it, and the query is typed first to keep only the screenshot and Enter inside that interval. The shared window must be claimed with `takeover: false` and the exclusive one with `takeover: true`. No `KeyInput` may leave the client during the run.
 
+### Remote-created windows open here
+
+`tests/e2e/visual/remote-window-adopt.sh` proves the owning machine opens a window only another device has, without disturbing either user. `just e2e-visual-remote-window-adopt` runs it with remote control on and windows shared.
+
+The harness daemon reports no workspace tree, and a window with one is attached through a different path, the one a real remote-created window takes. Setup therefore has a real client join the daemon's window once to report a tree, then replaces it with the plain client under test, which owns the singleton. Without that step the test passed against a build whose opened window still reported its size.
+
+Only the `WindowList` reply naming a remote-only window is injected; the claim, the share, the attach and the snapshot are real ([[client#GPUI Overlays#Window Manager#Remote-created windows open here]]). Each window polls on its own clock and a real reply replaces an injected one, so the notice is repeated until the client logs the adoption. Phase 1 lets two real polls pass and requires that the harness daemon's window, which this machine already shows, is not claimed. Phase 2 requires exactly one join claim for a remote-only window, a second mapped window, and X11 activation back on the first.
+
+Phase 3 minimizes both windows so nothing of Scribe's is active, then names the daemon's window, which holds a real session. The opened window joins the real share and keeps the focus the window manager gives it, yet typed keys produce no `KeyInput` and no `Resize` leaves for that session. Phase 4 requires a restore snapshot with a launch and an index entry for the window. Phase 5 clicks in it and requires the `Resize`, then a `KeyInput`, which also proves the earlier zero counts were not a matcher that could never match.
+
 ### Client relaunch handling
 
 The Docker visual relaunch cases cover singleton focus routing, cross-process restore-child recency, and stale-restore refusal against real GPUI windows and the server.
