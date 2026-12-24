@@ -316,6 +316,12 @@ pub struct PaneShell {
     pending_regions: HashMap<WorkspaceId, Entity<PaneTree>>,
     /// Restored tab roots waiting for their FIFO `CreateSession` answers.
     pending_tab_roots: HashMap<WorkspaceId, VecDeque<SessionId>>,
+    /// The tab each restored region had active, by the id its tree is keyed
+    /// by: the snapshot's placeholder until the tab's answer re-keys it. A
+    /// replay's answers open their tabs in launch order, so the strip ends on
+    /// the last one; the view takes these once the replay is over to put each
+    /// region back on the tab its snapshot showed.
+    restored_active: HashMap<WorkspaceId, SessionId>,
     /// Which session each live pane is showing.
     sessions: HashMap<PaneId, SessionId>,
     /// Panes waiting for a session. A split (or a new tab) asks the server to
@@ -381,6 +387,7 @@ impl PaneShell {
             shown_tabs: HashMap::new(),
             pending_regions: HashMap::from([(workspace_id, tree)]),
             pending_tab_roots: HashMap::new(),
+            restored_active: HashMap::new(),
             sessions: HashMap::new(),
             pending: VecDeque::new(),
             pending_names: HashMap::new(),
@@ -1366,9 +1373,11 @@ impl PaneShell {
         }
         // A restored tree keeps the pane focus it was saved with; its region is
         // the one the strip files the tab under now.
-        let restored = self
-            .take_restored_root(workspace_id, tab)
-            .and_then(|placeholder| self.tabs.remove(&placeholder));
+        let placeholder = self.take_restored_root(workspace_id, tab);
+        let restored = placeholder.and_then(|placeholder| {
+            self.rekey_restored_active(placeholder, tab);
+            self.tabs.remove(&placeholder)
+        });
         let panes = restored.map_or_else(
             || {
                 let tree = self
@@ -1428,6 +1437,27 @@ impl PaneShell {
                 *tab = new;
             }
         }
+        self.rekey_restored_active(old, new);
+    }
+
+    /// Follow a restored active tab from the id its tree was keyed by to the
+    /// one it is keyed by now.
+    fn rekey_restored_active(&mut self, old: SessionId, new: SessionId) {
+        for tab in self.restored_active.values_mut() {
+            if *tab == old {
+                *tab = new;
+            }
+        }
+    }
+
+    /// The tabs a replayed snapshot had active, one per region, for the caller
+    /// to show in the strip now that the replay is over. A tab whose launch
+    /// was refused has no tree and is left out. Empty outside a replay.
+    pub fn take_restored_active_tabs(&mut self) -> Vec<SessionId> {
+        std::mem::take(&mut self.restored_active)
+            .into_values()
+            .filter(|tab| self.tabs.contains_key(tab))
+            .collect()
     }
 
     fn tab_for_pane(&self, pane: PaneId, cx: &App) -> Option<SessionId> {
@@ -1894,11 +1924,14 @@ impl PaneShell {
         let region_ids = rebuilt.layout.workspace_ids_in_order();
         let mut tab_trees = TabTrees::default();
         let mut pending_tab_roots: HashMap<WorkspaceId, VecDeque<SessionId>> = HashMap::new();
+        let mut restored_active = HashMap::new();
         let mut slots = Vec::new();
         for workspace_id in &region_ids {
             let Some(slot) = rebuilt.layout.find_workspace_mut(*workspace_id) else { continue };
             slots.push((*workspace_id, slot.name.clone(), slot.accent_color));
             let active = slot.active_tab;
+            restored_active
+                .extend(slot.tabs.get(active).map(|tab| (*workspace_id, tab.session_id)));
             for (index, tab) in slot.tabs.iter_mut().enumerate() {
                 // The snapshot's session ids are placeholders the replay's own
                 // `CreateSession` answers replace; each tab's tree is keyed by
@@ -1918,6 +1951,7 @@ impl PaneShell {
         self.install_tab_trees(tab_trees);
         self.pending_regions.clear();
         self.pending_tab_roots = pending_tab_roots;
+        self.restored_active = restored_active;
         self.sessions.clear();
         self.pending = rebuilt.launches.iter().map(|launch| launch.pane_id).collect();
         // Every restored pane is named by the launch it waits on, and every
@@ -2009,6 +2043,7 @@ impl PaneShell {
         self.install_tab_trees(tab_trees);
         self.pending_regions.clear();
         self.pending_tab_roots.clear();
+        self.restored_active.clear();
         self.sessions = sessions;
         self.pending.clear();
         self.pending_names.clear();
