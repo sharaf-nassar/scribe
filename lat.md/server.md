@@ -2417,6 +2417,9 @@ is recorded as the restore target before pacer admission, and any already paced,
 shared-window or trailing apply passes through
 [[crates/scribe-server/src/ipc_server.rs#desktop_resize_deferred]] instead of
 reflowing. The restore clears paced state, so nothing newer can be held there.
+A desktop report that finds no controller is applied and drops a restore target
+that is still waiting ([[crates/scribe-server/src/session_control.rs#InputAuthority#defer_desktop_resize]]),
+so a late restore never undoes a newer size.
 [[crates/scribe-server/src/ipc_server/mobile_control.rs#after_control_change]]
 runs after release, expiry, disconnect, reclaim, a desktop's `Hello` and session
 moves; it restores that target with pacing bookkeeping and a repaint push. An
