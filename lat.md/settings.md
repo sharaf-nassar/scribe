@@ -562,6 +562,10 @@ The window's transient interaction state is being moved out of loose fields on `
 
 [[crates/scribe-client/src/settings/window/input_field.rs#InputField]] is one native text input: focus handle, text, the range an input method is composing, and the rejection under the field. The window holds three (the workspace-root path, the shared inline editor, the theme menu's filter) and reaches the active one through [[crates/scribe-client/src/settings/window.rs#SettingsWindow#input_mut]]. All three register with the platform through the one [[crates/scribe-client/src/settings/window.rs#native_input_host]].
 
+[[crates/scribe-client/src/settings/window/choice_menu.rs#ChoiceMenu]] is the one dropdown that can be open: the control it belongs to, the row the keyboard is on, the theme filter, the scroll position, and the preset previewed under the pointer. Its fields are private and it has one `close`, so no path can close the menu partway; the stale preview after Escape was exactly that. Its `dismiss` is one Escape press: filter text, then the menu, then the page search behind it.
+
+Still loose on the window, for a later pass: the inline edit's control and opening value, the listening shortcut row, the color palette, the closed-preset debounce, and the active-input and selection markers.
+
 ### Leaving a page
 
 A page changes in two ways, and both clear the same transient UI through [[crates/scribe-client/src/settings/window.rs#SettingsWindow#show_page]]: the status line, an open choice menu with its filter, highlight and preview, an open color palette, a listening shortcut row, and the shared scroller's offset.
