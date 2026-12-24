@@ -172,6 +172,15 @@ pub struct CurrentConfig {
     /// fresh install: the file has just gone, which is how some editors save
     /// (move the original away, then create the new one).
     file_seen: std::sync::atomic::AtomicBool,
+    /// Held by [`Self::reload`] and [`Self::settle`] from the attempt number
+    /// to the replacement, so the two cannot interleave: without it a second
+    /// look could pass its "still the latest" check, a reload could then
+    /// read and apply the repaired file, and the second look's defaults
+    /// would land on top of it.
+    reading: std::sync::Mutex<()>,
+    /// Held across applying a config to the running server, one apply at a
+    /// time ([`Self::applying`]).
+    applying: tokio::sync::Mutex<()>,
     /// The file this config is loaded from and reloaded from. `None` for a
     /// config that was handed over already built, and when the platform has
     /// no config directory: there is then nothing to re-read.
@@ -255,6 +264,8 @@ impl CurrentConfig {
             applied: RwLock::new(Applied { config: Arc::new(config), fallback_error: None }),
             attempts: std::sync::atomic::AtomicU64::new(0),
             file_seen: std::sync::atomic::AtomicBool::new(false),
+            reading: std::sync::Mutex::new(()),
+            applying: tokio::sync::Mutex::new(()),
             source: None,
         }
     }
@@ -312,6 +323,8 @@ impl CurrentConfig {
                     }),
                     attempts: std::sync::atomic::AtomicU64::new(0),
                     file_seen: std::sync::atomic::AtomicBool::new(false),
+                    reading: std::sync::Mutex::new(()),
+                    applying: tokio::sync::Mutex::new(()),
                     source: None,
                 }
             }
@@ -369,6 +382,7 @@ impl CurrentConfig {
         use std::sync::atomic::Ordering;
 
         let Some(path) = self.source.as_deref() else { return Ok(Reload::NoFile) };
+        let _reading = self.reading.lock().unwrap_or_else(PoisonError::into_inner);
         let attempt = ReloadAttempt(self.attempts.fetch_add(1, Ordering::SeqCst) + 1);
         let loaded = match read_config_text(path) {
             Ok(ConfigText::Written(text)) => {
@@ -386,6 +400,19 @@ impl CurrentConfig {
         self.replace_with(loaded).map(Reload::Applied)
     }
 
+    /// Wait for the right to apply the config to the running server.
+    ///
+    /// A reload replaces the applied config at once, and then has a good
+    /// deal to tell: every session, the workspace manager, the Git watcher,
+    /// the env store. Two of those passes running at once could finish in
+    /// either order, and the older config's last steps could land after the
+    /// newer one's. Whoever applies holds this for the whole pass and
+    /// applies [`Self::get`] as it is once it holds it, so the pass that
+    /// runs last always applies the config that was applied last.
+    pub async fn applying(&self) -> tokio::sync::MutexGuard<'_, ()> {
+        self.applying.lock().await
+    }
+
     /// Finish a reload that found the file empty, a moment later.
     ///
     /// If any reload has been attempted since `attempt`, that one has the
@@ -400,6 +427,7 @@ impl CurrentConfig {
         use std::sync::atomic::Ordering;
 
         let Some(path) = self.source.as_deref() else { return Ok(None) };
+        let _reading = self.reading.lock().unwrap_or_else(PoisonError::into_inner);
         if self.attempts.load(Ordering::SeqCst) != attempt.0 {
             return Ok(None);
         }
@@ -825,6 +853,42 @@ enabled = true
         std::fs::write(dir.config_path(), "[terminal]\nscrollback_lines = 77\n").unwrap();
         assert!(matches!(current.reload(), Ok(Reload::Applied(_))), "the write that follows loads");
         assert!(matches!(current.settle(caught), Ok(None)), "the overtaken look applied something");
+        assert_eq!(current.get().scrollback_lines, 77);
+    }
+
+    /// The second look and a reload each go from "which attempt is this" to
+    /// "replace the config" under one lock, so neither can get in between the
+    /// other's steps. Otherwise the look could find itself still the latest
+    /// and read the empty file, a reload could then read and apply the
+    /// repaired one, and the look's defaults would land on top of it and
+    /// stay. With the lock held here, neither moves; released, each acts.
+    #[test]
+    fn the_second_look_and_a_reload_take_turns_at_the_file() {
+        let (dir, current) = strict_config();
+        let a_moment = std::time::Duration::from_millis(40);
+        let default_depth = ScribeConfig::default().scrollback_lines;
+        std::fs::write(dir.config_path(), "").unwrap();
+        let caught = unsettled(&current);
+
+        std::thread::scope(|scope| {
+            let turn = current.reading.lock().unwrap();
+            let look = scope.spawn(|| drop(current.settle(caught)));
+            std::thread::sleep(a_moment);
+            assert_eq!(current.get().scrollback_lines, 4242, "the look did not wait its turn");
+            drop(turn);
+            look.join().unwrap();
+        });
+        assert_eq!(current.get().scrollback_lines, default_depth);
+
+        std::fs::write(dir.config_path(), "[terminal]\nscrollback_lines = 77\n").unwrap();
+        std::thread::scope(|scope| {
+            let turn = current.reading.lock().unwrap();
+            let reload = scope.spawn(|| drop(current.reload()));
+            std::thread::sleep(a_moment);
+            assert_eq!(current.get().scrollback_lines, default_depth, "the reload did not wait");
+            drop(turn);
+            reload.join().unwrap();
+        });
         assert_eq!(current.get().scrollback_lines, 77);
     }
 
