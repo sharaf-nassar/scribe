@@ -92,6 +92,12 @@ pub(super) async fn focus_reporting(handles: &LegacyInputHandles) -> bool {
     handles.term.lock().await.mode().contains(alacritty_terminal::term::TermMode::FOCUS_IN_OUT)
 }
 
+/// Whether the session's program asked for every motion of the pointer
+/// (DECSET 1003), the only mode that reports it with no button down.
+async fn tracks_all_motion(handles: &LegacyInputHandles) -> bool {
+    handles.term.lock().await.mode().contains(alacritty_terminal::term::TermMode::MOUSE_MOTION)
+}
+
 /// The bytes `data` becomes for the program as it is now. Empty means there
 /// is nothing to write.
 async fn encode<'a>(handles: &LegacyInputHandles, data: LegacyInputData<'a>) -> Cow<'a, [u8]> {
@@ -140,10 +146,11 @@ fn is_pointer_motion(input: &[u8]) -> bool {
 }
 
 /// Split a leading mouse press-or-motion report off `input`, as its button code
-/// and what follows it.
+/// and what follows it. A legacy coordinate counts from 1 on top of 32, so a
+/// smaller byte is no coordinate and the input no report.
 fn mouse_report(input: &[u8]) -> Option<(u32, &[u8])> {
     let body = input.strip_prefix(b"\x1b[")?;
-    if let [b'M', code, _, _, after @ ..] = body {
+    if let [b'M', code, 33..=u8::MAX, 33..=u8::MAX, after @ ..] = body {
         return Some((u32::from(code.checked_sub(32)?), after));
     }
     let body = body.strip_prefix(b"<")?;
@@ -198,11 +205,8 @@ async fn transact<P>(
     entitled: impl Future<Output = bool>,
     mut permit: impl FnMut(&mut Context<'_>) -> Poll<Option<P>>,
 ) -> io::Result<()> {
-    let typing = match data {
-        LegacyInputData::Key(bytes) => !is_pointer_motion(bytes),
-        LegacyInputData::Paste(_) => true,
-        LegacyInputData::Focus(_) => false,
-    };
+    let focus = matches!(data, LegacyInputData::Focus(_));
+    let key = matches!(data, LegacyInputData::Key(_));
     let handoff = Arc::clone(&handles.handoff).lock_owned().await;
     let mut writer = Arc::clone(&handles.writer).lock_owned().await;
     let bytes = encode(handles, data).await;
@@ -210,6 +214,11 @@ async fn transact<P>(
     if !entitled.await {
         return Ok(());
     }
+    // The same bytes sent to a program that asked for no motion are nobody's
+    // pointer. The mode is read where a paste's is, and only for a key frame
+    // that has the shape, so ordinary typing never waits for the `Term`.
+    let moving = key && is_pointer_motion(&bytes) && tracks_all_motion(handles).await;
+    let typing = !focus && !moving;
     // Ask again even after EAGAIN. The permit is held only for the
     // nonblocking poll, never while waiting for the PTY to become writable.
     let started = std::future::poll_fn(|cx| {
@@ -271,13 +280,13 @@ mod tests {
             b"\x1b[<63;10;4M",
             b"\x1b[<35;10;4M\x1b[<35;11;4M",
             b"\x1b[MC+%",
-            // The three bytes may look like the next report's first.
-            b"\x1b[MC\x1b[\x1b[<35;1;1M",
+            // Coordinates that look like the start of something else.
+            b"\x1b[MC[<\x1b[<35;1;1M",
         ];
         for motion in motions {
             assert!(is_pointer_motion(motion), "{motion:?} marked the typist");
         }
-        let used: [&[u8]; 15] = [
+        let used: [&[u8]; 18] = [
             b"",
             b"x",
             b"\x1b[A",
@@ -296,6 +305,9 @@ mod tests {
             b"\x1b[<35;10;4M\x1b[<0;10;4M",
             // Not a report.
             b"\x1b[<35;10M",
+            b"\x1b[MCa\r",
+            b"\x1b[MC\ra",
+            b"\x1b[MC a",
         ];
         for input in used {
             assert!(!is_pointer_motion(input), "{input:?} did not mark the typist");
