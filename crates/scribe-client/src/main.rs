@@ -234,7 +234,7 @@ use crate::{
         SnapshotSources, WorkspaceInfo, WorkspaceInfoOutcome,
     },
     remote_connection::LinkEnd,
-    session_focus::{AttachIntent, SessionFocus},
+    session_focus::{AttachIntent, SessionFocus, Settled},
     session_lifecycle::{JumpDirection, PromptMarks},
     sync_frames::present_next_burst,
     terminal::{
@@ -9087,20 +9087,20 @@ impl TerminalView {
         // adoption pass immediately below.
         let shell_focus =
             self.shell.focused_session(cx).filter(|session_id| live.contains(session_id));
-        let active = self.shared.focus.settle(|current| {
+        let settled = self.shared.focus.settle(|current| {
             active_session_after_pane_reconcile(
                 current,
                 current.is_some_and(|session_id| live.contains(&session_id)),
                 shell_focus,
             )
         });
-        // A replay queues every pane and `active` is the newest `SessionCreated`.
-        // Let `fill_pending_panes` pair the FIFO launches and panes instead.
-        if let Some(session_id) = tab_adoption_candidate(
-            self.restore.is_replaying(),
-            active,
-            &self.shell.assigned_sessions(),
-        ) {
+        // A replay queues every pane and the focused session is the newest
+        // `SessionCreated`. Let `fill_pending_panes` pair the FIFO launches and
+        // panes instead.
+        let replaying = self.restore.is_replaying();
+        if let Some(session_id) =
+            tab_adoption_candidate(replaying, settled.focused, &self.shell.assigned_sessions())
+        {
             changed |= self.adopt_unplaced_session(session_id, cx);
         }
         if let Ok(tabs) = self.shared.tabs.lock() {
@@ -9108,10 +9108,59 @@ impl TerminalView {
         }
         changed |= self.fill_empty_region_panes(cx);
         changed |= self.fill_pending_panes(cx);
+        changed |= self.align_focus_with_layout(settled, replaying, &live, cx);
         if changed {
             self.publish_pane_sizes(cx);
             self.report_workspace_tree(cx);
         }
+    }
+
+    /// Bring the focused session and the window's pane focus back together
+    /// once the layout has settled, reporting whether pane focus moved.
+    ///
+    /// The reader names the session it attached; where that session sits, and
+    /// which pane of its tab has focus, only the layout knows. So when the
+    /// focused session is on screen in a pane the window does not focus:
+    ///
+    /// - If the reader asked for it in this pass and it sits in another
+    ///   region, the attach is a focus move like a tab switch, and that region
+    ///   takes the window's focus. A tab the user opened in a region they
+    ///   were not in used to take the keyboard and leave the focus ring behind.
+    /// - Otherwise the layout decides and the keyboard follows it: a tab that
+    ///   takes over after an exit is typed into in the pane it last focused,
+    ///   and a replayed window in the pane its snapshot focused. A replay
+    ///   never moves region focus, since its answers arrive in launch order.
+    ///
+    /// A focused session that sits in another region without the reader
+    /// having just asked for it is left alone: a workspace split focuses the
+    /// region it opens while that region still waits for its seed session.
+    fn align_focus_with_layout(
+        &mut self,
+        settled: Settled,
+        replaying: bool,
+        live: &HashSet<SessionId>,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let Some(session_id) = settled.focused else { return false };
+        if self.shell.focused_session(cx) == Some(session_id) {
+            return false;
+        }
+        let Some((workspace_id, _)) = self.shell.pane_for_session(session_id, cx) else {
+            return false;
+        };
+        let elsewhere = !replaying && workspace_id != self.shell.focused_workspace_id(cx);
+        if elsewhere {
+            let attached_now = settled.shown == Some(session_id);
+            let Some(pane) = self.shell.region_focused_pane(workspace_id).filter(|_| attached_now)
+            else {
+                return false;
+            };
+            self.shell.focus_pane(workspace_id, pane, cx);
+        }
+        if let Some(laid_out) = self.shell.focused_session(cx).filter(|id| live.contains(id)) {
+            self.shared.focus.follow_layout(laid_out);
+        }
+        elsewhere
     }
 
     /// Give a session that has no pane anywhere the pane it belongs in,
@@ -24288,6 +24337,115 @@ mod tests {
             assert_eq!(ime.placement.map(|cursor| cursor.col), Some(3));
             assert_eq!(view.pane_frame(shown).map(|live| live.cursor.col), Some(0));
         });
+    }
+
+    /// A tab this window opens in a region the user is not in (a project
+    /// folder picked for that region) is a focus move: the window's pane focus
+    /// goes with the keyboard instead of staying behind on the old region.
+    #[gpui::test]
+    fn a_tab_opened_in_another_region_takes_the_pane_focus_with_the_keyboard(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let mut rig = TwoRegionFocus::new(cx);
+        let region = rig.exchange.workspace;
+        with_view(rig.window, cx, |view, _| {
+            assert!(view.create_tab(Some(region), SessionLaunchValues::default(), None, None));
+        });
+        let ids = drain_create_launch_ids(&mut rig.exchange.backend);
+        let [launch] = ids.as_slice() else { panic!("expected one create, got {ids:?}") };
+        let created = rig.runtime.block_on(rig.exchange.answer(Some(launch)));
+
+        assert_eq!(rig.settle(cx), (Some(created), Some(created)));
+        let focused_region =
+            with_view(rig.window, cx, |view, cx| view.shell.focused_workspace_id(cx));
+        assert_eq!(focused_region, region, "the focus ring stayed on the other region");
+        assert_eq!(rig.settle(cx), (Some(created), Some(created)), "and it stays there");
+    }
+
+    /// A workspace split focuses the region it opens while that region still
+    /// waits for its seed session. The session typed into until then sits in
+    /// the old region, and that must not pull the pane focus back.
+    #[gpui::test]
+    fn a_workspace_split_keeps_the_focus_on_the_region_it_opened(cx: &mut gpui::TestAppContext) {
+        let (_exchange, window) = two_region_window(SplitDirection::Horizontal, cx);
+        let (typed_into, opened, focused_region) = with_view(window, cx, |view, cx| {
+            let opened = view.shell.focused_workspace_id(cx);
+            view.reconcile_panes(cx);
+            view.reconcile_panes(cx);
+            (view.focused_session(), opened, view.shell.focused_workspace_id(cx))
+        });
+        assert!(typed_into.is_some(), "the old region's session keeps the keyboard meanwhile");
+        assert_eq!(focused_region, opened);
+    }
+
+    /// When the shown tab of the focused region exits, the reader attaches the
+    /// tab that takes its place. That tab remembers which of its panes had
+    /// focus, and the keyboard goes to that pane, not to the tab's first one.
+    #[gpui::test]
+    fn an_exit_refocus_types_into_the_pane_the_tab_last_focused(cx: &mut gpui::TestAppContext) {
+        let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        let mut exchange = CreateExchange::new();
+        let (root, region) = (SessionId::new(), exchange.workspace);
+        let tab = TabEntry::new(root, region, "bash".into());
+        exchange.ctx.shared.tabs.lock().unwrap().insert_active(tab);
+        exchange.ctx.shared.focus.post(AttachIntent::Show(root));
+        let window = suspend_test_window(cx, &exchange.backend);
+        with_view(window, cx, |view, cx| {
+            view.sync_tabs(cx);
+            view.reconcile_panes(cx);
+            assert!(view.split_pane(SplitDirection::Horizontal, None, cx));
+        });
+        let answer = |asked: &mut CreateExchange| {
+            let ids = drain_create_launch_ids(&mut asked.backend);
+            let [launch] = ids.as_slice() else { panic!("expected one create, got {ids:?}") };
+            runtime.block_on(asked.answer(Some(launch)))
+        };
+        let child = answer(&mut exchange);
+        with_view(window, cx, |view, cx| {
+            view.reconcile_panes(cx);
+            assert_eq!(view.shell.focused_session(cx), Some(child), "the split has focus");
+            assert!(view.create_tab(Some(region), SessionLaunchValues::default(), None, None));
+        });
+        let second = answer(&mut exchange);
+        with_view(window, cx, |view, cx| {
+            view.reconcile_panes(cx);
+            assert_eq!(view.focused_session(), Some(second));
+        });
+
+        let attached = exchange.ctx.shared.focus.current();
+        let exit =
+            ServerMessage::SessionExited { session_id: second, exit_code: Some(0), signal: None };
+        runtime
+            .block_on(dispatch_server_message(
+                exit,
+                &exchange.ctx,
+                &mut exchange.registry,
+                attached,
+                false,
+            ))
+            .unwrap();
+        assert_eq!(exchange.ctx.shared.focus.current(), Some(root), "the reader attaches the tab");
+        let settled = with_view(window, cx, |view, cx| {
+            view.reconcile_panes(cx);
+            (view.focused_session(), view.shell.focused_session(cx))
+        });
+        assert_eq!(settled, (Some(child), Some(child)));
+    }
+
+    /// A replay's answers arrive in launch order and each is attached as it
+    /// comes, so the newest one is not the pane the snapshot had focused. Once
+    /// the panes are filled the keyboard is where the restored layout puts it.
+    #[gpui::test]
+    fn a_replayed_split_types_into_the_pane_the_snapshot_focused(cx: &mut gpui::TestAppContext) {
+        let mut rig = ReplayRig::replaying(cx, &[&["root", "split"]]);
+        let root = rig.answer("root");
+        let split = rig.answer("split");
+        assert_eq!(rig.exchange.ctx.shared.focus.current(), Some(split), "the newest answer");
+        let (typed_into, focused_pane, replaying) = rig.settled(cx, |view, cx| {
+            (view.focused_session(), view.shell.focused_session(cx), view.restore.replaying)
+        });
+        assert!(!replaying);
+        assert_eq!((typed_into, focused_pane), (Some(root), Some(root)));
     }
 
     /// No server flow sends a `SessionCreated` this window cannot pair with
