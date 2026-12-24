@@ -788,17 +788,77 @@ pid_has_exited() {
     ! kill -0 "$1" 2>/dev/null || pid_is_zombie "$1"
 }
 
+# client_pid_is_ours TOKEN
+# Whether TOKEN names a running client of this package that belongs to the
+# user being upgraded: decimal digits only, above 1, a process owned by
+# TARGET_UID whose executable is this package's client (the kernel appends
+# " (deleted)" once dpkg has replaced the file). This is the rule
+# scan_server_process_records applies to servers.
+#
+# The tokens come from `upgrade-client-pids`, which preinst leaves in the
+# user's own runtime directory. Anything the user runs can rewrite it before
+# this script reads it, and `kill -9 -1` as root ends every process on the
+# machine, so nothing from that file is signalled on its own say-so.
+client_pid_is_ours() {
+    local pid="$1" owner="" exe=""
+
+    [[ "$pid" =~ ^[0-9]{1,10}$ ]] || return 1
+    [ "$pid" -gt 1 ] || return 1
+    owner="$(stat -c '%u' "/proc/$pid" 2>/dev/null || true)"
+    [ -n "$owner" ] && [ "$owner" = "$TARGET_UID" ] || return 1
+    exe="$(readlink "/proc/$pid/exe" 2>/dev/null || true)"
+    case "$exe" in
+        "$CLIENT_BIN_PATH"|"$CLIENT_BIN_PATH (deleted)")
+            return 0
+            ;;
+    esac
+    return 1
+}
+
+# select_client_pids TOKEN...
+# Sets CLIENT_PIDS_TO_STOP to the tokens that pass client_pid_is_ours. A
+# number whose process is already gone is dropped quietly; anything else that
+# fails is named, because it means the recorded list was tampered with or a
+# PID was reused.
+select_client_pids() {
+    local token=""
+
+    CLIENT_PIDS_TO_STOP=()
+    for token in "$@"; do
+        [ -n "$token" ] || continue
+        if client_pid_is_ours "$token"; then
+            CLIENT_PIDS_TO_STOP+=("$token")
+        elif [[ "$token" =~ ^[0-9]{1,10}$ ]] && \
+            { [ ! -e "/proc/$token" ] || pid_is_zombie "$token"; }; then
+            :
+        else
+            printf '  ⚠ Not signalling %q from the recorded client list: it is not a running %s of this user.\n' \
+                "$token" "${CLIENT_BIN_NAME:-client}"
+        fi
+    done
+}
+
+# signal_client_pids SIGNAL PID...
+# Signals as the user being upgraded, never as root: even a PID that passed
+# select_client_pids could have exited and been reused in between, and the
+# user's own privileges cannot reach anyone else's process.
+signal_client_pids() {
+    local signal="$1"
+    shift
+
+    [ "$#" -gt 0 ] || return 0
+    run_user_command kill -s "$signal" "$@" 2>/dev/null || true
+}
+
 stop_client_processes() {
     local pid="" attempts="$CLIENT_STOP_WAIT_ATTEMPTS"
     local -a remaining=() survivors=()
 
-    save_remote_window_env "$@"
+    select_client_pids "$@"
+    remaining=("${CLIENT_PIDS_TO_STOP[@]}")
 
-    for pid in "$@"; do
-        [ -n "$pid" ] || continue
-        kill "$pid" 2>/dev/null || true
-        remaining+=("$pid")
-    done
+    save_remote_window_env "${remaining[@]}"
+    signal_client_pids TERM "${remaining[@]}"
 
     # One window for all of them. Every client was signalled at the same
     # moment, so each has had the whole ten seconds when it ends; waiting it
@@ -816,9 +876,7 @@ stop_client_processes() {
     done
 
     if [ "${#remaining[@]}" -gt 0 ]; then
-        for pid in "${remaining[@]}"; do
-            kill -9 "$pid" 2>/dev/null || true
-        done
+        signal_client_pids KILL "${remaining[@]}"
         sleep 0.2
 
         for pid in "${remaining[@]}"; do
@@ -973,6 +1031,29 @@ spawn_upgrade_server() {
         echo "  New server has taken over the terminal sessions; waiting for it to restore them..."
     fi
     wait_for_upgrade_ready "$HOT_RELOAD_RESTORE_TIMEOUT_SECS"
+}
+
+# read_recorded_client_pids FILE
+# Sets CLIENT_PIDS to the PIDs preinst recorded, as space-separated decimal
+# numbers. The file lives in the user's runtime directory, so it is read as
+# data and never trusted: a symlink or anything but a regular file is ignored,
+# only its first line is read, nothing in it is expanded, and every token that
+# is not a short run of digits is dropped. A number is kept even when its
+# process has exited: after a cold restart the clients are already gone and
+# the list is what says one has to be launched again. What may be signalled
+# is decided separately, by select_client_pids.
+read_recorded_client_pids() {
+    local file="$1" token=""
+    local -a tokens=() numbers=()
+
+    CLIENT_PIDS=""
+    [ -f "$file" ] && [ ! -L "$file" ] || return 0
+    { read -r -a tokens < "$file"; } 2>/dev/null || true
+    for token in "${tokens[@]}"; do
+        [[ "$token" =~ ^[0-9]{1,10}$ ]] || continue
+        numbers+=("$token")
+    done
+    CLIENT_PIDS="${numbers[*]}"
 }
 
 cleanup_upgrade_state() {
@@ -1147,7 +1228,7 @@ upgrade_running_server() {
 
     # Relaunch client only if the binary changed.
     CLIENT_PIDS_FILE="${STATE_DIR}/upgrade-client-pids"
-    CLIENT_PIDS=$(cat "${CLIENT_PIDS_FILE}" 2>/dev/null || true)
+    read_recorded_client_pids "$CLIENT_PIDS_FILE"
     if [ "$SERVER_STILL_RESTORING" = "1" ] && [ -n "$CLIENT_PIDS" ]; then
         echo "  Skipping client relaunch until the server finishes restoring sessions."
     elif [ "$SERVER_RESTART_DEFERRED" = "1" ] && [ -n "$CLIENT_PIDS" ]; then

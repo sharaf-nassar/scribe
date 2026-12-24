@@ -26,6 +26,15 @@ fi
 eval "$(awk '/^SERVER_RUNTIME_GENERATION="\$\(compute_server_runtime_generation\)"$/{exit} {print}' "$postinst")"
 set +e  # postinst sets -e; tests need to inspect non-zero return codes
 
+# `configure` derives these from the invoking user; the fixtures are this one.
+PRIVILEGED_USER_UID=""
+TARGET_UID="$(id -u)"
+# Stand-in clients are `sleep` or `bash` processes, and postinst only signals
+# a PID whose executable is the package's client: point it at the stand-in.
+client_fixture_is() {
+    CLIENT_BIN_PATH="$(readlink "/proc/$1/exe")"
+}
+
 failures=0
 LAUNCHER_PIDS=()
 
@@ -76,13 +85,14 @@ time.sleep(60)
 }
 
 # wait_for_exec PID
-# A fork that has not exec'd yet still shows this shell as its executable and
-# this shell's environment. Tests that read /proc/PID/exe or /proc/PID/environ
-# wait for the program they started to actually be the one running.
+# A fork that has not exec'd yet still shows this shell's executable, command
+# line and environment. Tests that read /proc/PID/exe or /proc/PID/environ
+# wait for the program they started to actually be the one running. The
+# command line is what is compared, because a `bash -c` stand-in keeps this
+# shell's executable.
 wait_for_exec() {
     local tries=0
-    while [ "$(readlink "/proc/$1/exe" 2>/dev/null)" = "$(readlink "/proc/$$/exe")" ] && \
-          [ "$tries" -lt 200 ]; do
+    while cmp -s "/proc/$1/cmdline" "/proc/$$/cmdline" 2>/dev/null && [ "$tries" -lt 200 ]; do
         sleep 0.05
         tries=$((tries + 1))
     done
@@ -129,6 +139,7 @@ while [ "$(readlink "/proc/$remote_pid/exe" 2>/dev/null)" != "$(readlink "/proc/
       [ "$(readlink "/proc/$local_pid/exe")" = "$(readlink "/proc/$$/exe")" ]; do
     sleep 0.05
 done
+client_fixture_is "$local_pid"
 stop_client_processes "$remote_pid" "$local_pid" >/dev/null 2>&1
 wait "$remote_pid" "$local_pid" 2>/dev/null || true
 reopen_record="$(sort "$reopen_fixture/remote-reopen/$remote_pid" 2>/dev/null)"
@@ -155,6 +166,7 @@ bash -c 'trap "sleep 2; : > \"$1\"; exit 0" TERM; while :; do sleep 0.1; done' \
 flushing_pid=$!
 wait_for_exec "$flushing_pid"
 sleep 0.3  # let it install the trap
+client_fixture_is "$flushing_pid"
 if ! stop_client_processes "$flushing_pid" >/dev/null 2>&1; then
     echo "FAIL: stop_client_processes gave up on a client that was flushing its state"
     failures=$((failures + 1))
@@ -220,6 +232,77 @@ else
     echo "PASS: stop_client_processes spends one stop window on all clients together"
 fi
 CLIENT_STOP_WAIT_ATTEMPTS="$saved_stop_attempts"
+
+# ── Root signals nothing on the say-so of a user-writable file ───────────
+# preinst leaves the client PIDs in the user's own runtime directory. A
+# process of that user can rewrite the file before postinst reads it, and
+# `-1` there used to make root run `kill -9 -1`. Every token is checked
+# against /proc first: digits only, above 1, owned by the user, running this
+# package's client. `kill` is wrapped here so the test sees every signal the
+# script would send, including the ones it must not.
+signals_sent="$stop_fixture/signals"
+: > "$signals_sent"
+sleep 60 &
+bystander_pid=$!
+wait_for_exec "$bystander_pid"
+bash -c 'while :; do sleep 0.1; done' &
+genuine_pid=$!
+wait_for_exec "$genuine_pid"
+client_fixture_is "$genuine_pid"
+kill() {
+    local arg=""
+    printf '%s\n' "$*" >> "$signals_sent"
+    # Record everything, forward only what is safe to really send: a
+    # regression here must fail this case, not signal every process there is.
+    for arg in "$@"; do
+        case "$arg" in
+            -0|-s|TERM|KILL) continue ;;
+        esac
+        [[ "$arg" =~ ^[0-9]+$ ]] && [ "$arg" -gt 1 ] || return 1
+    done
+    builtin kill "$@"
+}
+CLIENT_STOP_WAIT_ATTEMPTS=5
+tamper_output="$(stop_client_processes -1 1 0 -9 '$(id)' '12;34' 99999999999 "$bystander_pid" "$genuine_pid" 2>&1)"
+tamper_status=$?
+unset -f kill
+CLIENT_STOP_WAIT_ATTEMPTS="$saved_stop_attempts"
+signalled_tokens="$(grep -v '^-0 ' "$signals_sent" | sed -E 's/^-s [A-Z]+ //' | tr ' ' '\n' | sort -u | tr '\n' ' ')"
+if [ "$tamper_status" -ne 0 ] || [ "$signalled_tokens" != "$genuine_pid " ]; then
+    echo "FAIL: tampered client list made postinst signal '${signalled_tokens}' instead of only the real client ${genuine_pid}"
+    failures=$((failures + 1))
+elif ! builtin kill -0 "$bystander_pid" 2>/dev/null; then
+    echo "FAIL: postinst signalled a process of the user that is not this package's client"
+    failures=$((failures + 1))
+elif builtin kill -0 "$genuine_pid" 2>/dev/null && ! pid_is_zombie "$genuine_pid"; then
+    echo "FAIL: postinst did not stop the real client among the tampered entries"
+    failures=$((failures + 1))
+elif [ "$(grep -c 'Not signalling' <<< "$tamper_output")" -ne 7 ]; then
+    # 0 names no process at all and is dropped like any PID that has exited.
+    echo "FAIL: postinst did not name each of the 7 rejected client-list entries"
+    sed 's/^/    | /' <<< "$tamper_output"
+    failures=$((failures + 1))
+else
+    echo "PASS: stop_client_processes signals only this user's running client, whatever the list says"
+fi
+builtin kill "$bystander_pid" 2>/dev/null
+wait "$bystander_pid" "$genuine_pid" 2>/dev/null
+
+# The list itself is read as data: first line only, digits only, no symlink.
+printf '%s\n%s\n' "-1 12ab 4242 \$(id) * 77" "9999" > "$stop_fixture/upgrade-client-pids"
+read_recorded_client_pids "$stop_fixture/upgrade-client-pids"
+recorded_plain="$CLIENT_PIDS"
+printf '4242\n' > "$stop_fixture/elsewhere"
+ln -s "$stop_fixture/elsewhere" "$stop_fixture/linked-pids"
+read_recorded_client_pids "$stop_fixture/linked-pids"
+recorded_linked="$CLIENT_PIDS"
+read_recorded_client_pids "$stop_fixture/missing"
+if [ "$recorded_plain" != "4242 77" ] || [ -n "$recorded_linked" ] || [ -n "$CLIENT_PIDS" ]; then
+    echo "FAIL: recorded client list read as '${recorded_plain}' / '${recorded_linked}' / '${CLIENT_PIDS}'"
+    failures=$((failures + 1))
+else
+    echo "PASS: the recorded client list keeps only numbers and is not read through a symlink"
+fi
 rm -rf "$stop_fixture"
 unset STATE_DIR
 

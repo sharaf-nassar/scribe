@@ -2382,7 +2382,12 @@ checks zombie client exits, that stopping a remote window records exactly the
 lines of `tests/install/fixtures/remote-reopen-record` (the fixture the
 client's own reopen test reads) while a local client leaves no record, that a
 client taking two seconds to flush after SIGTERM is allowed to finish while one
-that ignores SIGTERM is ended by SIGKILL, the order of `cold_restart_server`'s
+that ignores SIGTERM is ended by SIGKILL, that three such clients cost one
+stop window rather than three, that a client list rewritten to `-1`, `1`,
+shell syntax, an oversized number and another process of the same user gets
+only the real client signalled (with `kill` wrapped so the case sees every
+signal and forwards none that would be dangerous), that the list is read as
+numbers from a regular file only, the order of `cold_restart_server`'s
 steps against stubbed `systemctl`, `pkill` and `pgrep`, and the Vulkan-less upgrade guard: a failed probe
 restores the preinst stash, leaves a running session alive, emits a warning,
 and disables relaunch. A stubborn predecessor fixture records the real PID,
