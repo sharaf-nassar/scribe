@@ -5709,6 +5709,8 @@ fn resolve_window_detach(
     if is_owner {
         let released_controller =
             shares.get(&window_id).and_then(|s| s.controller_identity().cloned());
+        // Remote participants only, for the reason given where a mode change
+        // detaches them: a local joiner is not told and keeps its sinks.
         let owner_close_remotes = shares
             .get(&window_id)
             .filter(|s| !matches!(s.mode, scribe_config::SharingMode::SingleController))
@@ -10662,6 +10664,17 @@ fn apply_mode_change_to_share(
         }
         scribe_config::SharingMode::SingleController => {
             // Detach every remote participant; the owner retains sole control.
+            //
+            // Remote only, as spec 015 FR-017 has it ("switching to Single
+            // controller detaches remote participants with an explicit
+            // notice"). A second client of the owning machine that joined
+            // the share (`Hello.join_window`) is the same user on the local
+            // socket, not a peer: it stays in the share and keeps the sinks
+            // it has, so it goes on showing what it was showing. It is not
+            // the controller, so it cannot type, and the attach gate gives
+            // it no new sink. The visual E2E rig depends on this: its
+            // rendering client is such a joiner, and scripts rewrite
+            // `config.toml` under it.
             let remotes: Vec<ParticipantId> = share
                 .participants
                 .iter()
