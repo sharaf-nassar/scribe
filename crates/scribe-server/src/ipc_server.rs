@@ -7960,8 +7960,16 @@ async fn cleanup_rehomed_routes<'a>(
         }
         // The per-session persist scheduler captured the old window
         // coordinates at spawn; dropping it re-binds the next delta to the
-        // committed coordinates (baseline + working delta are kept).
-        server.env_store.drop_scheduler(session_id).await;
+        // committed coordinates (baseline + working delta are kept). The env
+        // store is told where the session went, so a write still in flight
+        // for the old window knows whether the session is back there when it
+        // lands.
+        let home =
+            server.live_sessions.read().await.get(&session_id).map(|live| live.env_window_id);
+        match home {
+            Some(window) => server.env_store.rehome_session(session_id, window).await,
+            None => server.env_store.drop_scheduler(session_id).await,
+        }
     }
 
     // The staged copies are now the authoritative envelopes; the old
