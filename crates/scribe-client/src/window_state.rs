@@ -49,6 +49,10 @@ pub enum StateError {
     /// TOML serialization failure.
     #[error("TOML serialize error: {0}")]
     Serialize(#[from] toml::ser::Error),
+    /// Another window still held the restore index when the wait ran out.
+    /// Nothing was written; the caller may try again.
+    #[error("the restore index is in use by another window")]
+    LockBusy,
 }
 
 /// How a window was last displayed.

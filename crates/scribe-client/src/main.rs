@@ -113,7 +113,7 @@ use scribe_client::restore_replay::{
     grid_for_rect, prepare_replay, round_positive_f32_to_u16,
 };
 use scribe_client::restore_state::{
-    AiResumeMode, LaunchBinding, LaunchKind, RestoreStore, WindowRestoreState,
+    AiResumeMode, IndexWait, LaunchBinding, LaunchKind, RestoreStore, WindowRestoreState,
 };
 use scribe_client::scrollbar::{
     ScrollbarDrag, ScrollbarHandle, ScrollbarLayout, ScrollbarStyle, hit_test_scrollbar,
@@ -7629,8 +7629,13 @@ impl TerminalView {
             &SnapshotSources { tabs: &tabs, bindings: &self.restore.bindings, prompts: &prompts },
             cx,
         );
+        // A debounced flush is on the UI thread and is tried again, so it
+        // gives the index up almost at once when another window has it. The
+        // flush at quit is the last one, and waits.
+        let wait =
+            if self.process_shutdown_finished { IndexWait::Patient } else { IndexWait::Brief };
         if !snapshot.is_replayable() {
-            self.forget_restore_entry(window_id);
+            self.forget_restore_entry(window_id, wait);
             return;
         }
         // The per-window file is written before the index entry, so a failed
@@ -7639,8 +7644,15 @@ impl TerminalView {
             tracing::warn!(%error, "failed to persist the cold-restart snapshot");
             return;
         }
-        if let Err(error) = self.restore.store.upsert_index(window_id) {
-            tracing::warn!(%error, "failed to update the restore index");
+        match self.restore.store.upsert_index(window_id, wait) {
+            Ok(()) => {}
+            Err(scribe_client::window_state::StateError::LockBusy) => {
+                // Still stale, then: the next debounce writes it. The claimed
+                // snapshot is not retired until this window is in the index.
+                self.restore.mark_layout_dirty();
+                return;
+            }
+            Err(error) => tracing::warn!(%error, "failed to update the restore index"),
         }
         // Only now that a replacement snapshot is durably on disk may the
         // claimed pre-restart snapshot be retired; until this point it stayed
@@ -7649,7 +7661,7 @@ impl TerminalView {
             && claimed != window_id
         {
             tracing::info!(%claimed, "fresh snapshot written; retiring the claimed snapshot");
-            if let Err(error) = self.restore.store.remove_from_index(claimed) {
+            if let Err(error) = self.restore.store.remove_from_index(claimed, wait) {
                 tracing::warn!(%error, "failed to drop the claimed snapshot from the index");
             }
             self.restore.store.remove_window(claimed);
@@ -7657,8 +7669,8 @@ impl TerminalView {
     }
 
     /// Drop this window's snapshot and index entry.
-    fn forget_restore_entry(&self, window_id: WindowId) {
-        if let Err(error) = self.restore.store.remove_from_index(window_id) {
+    fn forget_restore_entry(&self, window_id: WindowId, wait: IndexWait) {
+        if let Err(error) = self.restore.store.remove_from_index(window_id, wait) {
             tracing::warn!(%error, "failed to remove the window from the restore index");
         }
         self.restore.store.remove_window(window_id);
@@ -7677,10 +7689,10 @@ impl TerminalView {
         // A deliberate exit also retires the claimed pre-restart snapshot:
         // the user is saying none of these panes should come back.
         if let Some(claimed) = self.restore.claimed_window.take() {
-            self.forget_restore_entry(claimed);
+            self.forget_restore_entry(claimed, IndexWait::Patient);
         }
         let Some(window_id) = self.restore.window_id else { return };
-        self.forget_restore_entry(window_id);
+        self.forget_restore_entry(window_id, IndexWait::Patient);
         if drop_geometry {
             self.restore.registry.remove(window_id);
         }
