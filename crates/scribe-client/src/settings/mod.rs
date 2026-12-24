@@ -18,6 +18,7 @@
 //! already honours, so the two never race on `config.toml`.
 
 pub mod apply;
+mod fields;
 mod mobile_app;
 pub mod model;
 mod release_notes;
