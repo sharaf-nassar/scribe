@@ -14026,7 +14026,9 @@ fn take_matching_pending_prompt(
         return None;
     }
     if !is_clipboard_addressee(&pending.addressee, from) {
-        warn!(
+        // Not a warning: any connection attached to the session can send
+        // these in a loop, and a warning each would be a log it controls.
+        debug!(
             session_id = %state.session_id,
             ?request_id,
             "ClipboardPromptResponse from a connection the prompt was not sent to — ignoring",
@@ -14144,7 +14146,9 @@ async fn handle_clipboard_bridge_read_reply(
     // the connection that was asked for it may supply it. The read stays
     // pending for that connection's own reply.
     if !is_clipboard_addressee(&pending.addressee, from) {
-        warn!(
+        // Not a warning: any connection attached to the session can send
+        // these in a loop, and a warning each would be a log it controls.
+        debug!(
             session_id = %state.session_id,
             ?request_id,
             "ClipboardBridgeReadReply from a connection the read was not sent to — ignoring",
