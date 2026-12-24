@@ -1434,6 +1434,23 @@ async fn attached_snapshot(attached_ids: &AttachedSessionIds) -> HashSet<Session
     attached_ids.lock().await.clone()
 }
 
+/// Mark `writer`'s connection attached to each of `session_ids`, the last step
+/// of a completed attach or create ([`AttachedSinks::admit`]). A session that
+/// has left the registry, or whose sink another connection's attach replaced
+/// while this one finished, is skipped.
+async fn admit_attached_sessions(
+    live_sessions: &LiveSessionRegistry,
+    session_ids: impl IntoIterator<Item = SessionId>,
+    writer: &SharedWriter,
+) {
+    let sessions = live_sessions.read().await;
+    for session_id in session_ids {
+        if let Some(session) = sessions.get(&session_id) {
+            lock_sinks(&session.handles.client_writer).admit(writer);
+        }
+    }
+}
+
 async fn clear_session_attachment(attachment: &SessionAttachment) {
     *attachment.lock().await = None;
 }
@@ -7831,6 +7848,11 @@ fn sever_moved_session_routes<'a>(
         for (writer, _, _) in viewers {
             sinks.detach(writer);
         }
+        // A sink that is left belongs to no participant of either window: a
+        // connection a takeover displaced, which the new controller never
+        // attached over. It keeps its output, as before, and loses the
+        // attachment with everyone else's.
+        sinks.revoke_all();
     }
     lock_resize_pacer(&session.resize_pacer).discard_pending();
 }
@@ -8155,6 +8177,7 @@ async fn handle_create_session(
     // text-only forever and no application running in it is ever answered.
     let _ = admit_image_capable_sessions(vec![session_id], Vec::new(), context).await;
     attached_insert(context.attached_ids, session_id).await;
+    admit_attached_sessions(&context.server.live_sessions, [session_id], context.writer).await;
     if seeded_recovery || seeded_notice {
         // A fresh session streams from byte zero, so the seeded content needs
         // one full replay to reach the client; the drain task sends it after
@@ -9193,11 +9216,7 @@ async fn handle_close_window(window_id: WindowId, context: &ClientDispatchContex
         signal_if_handoff_session(sid, &session);
         ptys.extend(session.take_pty());
     }
-    // Every id the window claimed, not just the ones still live, so a session
-    // that raced out of the registry still leaves the client's attached set.
-    for &sid in &session_ids {
-        attached_remove(context.attached_ids, sid).await;
-    }
+    end_closed_window_attachments(context, &session_ids, &exit_handles).await;
     // Only now do we hand the children to the blocking pool, so a
     // SIGHUP-ignoring child can neither hold the global `live_sessions` write
     // lock nor park a Tokio worker.
@@ -9258,6 +9277,25 @@ async fn handle_close_window(window_id: WindowId, context: &ClientDispatchContex
             ChildExit::UNKNOWN,
         )
         .await;
+    }
+}
+
+/// End the closing connection's attachment to the sessions of the window it
+/// is closing, before any of them is cancelled, so input it still has queued
+/// for one of them is dropped rather than written to a session on its way out.
+async fn end_closed_window_attachments(
+    context: &ClientDispatchContext<'_>,
+    session_ids: &[SessionId],
+    closing: &[(SessionId, SessionExitHandles)],
+) {
+    // Every id the window claimed, not just the ones still live, so a session
+    // that raced out of the registry still leaves the client's attached set.
+    for &sid in session_ids {
+        attached_remove(context.attached_ids, sid).await;
+    }
+    // The sinks stay: each still has to be sent its `SessionExited`.
+    for (_, handles) in closing {
+        lock_sinks(&handles.client_writer).revoke(context.writer);
     }
 }
 
@@ -10565,6 +10603,12 @@ async fn handle_attach_sessions(
             }
         }
     }
+    admit_attached_sessions(
+        &context.server.live_sessions,
+        attached.iter().copied(),
+        context.writer,
+    )
+    .await;
     attached_extend(context.attached_ids, attached).await;
     ci_replay::refresh_window(context.server, context.window_id).await;
     session_access::notify_desktop_window(context.server, context.window_id).await;
@@ -13123,6 +13167,10 @@ async fn finalize_session_exit(
         signal: exit.signal,
     };
     send_to_client(ctx.client_writer, None, &exit_msg);
+    // An exited session is nobody's to address. Every attachment ends here,
+    // while the sinks stay for a `SessionExited` one of them is still
+    // buffering behind its attach replay.
+    lock_sinks(ctx.client_writer).revoke_all();
     remove_from_session_attachment(ctx.attachment, ctx.session_id).await;
     // Bind the removed session: dropping it inline would run `Pty::Drop`
     // (SIGHUP + blocking `waitpid`) while the registry write guard is still

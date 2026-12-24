@@ -155,6 +155,12 @@ struct AttachedSink {
     /// Lock-free enqueue handle into that connection's output queue.
     queue: OutputSink,
     state: SinkState,
+    /// Whether this sink's connection is *attached* to the session: the attach
+    /// or create that installed the sink has completed, and nothing has
+    /// revoked it since. Output reaches a sink from the moment it is
+    /// installed; the connection may address the session only while this is
+    /// set. See [`AttachedSinks::is_attached`].
+    admitted: bool,
     /// A committed trim can reach fan-out after the replay that included it.
     replayed_through: u64,
     /// Set while this sink's image scene is not known to match the session's:
@@ -171,6 +177,12 @@ struct AttachedSink {
 /// `SingleController` flow — it is the old single slot plus its buffering state.
 /// Targeted per-sink sends still address one `SharedWriter` directly via
 /// [`send_message`].
+///
+/// This set is also the one record of which connections are attached to the
+/// session ([`AttachedSinks::is_attached`]). Removing a sink, which is what a
+/// takeover's re-point, a disconnect and a workspace move do, ends that
+/// connection's attachment in the same step, so there is no second copy that
+/// can go on naming a session its connection lost.
 #[derive(Default)]
 pub struct AttachedSinks {
     sinks: Vec<AttachedSink>,
@@ -187,6 +199,9 @@ impl AttachedSinks {
     /// Seed the set with a single `Live` sink — the creating client of a fresh
     /// session, which has no replay to race and so needs no buffering. Reattach
     /// goes through [`AttachedSinks::begin_attach`] instead.
+    ///
+    /// The sink is not yet attached: the create path calls
+    /// [`AttachedSinks::admit`] once the session is announced and registered.
     pub(super) fn set_sole(&mut self, writer: SharedWriter, queue: OutputSink) {
         self.sinks.clear();
         // A freshly created session has no scene, so this sink's empty scene
@@ -195,6 +210,7 @@ impl AttachedSinks {
             writer,
             queue,
             state: SinkState::Live,
+            admitted: false,
             replayed_through: 0,
             owes_image_replay: false,
         });
@@ -207,12 +223,18 @@ impl AttachedSinks {
     /// `additive` picks the feature-015 shared-mode join (keep the other
     /// participants' sinks) over the `SingleController` / legacy takeover
     /// re-point (replace the set).
+    ///
+    /// A connection that was already attached stays attached while its sink is
+    /// replaced, so the input it queued before re-attaching is still its own.
+    /// A connection attaching for the first time is not attached until the
+    /// caller [`admit`](AttachedSinks::admit)s it after the replay.
     pub(super) fn begin_attach(
         &mut self,
         writer: &SharedWriter,
         queue: OutputSink,
         additive: bool,
     ) {
+        let admitted = self.is_attached(writer);
         if !additive {
             self.sinks.clear();
         }
@@ -221,6 +243,7 @@ impl AttachedSinks {
             writer: Arc::clone(writer),
             queue,
             state: SinkState::Buffering(BufferedFrames::default()),
+            admitted,
             replayed_through: 0,
             // An attaching sink knows nothing about this session's image scene
             // until the combined replay hands it one.
@@ -364,9 +387,51 @@ impl AttachedSinks {
         self.sinks.len() != before
     }
 
-    /// Whether `writer`'s connection has a sink attached here (`Arc::ptr_eq`).
+    /// Whether `writer`'s connection has a sink installed here (`Arc::ptr_eq`),
+    /// attached or still attaching. This is who output reaches, not who may
+    /// address the session: that is [`AttachedSinks::is_attached`].
     pub(super) fn contains(&self, writer: &SharedWriter) -> bool {
         self.sinks.iter().any(|s| Arc::ptr_eq(&s.writer, writer))
+    }
+
+    /// Whether `writer`'s connection is attached to this session: it has a
+    /// sink here and the attach or create that installed it has completed.
+    ///
+    /// This is the first check of every frame that addresses a session. It
+    /// fails for a connection whose sink was removed, so one displaced by
+    /// another controller's attach, detached by a mode change or left behind
+    /// by a workspace move is refused here, whatever it still remembers.
+    pub(super) fn is_attached(&self, writer: &SharedWriter) -> bool {
+        self.sinks.iter().any(|s| s.admitted && Arc::ptr_eq(&s.writer, writer))
+    }
+
+    /// Mark `writer`'s connection attached, the last step of a completed
+    /// attach or create. Returns whether it has a sink here to mark: a sink
+    /// another connection's attach replaced in the meantime stays gone.
+    pub(super) fn admit(&mut self, writer: &SharedWriter) -> bool {
+        let Some(sink) = self.sinks.iter_mut().find(|s| Arc::ptr_eq(&s.writer, writer)) else {
+            return false;
+        };
+        sink.admitted = true;
+        true
+    }
+
+    /// End `writer`'s attachment and leave its sink in place, for a session
+    /// this connection is closing: it still has to be sent `SessionExited`.
+    pub(super) fn revoke(&mut self, writer: &SharedWriter) {
+        if let Some(sink) = self.sinks.iter_mut().find(|s| Arc::ptr_eq(&s.writer, writer)) {
+            sink.admitted = false;
+        }
+    }
+
+    /// End every connection's attachment and leave the sinks in place. A
+    /// session that has exited, or that has moved to another window, is
+    /// nobody's to address until it is attached again; what its sinks are
+    /// still owed, `SessionExited` above all, is delivered regardless.
+    pub(super) fn revoke_all(&mut self) {
+        for sink in &mut self.sinks {
+            sink.admitted = false;
+        }
     }
 
     /// Deliver one frame to `writer`'s sink alone, by its attach state exactly
@@ -1270,6 +1335,7 @@ mod tests {
         queue.set_image_capabilities(required);
         let client_writer = Arc::new(std::sync::Mutex::new(AttachedSinks {
             sinks: vec![AttachedSink {
+                admitted: true,
                 writer: test_writer(),
                 queue: queue.clone(),
                 state: SinkState::Live,
@@ -1508,5 +1574,118 @@ mod tests {
             matches!(unaffected.pop_message(), Some(ServerMessage::PtyOutput { data, .. }) if data == b"last")
         );
         assert!(unaffected.frames.is_empty());
+    }
+
+    fn bare_connection() -> (SharedWriter, OutputSink) {
+        let queue = bare_output_sink();
+        (Arc::new(ClientSink::new(queue.clone())), queue)
+    }
+
+    fn queued(queue: &OutputSink) -> usize {
+        queue.0.lock().frames.len()
+    }
+
+    /// A sink takes output from the moment it is installed, but its connection
+    /// is attached, and so may address the session, only once the attach that
+    /// installed it has completed and been admitted.
+    #[test]
+    fn a_connection_is_attached_only_once_its_attach_is_admitted() {
+        let id = SessionId::new();
+        let (writer, queue) = bare_connection();
+        let mut sinks = AttachedSinks::default();
+
+        sinks.begin_attach(&writer, queue.clone(), false);
+        assert!(sinks.contains(&writer) && !sinks.is_attached(&writer), "still buffering");
+        sinks.finish_attach(&writer, 0, id);
+        assert!(!sinks.is_attached(&writer), "a flushed replay is not yet an attachment");
+        assert!(sinks.admit(&writer));
+        assert!(sinks.is_attached(&writer));
+
+        let (creator, creator_queue) = bare_connection();
+        let mut created = AttachedSinks::default();
+        created.set_sole(Arc::clone(&creator), creator_queue);
+        assert!(!created.is_attached(&creator), "a created session's sink is admitted by create");
+        assert!(created.admit(&creator) && created.is_attached(&creator));
+    }
+
+    /// Re-attaching replaces the sink and reopens its buffering window. The
+    /// connection was attached before and stays attached throughout, so input
+    /// it queued before re-attaching is not refused in the middle.
+    #[test]
+    fn a_reattach_keeps_its_connection_attached_while_the_sink_is_replaced() {
+        let (writer, queue) = bare_connection();
+        let mut sinks = AttachedSinks::default();
+        sinks.begin_attach(&writer, queue.clone(), true);
+        sinks.admit(&writer);
+
+        for additive in [true, false] {
+            sinks.begin_attach(&writer, queue.clone(), additive);
+            assert!(sinks.is_attached(&writer), "additive={additive}");
+        }
+    }
+
+    /// An exclusive attach by another connection replaces the set, and that
+    /// is what ends the displaced connection's attachment: nothing it still
+    /// remembers can name the session, and a late `admit` finds no sink.
+    #[test]
+    fn an_exclusive_attach_ends_the_displaced_connections_attachment() {
+        let (displaced, displaced_queue) = bare_connection();
+        let (controller, controller_queue) = bare_connection();
+        let mut sinks = AttachedSinks::default();
+        sinks.begin_attach(&displaced, displaced_queue, false);
+        sinks.admit(&displaced);
+
+        sinks.begin_attach(&controller, controller_queue, false);
+
+        assert!(!sinks.is_attached(&displaced));
+        assert!(!sinks.admit(&displaced), "a replaced sink cannot be admitted afterwards");
+        assert!(!sinks.is_attached(&displaced));
+        assert!(!sinks.is_attached(&controller), "the new controller's attach has not completed");
+    }
+
+    /// A shared join leaves the other participants attached, and a detach
+    /// ends only the leaving connection's attachment.
+    #[test]
+    fn a_shared_join_and_a_detach_touch_only_their_own_connection() {
+        let (host, host_queue) = bare_connection();
+        let (guest, guest_queue) = bare_connection();
+        let mut sinks = AttachedSinks::default();
+        sinks.begin_attach(&host, host_queue, true);
+        sinks.admit(&host);
+
+        sinks.begin_attach(&guest, guest_queue, true);
+        assert!(sinks.is_attached(&host) && !sinks.is_attached(&guest));
+        sinks.admit(&guest);
+        assert!(sinks.is_attached(&guest));
+
+        assert!(sinks.detach(&guest));
+        assert!(sinks.is_attached(&host) && !sinks.is_attached(&guest));
+    }
+
+    /// Revoking ends the attachment and keeps the sink, so a session that is
+    /// closing or has exited still delivers what it owes, `SessionExited`
+    /// above all, to connections that may no longer address it.
+    #[test]
+    fn revoking_ends_the_attachment_and_keeps_the_sink_delivering() {
+        let id = SessionId::new();
+        let (closer, closer_queue) = bare_connection();
+        let (viewer, viewer_queue) = bare_connection();
+        let mut sinks = AttachedSinks::default();
+        for (writer, queue) in [(&closer, &closer_queue), (&viewer, &viewer_queue)] {
+            sinks.begin_attach(writer, queue.clone(), true);
+            sinks.finish_attach(writer, 0, id);
+            sinks.admit(writer);
+        }
+
+        sinks.revoke(&closer);
+        assert!(!sinks.is_attached(&closer) && sinks.contains(&closer));
+        assert!(sinks.is_attached(&viewer), "revoking one connection leaves the others");
+
+        sinks.revoke_all();
+        assert!(!sinks.is_attached(&viewer) && sinks.contains(&viewer));
+
+        let exited = ServerMessage::SessionExited { session_id: id, exit_code: None, signal: None };
+        sinks.fan_out(None, &exited);
+        assert_eq!((queued(&closer_queue), queued(&viewer_queue)), (1, 1));
     }
 }
