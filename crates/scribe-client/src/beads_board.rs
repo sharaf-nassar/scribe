@@ -5781,11 +5781,12 @@ mod flow_mode_tests {
 
     /// The regression guard for the deadlock that blanked the whole board.
     ///
-    /// `render` is called with the board guard still held, so anything the
-    /// paint path needs must already be owned by the time it starts. This
-    /// pins that shape from inside a held guard: `try_lock` proving the mutex
-    /// is unavailable is the same condition the renderer runs under, and a
-    /// paint-time `lock()` there would not fail, it would hang forever.
+    /// `render` was then called with the board guard still held, so anything
+    /// the paint path needed had to be owned by the time it started, and a
+    /// paint-time `lock()` would not fail, it would hang forever. The strip
+    /// is a cached view now and renders after the root lets the guard go, but
+    /// the shape this pins is still the rule: the root copies the snapshot
+    /// out under its guard and hands it to the strip, and paint never locks.
     #[test]
     fn the_flow_paint_input_is_read_under_the_guard_the_renderer_runs_inside() {
         let workspace = WorkspaceId::new();
