@@ -164,6 +164,10 @@ struct DaemonState {
     last_workspace_root: Option<PathBuf>,
     /// Last session ID received from a `SessionCreated` message.
     last_session_created: Option<SessionId>,
+    /// How many `SessionCreated` frames have named each session. An attach
+    /// waits for its own session's count to move, so a frame for any other
+    /// session, or one from before the request, cannot confirm it.
+    session_created_frames: HashMap<SessionId, u64>,
     /// Window ID the server assigned this daemon in its `Welcome`. Surfaced by
     /// `scribe-test window-id` so a second local process — the visual rig's GPUI
     /// client — can join this window's share instead of claiming its own.
@@ -193,6 +197,7 @@ impl DaemonState {
             last_workspace_id: None,
             last_workspace_root: None,
             last_session_created: None,
+            session_created_frames: HashMap::new(),
             window_id: None,
             envelope_ids: HashMap::new(),
             last_action: None,
@@ -1159,6 +1164,7 @@ async fn handle_session_created(
     let mut guard = state.lock().await;
     guard.sessions.insert(session_id, SessionState::new());
     guard.last_session_created = Some(session_id);
+    *guard.session_created_frames.entry(session_id).or_default() += 1;
     drop(guard);
     notifiers.session_created.notify_waiters();
 }
@@ -1715,6 +1721,11 @@ async fn handle_create_session(
 ///
 /// Sends `AttachSessions` + `Subscribe`, waits for the server to confirm
 /// by sending `SessionCreated`, then registers the session in daemon state.
+///
+/// The confirmation has to be a `SessionCreated` for *this* session that
+/// arrives after the request. The server answers a refused or unknown session
+/// with no such frame, so that attach times out and reports an error instead
+/// of echoing whichever session the daemon last heard about.
 async fn handle_attach_session(
     params: AttachParams,
     state: &SharedState,
@@ -1722,6 +1733,7 @@ async fn handle_attach_session(
     server_writer: &Arc<Mutex<OwnedWriteHalf>>,
 ) -> DaemonResponse {
     let AttachParams { session_id, size } = params;
+    let frames_before = session_created_frames(state, session_id).await;
     let msg = ClientMessage::AttachSessions {
         session_ids: vec![session_id],
         dimensions: size.into_iter().collect(),
@@ -1731,7 +1743,8 @@ async fn handle_attach_session(
     }
 
     // The server responds with SessionCreated for each attached session.
-    let confirmed = wait_for_session_created(state, notifiers, Duration::from_secs(5)).await;
+    let wait = AttachWait { session_id, frames_before, timeout: Duration::from_secs(5) };
+    let confirmed = wait_for_session_attached(state, notifiers, wait).await;
 
     // Also subscribe so the daemon gets CWD fallback checks.
     let sub = ClientMessage::Subscribe { session_ids: vec![session_id] };
@@ -1739,10 +1752,48 @@ async fn handle_attach_session(
         warn!("failed to send Subscribe after attach: {e}");
     }
 
-    confirmed.map_or_else(
-        || DaemonResponse::Error { message: "timed out waiting for session attach".to_owned() },
-        |sid| DaemonResponse::SessionCreated { session_id: sid },
-    )
+    if confirmed {
+        DaemonResponse::SessionCreated { session_id }
+    } else {
+        DaemonResponse::Error { message: "timed out waiting for session attach".to_owned() }
+    }
+}
+
+/// `SessionCreated` frames the daemon has received for `session_id` so far.
+async fn session_created_frames(state: &SharedState, session_id: SessionId) -> u64 {
+    state.lock().await.session_created_frames.get(&session_id).copied().unwrap_or(0)
+}
+
+/// One attach request's confirmation: the session it named and how many
+/// `SessionCreated` frames that session had before the request went out.
+#[derive(Clone, Copy)]
+struct AttachWait {
+    session_id: SessionId,
+    frames_before: u64,
+    timeout: Duration,
+}
+
+/// Wait for a `SessionCreated` naming `wait.session_id` that is newer than the
+/// attach request. Returns `false` on timeout.
+async fn wait_for_session_attached(
+    state: &SharedState,
+    notifiers: &Arc<WaitNotifiers>,
+    wait: AttachWait,
+) -> bool {
+    let deadline = tokio::time::Instant::now() + wait.timeout;
+    loop {
+        // Created before the state check: a frame that lands between the
+        // check and the await below still wakes this waiter.
+        let notified = notifiers.session_created.notified();
+        if session_created_frames(state, wait.session_id).await > wait.frames_before {
+            return true;
+        }
+        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+        if remaining.is_zero() {
+            return false;
+        }
+        drop(tokio::time::timeout(remaining, notified).await);
+    }
 }
 
 /// Wait for the daemon to receive a `WorkspaceInfo` message, returning the ID.
@@ -1753,6 +1804,9 @@ async fn wait_for_workspace_id(
 ) -> Option<WorkspaceId> {
     let deadline = tokio::time::Instant::now() + timeout;
     loop {
+        // Created before the state check, so a `WorkspaceInfo` that lands
+        // between the check and the await below still wakes this waiter.
+        let notified = notifiers.workspace_info.notified();
         {
             let guard = state.lock().await;
             if let Some(id) = guard.last_workspace_id {
@@ -1763,10 +1817,8 @@ async fn wait_for_workspace_id(
         if remaining.is_zero() {
             return None;
         }
-        let result = tokio::time::timeout(remaining, notifiers.workspace_info.notified()).await;
-        if result.is_err() {
-            return None;
-        }
+        // On timeout, loop once more: the state is re-read before giving up.
+        drop(tokio::time::timeout(remaining, notified).await);
     }
 }
 
@@ -1778,6 +1830,9 @@ async fn wait_for_session_created(
 ) -> Option<SessionId> {
     let deadline = tokio::time::Instant::now() + timeout;
     loop {
+        // Created before the state check, so a `SessionCreated` that lands
+        // between the check and the await below still wakes this waiter.
+        let notified = notifiers.session_created.notified();
         {
             let guard = state.lock().await;
             if let Some(id) = guard.last_session_created {
@@ -1788,10 +1843,8 @@ async fn wait_for_session_created(
         if remaining.is_zero() {
             return None;
         }
-        let result = tokio::time::timeout(remaining, notifiers.session_created.notified()).await;
-        if result.is_err() {
-            return None;
-        }
+        // On timeout, loop once more: the state is re-read before giving up.
+        drop(tokio::time::timeout(remaining, notified).await);
     }
 }
 
@@ -2660,5 +2713,105 @@ mod tests {
         assert_eq!(observation.state.unwrap().head_sha, "head-a");
         assert_eq!(observation.action_mode.as_deref(), Some("read_only"));
         assert!(observation.open_url.is_none());
+    }
+
+    async fn receive_session_created(
+        session_id: SessionId,
+        state: &SharedState,
+        notifiers: &Arc<WaitNotifiers>,
+    ) {
+        let created = ServerMessage::SessionCreated {
+            session_id,
+            workspace_id: WorkspaceId::new(),
+            shell_name: "bash".to_owned(),
+            ai_launch_origin: None,
+            create_launch_id: None,
+        };
+        dispatch_server_message(created, state, notifiers).await;
+    }
+
+    /// `session attach B` used to return as soon as *any* `SessionCreated`
+    /// had ever arrived, so a refused attach printed another session's id and
+    /// exited 0.
+    #[tokio::test]
+    async fn attach_is_confirmed_only_by_its_own_session() {
+        let state: SharedState = Arc::new(Mutex::new(DaemonState::new()));
+        let notifiers = Arc::new(WaitNotifiers::new());
+        let (earlier, requested) = (SessionId::new(), SessionId::new());
+        receive_session_created(earlier, &state, &notifiers).await;
+
+        let frames_before = session_created_frames(&state, requested).await;
+        let brief = AttachWait {
+            session_id: requested,
+            frames_before,
+            timeout: Duration::from_millis(100),
+        };
+        assert!(
+            !wait_for_session_attached(&state, &notifiers, brief).await,
+            "another session's SessionCreated must not confirm this attach"
+        );
+
+        // The waiter is polled first, so it is already waiting when the frames
+        // arrive. Unrelated traffic comes first: it wakes the waiter and must
+        // not satisfy it.
+        let patient = AttachWait { timeout: Duration::from_secs(5), ..brief };
+        let (confirmed, (), ()) = tokio::join!(
+            wait_for_session_attached(&state, &notifiers, patient),
+            receive_session_created(earlier, &state, &notifiers),
+            receive_session_created(requested, &state, &notifiers),
+        );
+        assert!(confirmed, "the requested session's own frame confirms the attach");
+    }
+
+    /// Re-attaching a session the daemon already knows must wait for a new
+    /// frame, not be satisfied by the one its create or first attach produced.
+    #[tokio::test]
+    async fn reattach_needs_a_frame_newer_than_the_request() {
+        let state: SharedState = Arc::new(Mutex::new(DaemonState::new()));
+        let notifiers = Arc::new(WaitNotifiers::new());
+        let session_id = SessionId::new();
+        receive_session_created(session_id, &state, &notifiers).await;
+
+        let frames_before = session_created_frames(&state, session_id).await;
+        assert_eq!(frames_before, 1);
+        let wait = AttachWait { session_id, frames_before, timeout: Duration::from_millis(100) };
+        assert!(!wait_for_session_attached(&state, &notifiers, wait).await);
+
+        receive_session_created(session_id, &state, &notifiers).await;
+        assert!(wait_for_session_attached(&state, &notifiers, wait).await);
+    }
+
+    /// Record both create replies a moment from now with no notification: the
+    /// lost wake-up, made certain.
+    async fn record_replies_silently(
+        state: &SharedState,
+        session_id: SessionId,
+        workspace_id: WorkspaceId,
+    ) {
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        let mut guard = state.lock().await;
+        guard.last_session_created = Some(session_id);
+        guard.last_workspace_id = Some(workspace_id);
+    }
+
+    /// A reply recorded while a create is waiting is returned even when the
+    /// wake-up for it is lost; both waits used to report a timeout instead.
+    #[tokio::test]
+    async fn create_waits_reread_the_reply_before_timing_out() {
+        let state: SharedState = Arc::new(Mutex::new(DaemonState::new()));
+        let notifiers = Arc::new(WaitNotifiers::new());
+        let brief = Duration::from_millis(50);
+        assert_eq!(wait_for_session_created(&state, &notifiers, brief).await, None);
+        assert_eq!(wait_for_workspace_id(&state, &notifiers, brief).await, None);
+
+        let (session_id, workspace_id) = (SessionId::new(), WorkspaceId::new());
+        let timeout = Duration::from_millis(400);
+        let (session, workspace, ()) = tokio::join!(
+            wait_for_session_created(&state, &notifiers, timeout),
+            wait_for_workspace_id(&state, &notifiers, timeout),
+            record_replies_silently(&state, session_id, workspace_id),
+        );
+        assert_eq!(session, Some(session_id));
+        assert_eq!(workspace, Some(workspace_id));
     }
 }
