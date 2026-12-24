@@ -277,7 +277,7 @@ That same socket also accepts a `quit` command. The server sends it after a shor
 
 Window geometry is saved to the active flavor's state root: `$XDG_STATE_HOME/scribe/settings_state.toml` for stable installs and `$XDG_STATE_HOME/scribe-dev/settings_state.toml` for `scribe-dev`.
 
-The window writes it through [[crates/scribe-client/src/settings/state.rs#save]] on every path that closes it: the titlebar close control, the close-window shortcut, a close the window manager asks for, and a `quit` over the singleton socket. A maximized or fullscreen window is skipped, so the last windowed size stays on disk. The position is recorded only where the platform reports one (not on Wayland), and a record without one opens centred.
+The window writes it through [[crates/scribe-client/src/settings/state.rs#save]] on every path that closes it: the titlebar close control, the close-window shortcut, a close the window manager asks for, and a `quit` over the singleton socket. The standalone process's quit shortcut does the same. Each of these paths also writes a closed-preset step still waiting on its debounce, whose timer would otherwise die with the window. A maximized or fullscreen window is skipped, so the last windowed size stays on disk. The position is recorded only where the platform reports one (not on Wayland), and a record without one opens centred.
 
 The retired app also wrote an `open` flag to this file. Nothing reads it, so it is no longer written; a file that still carries it loads unchanged.
 

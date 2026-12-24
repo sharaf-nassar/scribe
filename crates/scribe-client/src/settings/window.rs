@@ -9134,13 +9134,22 @@ fn open_settings_window_at(
                     crate::window_state::WindowState::Windowed,
                 );
             }
+            let view = cx.new(|cx| SettingsWindow::new(window, cx));
             // A close the window manager asks for (Alt+F4, a taskbar close)
-            // never reaches the in-window close control, so it saves here.
-            window.on_window_should_close(cx, |window, _| {
-                save_settings_geometry(window);
+            // never reaches the in-window close control, so it does that
+            // control's work here: a preset step still waiting on its debounce
+            // is written (its timer dies with the window), and the geometry is
+            // saved.
+            let closing = view.downgrade();
+            window.on_window_should_close(cx, move |closing_window, closing_cx| {
+                closing
+                    .update(closing_cx, |settings, settings_cx| {
+                        settings.flush_theme_preset(settings_cx);
+                    })
+                    .ok();
+                save_settings_geometry(closing_window);
                 true
             });
-            let view = cx.new(|cx| SettingsWindow::new(window, cx));
             if anchored {
                 view.update(cx, |this, _| {
                     this.pending_position = Some((
