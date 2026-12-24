@@ -592,3 +592,22 @@ async fn a_mirror_of_a_tab_that_moved_away_ends() {
             .any(|frame| { matches!(frame, ServerMessage::MirrorFeed { available: false, .. }) })
     );
 }
+
+/// Two clients of the owning machine each close one of a window's last two
+/// sessions. A session stays filed under the window until it is torn down, so
+/// each close used to see the other's still there, and the remotes were told
+/// by neither. The second close to ask puts them out.
+// @lat: [[server#Remote Control#Sharing#When the owning machine's view goes]]
+#[tokio::test]
+async fn closing_the_last_two_sessions_at_once_still_tells_the_remotes() {
+    let Adopted { fixture, program: _program, mut laptop, owner } = adopted(allowing()).await;
+    let (server, window) = (&fixture.server, laptop.window_id);
+    told(&mut laptop).await;
+
+    // Both closes get this far before either tears its session down.
+    put_remotes_out(server, window, &owner.writer, Some(fixture.right_session)).await;
+    assert_eq!(standing(&told(&mut laptop).await), Vec::<String>::new());
+    put_remotes_out(server, window, &owner.writer, Some(fixture.left_session)).await;
+
+    assert_eq!(standing(&told(&mut laptop).await), ["ended: WindowClosed", "displaced"]);
+}

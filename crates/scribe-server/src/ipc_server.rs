@@ -551,6 +551,10 @@ pub struct WindowShare {
     /// owning machine started or was left alone in, and once it quits Scribe,
     /// which ends every share. A takeover never makes it true. See [`WindowShare::outlives_owner`].
     started_by_remote: bool,
+    /// Sessions of the window whose close has begun. They stay filed under it
+    /// until they are torn down, and must not be counted as open meanwhile.
+    /// Pruned by [`put_remotes_out`], its one user.
+    closing: HashSet<SessionId>,
 }
 
 impl WindowShare {
@@ -581,6 +585,7 @@ impl WindowShare {
             control_acquisition,
             participant_limit,
             started_by_remote,
+            closing: HashSet::new(),
         }
     }
 
@@ -7660,7 +7665,10 @@ async fn handle_close_session(
 ///
 /// With `last`, `closer` is closing that session, which closes the window only
 /// if it is the last one. That is asked under the share lock the remotes are
-/// taken out under, so a session filed while this waited keeps them in.
+/// taken out under, so a session filed while this waited keeps them in, and two
+/// connections closing the last two at once cannot each see the other's as
+/// open. Not seen: a session still being created, which is filed only once it
+/// runs, and one whose shell is exiting by itself at that moment.
 async fn put_remotes_out(
     server: &IpcServerState,
     window_id: WindowId,
@@ -7669,12 +7677,15 @@ async fn put_remotes_out(
 ) {
     let out: Vec<_> = {
         let mut shares = server.window_shares.write().await;
-        if let Some(last) = last
-            && server.workspace_manager.read().await.sessions_for_window(window_id) != [last]
-        {
-            return;
-        }
         let Some(share) = shares.get_mut(&window_id) else { return };
+        if let Some(last) = last {
+            let filed = server.workspace_manager.read().await.sessions_for_window(window_id);
+            share.closing.insert(last);
+            share.closing.retain(|closing| filed.contains(closing));
+            if !filed.iter().all(|session| share.closing.contains(session)) {
+                return;
+            }
+        }
         let out = share
             .participants
             .extract_if(|_, p| {
