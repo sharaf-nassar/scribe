@@ -1503,6 +1503,35 @@ else
 fi
 upgrade_case_end
 
+# ── The updater's defer flag does not outlive the upgrade it was for ─────
+# The in-app updater leaves `update-defer-cold-restart` before it runs dpkg
+# and removes it afterwards — but it is the old server, which exits on the
+# ACK before dpkg returns. The flag then stayed behind after every successful
+# in-app update, and the next failed handoff from a terminal was deferred to
+# an update prompt nobody was showing.
+upgrade_case_begin 'printf "committed %s\n" "$$" > "$STATUS"; printf "ready %s\n" "$$" > "$STATUS"; exec sleep 60'
+: > "$DEFER_COLD_RESTART_FLAG"
+upgrade_case_run
+if [ "$SERVER_READY" != "1" ] || ! upgrade_case_said "hot-reloaded successfully"; then
+    upgrade_case_fail "the defer flag changed the outcome of a successful hot-reload"
+elif [ -e "$DEFER_COLD_RESTART_FLAG" ] || [ -e "$RESTART_REQUIRED_FLAG" ]; then
+    upgrade_case_fail "a successful hot-reload left the updater's defer flag behind"
+else
+    echo "PASS: successful hot-reload removes the updater's defer flag"
+fi
+upgrade_case_end
+
+upgrade_case_begin 'exit 1'
+upgrade_case_stop_old_server
+: > "$DEFER_COLD_RESTART_FLAG"
+upgrade_case_run
+if [ "$SERVER_COLD_RESTARTED" != "1" ] || [ -e "$DEFER_COLD_RESTART_FLAG" ]; then
+    upgrade_case_fail "a cold restart with no old server left the updater's defer flag behind"
+else
+    echo "PASS: cold restart with no old server removes the updater's defer flag"
+fi
+upgrade_case_end
+
 # ── A successor held up by the old server is unblocked, then judged ──────
 # After its ACK the successor waits for the old server's singleton lock. An
 # old server that never lets go (wedged in teardown) keeps it at `committed`
