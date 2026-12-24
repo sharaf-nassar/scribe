@@ -512,6 +512,9 @@ pub struct ConnectionOptions {
     pub tailnet: bool,
     pub credential: Option<Credential>,
     pub fingerprint: Option<String>,
+    /// What the phone is called. The computer shows it when it asks its
+    /// owner to approve this phone and beside what the phone has open.
+    pub device_name: String,
 }
 
 #[flutter_rust_bridge::frb(opaque)]
@@ -552,7 +555,7 @@ impl Dial {
 }
 
 async fn connect(options: ConnectionOptions) -> Result<RemoteSession, Failure> {
-    let ConnectionOptions { host, port, tailnet, credential, fingerprint } = options;
+    let ConnectionOptions { host, port, tailnet, credential, fingerprint, device_name } = options;
     if host.is_empty() || host.len() > 253 || host.chars().any(char::is_whitespace) || port == 0 {
         return Err(failure(
             FailureCode::Address,
@@ -581,6 +584,7 @@ async fn connect(options: ConnectionOptions) -> Result<RemoteSession, Failure> {
         address,
         DeviceCredential { certificate: material.certificate, private_key: material.private_key },
         pin,
+        &device_name,
     )
     .await
     .map_err(Failure::from)?;

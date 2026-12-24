@@ -46,6 +46,12 @@ and `dev.scribe.scribe_mobile.test` for the debug and profile builds tests run.
   takes nothing, its size included. Otherwise the phone views until it takes
   control, which the computer can require approving. The computer's status
   bar and tabs show the phone either way.
+- A phone tells the computer what it is called, for the approval prompt and
+  wherever the computer shows who is connected: on Android the name its
+  owner gave it, or its model where there is none. An iPhone says only
+  "iPhone" or "iPad", because iOS 16 and later keep the owner's name for it
+  from apps, so two iPhones still look alike there. The name is a label; the
+  computer trusts the phone's certificate.
 - Attach as an observer and view bounded canonical frames. Drag to scroll back
   and to pan a wide session, pinch to change local text size, fit the whole
   width with one tap, and long-press to select and copy the screen's text.
@@ -62,7 +68,9 @@ and `dev.scribe.scribe_mobile.test` for the debug and profile builds tests run.
   hardware keyboard types straight into the session. Compose is a separate
   multi-line field with autocorrect and dictation, sent only on Insert or
   Send. Paste previews the clipboard and sends it only after confirmation,
-  bracketed when the program asked for that, up to 4000 bytes. Text a
+  bracketed when the program asked for that, up to 4000 bytes. An iPhone
+  sends a paste of one line without the preview, because iOS has already
+  asked whether to allow the paste; text with a line break is still shown. Text a
   keyboard is still composing is never sent. Uncertain delivery stays
   visible and never triggers an input retry.
 - Screen capture is disabled on Android to protect terminal data and recent-app
@@ -182,6 +190,16 @@ short screen recording of the app connected to a real computer:
 > (to find the computer), shows six words to compare with the computer's
 > screen, and waits for the user to approve the phone on the computer. The
 > attached recording shows that flow.
+>
+> To protect terminal content, the app shows a blank dark screen while the
+> iPhone's screen is being recorded or mirrored, and in the app switcher.
+> Single screenshots work. This is intended, like a banking app.
+
+Because of that cover, the recording cannot be made with the iPhone's own
+screen recorder: film the phone and the computer's screen with a second
+camera, which also shows the six words matching on both. The listing text,
+the answers App Store Connect asks for and the screenshots it needs are in
+`APP-STORE.md`; the privacy policy is `PRIVACY.md`.
 
 FRB 2.13's native-assets backend builds and bundles the library, but its host-test
 loader still uses `rust/target/release/`. The explicit host build above supplies

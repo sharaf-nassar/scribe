@@ -120,7 +120,8 @@ with nothing on offer.
 It requires state of exactly the limit to come back as written and a later
 save to replace it, one byte more to be refused with the invalid-state code
 leaving the earlier state intact, a version of the usual shape with a
-positive build number, an answer about the VPN, and a search that answers
+positive build number, a name for the phone that is not blank, an answer
+about the VPN, and a search that answers
 within its window with at most the limit of well-formed addresses. Where the
 machine running it advertises a service (`dns-sd -R` on a Mac), the search must
 find it and resolve it to an IPv4 address and its port.
@@ -240,7 +241,9 @@ The portable client must verify a saved host key before sending session data, on
 
 `crates/scribe-remote-core/src/client/tests.rs` uses a real local mutual-TLS peer.
 Unknown and changed pins close before any LAN preamble; a matching pin proceeds
-through approval and session welcome. Dropping a reply invalidates the connection,
+through approval and session welcome, announcing the name it was given with the
+space around it trimmed. A blank name is announced as "Scribe mobile" and a
+long one is cut to 64 characters. Dropping a reply invalidates the connection,
 so subsequent requests cannot silently reappear on a new link. Each RPC owns its
 stream while awaiting I/O; cancellation drops it and clears cached input control.
 The phone's
@@ -286,7 +289,9 @@ tests `apps/mobile/test/keys_test.dart` and `notices_test.dart` cover the key
 lowering and the bundled license entries. `terminal_input_test.dart` drives the
 direct keyboard: committed text, one Backspace per removed character, Enter
 from an action or a line break, composing text held back, a cursor move turned
-into arrow keys and the padding restored after it is consumed.
+into arrow keys and the padding restored after it is consumed. It also holds
+the paste preview to its rule: only an iPhone sends one pasted line without
+asking, and a line break of either kind is previewed everywhere.
 `viewport_test.dart` checks that a drag walks a tall screen before asking for
 history, that a sideways drag pans without asking for anything, that "Live"
 returns, and that only a real pinch changes text size. `screens_test.dart`

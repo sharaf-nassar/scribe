@@ -1670,12 +1670,14 @@ impl SseDecode for crate::api::simple::ConnectionOptions {
         let mut var_tailnet = <bool>::sse_decode(deserializer);
         let mut var_credential = <Option<crate::api::simple::Credential>>::sse_decode(deserializer);
         let mut var_fingerprint = <Option<String>>::sse_decode(deserializer);
+        let mut var_deviceName = <String>::sse_decode(deserializer);
         return crate::api::simple::ConnectionOptions {
             host: var_host,
             port: var_port,
             tailnet: var_tailnet,
             credential: var_credential,
             fingerprint: var_fingerprint,
+            device_name: var_deviceName,
         };
     }
 }
@@ -2731,6 +2733,7 @@ impl flutter_rust_bridge::IntoDart for crate::api::simple::ConnectionOptions {
             self.tailnet.into_into_dart().into_dart(),
             self.credential.into_into_dart().into_dart(),
             self.fingerprint.into_into_dart().into_dart(),
+            self.device_name.into_into_dart().into_dart(),
         ]
         .into_dart()
     }
@@ -3398,6 +3401,7 @@ impl SseEncode for crate::api::simple::ConnectionOptions {
         <bool>::sse_encode(self.tailnet, serializer);
         <Option<crate::api::simple::Credential>>::sse_encode(self.credential, serializer);
         <Option<String>>::sse_encode(self.fingerprint, serializer);
+        <String>::sse_encode(self.device_name, serializer);
     }
 }
 

@@ -4120,7 +4120,12 @@ fast as the link delivers, and drops everything queued after a failed send or
 lost control. An acknowledged stroke triggers a frame read at once instead of
 waiting out the 50 ms poll timer. Paste reads the clipboard only on that tap,
 previews the text with a line-break warning, and sends one `Paste` after
-confirmation, behind any strokes still queued. Queued strokes and latched
+confirmation, behind any strokes still queued. An iPhone skips the preview
+for one line (`confirmsPaste` in `apps/mobile/lib/terminal_screen.dart`): iOS has
+already asked whether to allow the paste, a second question only repeated
+it, and one line runs nothing until Enter. Text with a line break is still
+previewed there. Apple's own paste button would drop the iOS question
+instead and was not built, because it needs a Mac to build and check. Queued strokes and latched
 modifiers clear on control loss, session change and backgrounding, and the
 keyboard closes with the control that let it type. Uncertain input never retries;
 a warning survives reconnect until the user acknowledges inspecting the session.
@@ -4301,8 +4306,8 @@ What the app asks of the phone it runs on is declared once, in `apps/mobile/pige
 A side that drifts from the declaration stops compiling, and CI fails when
 the committed output is not what the declaration generates. The questions
 are few: load and save the state (opaque bytes, at most 64 KiB), search the
-local network, whether a VPN is up, the app's version, and on Android
-install an update. `apps/mobile/lib/device.dart` holds the two callers, which
+local network, whether a VPN is up, the app's version, what the phone is
+called, and on Android install an update. `apps/mobile/lib/device.dart` holds the two callers, which
 tests replace.
 
 Policy lives in Dart so that it is written once. The service name, the
@@ -4332,6 +4337,14 @@ How each phone answers is deliberately its own:
 - **VPN.** Android asks whether the active network is a VPN. iOS always has
   tunnel interfaces of its own, so an iPhone looks for one holding a tailnet
   address (100.64.0.0/10).
+- **Name.** Android answers with the name its owner gave the phone, or its
+  model where it keeps none. From iOS 16 an iPhone tells an app only its
+  kind, "iPhone" or "iPad", unless Apple grants an entitlement, so two
+  iPhones announce the same name. The app sends the answer with every
+  connection; [[crates/scribe-remote-core/src/client.rs#announced]] trims it,
+  cuts it to 64 characters and falls back to "Scribe mobile" when nothing is
+  left. The computer shows it on the approval prompt and beside what the
+  phone has open, and never trusts it: identity is the phone's certificate.
 - **Screen privacy.** Android refuses capture outright. iOS cannot refuse a
   screenshot; `PrivacyCover.swift` covers the app once it is in the
   background, which is in time for the app switcher's picture, and while

@@ -90,6 +90,11 @@ abstract class DeviceApi {
   bool vpnActive();
 
   AppVersion appVersion();
+
+  /// What the phone is called. A computer shows it when it asks its owner
+  /// to approve this phone and beside what the phone has open. It may be
+  /// empty where the phone tells an app nothing.
+  String deviceName();
 }
 
 /// Asked only of Android, which lets an app install its own update. An

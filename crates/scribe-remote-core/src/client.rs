@@ -32,6 +32,17 @@ const IO_TIMEOUT: Duration = Duration::from_secs(10);
 /// Longer than the two minutes a computer holds its approval prompt, so an
 /// unanswered prompt ends with the computer's refusal and not this timeout.
 const APPROVAL_WAIT: Duration = Duration::from_secs(135);
+/// What a device is called when it has no name of its own to give.
+const UNNAMED: &str = "Scribe mobile";
+/// The most characters of its name a device sends.
+const NAME_LIMIT: usize = 64;
+
+/// The name a device announces itself by: a label the computer shows, never
+/// what it trusts.
+fn announced(name: &str) -> String {
+    let name: String = name.trim().chars().take(NAME_LIMIT).collect();
+    if name.is_empty() { UNNAMED.into() } else { name }
+}
 
 #[derive(Debug, thiserror::Error)]
 pub enum ClientError {
@@ -134,10 +145,13 @@ impl Observer {
     /// Observe and verify the server key before sending a session preamble.
     /// An unknown host returns its fingerprint and closes, requiring explicit
     /// confirmation followed by a new connection with that exact pin.
+    /// `device_name` is what the computer calls this device when it asks its
+    /// owner to approve it and beside what the device has open.
     pub async fn lan(
         address: SocketAddr,
         credential: DeviceCredential,
         expected_host: Option<DeviceId>,
+        device_name: &str,
     ) -> Result<Self, ClientError> {
         let tls = LanTls::new(
             vec![CertificateDer::from(credential.certificate)],
@@ -154,7 +168,7 @@ impl Observer {
             Some(_) => {}
         }
         let hello = Preamble::LanHello {
-            device_name: "Scribe mobile".into(),
+            device_name: announced(device_name),
             remote_protocol_version: 0,
             session_profile: Some(Offer::v1()),
         };
