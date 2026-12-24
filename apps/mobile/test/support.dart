@@ -222,8 +222,11 @@ class FakeRemote implements RemoteSession {
     return const [];
   }
 
+  /// Whether the computer says what a workspace's project shows.
+  var describesProjects = false;
+
   @override
-  bool projectAvailable() => false;
+  bool projectAvailable() => describesProjects;
 
   @override
   Future<ProjectView?> project({

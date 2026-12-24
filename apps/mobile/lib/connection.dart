@@ -431,6 +431,9 @@ class Connection extends ChangeNotifier with WidgetsBindingObserver {
           });
           _retry(failure.code);
           return;
+        } catch (fault, stack) {
+          _faulted(fault, stack, current: identical(remote, _remote));
+          return;
         } finally {
           _watching = false;
         }
@@ -631,9 +634,35 @@ class Connection extends ChangeNotifier with WidgetsBindingObserver {
         status = 'Disconnected';
       });
       _retry(failure.code);
+    } catch (fault, stack) {
+      _faulted(fault, stack, current: !_disposed && generation == _generation);
     } finally {
       if (generation == _generation) _polling = false;
     }
+  }
+
+  /// Not an answer from the computer but a fault on this side of the link:
+  /// the bridge panicking on generated code older than the Rust it calls,
+  /// say. The loop that met it reads nothing more, so a link still in use is
+  /// given up like a lost one, since a screen that has stopped updating must
+  /// not pass for a live one. It is not redialled, as the fault would only
+  /// repeat, and it is reported and not swallowed: it is a bug to be seen.
+  void _faulted(Object fault, StackTrace stack, {required bool current}) {
+    if (current) {
+      _cancelConnection();
+      _set(() {
+        error = 'Scribe ran into a problem and closed the connection.';
+        status = 'Disconnected';
+      });
+    }
+    FlutterError.reportError(
+      FlutterErrorDetails(
+        exception: fault,
+        stack: stack,
+        library: 'scribe connection',
+        context: ErrorDescription('while reading from a computer'),
+      ),
+    );
   }
 
   /// Keep what the open session's project shows current while the session
@@ -682,6 +711,9 @@ class Connection extends ChangeNotifier with WidgetsBindingObserver {
         } on Failure {
           // A lost link is the screen poll's to report and retry, and a
           // refusal leaves what was last shown.
+        } catch (fault, stack) {
+          _faulted(fault, stack, current: current());
+          return;
         }
         if (current() && selected != null) _watchProject(remote);
       },

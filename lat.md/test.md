@@ -345,7 +345,9 @@ A session that ends on the computer must return the app to the list on the
 same link with nothing redialled and no control released, as must opening
 one that has just ended; when the link itself proves gone it is replaced.
 `demo_test.dart` asks the demo computer for a session it does not have, so
-the code crosses the real bridge.
+the code crosses the real bridge. An error that is no `Failure`, met while
+reading a screen, the session list or a project, must end the link with a
+message, be reported, and redial nothing.
 
 The driver passes `--no-uninstall` to `flutter test` and `--keep-app-running`
 to `flutter drive`, because both otherwise uninstall the app when they finish

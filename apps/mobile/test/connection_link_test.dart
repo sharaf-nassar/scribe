@@ -323,6 +323,33 @@ void main() {
     link.dispose();
   });
 
+  testWidgets('a fault in the app itself ends the link in sight of the user '
+      'and is reported, wherever it is met', (tester) async {
+    // What a bridge whose generated half is out of date throws: no failure
+    // the computer sent, and nothing the loops that read from it expect.
+    final fault = StateError('unimplemented');
+    for (final request in ['frame', 'sessions', 'project']) {
+      final remote = FakeRemote(rows: sampleSessions, screen: _screen('ready'))
+        ..describesProjects = true;
+      final host = FakeHost()..answers.add(remote);
+      final link = await _opened(host);
+      await tester.pump(const Duration(milliseconds: 1));
+      expect(tester.takeException(), isNull);
+
+      remote.failing[request] = fault;
+      await tester.pump(const Duration(seconds: 5));
+      expect(tester.takeException(), same(fault), reason: request);
+      expect(link.online, isFalse, reason: request);
+      expect(link.status, 'Disconnected', reason: request);
+      expect(link.error, contains('ran into a problem'), reason: request);
+      // The same fault would only be met again.
+      expect(link.retrying, isFalse, reason: request);
+      await tester.pump(const Duration(minutes: 1));
+      expect(host.dials, 1, reason: request);
+      link.dispose();
+    }
+  });
+
   testWidgets('a refusal that leaves the link up is shown and the link kept', (
     tester,
   ) async {
