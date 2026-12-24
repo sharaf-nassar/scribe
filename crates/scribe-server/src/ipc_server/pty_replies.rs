@@ -366,6 +366,38 @@ mod tests {
         assert_eq!(received(&mut program), "<>");
     }
 
+    /// A phone takes the session after the read was asked for. The answer
+    /// waits behind a busy PTY writer, and while it waits the phone's lease
+    /// runs out. Nothing has expired it yet, so the generation it was queued
+    /// under still stands, and it must be answered empty all the same.
+    #[tokio::test]
+    async fn a_clipboard_reply_is_not_released_by_a_lease_running_out() {
+        let (mut replies, writer, mut program) = queue();
+        let authority = crate::session_control::SharedAuthority::default();
+        let formatter: super::ClipboardReplyFormatter = Arc::new(|body| format!("<{body}>"));
+        let phone = crate::session_control::ConnectionId(7);
+        // A lease with 150 ms left to run.
+        let left = std::time::Duration::from_millis(150);
+        let claimed = std::time::Instant::now()
+            .checked_sub(crate::session_control::LEASE_DURATION.checked_sub(left).unwrap())
+            .unwrap();
+        authority.lock().unwrap().claim(phone, "phone".into(), claimed).unwrap();
+
+        let held = writer.lock().await;
+        replies.push(PtyReply::Clipboard(ClipboardReply::new(
+            Some(Arc::clone(&authority)),
+            formatter,
+            "private clipboard".to_owned(),
+        )));
+        assert!(futures_util::poll!(std::pin::pin!(replies.written())).is_pending());
+        tokio::time::sleep(left * 2).await;
+        assert!(crate::session_control::permits_legacy(&authority), "the lease has run out");
+
+        drop(held);
+        drain(&mut replies).await;
+        assert_eq!(received(&mut program), "<>");
+    }
+
     #[tokio::test]
     async fn a_full_queue_drops_the_newest_replies_and_keeps_the_rest_in_order() {
         let (mut replies, writer, mut program) = queue();

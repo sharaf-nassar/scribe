@@ -13949,6 +13949,10 @@ async fn handle_clipboard_bridge_read_reply(
 /// has moved on from `generation`. An answer that waited, in the queue or on
 /// the writer, through a phone taking or giving back control cannot inherit
 /// the authority it was requested under.
+///
+/// A lease that has run out by the clock but has not been expired yet has
+/// not moved the generation, and still refuses: an answer queued while a
+/// phone held the session must not be released by the lease lapsing.
 fn clipboard_reply_text(
     authority: Option<&crate::session_control::SharedAuthority>,
     generation: Option<u64>,
@@ -13956,7 +13960,7 @@ fn clipboard_reply_text(
     text: &str,
 ) -> String {
     let allowed = authority.zip(generation).is_some_and(|(authority, generation)| {
-        crate::session_control::permits_legacy_at(authority, generation)
+        crate::session_control::permits_legacy_unbroken_at(authority, generation)
     });
     formatter(if allowed { text } else { "" })
 }
