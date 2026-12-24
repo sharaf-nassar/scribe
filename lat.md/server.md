@@ -2340,6 +2340,10 @@ The trusted-device and trusted-network stores are managed through local-only dis
 
 Both stores load fail-closed: a file that is missing is an empty store, and a file that is there but cannot be read (an I/O error, a parse error, another store version or owner) is also an empty store, so nobody is trusted. The second case is remembered. [[crates/scribe-server/src/lan/trust.rs#TrustedDevicesStore]] and [[crates/scribe-server/src/lan/network.rs#TrustedNetworksStore]] then refuse every write with their `Unreadable` error and leave the file exactly as it is, because the next approval would otherwise replace a file nobody read with a one-record document. The warning logged at load names the file; repairing it or moving it away and restarting the server restores persistence.
 
+Both are written by one routine, [[crates/scribe-server/src/lan/private_store.rs#write_toml_atomic]]: the whole document to an owner-only temporary file, synced, then renamed over the store. Their reads stay separate; each is twenty lines over its own document and error type, and sharing them would need a trait for two stores that have never changed together.
+
+[[crates/scribe-server/src/ipc_server.rs#RemoteControl#new]] loads both from the state directory. Tests build the handle with `RemoteControl::in_memory`, whose stores have no file behind them, so no test reads the trust files of whoever runs it and an approval in a test is refused instead of written there.
+
 , , , , , and  answer the  from this machine's own view — refused over any remote transport, like 013's `ListRemotePeers`. Add-current-network fingerprints the physical LAN or explains why it cannot (); revoke calls , which drops the pin and severs only that device's live connection through the `device_id` index (FR-010). The owning-side approval decision arrives as , which resolves the matching pending hold. `AddCurrentNetworkTrusted` / `RemoveTrustedNetwork` mutate through  /  and poke a reload so  re-evaluates activation (removing the current network goes dormant).
 
 ### Audit Log

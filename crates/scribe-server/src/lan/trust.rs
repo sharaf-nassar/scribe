@@ -38,9 +38,6 @@
 //! remembers nothing.
 
 use std::collections::HashMap;
-use std::io::Write as _;
-#[cfg(unix)]
-use std::os::unix::fs::{OpenOptionsExt as _, PermissionsExt as _};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
@@ -53,6 +50,7 @@ use scribe_common::app::current_state_dir;
 use scribe_common::protocol::TrustedDeviceInfo;
 
 use crate::lan::identity::{DEVICE_ID_LEN, fingerprint_words_for};
+use crate::lan::private_store::{self, unix_time_ms, write_toml_atomic};
 
 /// On-disk store format version. Bumped only on an incompatible layout change.
 const STORE_VERSION: u32 = 1;
@@ -61,11 +59,6 @@ const STORE_OWNER: &str = "server";
 /// File name of the trusted-devices store under the state directory. Shares the
 /// `lan_` prefix with the sibling identity/network stores.
 const TRUSTED_DEVICES_FILE: &str = "lan_trusted_devices.toml";
-
-#[cfg(unix)]
-const PRIVATE_DIR_MODE: u32 = 0o700;
-#[cfg(unix)]
-const PRIVATE_FILE_MODE: u32 = 0o600;
 
 /// A 32-byte LAN Device ID: `SHA-256` of the peer's `SubjectPublicKeyInfo`, the
 /// exact-match pin key for LAN trust (same shape as
@@ -163,6 +156,15 @@ pub enum TrustedDevicesError {
     Unreadable,
 }
 
+impl From<private_store::WriteError> for TrustedDevicesError {
+    fn from(error: private_store::WriteError) -> Self {
+        match error {
+            private_store::WriteError::Io(error) => Self::Io(error),
+            private_store::WriteError::Serialize(reason) => Self::Serialize(reason),
+        }
+    }
+}
+
 /// The trusted-devices pin store. Loaded once; every mutation rebuilds the whole
 /// document (never mutating the loaded copy in place) and writes it back
 /// atomically with owner-private permissions.
@@ -185,8 +187,9 @@ impl TrustedDevicesStore {
     }
 
     /// The store kept at `path`. With no path it lives in memory and cannot
-    /// persist.
-    fn open(path: Option<PathBuf>) -> Self {
+    /// persist, which is what a test wants: no test may read or write the
+    /// trust files of whoever runs it.
+    pub(crate) fn open(path: Option<PathBuf>) -> Self {
         let (data, unreadable) = match Self::read(path.as_deref()) {
             Ok(data) => (data, false),
             Err(error) => {
@@ -499,7 +502,7 @@ impl Drop for ApprovalTicket {
     }
 }
 
-// ── Hex + time helpers ──────────────────────────────────────────────────────
+// ── Hex helpers ─────────────────────────────────────────────────────────────
 
 /// Lowercase hex of `bytes`, no separators — the on-disk encoding for the
 /// `device_id` and certificate byte fields (`TOML` has no native binary type).
@@ -540,81 +543,6 @@ pub fn decode_device_id_hex(hex: &str) -> Option<DeviceId> {
         }
     }
     Some(out)
-}
-
-fn unix_time_ms() -> u64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_millis()
-        .try_into()
-        .unwrap_or(u64::MAX)
-}
-
-// ── Atomic owner-private persistence ────────────────────────────────────────
-
-fn write_toml_atomic<T: Serialize>(path: &Path, value: &T) -> Result<(), TrustedDevicesError> {
-    ensure_private_parent(path)?;
-    let content = toml::to_string_pretty(value)
-        .map_err(|error| TrustedDevicesError::Serialize(error.to_string()))?;
-    let tmp_path = private_temp_path(path);
-    {
-        let mut file = create_private_file(&tmp_path)?;
-        file.write_all(content.as_bytes())?;
-        file.sync_all()?;
-    }
-    if let Err(error) = std::fs::rename(&tmp_path, path) {
-        drop(std::fs::remove_file(&tmp_path));
-        return Err(error.into());
-    }
-    set_private_file_permissions(path)?;
-    Ok(())
-}
-
-fn ensure_private_parent(path: &Path) -> Result<(), TrustedDevicesError> {
-    if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent)?;
-        set_private_dir_permissions(parent)?;
-    }
-    Ok(())
-}
-
-fn create_private_file(path: &Path) -> std::io::Result<std::fs::File> {
-    let mut options = std::fs::OpenOptions::new();
-    options.write(true).create(true).truncate(true);
-    #[cfg(unix)]
-    {
-        options.mode(PRIVATE_FILE_MODE);
-    }
-    let file = options.open(path)?;
-    set_private_file_permissions(path)?;
-    Ok(file)
-}
-
-#[cfg(unix)]
-fn set_private_dir_permissions(path: &Path) -> std::io::Result<()> {
-    std::fs::set_permissions(path, std::fs::Permissions::from_mode(PRIVATE_DIR_MODE))
-}
-
-#[cfg(not(unix))]
-fn set_private_dir_permissions(_path: &Path) -> std::io::Result<()> {
-    Ok(())
-}
-
-#[cfg(unix)]
-fn set_private_file_permissions(path: &Path) -> std::io::Result<()> {
-    std::fs::set_permissions(path, std::fs::Permissions::from_mode(PRIVATE_FILE_MODE))
-}
-
-#[cfg(not(unix))]
-fn set_private_file_permissions(_path: &Path) -> std::io::Result<()> {
-    Ok(())
-}
-
-fn private_temp_path(path: &Path) -> PathBuf {
-    let file_name =
-        path.file_name().and_then(|name| name.to_str()).unwrap_or("lan_trusted_devices");
-    path.with_file_name(format!(".{file_name}.{}.{}.tmp", std::process::id(), unix_time_ms()))
 }
 
 #[cfg(test)]
