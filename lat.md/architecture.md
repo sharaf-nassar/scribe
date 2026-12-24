@@ -15,6 +15,8 @@ The workspace contains nine crates, each with a focused responsibility.
 
 Shared desktop types: IPC protocol, errors, configuration, themes and socket paths. Terminal-image wire types are re-exported from `scribe-remote-core`, keeping the portable model independent of desktop configuration.
 
+It also holds the macOS FFI both desktop binaries call: the launchd slot contract in `macos_launchd` and process metadata lookups in `macos_proc`.
+
 The protocol surface also carries the  /  message pair that backs the settings window's release-history panel.
 
 ### scribe-remote-core
@@ -33,7 +35,11 @@ certificate/key material from its caller; server keyring access remains in
 implementations (TLS, image types and scene, keyboard encoder) to preserve
 caller paths; the placement geometry and placeholder table are imported from
 this crate directly, so the desktop keeps no dead shim for them. The `client` feature pulls
-in `rcgen`, `rustls` and Tokio networking; the server uses only `tls`.
+in `rcgen`, `rustls` and Tokio networking; the server uses `tls` and `identity`.
+The `identity` feature is [[crates/scribe-remote-core/src/identity.rs#DeviceIdentity]],
+the key-and-certificate value the server loads from its keyring and the desktop
+client rebuilds from DER its own server hands it. Sharing it here is why
+`scribe-client` does not depend on `scribe-server`.
 [[crates/scribe-remote-core/src/palette.rs#xterm_rgb]] is the one xterm
 256-colour table: the desktop palette is built from it before a theme replaces
 the first sixteen, and the phone resolves indexed colours through it.

@@ -6057,7 +6057,6 @@ dependencies = [
  "rmp-serde",
  "scribe-common",
  "scribe-remote-core",
- "scribe-server",
  "serde",
  "serde_json",
  "signal-hook",
@@ -6084,6 +6083,7 @@ version = "0.0.0-dev"
 dependencies = [
  "block2 0.6.2",
  "dirs",
+ "libc",
  "nix 0.31.2",
  "objc2 0.6.4",
  "objc2-foundation 0.3.2",

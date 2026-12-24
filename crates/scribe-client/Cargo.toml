@@ -34,13 +34,13 @@ regex.workspace = true
 nix.workspace = true
 rmp-serde.workspace = true
 scribe-common.workspace = true
-scribe-remote-core.workspace = true
-# Feature 014 LAN remote control: the connecting client reuses the server's
-# device identity (keyring-sealed cert) and the SPKI-pinning mutual-TLS dialer
-# (`LanTls::connect`), so the security-critical verifier and its signature
-# delegation live in ONE place instead of being duplicated client-side.
+# Feature 014 LAN remote control: the connecting client rebuilds this machine's
+# device identity from DER its own server hands it, and dials with the
+# SPKI-pinning mutual-TLS dialer (`LanTls::connect`). Both live in
+# scribe-remote-core, so the security-critical verifier and its signature
+# delegation exist once and the client does not link the server crate.
 # tokio-rustls names the dialer-side encrypted stream type.
-scribe-server.workspace = true
+scribe-remote-core = { workspace = true, features = ["identity"] }
 serde_json.workspace = true
 signal-hook.workspace = true
 tokio-rustls.workspace = true

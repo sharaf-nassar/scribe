@@ -23,6 +23,7 @@ tracing.workspace = true
 zstd.workspace = true
 
 [target.'cfg(target_os = "macos")'.dependencies]
+libc.workspace = true
 block2.workspace = true
 objc2.workspace = true
 objc2-foundation.workspace = true
