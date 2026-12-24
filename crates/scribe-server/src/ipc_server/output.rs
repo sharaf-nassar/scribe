@@ -389,7 +389,7 @@ impl AttachedSinks {
     /// Whether `writer`'s connection has a sink installed here (`Arc::ptr_eq`),
     /// attached or still attaching. This is who output reaches, not who may
     /// address the session: that is [`AttachedSinks::is_attached`].
-    pub(super) fn contains(&self, writer: &SharedWriter) -> bool {
+    pub(crate) fn contains(&self, writer: &SharedWriter) -> bool {
         self.sinks.iter().any(|s| Arc::ptr_eq(&s.writer, writer))
     }
 

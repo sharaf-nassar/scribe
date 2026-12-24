@@ -9928,12 +9928,26 @@ impl alacritty_terminal::grid::Dimensions for ResizeDimensions {
 /// `RequestSnapshot` answer still correct, so re-pushing the screen would be a
 /// redundant full repaint (scribe-k9o).
 pub async fn resize_term(target: &TerminalGridTarget, size: TerminalSize) -> bool {
+    resize_term_while(target, size, || true).await.unwrap_or(false)
+}
+
+/// [`resize_term`] for a caller whose right to resize can end while it waits
+/// for the two locks. `still` is asked with both held, just before anything
+/// changes, and `None` means it said no and nothing was resized.
+pub async fn resize_term_while(
+    target: &TerminalGridTarget,
+    size: TerminalSize,
+    still: impl FnOnce() -> bool,
+) -> Option<bool> {
     // Match ingress/capture lock order. Publish the resize span before either
     // lock can expose the new dimensions alongside old image placements.
     let mut images = target.images.lock().await;
+    let mut terminal = target.term.lock().await;
+    if !still() {
+        return None;
+    }
     let observer = images.grid_observer();
     observer.set_cell_size(size.cell_width, size.cell_height);
-    let mut terminal = target.term.lock().await;
     let before = (terminal.columns(), terminal.screen_lines());
     terminal
         .resize(ResizeDimensions { cols: usize::from(size.cols), lines: usize::from(size.rows) });
@@ -9946,7 +9960,7 @@ pub async fn resize_term(target: &TerminalGridTarget, size: TerminalSize) -> boo
         &target.client_writer,
         &target.sharing,
     );
-    changed
+    Some(changed)
 }
 
 /// Set PTY window size via `TIOCSWINSZ` ioctl.

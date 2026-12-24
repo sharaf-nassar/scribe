@@ -11,8 +11,8 @@ use scribe_common::screen_replay::{SessionReplay, build_session_replay};
 
 use crate::ipc_server::{
     AttachAuthority, AttachSessionData, LiveSessionRegistry, SharedWriter, TermCommit,
-    TerminalGridTarget, drain_image_replay_debt, finish_sink_attach, note_unpaced_resize_apply,
-    resize_term, send_message, set_pty_winsize,
+    TerminalGridTarget, drain_image_replay_debt, finish_sink_attach, lock_sinks,
+    note_unpaced_resize_apply, resize_term_while, send_message, set_pty_winsize,
 };
 use crate::session_manager::snapshot_term;
 
@@ -207,10 +207,16 @@ async fn attach_one_session(
     }
     // Sharing has no exclusive phone lease. Advancing the epoch on a join
     // would invalidate other desktops' keys until the replay finishes.
-    if !additive {
+    if !additive && still_installed(entry, writer) {
         entry.input_authority.lock().unwrap_or_else(std::sync::PoisonError::into_inner).revoke();
     }
-    let snapshot_commit = send_attach_replay(entry, writer, live_sessions).await;
+    let Some(snapshot_commit) = send_attach_replay(entry, writer, live_sessions).await else {
+        info!(
+            session_id = %entry.session_id,
+            "connection lost the session while its attach was in flight; nothing more was sent"
+        );
+        return false;
+    };
     finish_sink_attach(&entry.client_writer, writer, snapshot_commit, entry.session_id);
     // The text replay this sink just received carries no images, and on a quiet
     // pane the commit path's drain may never run again — so the debt this
@@ -226,8 +232,21 @@ async fn attach_one_session(
     true
 }
 
+/// Whether the sink this attach installed is still on the session.
+///
+/// The gate that installed it holds its locks only for the install. A
+/// takeover, a mode change, the owner leaving or a re-home can come right
+/// behind it and take the sink out again, and from then on this attach is
+/// working for a connection that has lost the session: it must not resize the
+/// session to that connection's geometry, end a phone's lease on its behalf,
+/// or send it the screen. Each of those asks here first.
+fn still_installed(entry: &AttachSessionData, writer: &SharedWriter) -> bool {
+    lock_sinks(&entry.client_writer).contains(writer)
+}
+
 /// Resize, announce, snapshot and send the session's replay; returns the commit
-/// cursor value the snapshot was taken at.
+/// cursor value the snapshot was taken at, or `None` when the connection lost
+/// the session on the way ([`still_installed`]) and the attach stops.
 ///
 /// A failed replay build reports cursor 0 so the flush replays everything it
 /// buffered — the client is better served by live output than by silence.
@@ -235,7 +254,7 @@ async fn send_attach_replay(
     entry: &AttachSessionData,
     writer: &SharedWriter,
     live_sessions: &LiveSessionRegistry,
-) -> u64 {
+) -> Option<u64> {
     let session_id = entry.session_id;
 
     if let Some(size) = entry.target_dims
@@ -248,7 +267,9 @@ async fn send_attach_replay(
             client_writer: Arc::clone(&entry.client_writer),
             sharing: Arc::clone(&entry.image_sharing),
         };
-        resize_term(&target, size).await;
+        // Asked with the Term held, so a sever that lands while this waits
+        // for it leaves the grid and the PTY at the size they had.
+        resize_term_while(&target, size, || still_installed(entry, writer)).await?;
         if let Err(error) = set_pty_winsize(entry.resize_fd.as_ref(), size) {
             warn!(%session_id, "pre-snapshot TIOCSWINSZ failed: {error}");
         }
@@ -259,6 +280,9 @@ async fn send_attach_replay(
         note_unpaced_resize_apply(session_id, live_sessions).await;
     }
 
+    if !still_installed(entry, writer) {
+        return None;
+    }
     send_message(
         writer,
         &ServerMessage::SessionCreated {
@@ -273,13 +297,17 @@ async fn send_attach_replay(
     .await;
 
     match take_session_replay(&entry.term, &entry.term_commit).await {
+        // The build waits for the Term and then runs for tens of
+        // milliseconds: long enough to lose the session, and this is the
+        // screen itself.
+        Ok(_) if !still_installed(entry, writer) => None,
         Ok((replay, snapshot_commit)) => {
             send_message(writer, &ServerMessage::SessionReplay { session_id, replay }).await;
-            snapshot_commit
+            Some(snapshot_commit)
         }
         Err(error) => {
             warn!(%session_id, "build_session_replay failed: {error}");
-            0
+            Some(0)
         }
     }
 }
@@ -409,9 +437,13 @@ mod tests {
         let (mut client_read, _client_write) = tokio::io::split(client);
         let writer: SharedWriter = crate::ipc_server::test_shared_writer(server_write);
 
-        send_attach_replay(&entry, &writer, &live_sessions).await;
-
+        // With no sink of this connection on the session the attach has
+        // nothing to announce: the connection lost the session on the way.
+        assert_eq!(send_attach_replay(&entry, &writer, &live_sessions).await, None);
         assert!(crate::ipc_server::lock_sinks(&entry.client_writer).is_empty());
+
+        crate::ipc_server::begin_sink_attach(&entry.client_writer, &writer, false).await;
+        assert!(send_attach_replay(&entry, &writer, &live_sessions).await.is_some());
 
         let msg1 = read_message::<ServerMessage, _>(&mut client_read).await.unwrap();
         let ServerMessage::SessionCreated {

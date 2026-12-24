@@ -254,3 +254,129 @@ async fn a_takeover_detaches_the_displaced_connection_from_every_session() {
         assert!(session_attached(&server.live_sessions, id, &owner).await);
     }
 }
+
+/// The left session's `Term` and image seam, as its attach pipeline holds them.
+async fn left_term_and_images(
+    fixture: &TransferFixture,
+) -> (
+    Arc<Mutex<alacritty_terminal::Term<scribe_pty::event_listener::ScribeEventListener>>>,
+    SessionImageState,
+) {
+    let sessions = fixture.server.live_sessions.read().await;
+    let handles = &sessions[&fixture.left_session].handles;
+    (Arc::clone(&handles.term), Arc::clone(&handles.terminal_images))
+}
+
+/// The gate holds its locks only while the sink goes in. A sever right behind
+/// it takes the sink out again, and the attach must stop there: here it is
+/// waiting for the `Term` to build its replay when the window goes back to
+/// single control, and it used to finish the build and send the removed guest
+/// the screen.
+// @lat: [[server#Server#Sessions#Detach and Reattach#An attach is authorized again when its sink goes in]]
+#[tokio::test]
+async fn an_attach_severed_after_its_sink_went_in_sends_no_replay() {
+    let fixture = transfer_fixture([None, None]).await;
+    let mut guest = add_transfer_viewer(&fixture).await;
+    let id = fixture.left_session;
+    let (term, _images) = left_term_and_images(&fixture).await;
+    let busy_term = term.lock().await;
+
+    let (server, writer, window_id) =
+        (fixture.server.clone(), Arc::clone(&guest.writer), fixture.source_window);
+    let attach = tokio::spawn(async move {
+        let mut context =
+            ClientDispatchContext { server: &server, writer: &writer, window_id, is_remote: true };
+        handle_attach_sessions(&[id], &[], &mut context).await;
+    });
+    // Announced, so the sink is in and the attach is waiting for the Term.
+    loop {
+        let frame = next_frame(&mut guest.client_read, "the attach announcement").await;
+        if matches!(frame, ServerMessage::SessionCreated { session_id, .. } if session_id == id) {
+            break;
+        }
+    }
+    tokio::time::sleep(Duration::from_millis(20)).await;
+
+    reconcile_shares_for_mode_change(&fixture.server, SharingSnapshot::default()).await;
+    drop(busy_term);
+    timeout(LIMIT, attach).await.expect("the attach never finished").unwrap();
+
+    assert!(!has_sink(&fixture.server, id, &guest.writer).await);
+    assert!(!session_attached(&fixture.server.live_sessions, id, &guest.writer).await);
+    while let Ok(Ok(frame)) = timeout(
+        Duration::from_millis(200),
+        read_message::<ServerMessage, _>(&mut guest.client_read),
+    )
+    .await
+    {
+        assert!(
+            !matches!(&frame, ServerMessage::SessionReplay { .. }),
+            "the guest was sent the screen after losing the session"
+        );
+    }
+}
+
+/// The same for an exclusive attach, which also resizes: the owner's attach
+/// is waiting for the `Term` to apply its geometry when a peer takes the
+/// window over. The grid and the PTY keep the size they had, and the
+/// displaced owner is sent nothing about the session.
+// @lat: [[server#Server#Sessions#Detach and Reattach#An attach is authorized again when its sink goes in]]
+#[tokio::test]
+async fn a_displaced_controllers_attach_in_flight_resizes_nothing() {
+    use alacritty_terminal::grid::Dimensions as _;
+
+    let mut fixture = transfer_fixture([None, None]).await;
+    let (server, window_id, id) =
+        (fixture.server.clone(), fixture.source_window, fixture.left_session);
+    let (term, images) = left_term_and_images(&fixture).await;
+    let busy_term = term.lock().await;
+    let before = (busy_term.columns(), busy_term.screen_lines());
+    let wanted = TerminalSize { cols: 100, rows: 30, cell_width: 9, cell_height: 18 };
+    assert_ne!(before, (100, 30), "the fixture must not start at the size the attach asks for");
+
+    let owner = Arc::clone(&fixture.writer);
+    let attach = tokio::spawn({
+        let server = server.clone();
+        async move {
+            let mut context = ClientDispatchContext {
+                server: &server,
+                writer: &owner,
+                window_id,
+                is_remote: false,
+            };
+            handle_attach_sessions(&[id], &[wanted], &mut context).await;
+        }
+    });
+    // The resize takes the image seam and then waits for the Term.
+    timeout(LIMIT, async {
+        while images.try_lock().is_ok() {
+            tokio::time::sleep(Duration::from_millis(2)).await;
+        }
+    })
+    .await
+    .expect("the attach never reached its resize");
+
+    let (peer, _peer_client) = ci_test_writer();
+    let take = HelloClaim {
+        requested_window_id: Some(window_id),
+        intent: ClaimIntent::Takeover,
+        terminal_images: TerminalImageCapabilities::default(),
+        controller: &ControllerIdentity::Remote { device_name: "peer".to_owned() },
+    };
+    assert_eq!(handle_client_hello(take, &server, &peer).await, window_id);
+    drop(busy_term);
+    timeout(LIMIT, attach).await.expect("the attach never finished").unwrap();
+
+    let after = term.lock().await;
+    assert_eq!((after.columns(), after.screen_lines()), before, "the grid was resized");
+    let pty = rustix::termios::tcgetwinsize(fixture.slaves.first().unwrap()).unwrap();
+    assert_ne!((pty.ws_col, pty.ws_row), (100, 30), "the PTY was resized");
+    assert!(!session_attached(&server.live_sessions, id, &fixture.writer).await);
+    let notice = next_frame(&mut fixture.client_read, "the takeover notice").await;
+    assert!(matches!(notice, ServerMessage::WindowTakenOver { .. }), "{notice:?}");
+    let more = timeout(
+        Duration::from_millis(200),
+        read_message::<ServerMessage, _>(&mut fixture.client_read),
+    );
+    assert!(more.await.is_err(), "the displaced owner was sent more about the session");
+}
