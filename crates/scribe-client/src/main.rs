@@ -1222,38 +1222,35 @@ impl GridPalette {
 
 /// The window's overlay-scrollbar state.
 ///
-/// Grouped rather than left as three loose view fields for the same reason
-/// [`ClipboardSurfaces`] is: the drag is only ever meaningful against one of
-/// the per-session records, and the palette is what every one of them paints
-/// with, so all three belong to each other.
+/// Grouped rather than left as loose view fields for the same reason
+/// [`ClipboardSurfaces`] is: the palette is what every per-session record
+/// paints with, so they belong to each other. Which thumb the pointer is
+/// dragging is a pointer gesture and lives in [`GridDrag::ScrollbarThumb`].
 struct ScrollbarSurfaces {
     /// Per-session fade / hover / drag state. Keyed by session rather than by
     /// pane because the fade belongs to the scrollback being scrolled: moving a
     /// session between panes carries its thumb with it, and a pane with no
     /// session has nothing to scroll.
     panes: HashMap<SessionId, ScrollbarHandle>,
-    /// The session whose thumb the pointer is dragging, if any. Held here
-    /// rather than inferred from the pointer so a drag that wanders off the hit
-    /// zone — or off the pane entirely — still resolves against the scrollbar
-    /// it started on.
-    drag: Option<SessionId>,
     /// Theme-derived thumb and command-tick palette, rebuilt on a theme reload.
     style: ScrollbarStyle,
 }
 
 impl ScrollbarSurfaces {
-    /// Start with no panes and no drag, painting with `style`.
+    /// Start with no panes, painting with `style`.
     fn new(style: ScrollbarStyle) -> Self {
-        Self { panes: HashMap::new(), drag: None, style }
+        Self { panes: HashMap::new(), style }
     }
 }
 
-/// Whether the pointer is currently dragging out a selection over the grid.
+/// The gesture a left press over the grid started, held until its release.
 ///
-/// A two-variant enum rather than a bool because the view already carries the
-/// `prompt_bar` and annotation-demo state, and a third loose bool is exactly
-/// the shape that stops reading as a state machine.
-#[derive(Clone, Copy, PartialEq, Eq)]
+/// One enum rather than a flag per gesture: a press is claimed by exactly one
+/// of these, pointer motion is routed by it, and
+/// [`TerminalView::end_grid_gesture`] takes it on the release wherever the
+/// button comes up. A forwarded mouse report and a Beads board gesture are
+/// tracked beside it (see [`PointerState`]).
+#[derive(Clone, Copy)]
 enum GridDrag {
     /// No button is down over the grid; pointer motion is just a hover.
     Idle,
@@ -1266,6 +1263,14 @@ enum GridDrag {
     /// A jump-to-bottom press is held until release so the terminal control
     /// can paint its pressed state without forwarding a mouse report.
     JumpButton(SessionId),
+    /// A pane divider is being dragged.
+    PaneDivider(DividerDrag),
+    /// A workspace-region divider is being dragged.
+    WorkspaceDivider(WorkspaceDividerDrag),
+    /// The scrollbar thumb of this session's pane is being dragged. Named by
+    /// session so a drag that wanders off the hit zone, or off the pane, still
+    /// resolves against the scrollbar it started on.
+    ScrollbarThumb(SessionId),
 }
 
 /// Revision-guarded click geometry retained across the opener wait.
@@ -2206,10 +2211,6 @@ struct NotificationSurfaces {
 struct PointerState {
     clicks: MouseClickState,
     drag: GridDrag,
-    /// Divider drag captured from the grid overlay.
-    divider_drag: Option<DividerDrag>,
-    /// Workspace-region divider drag captured from the grid overlay.
-    workspace_divider_drag: Option<WorkspaceDividerDrag>,
     /// The button currently forwarded to the application, or `None` when no
     /// forwarded press is outstanding. Mode 1002 gates drag motion on it, and
     /// the reported Cb carries this exact button rather than a hardcoded Left.
@@ -2247,8 +2248,6 @@ impl Default for PointerState {
         Self {
             clicks: MouseClickState::new(),
             drag: GridDrag::Idle,
-            divider_drag: None,
-            workspace_divider_drag: None,
             report_button: None,
             report_cell: None,
             prompt_hover: None,
@@ -5998,7 +5997,7 @@ impl TerminalView {
         // Only a press that actually began a selection may extend one: a
         // Ctrl+click that opened a link holds the button down over the grid too,
         // and dragging afterwards must not paint a selection nothing started.
-        if self.pointer.drag != GridDrag::Selecting {
+        if !matches!(self.pointer.drag, GridDrag::Selecting) {
             return;
         }
         let Some(bounds) = self.focused_grid_bounds() else {
@@ -6013,11 +6012,10 @@ impl TerminalView {
 
     /// Settle a selection drag: copy-on-select publishes the result to the
     /// system clipboard and, on Linux, the primary selection.
+    ///
+    /// [`Self::end_grid_gesture`] calls this once it has taken a
+    /// [`GridDrag::Selecting`] gesture that no other consumer claimed.
     fn finish_selection(&mut self, cx: &mut Context<Self>) {
-        if self.pointer.drag == GridDrag::Idle {
-            return;
-        }
-        self.pointer.drag = GridDrag::Idle;
         if !self.config.config().config.terminal.clipboard.copy_on_select {
             return;
         }
@@ -6191,11 +6189,16 @@ impl TerminalView {
         }
         let modes = self.focused_mouse_modes();
         let was_forwarded = self.pointer.report_button.take().is_some();
-        self.pointer.report_cell = None;
+        let last_cell = self.pointer.report_cell.take();
         if !modes.forwards_buttons(event.modifiers.shift) {
             return false;
         }
-        let Some((col, row)) = self.report_cell(event.position) else {
+        // A forwarded press is answered even when the button comes up off the
+        // pane (over a neighbour, a margin, or outside the grid band): the
+        // release is reported at the last cell the application was told about,
+        // so it never waits on a button that is no longer held.
+        let cell = self.report_cell(event.position).or(last_cell.filter(|_| was_forwarded));
+        let Some((col, row)) = cell else {
             return was_forwarded;
         };
         let bytes = mouse_reporting::encode_mouse_release(
@@ -12270,21 +12273,21 @@ impl TerminalView {
         if let Some(divider) =
             workspace_layout::hit_test_workspace_divider(&workspace_dividers, x, y)
         {
-            self.pointer.workspace_divider_drag =
-                Some(workspace_layout::start_workspace_drag(divider));
+            self.pointer.drag =
+                GridDrag::WorkspaceDivider(workspace_layout::start_workspace_drag(divider));
             return true;
         }
         let dividers = self.shell.dividers(viewport, self.tab_bar_height, cx);
         let Some(divider) = divider::hit_test_divider(&dividers, x, y) else {
             return false;
         };
-        self.pointer.divider_drag = Some(divider::start_drag(divider, viewport));
+        self.pointer.drag = GridDrag::PaneDivider(divider::start_drag(divider, viewport));
         true
     }
 
     /// Apply an in-flight divider drag and republish both panes' geometry.
     fn drag_divider(&mut self, position: Point<Pixels>, cx: &mut Context<Self>) -> bool {
-        if let Some(drag) = self.pointer.workspace_divider_drag {
+        if let GridDrag::WorkspaceDivider(drag) = self.pointer.drag {
             let Some((x, y)) = self.grid_local_position(position) else { return true };
             let mouse_pos = match drag.direction {
                 SplitDirection::Horizontal => x,
@@ -12300,7 +12303,7 @@ impl TerminalView {
             }
             return true;
         }
-        let Some(drag) = self.pointer.divider_drag else { return false };
+        let GridDrag::PaneDivider(drag) = self.pointer.drag else { return false };
         let Some((x, y)) = self.grid_local_position(position) else { return true };
         let mouse_pos = match drag.direction {
             SplitDirection::Horizontal => x,
@@ -12437,36 +12440,48 @@ impl TerminalView {
         self.extend_selection(event.position, cx);
     }
 
-    /// Resolve a left release over the grid band, ending whichever gesture the
-    /// matching press started.
-    fn release_over_grid(&mut self, event: &MouseUpEvent, cx: &mut Context<Self>) {
-        // Unconditional and first: a Shift-drag selection over a mouse-tracking
-        // application can end with this same release claimed by
-        // `forward_mouse_release` below (Shift let go before the button, or an
-        // unmodified release once tracking owns the pointer), so `finish_selection`
-        // never runs. Clearing the drag guard only there would leave it stuck set
-        // and permanently block a later repaint from dropping the selection this
-        // gesture leaves behind.
-        self.with_focused_grid(DisplayOnlyTerminal::end_selection_drag);
-        if self.cancel_jump_button(cx) {
+    /// End whichever gesture the matching left press started.
+    ///
+    /// Runs for every left release: one over the grid band (`over_grid`), and
+    /// one anywhere else: the titlebar, the status bar, an overlay, outside
+    /// the window. The gesture is taken here and nowhere else, so none can stay
+    /// armed and follow the next bare pointer motion.
+    fn end_grid_gesture(&mut self, event: &MouseUpEvent, over_grid: bool, cx: &mut Context<Self>) {
+        let gesture = std::mem::replace(&mut self.pointer.drag, GridDrag::Idle);
+        // Before any early return, and for every release over the grid: a
+        // Shift-drag selection over a mouse-tracking application can end with
+        // this same release claimed by `forward_mouse_release` below (Shift let
+        // go before the button, or an unmodified release once tracking owns the
+        // pointer). Clearing the drag guard only on the settled path would
+        // leave it stuck set and permanently block a later repaint from
+        // dropping the selection this gesture leaves behind.
+        if over_grid || matches!(gesture, GridDrag::Selecting) {
+            self.with_focused_grid(DisplayOnlyTerminal::end_selection_drag);
+        }
+        match gesture {
+            GridDrag::JumpButton(_) => {
+                cx.notify();
+                return;
+            }
+            // The press already opened a link, so this release belongs to a
+            // gesture that is over. Forwarding it would hand a mouse-tracking
+            // application a release with no press.
+            GridDrag::Link | GridDrag::PaneDivider(_) | GridDrag::WorkspaceDivider(_) => return,
+            GridDrag::ScrollbarThumb(session_id) => {
+                self.release_scrollbar(session_id, cx);
+                return;
+            }
+            GridDrag::Selecting | GridDrag::Idle => {}
+        }
+        // Elsewhere, the reporter is asked only to end a press it forwarded: a
+        // click on the titlebar is not a release the application should see.
+        let report = over_grid || self.pointer.report_button.is_some();
+        if self.release_board(cx) || (report && self.forward_mouse_release(event)) {
             return;
         }
-        // The press already opened a link, so this release belongs to a gesture
-        // that is over. Forwarding it would hand a mouse-tracking application a
-        // release with no press.
-        if self.pointer.drag == GridDrag::Link {
-            self.pointer.drag = GridDrag::Idle;
-            return;
+        if matches!(gesture, GridDrag::Selecting) {
+            self.finish_selection(cx);
         }
-        if self.release_board(cx)
-            || self.pointer.workspace_divider_drag.take().is_some()
-            || self.pointer.divider_drag.take().is_some()
-            || self.release_scrollbar(cx)
-            || self.forward_mouse_release(event)
-        {
-            return;
-        }
-        self.finish_selection(cx);
     }
 
     /// Let go of either board gesture, reporting whether one was held.
@@ -12576,8 +12591,10 @@ impl TerminalView {
     fn retire_scrollbars(&mut self, live: &HashSet<SessionId>) {
         self.scrollbars.panes.retain(|session_id, _| live.contains(session_id));
         self.jump_button_focus.retain(|session_id, _| live.contains(session_id));
-        if self.scrollbars.drag.is_some_and(|session| !live.contains(&session)) {
-            self.scrollbars.drag = None;
+        if let GridDrag::ScrollbarThumb(session) = self.pointer.drag
+            && !live.contains(&session)
+        {
+            self.pointer.drag = GridDrag::Idle;
         }
     }
 
@@ -12702,7 +12719,7 @@ impl TerminalView {
             state.opacity = 1.0;
             state.fade_start = None;
             drop(state);
-            self.scrollbars.drag = Some(session_id);
+            self.pointer.drag = GridDrag::ScrollbarThumb(session_id);
             cx.notify();
             return true;
         }
@@ -12714,7 +12731,7 @@ impl TerminalView {
     /// Continue an in-flight thumb drag. Returns `true` while a drag owns the
     /// pointer, so motion never doubles as a selection extension.
     fn drag_scrollbar(&mut self, position: Point<Pixels>, cx: &mut Context<Self>) -> bool {
-        let Some(session_id) = self.scrollbars.drag else { return false };
+        let GridDrag::ScrollbarThumb(session_id) = self.pointer.drag else { return false };
         let Some(layout) = self.scrollbar_layout(session_id) else { return true };
         let Some(state) = self.scrollbars.panes.get(&session_id) else { return true };
         let width = state.borrow().current_width(self.scrollbars.style.width);
@@ -12724,15 +12741,13 @@ impl TerminalView {
         true
     }
 
-    /// Finish a thumb drag, re-arming the fade unless the pointer is still
-    /// hovering. Returns `true` when a drag was actually in flight.
-    fn release_scrollbar(&mut self, cx: &mut Context<Self>) -> bool {
-        let Some(session_id) = self.scrollbars.drag.take() else { return false };
+    /// Finish `session_id`'s thumb drag, re-arming the fade unless the pointer
+    /// is still hovering.
+    fn release_scrollbar(&self, session_id: SessionId, cx: &mut Context<Self>) {
         if let Some(state) = self.scrollbars.panes.get(&session_id) {
             state.borrow_mut().on_drag_end();
         }
         cx.notify();
-        true
     }
 
     /// Move `session_id`'s viewport to an absolute `display_offset`.
@@ -13212,14 +13227,6 @@ impl TerminalView {
             return false;
         }
         self.pointer.drag = GridDrag::JumpButton(session_id);
-        cx.notify();
-        true
-    }
-
-    /// Cancel a held jump-control gesture without reporting its release.
-    fn cancel_jump_button(&mut self, cx: &mut Context<Self>) -> bool {
-        let GridDrag::JumpButton(_) = self.pointer.drag else { return false };
-        self.pointer.drag = GridDrag::Idle;
         cx.notify();
         true
     }
@@ -15175,14 +15182,13 @@ impl TerminalView {
             .on_mouse_up(
                 MouseButton::Left,
                 cx.listener(|view, event: &MouseUpEvent, _window, ctx| {
-                    view.release_over_grid(event, ctx);
+                    view.end_grid_gesture(event, true, ctx);
                 }),
             )
             .on_mouse_up_out(
                 MouseButton::Left,
-                cx.listener(|view, _event: &MouseUpEvent, _window, ctx| {
-                    view.cancel_jump_button(ctx);
-                    view.release_board(ctx);
+                cx.listener(|view, event: &MouseUpEvent, _window, ctx| {
+                    view.end_grid_gesture(event, false, ctx);
                 }),
             )
             // Middle click is the X11 primary-selection paste, and it is a
@@ -22578,8 +22584,8 @@ mod tests {
             .collect()
     }
 
-    /// A focused session whose application asked for Kitty release events.
-    fn release_reporting_session(backend: &PreparedWindowBackend) -> SessionId {
+    /// A focused session in its own tab.
+    fn focused_test_session(backend: &PreparedWindowBackend) -> SessionId {
         let session = SessionId::new();
         let shared = &backend.shared;
         shared.tabs.lock().unwrap().insert_active(TabEntry::new(
@@ -22597,7 +22603,7 @@ mod tests {
         const COMPOSED: &str = "\u{691c}\u{7d22}";
         let mut backend = suspend_test_backend();
         let shared = backend.shared.clone();
-        let session = release_reporting_session(&backend);
+        let session = focused_test_session(&backend);
         let window = suspend_test_window(cx, &backend);
         let release = key_up("up", gpui::Modifiers::default());
         // Arrange an owner, then send it one key release and one IME commit.
@@ -22673,7 +22679,7 @@ mod tests {
     #[gpui::test]
     fn vi_mode_passes_modified_releases(cx: &mut gpui::TestAppContext) {
         let mut backend = suspend_test_backend();
-        let session = release_reporting_session(&backend);
+        let session = focused_test_session(&backend);
         let window = suspend_test_window(cx, &backend);
         window
             .update(cx, |probe, _, cx| {
@@ -22733,6 +22739,152 @@ mod tests {
             shared.beads_boards.lock().unwrap().close_any_lane_drawer(),
             "Escape closed the drawer behind the dialog"
         );
+    }
+
+    /// A window whose focused session is painted across an 800x600 grid band
+    /// at the window origin, the geometry the grid's pointer handlers hit-test.
+    fn pointer_test_window(
+        cx: &mut gpui::TestAppContext,
+        backend: &PreparedWindowBackend,
+    ) -> (WindowHandle<SuspendRouterProbe>, SessionId) {
+        let session = focused_test_session(backend);
+        let window = suspend_test_window(cx, backend);
+        with_view(window, cx, |view, _| {
+            let band = Bounds::new(point(px(0.), px(0.)), size(px(800.), px(600.)));
+            view.grid_area.set(Some(band));
+            view.pane_bounds.insert(session, Rc::new(std::cell::Cell::new(Some(band))));
+            // Copy-on-select would reach for the host clipboard.
+            let mut config = scribe_common::config::ScribeConfig::default();
+            config.terminal.clipboard.copy_on_select = false;
+            view.config =
+                ConfigRuntime::detached(scribe_client::config::ClientConfig::from_config(config));
+        });
+        (window, session)
+    }
+
+    /// The window position at the centre of a grid cell of the test band.
+    fn cell_centre(view: &TerminalView, col: u16, row: u16) -> Point<Pixels> {
+        point(
+            px(view.font.cell_width() * (f32::from(col) + 0.5)),
+            px(view.font.line_height * (f32::from(row) + 0.5)),
+        )
+    }
+
+    fn left_press(position: Point<Pixels>) -> MouseDownEvent {
+        MouseDownEvent {
+            button: MouseButton::Left,
+            position,
+            modifiers: gpui::Modifiers::default(),
+            click_count: 1,
+            first_mouse: false,
+        }
+    }
+
+    fn pointer_move(
+        position: Point<Pixels>,
+        pressed_button: Option<MouseButton>,
+    ) -> MouseMoveEvent {
+        MouseMoveEvent { position, pressed_button, modifiers: gpui::Modifiers::default() }
+    }
+
+    /// A left release below the test band, where the grid's own mouse-up
+    /// listener never fires.
+    fn left_release_off_the_grid() -> MouseUpEvent {
+        MouseUpEvent {
+            button: MouseButton::Left,
+            position: point(px(400.), px(700.)),
+            modifiers: gpui::Modifiers::default(),
+            click_count: 1,
+        }
+    }
+
+    // @lat: [[test#GPUI Client Headless Suites#Grid pointer gestures#A selection released off the grid stops following the pointer]]
+    #[gpui::test]
+    fn a_selection_released_off_the_grid_stops_following_the_pointer(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let backend = suspend_test_backend();
+        let (window, session) = pointer_test_window(cx, &backend);
+        let (dragged, after_release, after_output) = with_view(window, cx, |view, view_cx| {
+            let pane = view.pane_for(session).unwrap();
+            pane.with_terminal(|terminal| terminal.feed_output(b"selectable text"));
+            view.press_grid(&left_press(cell_centre(view, 1, 0)), view_cx);
+            let held = Some(MouseButton::Left);
+            view.move_over_grid(&pointer_move(cell_centre(view, 5, 0), held), view_cx);
+            let dragged = pane.frame().unwrap().selection_spans.clone();
+
+            view.end_grid_gesture(&left_release_off_the_grid(), false, view_cx);
+            view.move_over_grid(&pointer_move(cell_centre(view, 9, 0), None), view_cx);
+            let after_release = pane.frame().unwrap().selection_spans.clone();
+
+            // The drag guard went with the gesture, so new output drops the
+            // selection instead of leaving it over cells it no longer names.
+            pane.with_terminal(|terminal| terminal.feed_output(b"\r\nmore"));
+            (dragged, after_release, pane.frame().unwrap().selection_spans.clone())
+        });
+        assert_eq!(dragged, [SelectionSpan { row: 0, start_col: 1, end_col: 5 }]);
+        assert_eq!(after_release, dragged, "a bare pointer move extended the selection");
+        assert!(after_output.is_empty(), "the selection drag guard stayed set");
+    }
+
+    // @lat: [[test#GPUI Client Headless Suites#Grid pointer gestures#A forwarded press released off the grid is paired]]
+    #[gpui::test]
+    fn a_forwarded_press_released_off_the_grid_is_paired(cx: &mut gpui::TestAppContext) {
+        let mut backend = suspend_test_backend();
+        let (window, session) = pointer_test_window(cx, &backend);
+        with_view(window, cx, |view, view_cx| {
+            let pane = view.pane_for(session).unwrap();
+            // Button-event tracking with SGR coordinates.
+            pane.with_terminal(|terminal| terminal.feed_output(b"\x1b[?1002h\x1b[?1006h"));
+            view.press_grid(&left_press(cell_centre(view, 3, 2)), view_cx);
+            view.end_grid_gesture(&left_release_off_the_grid(), false, view_cx);
+            view.move_over_grid(&pointer_move(cell_centre(view, 7, 2), None), view_cx);
+            assert!(view.pointer.report_button.is_none());
+        });
+        // One press and its release at the same cell, and no drag report for
+        // the bare move that follows.
+        assert_eq!(
+            drain_key_input(&mut backend),
+            [b"\x1b[<0;4;3M".to_vec(), b"\x1b[<0;4;3m".to_vec()]
+        );
+    }
+
+    // @lat: [[test#GPUI Client Headless Suites#Grid pointer gestures#A release off the grid ends every chrome gesture]]
+    #[gpui::test]
+    fn a_release_off_the_grid_ends_every_chrome_gesture(cx: &mut gpui::TestAppContext) {
+        let mut backend = suspend_test_backend();
+        let (window, session) = pointer_test_window(cx, &backend);
+        let divider = DividerDrag {
+            first_pane: PaneId::from_raw(1),
+            second_pane: PaneId::from_raw(2),
+            direction: SplitDirection::Horizontal,
+            parent_extent: 800.0,
+            parent_origin: 0.0,
+        };
+        let region_divider = WorkspaceDividerDrag {
+            first_workspace: WorkspaceId::new(),
+            second_workspace: WorkspaceId::new(),
+            direction: SplitDirection::Horizontal,
+            parent_extent: 800.0,
+            parent_origin: 0.0,
+        };
+        with_view(window, cx, |view, view_cx| {
+            for gesture in [
+                GridDrag::PaneDivider(divider),
+                GridDrag::WorkspaceDivider(region_divider),
+                GridDrag::ScrollbarThumb(session),
+                GridDrag::JumpButton(session),
+                GridDrag::Link,
+            ] {
+                view.pointer.drag = gesture;
+                view.end_grid_gesture(&left_release_off_the_grid(), false, view_cx);
+                assert!(matches!(view.pointer.drag, GridDrag::Idle));
+                let over_grid = cell_centre(view, 9, 9);
+                assert!(!view.drag_divider(over_grid, view_cx), "a divider drag stayed armed");
+                assert!(!view.drag_scrollbar(over_grid, view_cx), "a thumb drag stayed armed");
+            }
+        });
+        assert!(drain_key_input(&mut backend).is_empty(), "a chrome release reached the PTY");
     }
 
     #[test]
