@@ -947,6 +947,10 @@ struct PtyReaderState {
     //
     // @lat: [[server#Sessions#Clipboard Gating]]
     clipboard_burst: ClipboardBurstState,
+    /// The connection whose answer `clipboard_burst.last_decision` is. A
+    /// cached decision is one user's, and is reused only for a request that
+    /// would go to that same connection ([`reusable_clipboard_decision`]).
+    clipboard_decided_by: std::sync::Weak<ClientSink>,
     /// Pending OSC 52 read requests awaiting the client's
     /// `ClipboardBridgeReadReply`, keyed by the `PromptId` echoed in the
     /// bridge request. Each entry holds the formatter alacritty handed us
@@ -8770,6 +8774,7 @@ fn spawn_pty_reader(inputs: PtyReaderInputs, runtime: SessionRuntimeContext<'_>)
         git_ref_watcher: Arc::clone(runtime.git_ref_watcher),
         window_shares: Arc::clone(runtime.window_shares),
         clipboard_burst: ClipboardBurstState::new(inputs.clipboard_policy),
+        clipboard_decided_by: std::sync::Weak::new(),
         pending_clipboard_reads: HashMap::new(),
         pending_clipboard_prompt: None,
         clipboard_command_rx: inputs.clipboard_command_rx,
@@ -13672,6 +13677,34 @@ async fn send_clipboard_to_target(state: &PtyReaderState, msg: &ServerMessage) {
     }
 }
 
+/// The burst-window decision for `op`, if the connection that made it is the
+/// one a request raised now would be sent to.
+///
+/// The cache spares one user a prompt per request of a burst. It is not a
+/// grant that passes with the window: when a remote controller allowed a
+/// read and the owner then took the window back, a read inside the window
+/// reused the peer's "allow" and was sent to the owner as a bridge read,
+/// whose clipboard reached the program unasked. A decision made by anyone
+/// but the present addressee is dropped, and the request prompts.
+async fn reusable_clipboard_decision(
+    state: &mut PtyReaderState,
+    op: scribe_common::protocol::ClipboardOp,
+) -> Option<scribe_common::protocol::ClipboardDecision> {
+    let cached = state.clipboard_burst.reusable_decision(op)?;
+    let target = clipboard_target(state).await;
+    if target.is_some_and(|target| is_clipboard_addressee(&state.clipboard_decided_by, &target)) {
+        return Some(cached);
+    }
+    forget_clipboard_decision(state);
+    None
+}
+
+/// Drop the cached burst decision and the reference to who made it.
+fn forget_clipboard_decision(state: &mut PtyReaderState) {
+    state.clipboard_burst.last_decision = None;
+    state.clipboard_decided_by = std::sync::Weak::new();
+}
+
 /// The connection a session-initiated OSC 52 request goes to: the controller
 /// of the window the session is in now, if that window has one. A prompt or
 /// a bridge read is sent to it and records it as the only connection whose
@@ -13768,7 +13801,7 @@ async fn handle_clipboard_store_prompt(
         defer_clipboard_write_during_prompt(state, selection, text);
         return;
     }
-    if let Some(cached) = state.clipboard_burst.reusable_decision(ClipboardOp::Write) {
+    if let Some(cached) = reusable_clipboard_decision(state, ClipboardOp::Write).await {
         apply_clipboard_write_decision(state, cached, selection, text).await;
         return;
     }
@@ -13894,7 +13927,7 @@ async fn handle_clipboard_load_prompt(
         defer_clipboard_read_during_prompt(state, selection, &formatter);
         return;
     }
-    if let Some(cached) = state.clipboard_burst.reusable_decision(ClipboardOp::Read) {
+    if let Some(cached) = reusable_clipboard_decision(state, ClipboardOp::Read).await {
         apply_clipboard_read_decision(state, cached, selection, formatter).await;
         return;
     }
@@ -13954,7 +13987,8 @@ async fn forward_clipboard_read(
 /// resolved as denied once: the program's read gets its empty reply, a write
 /// is dropped, and everything deferred behind the prompt is resolved the same
 /// way. The denial is not recorded for burst reuse, because nobody decided
-/// it, so the next request prompts whoever controls the window then.
+/// it, and a decision that connection did make is forgotten, so the next
+/// request prompts whoever controls the window then.
 async fn handle_clipboard_addressee_gone(
     state: &mut PtyReaderState,
     writer: &std::sync::Weak<ClientSink>,
@@ -13969,6 +14003,10 @@ async fn handle_clipboard_addressee_gone(
         if let Some(read) = state.pending_clipboard_reads.remove(&request_id) {
             queue_empty_pty_reply(state, &read.formatter);
         }
+    }
+    // Its cached decision goes with it: whoever is asked next decides anew.
+    if state.clipboard_decided_by.ptr_eq(writer) {
+        forget_clipboard_decision(state);
     }
     if !state.pending_clipboard_prompt.as_ref().is_some_and(|p| p.addressee.ptr_eq(writer)) {
         return;
@@ -14093,6 +14131,7 @@ async fn handle_clipboard_prompt_response(
     };
     state.clipboard_burst.outstanding_prompt = None;
     state.clipboard_burst.record_decision(pending.op, effective);
+    state.clipboard_decided_by = Arc::downgrade(from);
     apply_always_decision_to_policy(state, pending.op, effective);
 
     // A mobile input holder never inherits a pending desktop clipboard grant.
