@@ -75,6 +75,19 @@ time.sleep(60)
     return 1
 }
 
+# wait_for_exec PID
+# A fork that has not exec'd yet still shows this shell as its executable and
+# this shell's environment. Tests that read /proc/PID/exe or /proc/PID/environ
+# wait for the program they started to actually be the one running.
+wait_for_exec() {
+    local tries=0
+    while [ "$(readlink "/proc/$1/exe" 2>/dev/null)" = "$(readlink "/proc/$$/exe")" ] && \
+          [ "$tries" -lt 200 ]; do
+        sleep 0.05
+        tries=$((tries + 1))
+    done
+}
+
 if command -v python3 >/dev/null 2>&1; then
     # ── wait_for_pid_exit treats a zombie as exited ──────────────────────
     zpid=$(spawn_zombie) || exit 1
@@ -98,18 +111,29 @@ else
 fi
 
 # ── A stopped remote window leaves a record the relaunch can reopen ──────
+# The record is read back by the client (`remote_dial::take_reopen_records`),
+# so what it must contain lives in one fixture that both sides test against:
+# this case requires postinst to write exactly those lines for a process
+# launched with them, and remote_dial's tests require the client to reopen a
+# window from exactly those lines.
 reopen_fixture="$(mktemp -d)"
+reopen_record_fixture="$repo_root/tests/install/fixtures/remote-reopen-record"
 STATE_DIR="$reopen_fixture"
-SCRIBE_LAN_DIAL=peer:46062 SCRIBE_REMOTE_WINDOW=window-1 sleep 60 &
+# shellcheck disable=SC2046  # one KEY=VALUE word per fixture line, on purpose
+env $(tr '\n' ' ' < "$reopen_record_fixture") SCRIBE_UNRELATED=1 sleep 60 &
 remote_pid=$!
 sleep 60 &
 local_pid=$!
-sleep 0.2  # let both children exec, so /proc shows their own environment
+# `env` execs twice before /proc shows the environment it was asked to set.
+while [ "$(readlink "/proc/$remote_pid/exe" 2>/dev/null)" != "$(readlink "/proc/$local_pid/exe" 2>/dev/null)" ] || \
+      [ "$(readlink "/proc/$local_pid/exe")" = "$(readlink "/proc/$$/exe")" ]; do
+    sleep 0.05
+done
 stop_client_processes "$remote_pid" "$local_pid" >/dev/null 2>&1
 wait "$remote_pid" "$local_pid" 2>/dev/null || true
-reopen_record="$(sort "$reopen_fixture/remote-reopen/$remote_pid" 2>/dev/null | tr '\n' ' ')"
-if [ "$reopen_record" != "SCRIBE_LAN_DIAL=peer:46062 SCRIBE_REMOTE_WINDOW=window-1 " ]; then
-    echo "FAIL: stopped remote window left the record '${reopen_record}'"
+reopen_record="$(sort "$reopen_fixture/remote-reopen/$remote_pid" 2>/dev/null)"
+if [ "$reopen_record" != "$(sort "$reopen_record_fixture")" ]; then
+    echo "FAIL: stopped remote window left the record '$(printf '%s' "$reopen_record" | tr '\n' ' ')'"
     failures=$((failures + 1))
 elif [ -e "$reopen_fixture/remote-reopen/$local_pid" ]; then
     echo "FAIL: a local client was recorded as a remote window"
@@ -119,6 +143,132 @@ else
 fi
 rm -rf "$reopen_fixture"
 unset STATE_DIR
+
+# ── A client gets ten seconds to flush after SIGTERM, then SIGKILL ───────
+# SIGTERM makes every client window write its restore state before exiting.
+# This client takes two seconds over it and must be allowed to finish: the
+# one-second window postinst used to give SIGKILLed it mid-write.
+stop_fixture="$(mktemp -d)"
+STATE_DIR="$stop_fixture"
+bash -c 'trap "sleep 2; : > \"$1\"; exit 0" TERM; while :; do sleep 0.1; done' \
+    _ "$stop_fixture/flushed" &
+flushing_pid=$!
+wait_for_exec "$flushing_pid"
+sleep 0.3  # let it install the trap
+if ! stop_client_processes "$flushing_pid" >/dev/null 2>&1; then
+    echo "FAIL: stop_client_processes gave up on a client that was flushing its state"
+    failures=$((failures + 1))
+elif [ ! -e "$stop_fixture/flushed" ]; then
+    echo "FAIL: stop_client_processes killed a client before it finished flushing its state"
+    failures=$((failures + 1))
+elif [ "$CLIENT_STOP_WAIT_ATTEMPTS" != "50" ]; then
+    echo "FAIL: the client stop window is ${CLIENT_STOP_WAIT_ATTEMPTS} polls of 0.2 s, not the ten seconds the client's own stopper allows"
+    failures=$((failures + 1))
+else
+    echo "PASS: stop_client_processes lets a client finish flushing after SIGTERM"
+fi
+wait "$flushing_pid" 2>/dev/null || true
+
+# A client that ignores SIGTERM is the one thing postinst kills: unlike the
+# client's own stopper it escalates, so an install is never left half done.
+bash -c 'trap "" TERM; while :; do sleep 0.1; done' &
+stubborn_pid=$!
+wait_for_exec "$stubborn_pid"
+sleep 0.3
+saved_stop_attempts="$CLIENT_STOP_WAIT_ATTEMPTS"
+CLIENT_STOP_WAIT_ATTEMPTS=3
+if ! stop_client_processes "$stubborn_pid" >/dev/null 2>&1; then
+    echo "FAIL: stop_client_processes did not stop a client that ignores SIGTERM"
+    failures=$((failures + 1))
+elif wait "$stubborn_pid" 2>/dev/null; [ "$?" != "137" ]; then
+    echo "FAIL: a client that ignores SIGTERM was not ended by SIGKILL"
+    failures=$((failures + 1))
+else
+    echo "PASS: stop_client_processes escalates to SIGKILL once the window is spent"
+fi
+CLIENT_STOP_WAIT_ATTEMPTS="$saved_stop_attempts"
+rm -rf "$stop_fixture"
+unset STATE_DIR
+
+# ── cold_restart_server: order of the steps, and what decides its result ─
+# The same sequence exists in the client (`cold_restart` in
+# crates/scribe-client/src/server_lifecycle.rs, pinned there with a fake
+# host). systemctl, pkill and pgrep are stubs scoped to this subshell.
+(
+    cold_fixture="$(mktemp -d)"
+    cold_failures=0
+    APP_SLUG="scribe"
+    SERVICE_NAME="scribe-server"
+    SERVER_BIN_PATH="/fixture/scribe-server"
+    TARGET_UID="4242"
+    XDG_DIR="$cold_fixture"
+    mkdir -p "$cold_fixture/scribe"
+    SOCK="$cold_fixture/scribe/server.sock"
+    polls_seeing_a_server=0
+    start_status=0
+
+    run_user_systemctl() {
+        echo "systemctl $*" >> "$cold_fixture/calls"
+        [ "$1" = "start" ] || return 0
+        [ ! -e "$SOCK" ] && [ ! -e "$cold_fixture/scribe/handoff.sock" ] || \
+            echo "start-with-stale-socket" >> "$cold_fixture/calls"
+        return "$start_status"
+    }
+    pkill() { echo "pkill $*" >> "$cold_fixture/calls"; }
+    pgrep() {
+        echo poll >> "$cold_fixture/polls"
+        [ "$(wc -l < "$cold_fixture/polls")" -le "$polls_seeing_a_server" ]
+    }
+    cold_run() {
+        : > "$cold_fixture/calls"
+        : > "$cold_fixture/polls"
+        : > "$SOCK"
+        : > "$cold_fixture/scribe/handoff.sock"
+        cold_restart_server
+    }
+    cold_expect() {
+        if [ "$(cat "$cold_fixture/calls")" != "$2" ]; then
+            echo "FAIL: cold_restart_server $1"
+            sed 's/^/    | /' "$cold_fixture/calls"
+            cold_failures=$((cold_failures + 1))
+        fi
+    }
+
+    # A server that exits on SIGTERM is never SIGKILLed.
+    polls_seeing_a_server=2
+    cold_run || cold_failures=$((cold_failures + 1))
+    cold_expect "ran its steps out of order for a server that exits on SIGTERM" \
+'systemctl daemon-reload
+systemctl stop scribe-server
+pkill -u 4242 -f /fixture/scribe-server
+systemctl reset-failed scribe-server
+systemctl start scribe-server'
+
+    # One that is still there after ten polls is, and the stale sockets are
+    # gone before the fresh unit starts either way.
+    polls_seeing_a_server=11
+    cold_run || cold_failures=$((cold_failures + 1))
+    cold_expect "did not escalate to SIGKILL for a server that ignored SIGTERM" \
+'systemctl daemon-reload
+systemctl stop scribe-server
+pkill -u 4242 -f /fixture/scribe-server
+pkill -9 -u 4242 -f /fixture/scribe-server
+systemctl reset-failed scribe-server
+systemctl start scribe-server'
+
+    # Its result is the fresh unit's start, which is what postinst reports.
+    polls_seeing_a_server=0
+    start_status=1
+    if cold_run; then
+        echo "FAIL: cold_restart_server reported success for a unit that did not start"
+        cold_failures=$((cold_failures + 1))
+    fi
+
+    rm -rf "$cold_fixture"
+    [ "$cold_failures" -eq 0 ] && echo "PASS: cold_restart_server stops, kills, clears sockets and starts in order"
+    exit "$cold_failures"
+)
+failures=$((failures + $?))
 
 # ── A handoff-ready successor retires a captured predecessor ─────────────
 sleep 60 &
@@ -829,11 +979,8 @@ upgrade_case_begin() {
 
     sleep 60 &
     old_server_pid=$!
-    # A fork that has not exec'd yet still shows this shell as its executable,
-    # and the cases compare /proc/PID/exe against the installed binary.
-    while [ "$(readlink "/proc/$old_server_pid/exe")" = "$(readlink "/proc/$$/exe")" ]; do
-        sleep 0.05
-    done
+    # The cases compare /proc/PID/exe against the installed binary.
+    wait_for_exec "$old_server_pid"
 }
 
 # Runs the function and loads the outcome variables it left behind. A function

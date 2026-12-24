@@ -2342,8 +2342,12 @@ Offline shell harness for Debian `postinst` behavior so packaging regressions ca
 
 `tests/install/postinst-regressions.sh` sources only function definitions from
 `dist/debian/postinst`, then tests fixtures without a live user session. It
-checks zombie client exits, that stopping a remote window records its dial
-environment while a local client leaves no record, and the Vulkan-less upgrade guard: a failed probe
+checks zombie client exits, that stopping a remote window records exactly the
+lines of `tests/install/fixtures/remote-reopen-record` (the fixture the
+client's own reopen test reads) while a local client leaves no record, that a
+client taking two seconds to flush after SIGTERM is allowed to finish while one
+that ignores SIGTERM is ended by SIGKILL, the order of `cold_restart_server`'s
+steps against stubbed `systemctl`, `pkill` and `pgrep`, and the Vulkan-less upgrade guard: a failed probe
 restores the preinst stash, leaves a running session alive, emits a warning,
 and disables relaunch. A stubborn predecessor fixture records the real PID,
 start time, and executable hash, then requires the bounded retirement helper to
@@ -5142,6 +5146,12 @@ The helper takes a per-install advisory lock and removes its own PID from the cl
 
 Zombie process states count as exited because their tasks are already gone and cannot respond to signals, preventing an unreaped desktop child from blocking the replacement client.
 
+### Postinst gives a client the same time to exit
+
+Reads `CLIENT_STOP_WAIT_ATTEMPTS` out of `dist/debian/postinst` and requires that many 0.2 s polls to equal [[crates/scribe-client/src/server_lifecycle.rs#CLIENT_EXIT_TIMEOUT]].
+
+SIGTERM makes each window flush its restore state, so both stoppers must give that flush the same time; the shell copy gave one second until this pin existed (see [[server#Server#Updater#Update and restart policy by platform]]).
+
 ### Restart failure still relaunches the client
 
 The recovery wrapper invokes the replacement client even when the destructive server restart returns an error, so approval cannot leave every UI process closed with no recovery surface.
@@ -6819,7 +6829,7 @@ Locks the grammar of the dial hooks a remote-control process is launched with, w
 
 Covers the record an update leaves for each remote window it closes ([[server#Server#Updater#macOS Hot-Reload#Remote windows reopen after an update]]).
 
-[[crates/scribe-client/src/remote_dial.rs#reopen_env]] keeps a remote window's dial variables, drops unrelated ones such as `LD_PRELOAD` and the takeover marker, and returns nothing for a client with no dial target. Saved records are claimed once: a second claim reopens nothing, and a `postinst`-style record for a local client is ignored.
+[[crates/scribe-client/src/remote_dial.rs#reopen_env]] keeps a remote window's dial variables, drops unrelated ones such as `LD_PRELOAD` and the takeover marker, and returns nothing for a client with no dial target. Saved records are claimed once: a second claim reopens nothing, and a `postinst`-style record for a local client is ignored. The record `postinst` writes is `tests/install/fixtures/remote-reopen-record`: the install harness requires the shell to produce those lines and this suite requires the client to reopen a window from them.
 
 ### GPUI lost control banner
 

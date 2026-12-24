@@ -39,6 +39,12 @@ use scribe_common::macos_launchd::TrackedClient;
 const SERVER_REFRESH_TIMEOUT: Duration = Duration::from_secs(30);
 /// Poll interval while waiting for the server socket to become connectable.
 pub const SERVER_RETRY_INTERVAL: Duration = Duration::from_millis(100);
+/// How long a client gets to exit after SIGTERM before an update gives up on
+/// it. SIGTERM makes every window flush its restore state first, so this is
+/// that flush's budget. Debian `postinst` gives a client the same time before
+/// it escalates (`CLIENT_STOP_WAIT_ATTEMPTS` polls of 200 ms).
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+const CLIENT_EXIT_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// Snapshot of a connected server process, used by [`stale_server_reason`].
 #[derive(Debug, Clone)]
@@ -981,7 +987,7 @@ fn stop_tracked_clients(process_name: &str, client_pids: &[u32]) -> Result<(), S
     }
 
     for pid in survivors {
-        if !wait_for_process_exit(pid, Duration::from_secs(10)) {
+        if !wait_for_process_exit(pid, CLIENT_EXIT_TIMEOUT) {
             return Err(format!(
                 "client pid {pid} did not exit after SIGTERM; refusing to kill it or relaunch beside it"
             ));
@@ -1539,6 +1545,24 @@ mod tests {
                 .map(|env| env.iter().find(|(key, _)| key == crate::remote_dial::LAN_DIAL_ENV))
                 .collect::<Vec<_>>(),
             vec![Some(&(crate::remote_dial::LAN_DIAL_ENV.to_owned(), "peer:46062".to_owned()))]
+        );
+    }
+
+    // @lat: [[test#Test Harness#Server lifecycle#Postinst gives a client the same time to exit]]
+    #[test]
+    fn postinst_gives_a_client_the_same_time_to_exit() {
+        let postinst = include_str!("../../../dist/debian/postinst");
+        let attempts: u32 = postinst
+            .lines()
+            .find_map(|line| line.strip_prefix("CLIENT_STOP_WAIT_ATTEMPTS="))
+            .expect("postinst names its client stop window")
+            .parse()
+            .expect("the window is a number of polls");
+
+        assert_eq!(
+            Duration::from_millis(200) * attempts,
+            CLIENT_EXIT_TIMEOUT,
+            "postinst polls every 0.2 s; both stoppers must give the restore-state flush the same time"
         );
     }
 

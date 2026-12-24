@@ -775,6 +775,14 @@ save_remote_window_env() {
     ' _ "$STATE_DIR" "$@" || true
 }
 
+# How many 0.2 s polls a client gets to exit after SIGTERM before SIGKILL: ten
+# seconds, the time the client's own stopper allows (CLIENT_EXIT_TIMEOUT in
+# crates/scribe-client/src/server_lifecycle.rs, whose tests hold the two
+# together). SIGTERM makes every window flush its restore state before the
+# process exits; the one second this used to be could SIGKILL a client in the
+# middle of that write.
+CLIENT_STOP_WAIT_ATTEMPTS=50
+
 stop_client_processes() {
     local pid=""
 
@@ -787,7 +795,7 @@ stop_client_processes() {
 
     for pid in "$@"; do
         [ -n "$pid" ] || continue
-        if wait_for_pid_exit "$pid" 5; then
+        if wait_for_pid_exit "$pid" "$CLIENT_STOP_WAIT_ATTEMPTS"; then
             continue
         fi
 
