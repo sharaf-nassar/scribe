@@ -7800,7 +7800,7 @@ The values the runtime acts on as given come through unchanged: a 60 s pulse, a 
 
 Every config struct parsed from an empty table equals its `Default`, and a bare table header in the file changes nothing.
 
-A missing table takes a struct's `Default`; a present table with a key missing takes that key's serde default. The first test parses each of the 29 structs from nothing and compares it, field for field through `Debug`, with `Default::default()`. The second parses a whole config from each table header alone, nested ones included, and compares it with the default config. Together they prove the two sources of a default agree for every field.
+A missing table takes a struct's `Default`; a present table with a key missing takes that key's serde default. The first test parses each of the 29 structs from nothing and compares it, field for field through `Debug`, with `Default::default()`; it then drops each key in turn from the struct's complete table and checks the result is still the default. The second parses a whole config from each table header alone, nested ones included, and compares it with the default config. Together they prove the two sources of a default agree for every field.
 
 ## GPUI Settings Window
 

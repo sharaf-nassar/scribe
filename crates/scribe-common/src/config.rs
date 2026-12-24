@@ -80,6 +80,21 @@ impl<'de> Deserialize<'de> for KeyComboList {
 }
 
 // ---------------------------------------------------------------------------
+// Defaults
+// ---------------------------------------------------------------------------
+//
+// A config struct with a hand-written `Default` carries `#[serde(default)]` on
+// the struct itself, so a key missing from its table is filled from that
+// `Default` and a field's default is stated in exactly one place. A new key is
+// a field plus a line in the `Default` impl; it takes no serde attribute.
+//
+// The exceptions are deliberate. [`AiStateEntry`] has a required colour and no
+// `Default`, so its optional fields keep their own attributes. The structs
+// that derive `Default` (every field at its type's default) keep per-field
+// `#[serde(default)]`. And [`ClipboardPolicyConfig`] and [`AgentApiConfig`]
+// deserialize by hand, through a raw mirror, in order to clamp.
+
+// ---------------------------------------------------------------------------
 // Numeric bounds
 // ---------------------------------------------------------------------------
 
@@ -216,28 +231,20 @@ pub struct ScribeConfig {
     reason = "Appearance groups independent user-facing on/off toggles (ligatures, cursor blink, animations), not a state machine that would be cleaner as an enum."
 )]
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
 pub struct AppearanceConfig {
-    #[serde(default = "default_font")]
     pub font: String,
-    #[serde(default = "default_font_size")]
     pub font_size: f32,
-    #[serde(default = "default_font_weight")]
     pub font_weight: u16,
-    #[serde(default = "default_font_weight_bold")]
     pub font_weight_bold: u16,
-    #[serde(default = "default_true")]
     pub ligatures: bool,
     /// Whether the GPUI client plays UI transitions and smooth scrolling.
     /// Doubles as the reduce-motion user setting; the GPUI client's
     /// `SCRIBE_DISABLE_ANIMATIONS` env override force-disables it for E2E
     /// determinism. Ignored by the legacy client.
-    #[serde(default = "default_true")]
     pub animations: bool,
-    #[serde(default)]
     pub line_padding: u16,
-    #[serde(default)]
     pub cursor_shape: CursorShape,
-    #[serde(default = "default_true")]
     pub cursor_blink: bool,
     /// Whether a pane's settled text is held on the GPU as one texture and
     /// recomposited, instead of re-issuing every glyph each frame.
@@ -248,43 +255,29 @@ pub struct AppearanceConfig {
     /// machine, which is why it can be turned off without a rebuild. Changing
     /// it takes effect on the next repaint; content the prototype does not
     /// support falls back to ordinary painting on its own.
-    #[serde(default = "default_true")]
     pub retained_gpu_bases: bool,
-    #[serde(default = "default_opacity")]
     pub opacity: f32,
-    #[serde(default = "default_theme_name")]
     pub theme: String,
-    #[serde(default = "default_scrollbar_width")]
     pub scrollbar_width: f32,
-    #[serde(default)]
     pub scrollbar_color: Option<String>,
     /// Override color for active pane and workspace focus borders (`#rrggbb`).
     /// Falls back to the theme accent color when `None`.
-    #[serde(default)]
     pub focus_border_color: Option<String>,
-    #[serde(default = "default_focus_border_width")]
     pub focus_border_width: f32,
     /// Vertical padding added to `tab_height` for the effective tab bar row height.
-    #[serde(default = "default_tab_bar_padding")]
     pub tab_bar_padding: f32,
-    #[serde(default = "default_status_bar_height")]
     pub status_bar_height: f32,
-    #[serde(default = "default_tab_height")]
     pub tab_height: f32,
     /// Override color for the second prompt bar row background (`#rrggbb`).
-    #[serde(default, alias = "prompt_bar_bg")]
+    #[serde(alias = "prompt_bar_bg")]
     pub prompt_bar_second_row_bg: Option<String>,
     /// Override color for the first prompt bar row background (`#rrggbb`).
-    #[serde(default)]
     pub prompt_bar_first_row_bg: Option<String>,
     /// Override color for prompt bar text (`#rrggbb`).
-    #[serde(default)]
     pub prompt_bar_text: Option<String>,
     /// Override color for the first prompt icon (`#rrggbb`).
-    #[serde(default)]
     pub prompt_bar_icon_first: Option<String>,
     /// Override color for the latest prompt icon (`#rrggbb`).
-    #[serde(default)]
     pub prompt_bar_icon_latest: Option<String>,
 }
 
@@ -561,16 +554,12 @@ fn default_pulse_duration() -> u32 {
 
 /// Configuration for AI indicator states shared by supported coding tools.
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
 pub struct AiStateStylesConfig {
-    #[serde(default = "default_processing_entry")]
     pub processing: AiStateEntry,
-    #[serde(default = "default_waiting_for_input_entry")]
     pub waiting_for_input: AiStateEntry,
-    #[serde(default = "default_permission_prompt_entry")]
     pub permission_prompt: AiStateEntry,
-    #[serde(default = "default_error_entry")]
     pub error: AiStateEntry,
-    #[serde(default = "default_waiting_for_background_entry")]
     pub waiting_for_background: AiStateEntry,
 }
 
@@ -615,21 +604,17 @@ pub enum ContextBand {
 /// are accepted (no parse error) so partial overrides remain forgiving; users
 /// who want a Warn band must keep `warn <= danger`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
 pub struct AiContextThresholds {
     /// Percentage at which usage enters the Warn band (default: 70).
-    #[serde(default = "default_warn_threshold")]
     pub warn: u8,
     /// Percentage at which usage enters the Danger band (default: 90).
-    #[serde(default = "default_danger_threshold")]
     pub danger: u8,
     /// Hex color for the Ok band (default: `#5fa05f`).
-    #[serde(default = "default_ok_color")]
     pub ok_color: String,
     /// Hex color for the Warn band (default: `#d4a017`).
-    #[serde(default = "default_warn_color")]
     pub warn_color: String,
     /// Hex color for the Danger band (default: `#c83030`).
-    #[serde(default = "default_danger_color")]
     pub danger_color: String,
 }
 
@@ -750,10 +735,9 @@ fn default_waiting_for_background_entry() -> AiStateEntry {
 // ---------------------------------------------------------------------------
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
 pub struct StatusBarComputeStatsConfig {
-    #[serde(default = "default_true")]
     pub cpu: bool,
-    #[serde(default = "default_true")]
     pub gpu: bool,
 }
 
@@ -764,10 +748,10 @@ impl Default for StatusBarComputeStatsConfig {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
 pub struct StatusBarUsageStatsConfig {
     #[serde(default, flatten)]
     pub compute: StatusBarComputeStatsConfig,
-    #[serde(default = "default_true")]
     pub memory: bool,
 }
 
@@ -778,10 +762,10 @@ impl Default for StatusBarUsageStatsConfig {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
 pub struct StatusBarStatsConfig {
     #[serde(default, flatten)]
     pub usage: StatusBarUsageStatsConfig,
-    #[serde(default = "default_true")]
     pub network: bool,
 }
 
@@ -792,10 +776,9 @@ impl Default for StatusBarStatsConfig {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
 pub struct TerminalClipboardConfig {
-    #[serde(default = "default_true")]
     pub copy_on_select: bool,
-    #[serde(default = "default_true")]
     pub claude_copy_cleanup: bool,
 }
 
@@ -859,12 +842,10 @@ pub enum SmartSelectionActionKind {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
 pub struct SmartSelectionAction {
-    #[serde(default)]
     pub kind: SmartSelectionActionKind,
-    #[serde(default)]
     pub parameter: String,
-    #[serde(default)]
     pub parameter_mode: SmartSelectionParameterMode,
 }
 
@@ -879,18 +860,13 @@ impl Default for SmartSelectionAction {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
 pub struct SmartSelectionRule {
-    #[serde(default)]
     pub id: String,
-    #[serde(default)]
     pub name: String,
-    #[serde(default = "default_true")]
     pub enabled: bool,
-    #[serde(default)]
     pub regex: String,
-    #[serde(default)]
     pub precision: SmartSelectionPrecision,
-    #[serde(default)]
     pub actions: Vec<SmartSelectionAction>,
 }
 
@@ -908,13 +884,10 @@ impl Default for SmartSelectionRule {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
 pub struct SmartSelectionConfig {
-    #[serde(
-        default = "default_smart_selection_activation",
-        deserialize_with = "deserialize_smart_selection_activation"
-    )]
+    #[serde(deserialize_with = "deserialize_smart_selection_activation")]
     pub activation: SmartSelectionActivation,
-    #[serde(default = "default_smart_selection_rules")]
     pub rules: Vec<SmartSelectionRule>,
 }
 
@@ -1063,22 +1036,19 @@ pub struct TerminalAiIntegrationConfig {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
 pub struct TerminalAiSessionConfig {
     /// When `true` (default), block `CSI 3 J` (clear scrollback) from AI
     /// sessions so the user's scrollback history is preserved. When `false`,
     /// the sequence is passed through, matching standard terminal behaviour.
-    #[serde(default = "default_true")]
     pub preserve_ai_scrollback: bool,
     /// Per-state configuration for AI indicators.
-    #[serde(default, alias = "claude_states")]
+    #[serde(alias = "claude_states")]
     pub ai_states: AiStateStylesConfig,
     /// Thresholds and colors for the AI context-window usage indicator.
-    #[serde(default)]
     pub context_thresholds: AiContextThresholds,
     /// Height of the AI state indicator bar in pixels.
-    #[serde(default = "default_indicator_height")]
     pub indicator_height: f32,
-    #[serde(default)]
     pub shell_integration: ShellIntegrationConfig,
 }
 
@@ -1109,17 +1079,18 @@ pub struct TerminalScrollConfig {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
 pub struct TerminalPromptBarConfig {
     /// Show first/latest prompt text in AI terminal panes.
-    #[serde(default = "default_true", rename = "prompt_bar")]
+    #[serde(rename = "prompt_bar")]
     pub enabled: bool,
     /// Font size for prompt bar text. `None` — the default — follows
     /// `appearance.font_size`, so the strip reads at the same size as the
     /// terminal text beside it; a value here is an explicit override.
-    #[serde(default, rename = "prompt_bar_font_size")]
+    #[serde(rename = "prompt_bar_font_size")]
     pub font_size: Option<f32>,
     /// Where the prompt bar appears relative to the terminal content.
-    #[serde(default, rename = "prompt_bar_position")]
+    #[serde(rename = "prompt_bar_position")]
     pub position: PromptBarPosition,
 }
 
@@ -1247,23 +1218,20 @@ impl<'de> Deserialize<'de> for ClipboardPolicyConfig {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
 pub struct TerminalConfig {
-    #[serde(default = "default_scrollback_lines")]
     pub scrollback_lines: u32,
     #[serde(default, flatten)]
     pub clipboard: TerminalClipboardConfig,
-    #[serde(default)]
     pub smart_selection: SmartSelectionConfig,
     #[serde(default, flatten)]
     pub ai_integration: TerminalAiIntegrationConfig,
     #[serde(default, flatten)]
     pub ai_session: TerminalAiSessionConfig,
     /// Which system stats are shown in the status bar.
-    #[serde(default)]
     pub status_bar_stats: StatusBarStatsConfig,
     #[serde(default, flatten)]
     pub scroll: TerminalScrollConfig,
-    #[serde(default)]
     pub env_persistence: TerminalEnvPersistenceConfig,
     #[serde(default, flatten)]
     pub prompt_bar: TerminalPromptBarConfig,
@@ -1272,25 +1240,22 @@ pub struct TerminalConfig {
     /// Enable the enhanced (Kitty) keyboard protocol when an application
     /// negotiates it. When `false`, key encoding stays legacy regardless of
     /// negotiation.
-    #[serde(default = "default_true")]
     pub keyboard_protocol_enhanced: bool,
     /// OSC 52 clipboard read/write policy (spec 010). Stored under the
     /// `terminal.clipboard` TOML sub-table; distinct from the flattened
     /// `TerminalClipboardConfig` above whose fields live as top-level
     /// `terminal.*` keys for backward compatibility.
-    #[serde(default, rename = "clipboard")]
+    #[serde(rename = "clipboard")]
     pub clipboard_policy: ClipboardPolicyConfig,
     /// Require confirmation before sending a risky paste (multi-line or
     /// containing control/escape bytes) to the PTY, but only when the focused
     /// application has not enabled bracketed paste (spec 011). Opt-in; defaults
     /// off, so absent configs keep today's unconditional paste behavior.
-    #[serde(default)]
     pub paste_confirmation: bool,
     /// Terminal graphics (Kitty/Sixel) master switch, stored under the
     /// `terminal.images` TOML sub-table (spec 020). Default-on; turning it off
     /// is the rollback path that stops advertising, replying, decoding, and
     /// retaining image data without touching the text pipeline.
-    #[serde(default)]
     pub images: TerminalImagesConfig,
 }
 
@@ -1322,10 +1287,10 @@ impl Default for TerminalConfig {
 /// flattened legacy `terminal.*` keys.
 // @lat: [[terminal-images#Terminal Images#Image Master Switch]]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
 pub struct TerminalImagesConfig {
     /// Whether Scribe may advertise, parse, decode, retain, and render
     /// terminal graphics at all. Off means every session degrades to text.
-    #[serde(default = "default_true")]
     pub enabled: bool,
 }
 
@@ -1355,8 +1320,8 @@ impl TerminalConfig {
 // ---------------------------------------------------------------------------
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
 pub struct ShellIntegrationConfig {
-    #[serde(default = "default_true")]
     pub enabled: bool,
 }
 
@@ -1386,135 +1351,80 @@ fn default_indicator_height() -> f32 {
 // ---------------------------------------------------------------------------
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
 pub struct KeybindingsConfig {
     // Panes
-    #[serde(default = "default_split_vertical")]
     pub split_vertical: KeyComboList,
-    #[serde(default = "default_split_horizontal")]
     pub split_horizontal: KeyComboList,
-    #[serde(default = "default_close_pane")]
     pub close_pane: KeyComboList,
-    #[serde(default = "default_cycle_pane")]
     pub cycle_pane: KeyComboList,
-    #[serde(default = "default_focus_left")]
     pub focus_left: KeyComboList,
-    #[serde(default = "default_focus_right")]
     pub focus_right: KeyComboList,
-    #[serde(default = "default_focus_up")]
     pub focus_up: KeyComboList,
-    #[serde(default = "default_focus_down")]
     pub focus_down: KeyComboList,
-    #[serde(default = "default_equalize")]
     pub equalize: KeyComboList,
 
     // Workspaces
-    #[serde(default = "default_workspace_split_vertical")]
     pub workspace_split_vertical: KeyComboList,
-    #[serde(default = "default_workspace_split_horizontal")]
     pub workspace_split_horizontal: KeyComboList,
-    #[serde(default = "default_workspace_focus_left")]
     pub workspace_focus_left: KeyComboList,
-    #[serde(default = "default_workspace_focus_right")]
     pub workspace_focus_right: KeyComboList,
-    #[serde(default = "default_workspace_focus_up")]
     pub workspace_focus_up: KeyComboList,
-    #[serde(default = "default_workspace_focus_down")]
     pub workspace_focus_down: KeyComboList,
 
     // Tabs
-    #[serde(default = "default_new_tab")]
     pub new_tab: KeyComboList,
-    #[serde(default = "default_new_claude_tab")]
     pub new_claude_tab: KeyComboList,
-    #[serde(default = "default_new_claude_resume_tab")]
     pub new_claude_resume_tab: KeyComboList,
-    #[serde(default = "default_new_codex_tab")]
     pub new_codex_tab: KeyComboList,
-    #[serde(default = "default_new_codex_resume_tab")]
     pub new_codex_resume_tab: KeyComboList,
-    #[serde(default = "default_new_pi_tab")]
     pub new_pi_tab: KeyComboList,
-    #[serde(default = "default_close_tab")]
     pub close_tab: KeyComboList,
-    #[serde(default = "default_next_tab")]
     pub next_tab: KeyComboList,
-    #[serde(default = "default_prev_tab")]
     pub prev_tab: KeyComboList,
-    #[serde(default = "default_select_tab_1")]
     pub select_tab_1: KeyComboList,
-    #[serde(default = "default_select_tab_2")]
     pub select_tab_2: KeyComboList,
-    #[serde(default = "default_select_tab_3")]
     pub select_tab_3: KeyComboList,
-    #[serde(default = "default_select_tab_4")]
     pub select_tab_4: KeyComboList,
-    #[serde(default = "default_select_tab_5")]
     pub select_tab_5: KeyComboList,
-    #[serde(default = "default_select_tab_6")]
     pub select_tab_6: KeyComboList,
-    #[serde(default = "default_select_tab_7")]
     pub select_tab_7: KeyComboList,
-    #[serde(default = "default_select_tab_8")]
     pub select_tab_8: KeyComboList,
-    #[serde(default = "default_select_tab_9")]
     pub select_tab_9: KeyComboList,
 
     // Clipboard
-    #[serde(default = "default_copy")]
     pub copy: KeyComboList,
-    #[serde(default = "default_paste")]
     pub paste: KeyComboList,
 
     // Navigation
-    #[serde(default = "default_scroll_up")]
     pub scroll_up: KeyComboList,
-    #[serde(default = "default_scroll_down")]
     pub scroll_down: KeyComboList,
-    #[serde(default = "default_scroll_top")]
     pub scroll_top: KeyComboList,
-    #[serde(default = "default_scroll_bottom")]
     pub scroll_bottom: KeyComboList,
-    #[serde(default = "default_find")]
     pub find: KeyComboList,
-    #[serde(default = "default_prompt_jump_up")]
     pub prompt_jump_up: KeyComboList,
-    #[serde(default = "default_prompt_jump_down")]
     pub prompt_jump_down: KeyComboList,
-    #[serde(default = "default_jump_to_failure")]
     pub jump_to_failure: KeyComboList,
 
     // View
-    #[serde(default = "default_zoom_in")]
     pub zoom_in: KeyComboList,
-    #[serde(default = "default_zoom_out")]
     pub zoom_out: KeyComboList,
-    #[serde(default = "default_zoom_reset")]
     pub zoom_reset: KeyComboList,
 
     // Window
-    #[serde(default = "default_new_window")]
     pub new_window: KeyComboList,
 
     // General
-    #[serde(default = "default_command_palette")]
     pub command_palette: KeyComboList,
-    #[serde(default = "default_settings")]
     pub settings: KeyComboList,
 
     // Terminal shortcuts (send escape sequences to PTY)
-    #[serde(default = "default_word_left")]
     pub word_left: KeyComboList,
-    #[serde(default = "default_word_right")]
     pub word_right: KeyComboList,
-    #[serde(default = "default_delete_word_backward")]
     pub delete_word_backward: KeyComboList,
-    #[serde(default = "default_delete_word_backward_ctrl")]
     pub delete_word_backward_ctrl: KeyComboList,
-    #[serde(default = "default_delete_word_forward")]
     pub delete_word_forward: KeyComboList,
-    #[serde(default = "default_line_start")]
     pub line_start: KeyComboList,
-    #[serde(default = "default_line_end")]
     pub line_end: KeyComboList,
 }
 
@@ -1992,10 +1902,9 @@ fn default_badge_colors() -> Vec<String> {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
 pub struct WorkspacesConfig {
-    #[serde(default)]
     pub roots: Vec<String>,
-    #[serde(default = "default_badge_colors")]
     pub badge_colors: Vec<String>,
 }
 
@@ -2064,12 +1973,10 @@ pub enum UpdateChannel {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
 pub struct UpdateConfig {
-    #[serde(default = "default_update_enabled")]
     pub enabled: bool,
-    #[serde(default = "default_update_check_interval_secs")]
     pub check_interval_secs: u64,
-    #[serde(default)]
     pub channel: UpdateChannel,
 }
 
@@ -2122,18 +2029,15 @@ pub enum NotifyTimeoutMode {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
 pub struct NotificationsConfig {
     /// Enable desktop notifications when an AI session finishes processing.
-    #[serde(default = "default_true")]
     pub enabled: bool,
     /// When notifications should fire relative to window/tab focus.
-    #[serde(default)]
     pub condition: NotifyCondition,
     /// Linux-only timeout mode for desktop notifications.
-    #[serde(default)]
     pub timeout_mode: NotifyTimeoutMode,
     /// Timeout used when `timeout_mode` is `Custom`.
-    #[serde(default = "default_notification_timeout_secs")]
     pub timeout_secs: u32,
 }
 
@@ -2192,27 +2096,16 @@ fn default_agent_activity_dwell_ms() -> u64 {
 /// Default-safe policy and bounded limits for the local agent API.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct AgentApiConfig {
-    #[serde(default)]
     pub read_metadata: AgentPolicyMode,
-    #[serde(default)]
     pub read_content: AgentPolicyMode,
-    #[serde(default)]
     pub dispatch_action: AgentPolicyMode,
-    #[serde(default)]
     pub dispatch_destructive_action: AgentPolicyMode,
-    #[serde(default)]
     pub write_input: AgentPolicyMode,
-    #[serde(default = "default_agent_max_response_bytes")]
     pub max_response_bytes: u64,
-    #[serde(default = "default_agent_max_scrollback_lines")]
     pub max_scrollback_lines: u32,
-    #[serde(default = "default_agent_max_input_bytes")]
     pub max_input_bytes: u64,
-    #[serde(default = "default_agent_prompt_timeout_ms")]
     pub prompt_timeout_ms: u64,
-    #[serde(default = "default_agent_burst_window_ms")]
     pub burst_window_ms: u64,
-    #[serde(default = "default_agent_activity_dwell_ms")]
     pub activity_dwell_ms: u64,
 }
 
@@ -2309,40 +2202,35 @@ impl<'de> Deserialize<'de> for AgentApiConfig {
 /// the feature stays fully off — because the field carries `#[serde(default)]`
 /// on [`ScribeConfig`].
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
 pub struct RemoteConfig {
     /// Whether remote window control is enabled. Default `false`: the TCP
     /// listener exists only while this is `true` (FR-001), and disabling it
     /// severs live remote connections within 2 s (FR-016).
-    #[serde(default)]
     pub enabled: bool,
     /// TCP port for the remote listener, bound on the machine's tailnet
     /// addresses only, never `0.0.0.0` (FR-002). Rebound live on change via the
     /// config-reload path; no server restart.
-    #[serde(default = "default_remote_port")]
     pub port: u16,
     /// The nested `[remote.lan]` sub-table (feature 014 — LAN remote window
     /// control without Tailscale). A separate opt-in from the tailnet
     /// `enabled`/`port` fields above; a missing `[remote.lan]` table
     /// deserializes to [`LanRemoteConfig`] defaults (the LAN transport stays
     /// off).
-    #[serde(default)]
     pub lan: LanRemoteConfig,
     /// Feature 015: how a shared window admits and authorizes remote
     /// participants (FR-004). Default [`SharingMode::SingleController`] keeps
     /// feature 013's exclusive single-writer behavior, so an existing config
     /// file loads with legacy behavior (FR-014). Applied live over the
     /// config-reload path; no server restart.
-    #[serde(default)]
     pub sharing_mode: SharingMode,
     /// How a phone takes control of a session: at once, or after this
     /// machine approves. Default [`ControlAcquisition::FreeClaim`].
-    #[serde(default)]
     pub control_acquisition: ControlAcquisition,
     /// Feature 015: maximum number of REMOTE participants a shared window
     /// admits; the local owner is always exempt (FR-007, FR-018). `None`
     /// (default) means unlimited; an over-limit join is refused with the
     /// existing busy-style refusal.
-    #[serde(default)]
     pub participant_limit: Option<u32>,
 }
 
@@ -2399,20 +2287,19 @@ pub enum ControlAcquisition {
 /// The `[remote.lan]` TOML sub-table (feature 014 — LAN remote window control
 /// without Tailscale). Nested under [`RemoteConfig`]; a missing table
 /// deserializes to these defaults — the LAN transport stays fully off —
-/// because the field carries `#[serde(default)]` on [`RemoteConfig`]. This is a
-/// separate opt-in from the tailnet `[remote]` listener (FR-012).
+/// because [`RemoteConfig`] fills a missing key from its own `Default`. This
+/// is a separate opt-in from the tailnet `[remote]` listener (FR-012).
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
 pub struct LanRemoteConfig {
     /// Whether LAN remote window control is enabled. Default `false`: a
     /// separate opt-in from the tailnet `[remote]` listener (FR-012). Even when
     /// `true`, the LAN transport is dormant unless the machine is on a trusted
     /// network (FR-018).
-    #[serde(default)]
     pub enabled: bool,
     /// TCP port for the LAN listener, bound on the physical LAN address only
     /// (distinct from the tailnet `46061`). Rebound live on change via the
     /// config-reload path; no server restart.
-    #[serde(default = "default_lan_port")]
     pub port: u16,
 }
 
@@ -2695,19 +2582,39 @@ mod tests {
     use crate::ai_state::AiProvider;
 
     /// What a struct holds when its table is present but empty must be what
-    /// `Default` gives when the table is absent. Compared through `Debug`,
-    /// which every config struct derives and which shows every field.
+    /// `Default` gives when the table is absent, and so must what it holds when
+    /// any one key is left out of an otherwise complete table. Compared through
+    /// `Debug`, which every config struct derives and which shows every field.
     fn assert_empty_table_is_default<T>(name: &str)
     where
-        T: Default + std::fmt::Debug + serde::de::DeserializeOwned,
+        T: Default + std::fmt::Debug + serde::Serialize + serde::de::DeserializeOwned,
     {
+        let wanted = format!("{:#?}", T::default());
         let parsed: T = toml::from_str("")
             .unwrap_or_else(|error| panic!("{name} does not parse from an empty table: {error}"));
         assert_eq!(
             format!("{parsed:#?}"),
-            format!("{:#?}", T::default()),
+            wanted,
             "{name}: an empty table and an absent one give different defaults"
         );
+
+        let toml::Value::Table(complete) =
+            toml::Value::try_from(T::default()).expect("a config struct serializes")
+        else {
+            panic!("{name} does not serialize as a table");
+        };
+        for key in complete.keys() {
+            let mut partial = complete.clone();
+            partial.remove(key);
+            let reparsed: T = toml::Value::Table(partial)
+                .try_into()
+                .unwrap_or_else(|error| panic!("{name} without `{key}` does not parse: {error}"));
+            assert_eq!(
+                format!("{reparsed:#?}"),
+                wanted,
+                "{name}: a missing `{key}` is not its default"
+            );
+        }
     }
 
     // @lat: [[test#Test Harness#Config bounds#An empty table equals the default]]

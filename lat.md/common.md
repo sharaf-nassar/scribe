@@ -109,6 +109,12 @@ rebuild. macOS renders through Metal and ignores it.
 
  provides per-side padding (top/right/bottom/left) with a `clamped()` helper that enforces the `0.0..=50.0` range.  is a three-variant enum (`Block`, `Beam`, `Underline`).
 
+### Where a default is stated
+
+A config struct with a hand-written `Default` carries `#[serde(default)]` on the struct, so a key missing from its table is filled from that `Default` and each default is stated once.
+
+Adding a key is a field plus a line in the `Default` impl, with no serde attribute. `AiStateEntry` keeps per-field attributes because its colour is required and it has no `Default`; the structs that derive `Default` keep per-field `#[serde(default)]`; `ClipboardPolicyConfig` and `AgentApiConfig` deserialize by hand in order to clamp. [[test#Config bounds#An empty table equals the default]] holds all of them to the same rule: an absent table, an empty one, and one missing any single key give the same values.
+
 ### Numeric bounds
 
 Each numeric range a setting has is stated once, as a [[crates/scribe-common/src/config.rs#Bound]] constant beside the config types. The settings stepper is built from it and the settings write path clamps with it.
