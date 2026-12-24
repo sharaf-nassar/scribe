@@ -184,3 +184,77 @@ async fn a_reader_the_handoff_gave_up_on_queues_its_answer_without_writing_it() 
     drop(pause);
     expect_device_attributes(&mut program).await;
 }
+
+/// Let every task that is ready run, without letting the clock move.
+async fn run_ready_tasks() {
+    for _ in 0..64 {
+        tokio::task::yield_now().await;
+    }
+}
+
+/// The handoff can stop waiting for a reader that is already inside its
+/// settle, giving the answers it owes their last moment. From then on the
+/// successor may be acknowledged at any time, so the reader must not write
+/// even an answer the PTY would take at that very instant.
+///
+/// The clock is frozen for the part that has to land inside the settle, so
+/// the reader is where the test needs it for as long as the test needs.
+// @lat: [[server#Server#Handoff#Reader Pause]]
+#[tokio::test]
+async fn a_reader_given_up_on_during_its_settle_stops_writing_at_once() {
+    let mut fixture = transfer_fixture([None, None]).await;
+    let (writer, mut program) = program(&fixture).await;
+    let gate = exit_gate(&fixture).await;
+    let (term, images) = {
+        let sessions = fixture.server.live_sessions.read().await;
+        let handles = &sessions.get(&fixture.left_session).unwrap().handles;
+        (Arc::clone(&handles.term), Arc::clone(&handles.terminal_images))
+    };
+
+    // The reader has taken a query off the PTY and is wedged on the Term.
+    // The PTY writer is busy, so the answer will not go out at once.
+    let parked_input = writer.lock().await;
+    let term_guard = term.lock().await;
+    program.write_all(b"\x1b[c").await.unwrap();
+    output_containing(&mut fixture, b"\x1b[c", LIMIT).await;
+    timeout(LIMIT, async {
+        while images.try_lock().is_ok() {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("the reader never reached the Term");
+    let pause = ReaderPause::request(vec![Arc::clone(&gate)]);
+
+    // It comes unstuck late, finishes the chunk, and settles: quiet first,
+    // then waiting for the PTY to take the answer.
+    tokio::time::pause();
+    drop(term_guard);
+    run_ready_tasks().await;
+    tokio::time::advance(PAUSE_SETTLE_QUIET_GAP + Duration::from_millis(1)).await;
+    run_ready_tasks().await;
+    assert!(!gate.is_reader_parked(), "the settle ended before the test could act inside it");
+
+    // The handoff gives up on it, and in the same instant the PTY writer
+    // comes free.
+    assert_eq!(pause.wait_parked(Duration::ZERO).await, 1);
+    drop(parked_input);
+    run_ready_tasks().await;
+    tokio::time::resume();
+
+    timeout(LIMIT, async {
+        while !gate.is_reader_parked() {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("the reader never parked");
+    assert!(
+        program_hears_nothing(&mut program).await,
+        "an answer was written after the handoff gave up"
+    );
+    assert!(writer.try_lock().is_ok(), "the parked reader kept the PTY writer");
+
+    drop(pause);
+    expect_device_attributes(&mut program).await;
+}

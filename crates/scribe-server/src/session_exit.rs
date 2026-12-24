@@ -138,7 +138,8 @@ pub struct SessionExitGate {
     /// to snapshot without it. From then on anything the reader takes off the
     /// PTY is lost to the successor, so it must park the moment it can instead
     /// of settling first. Cleared when the pause is lifted or raised afresh.
-    wait_abandoned: AtomicBool,
+    /// A `watch` so that a reader already inside its settle is woken by it.
+    wait_abandoned: watch::Sender<bool>,
 }
 
 impl Default for SessionExitGate {
@@ -153,6 +154,7 @@ impl SessionExitGate {
         let (reader_done, _reader_done_rx) = watch::channel(false);
         let (pause_tx, _pause_rx) = watch::channel(false);
         let (parked, _parked_rx) = watch::channel(false);
+        let (wait_abandoned, _wait_abandoned_rx) = watch::channel(false);
         Self {
             cancel_tx,
             finalized: AtomicBool::new(false),
@@ -161,7 +163,7 @@ impl SessionExitGate {
             reader: Mutex::new(None),
             pause_tx,
             parked,
-            wait_abandoned: AtomicBool::new(false),
+            wait_abandoned,
         }
     }
 
@@ -194,14 +196,14 @@ impl SessionExitGate {
         // that is already paused (`ReaderPause::cover` never does this, but
         // nothing here should depend on that) must not forgive a straggler.
         if !self.is_pause_requested() {
-            self.wait_abandoned.store(false, Ordering::Release);
+            self.wait_abandoned.send_replace(false);
         }
         self.pause_tx.send_replace(true);
     }
 
     /// Let a paused reader read again. Idempotent and never blocks.
     fn resume(&self) {
-        self.wait_abandoned.store(false, Ordering::Release);
+        self.wait_abandoned.send_replace(false);
         self.pause_tx.send_replace(false);
     }
 
@@ -213,7 +215,23 @@ impl SessionExitGate {
     /// all of it lost, and one that came unstuck after the successor's ACK
     /// would be reading a PTY the successor is already reading.
     pub fn is_pause_wait_abandoned(&self) -> bool {
-        self.wait_abandoned.load(Ordering::Acquire)
+        *self.wait_abandoned.borrow()
+    }
+
+    /// Resolve once the handoff has stopped waiting for this reader,
+    /// immediately if it already has.
+    ///
+    /// The reader races this against everything it does during a settle, so
+    /// that being given up on ends the settle at once instead of at its next
+    /// look at [`Self::is_pause_wait_abandoned`].
+    pub async fn pause_wait_abandoned(&self) {
+        let mut rx = self.wait_abandoned.subscribe();
+        // `Err` needs the sender gone, which the reader's own hold on the
+        // gate rules out. Pend rather than resolve if it somehow happens: a
+        // resolved arm with nothing abandoned would cut every settle short.
+        if rx.wait_for(|flag| *flag).await.is_err() {
+            std::future::pending::<()>().await;
+        }
     }
 
     /// Whether a pause is currently requested on this session.
@@ -518,7 +536,7 @@ async fn wait_gates_parked(gates: &[Arc<SessionExitGate>], timeout: Duration) ->
         if tokio::time::timeout_at(deadline, gate.reader_quiesced()).await.is_err() {
             // The caller snapshots without this reader from here on, so tell
             // it to stop at the first chance rather than settle.
-            gate.wait_abandoned.store(true, Ordering::Release);
+            gate.wait_abandoned.send_replace(true);
             unparked = unparked.saturating_add(1);
         }
     }
