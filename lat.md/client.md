@@ -1714,7 +1714,16 @@ Its row checks normalize protocol UUIDs to the logger's `ws-` display form.
 `NotDetected` as workspace loss and clears that workspace's pin, hover expiry,
 resize, and card gesture. Neighbouring boards remain untouched. `Unavailable`
 keeps the board pinned and retryable because a backend failure does not mean
-the workspace stopped being a Beads project. The Docker visual contract sends
+the workspace stopped being a Beads project.
+
+Everything a board holds per workspace is one
+[[crates/scribe-client/src/beads_board.rs#WorkspaceBoard]], and
+[[crates/scribe-client/src/beads_board.rs#BeadsBoards#forget_where]] is the
+one place it ends, for a closed region and for `NotDetected` alike: the
+record, its place in the Flow queues, its parked graph request, and any
+resize or card gesture it held. The two endings differ only in what they do
+with pins and heights restored from the window record. A closed region keeps
+them waiting; a lost project drops them and keeps the `NotDetected` state. The Docker visual contract sends
 a rooted `WorkspaceNamed`, requires its request, and checks that a
 `NotDetected` reply restores only that region's terminal rows. It then restores
 and repins the board before proving the same request and cleanup after a
@@ -1814,7 +1823,7 @@ per lane in
 [[crates/scribe-client/src/beads_board.rs#BeadsBoards#lane_scroll]], live view
 state that no window record restores: a queue whose membership the next
 snapshot changes has its own offset reset by
-[[crates/scribe-client/src/beads_board.rs#BeadsBoards#reset_moved_lane_scroll]]
+[[crates/scribe-client/src/beads_board.rs#WorkspaceBoard#reset_moved_lane_scroll]]
 while its neighbours keep theirs, and `NotDetected` or a lost region clears the
 workspace's outright. An offset indexes rows, so rows moving under it is
 exactly when it stops meaning anything; a 60-second poll that carries only
