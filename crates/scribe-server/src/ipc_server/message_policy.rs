@@ -126,8 +126,9 @@ pub(super) enum Guard {
     /// owns.
     Focus,
     /// Window control, and the window must still own the session the frame
-    /// names. A workspace transfer re-homes sessions without revoking the
-    /// attachments of the window they left.
+    /// names. A workspace transfer ends the attachments of the window the
+    /// sessions left as it re-homes them; the ownership check does not rely
+    /// on that.
     Session(SessionId),
     /// Typed or pasted input: as `Session`, queued in order on the
     /// connection, and refused without an input generation from a client that
@@ -187,8 +188,9 @@ pub(super) fn guard(msg: &ClientMessage) -> Guard {
         // a subscription to its sessions' metadata, a session's screen, a
         // workspace's Beads board, and a new workspace for it. A desktop that
         // lost its window drops every reply to these unread, so it loses
-        // nothing. `RequestSnapshot`'s own check is the connection's attached
-        // set, which is exactly what such a peer keeps.
+        // nothing. `RequestSnapshot`'s own check is the connection's
+        // attachment to the session, which such a peer keeps until the new
+        // controller attaches the session itself.
         ClientMessage::CloseWorkspace { .. }
         | ClientMessage::MoveSession { .. }
         | ClientMessage::ReportWorkspaceTree { .. }

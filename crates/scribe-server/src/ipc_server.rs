@@ -1269,6 +1269,11 @@ pub struct TerminalGridTarget {
 }
 
 impl LiveSession {
+    /// Whether `writer`'s connection is attached to this session.
+    fn is_attached(&self, writer: &SharedWriter) -> bool {
+        lock_sinks(&self.handles.client_writer).is_attached(writer)
+    }
+
     fn grid_target(&self, session_id: SessionId) -> TerminalGridTarget {
         TerminalGridTarget {
             session_id,
@@ -1411,8 +1416,17 @@ fn clipboard_write_preview(text: &str) -> String {
     out
 }
 
-async fn attached_contains(attached_ids: &AttachedSessionIds, session_id: SessionId) -> bool {
-    attached_ids.lock().await.contains(&session_id)
+/// Whether `writer`'s connection is attached to `session_id`: the session is
+/// live and its sink set holds an admitted sink for that connection
+/// ([`AttachedSinks::is_attached`]). The first check of every frame that
+/// addresses a session.
+async fn session_attached(
+    live_sessions: &LiveSessionRegistry,
+    session_id: SessionId,
+    writer: &SharedWriter,
+) -> bool {
+    let sessions = live_sessions.read().await;
+    sessions.get(&session_id).is_some_and(|session| session.is_attached(writer))
 }
 
 async fn attached_insert(attached_ids: &AttachedSessionIds, session_id: SessionId) {
@@ -1428,10 +1442,6 @@ async fn attached_extend(
 
 async fn attached_remove(attached_ids: &AttachedSessionIds, session_id: SessionId) {
     attached_ids.lock().await.remove(&session_id);
-}
-
-async fn attached_snapshot(attached_ids: &AttachedSessionIds) -> HashSet<SessionId> {
-    attached_ids.lock().await.clone()
 }
 
 /// Mark `writer`'s connection attached to each of `session_ids`, the last step
@@ -3932,7 +3942,7 @@ async fn finish_served_connection(
         send_remote_disconnect(conn.writer, LanRefusal::Disabled);
     }
 
-    detach_client_window(window_id, conn.server, conn.attached_ids, conn.writer, severed).await;
+    detach_client_window(window_id, conn.server, conn.writer, severed).await;
 
     if let (Some(id), LoopExit::Disconnected) = (remote_identity, exit) {
         info!(
@@ -5256,8 +5266,10 @@ fn release_window_if_owned(
 /// identity token (same `Arc::ptr_eq` test as [`release_window_if_owned`] and
 /// [`detach_sessions`]), so a connection that a takeover displaced — its window
 /// re-bound to another controller under the claim lock — fails this and is barred
-/// from mutating the window or re-attaching its sessions, even though its own
-/// never-revoked `attached_ids` still names those sessions. A local Unix-socket
+/// from mutating the window or re-attaching its sessions, even though it is
+/// still attached to every session the new controller has not attached over
+/// (the takeover re-binds the window; only an attach replaces a sink). A local
+/// Unix-socket
 /// client is always its own window's registered controller (a local no-takeover
 /// claim assigns a *different* window rather than displacing one), so this is a
 /// no-op for the local path; a `LostControl` reconnect (never registered) also
@@ -5629,19 +5641,16 @@ fn resolve_window_detach(
 async fn detach_client_window(
     window_id: WindowId,
     server: &IpcServerState,
-    attached_ids: &AttachedSessionIds,
     writer: &SharedWriter,
     severed: bool,
 ) {
     server.agent_api.fail_actions_for_client(action_client_key(writer));
     server.github_ci_tracker.drop_detail_writer(Arc::clone(writer));
     crate::mirror_stream::viewer_disconnected(server, writer).await;
-    let attached_ids = attached_snapshot(attached_ids).await;
     clear_focused_issues_for_disconnect(
         &server.live_sessions,
         &server.window_shares,
         window_id,
-        &attached_ids,
         writer,
     )
     .await;
@@ -5649,7 +5658,7 @@ async fn detach_client_window(
     // takeover may already have re-pointed them at the new controller, whose
     // output + clipboard-bridge routing (T016) must survive this old client's
     // disconnect; the ptr-eq guard inside `detach_sessions` enforces that.
-    detach_sessions(&server.live_sessions, &attached_ids, writer).await;
+    detach_sessions(&server.live_sessions, writer).await;
 
     // Determine ownership and release under one share-registry write lock (see
     // `resolve_window_detach`), then apply the sends/audit with no lock held (D5).
@@ -5722,14 +5731,14 @@ async fn detach_client_window(
 
 /// Clear any liveness binding before its owning local controller disconnects.
 ///
-/// `attached_ids` can contain sessions a displaced connection used to own, so
-/// prove this writer is still the local single-controller owner before clearing.
-/// A remote or shared connection fails that proof and sees no liveness frame.
+/// A connection a takeover displaced stays attached to every session the new
+/// controller has not attached over, so prove this writer is still the local
+/// single-controller owner before clearing. A remote or shared connection
+/// fails that proof and sees no liveness frame.
 async fn clear_focused_issues_for_disconnect(
     live_sessions: &LiveSessionRegistry,
     window_shares: &WindowShares,
     window_id: WindowId,
-    attached_ids: &HashSet<SessionId>,
     writer: &SharedWriter,
 ) {
     let owns_flow = {
@@ -5746,12 +5755,12 @@ async fn clear_focused_issues_for_disconnect(
 
     let session_ids = {
         let sessions = live_sessions.read().await;
-        attached_ids
+        sessions
             .iter()
-            .copied()
-            .filter(|session_id| {
-                sessions.get(session_id).is_some_and(|session| session.env_window_id == window_id)
+            .filter(|(_, session)| {
+                session.env_window_id == window_id && session.is_attached(writer)
             })
+            .map(|(session_id, _)| *session_id)
             .collect::<Vec<_>>()
     };
     for session_id in session_ids {
@@ -5766,19 +5775,20 @@ async fn clear_focused_issues_for_disconnect(
 /// takeover a session already points at the new controller, and this old
 /// client's disconnect must not detach it (which would break the new
 /// controller's output + clipboard-bridge routing, FR-014).
-async fn detach_sessions(
-    live_sessions: &LiveSessionRegistry,
-    ids: &HashSet<SessionId>,
-    writer: &SharedWriter,
-) {
+///
+/// Every live session is asked, not a list the connection kept: the sink set
+/// is the record of what the connection is attached to, and a sink installed
+/// by an attach that had not finished when the connection ended is found too.
+async fn detach_sessions(live_sessions: &LiveSessionRegistry, writer: &SharedWriter) {
     // The sink and pacer work is sync and runs under the registry guard; the
     // attachment clear awaits a tokio mutex, so it runs after the guard drops
     // (the registry must never be held across an `.await`, see
     // [`LiveSessionRegistry`]).
     let to_clear: Vec<SessionAttachment> = {
         let sessions = live_sessions.read().await;
-        ids.iter()
-            .filter_map(|id| sessions.get(id).and_then(|s| detach_one_session(s, *id, writer)))
+        sessions
+            .iter()
+            .filter_map(|(id, session)| detach_one_session(session, *id, writer))
             .collect()
     };
     for attachment in to_clear {
@@ -5905,9 +5915,11 @@ async fn dispatch_message(mut msg: ClientMessage, context: &mut ClientDispatchCo
     {
         *env_envelope_id = None;
     }
-    // Feature 013 takeover authorization: a connection displaced by a takeover
-    // keeps its stale, never-revoked `attached_ids`, so the per-session
-    // `attached_contains` gate alone would still let it mutate the window it lost
+    // Feature 013 takeover authorization: a takeover re-binds the window, and a
+    // displaced connection's sink leaves a session only when the new controller
+    // attaches it. Until then, and for a session the controller never attaches,
+    // the per-session attach check alone would still let the displaced
+    // connection mutate the window it lost
     // (KeyInput/Resize/CloseSession/CloseWindow/FocusChanged) or read its
     // scrollback (SearchRequest). Bar those unless this connection is STILL the
     // window's registered controller; local clients always are. `AttachSessions` is guarded in
@@ -6028,29 +6040,29 @@ fn dispatch_lan_approval(msg: ClientMessage, context: &ClientDispatchContext<'_>
 }
 
 /// Route a `ClipboardCommand` to the originating session's PTY reader task.
-/// Spec 010 contract C4: the dispatcher uses the `attached_ids` snapshot to
-/// find the live session(s) belonging to this window — the response is
-/// matched by `request_id` inside the reader task so a stale or rogue reply
-/// is harmless.
+/// Spec 010 contract C4: the dispatcher sends it to the live session(s) this
+/// connection is attached to — the response is matched by `request_id` inside
+/// the reader task so a stale or rogue reply is harmless.
 async fn forward_clipboard_command_to_window(
     context: &mut ClientDispatchContext<'_>,
     cmd: ClipboardCommand,
 ) {
-    let attached = attached_snapshot(context.attached_ids).await;
-    if attached.is_empty() {
-        debug!(window_id = %context.window_id, "clipboard reply dropped: no attached sessions");
-        return;
-    }
     let sessions = context.server.live_sessions.read().await;
-    // Fan out the command to every session the window is attached to.
+    // Fan out the command to every session the connection is attached to.
     // Each reader task ignores commands whose `request_id` it never issued
     // so this fan-out is safe even when the window owns multiple panes.
-    for session_id in &attached {
-        if let Some(session) = sessions.get(session_id)
-            && session.clipboard_command_tx.send(reclone_clipboard_command(&cmd)).is_err()
-        {
+    let mut attached = false;
+    for (session_id, session) in sessions.iter() {
+        if !session.is_attached(context.writer) {
+            continue;
+        }
+        attached = true;
+        if session.clipboard_command_tx.send(reclone_clipboard_command(&cmd)).is_err() {
             debug!(%session_id, "clipboard command channel closed");
         }
+    }
+    if !attached {
+        debug!(window_id = %context.window_id, "clipboard reply dropped: no attached sessions");
     }
 }
 
@@ -6069,12 +6081,18 @@ fn reclone_clipboard_command(cmd: &ClipboardCommand) -> ClipboardCommand {
 }
 
 /// Spec 029 authoritative-ownership gate: whether `session_id` may be
-/// mutated from `window_id`'s connection. A workspace transfer re-homes
-/// sessions without revoking stale viewers' attached-id sets, so the
-/// session-addressed mutations (key input, resize, close) re-validate the
-/// workspace manager's session→window mapping instead of trusting the
-/// attachment alone. An unmapped session stays permitted — legacy no-window
-/// flows never enter the mapping.
+/// mutated from `window_id`'s connection. The session-addressed mutations
+/// (key input, resize, close) re-validate the workspace manager's
+/// session→window mapping instead of trusting the attachment alone.
+///
+/// A re-home ends every attachment to the session it moves
+/// ([`rehome_session`]), under the guards that change this mapping, so for an
+/// attached session this now repeats what the attach check already refused.
+/// It is kept: it costs one read, it is the only check for the frames that
+/// name a session without attaching to it (a tab mirror, `MoveSession`), and
+/// it does not depend on every future way of moving a session remembering to
+/// end the attachments. An unmapped session stays permitted — legacy
+/// no-window flows never enter the mapping.
 async fn session_owned_by_window(
     workspace_manager: &Arc<RwLock<WorkspaceManager>>,
     session_id: SessionId,
@@ -6177,12 +6195,13 @@ async fn dispatch_session_message(msg: ClientMessage, context: &mut ClientDispat
                 (&data, generation),
                 dismisses_attention,
                 &context.server.live_sessions,
-                context.attached_ids,
+                context.writer,
             )
             .await;
         }
         ClientMessage::CloseSession { session_id } => {
-            handle_close_session(session_id, context.server, context.attached_ids).await;
+            let conn = (context.writer, context.attached_ids);
+            handle_close_session(session_id, context.server, conn).await;
             context.server.workspace_manager.write().await.remove_session_from_window(session_id);
         }
         ClientMessage::Resize { session_id, size } => {
@@ -6197,8 +6216,7 @@ async fn dispatch_session_message(msg: ClientMessage, context: &mut ClientDispat
         ClientMessage::FocusChanged { gained, lost } => {
             let gained = owned_session_id(context, gained).await;
             let lost = owned_session_id(context, lost).await;
-            handle_focus_changed(gained, lost, &context.server.live_sessions, context.attached_ids)
-                .await;
+            handle_focus_changed(gained, lost, &context.server.live_sessions, context.writer).await;
         }
         ClientMessage::SearchRequest { session_id, query, limit } => {
             handle_search_request(session_id, query, limit, context).await;
@@ -6325,7 +6343,6 @@ async fn handle_subscribe_message(session_ids: &[SessionId], context: &ClientDis
         &context.server.workspace_manager,
         context.writer,
         &context.server.live_sessions,
-        context.attached_ids,
     )
     .await
     {
@@ -6340,13 +6357,7 @@ async fn handle_request_snapshot_message(
     if session_owned_by_window(&context.server.workspace_manager, session_id, context.window_id)
         .await
     {
-        handle_request_snapshot(
-            session_id,
-            context.writer,
-            &context.server.live_sessions,
-            context.attached_ids,
-        )
-        .await;
+        handle_request_snapshot(session_id, context.writer, &context.server.live_sessions).await;
     }
 }
 
@@ -8763,14 +8774,14 @@ async fn handle_key_input(
     (data, generation): (&[u8], Option<u64>),
     dismisses_attention: bool,
     live_sessions: &LiveSessionRegistry,
-    attached_ids: &AttachedSessionIds,
+    writer: &SharedWriter,
 ) {
     if let Some(handles) = prepare_key_input(
         session_id,
         (data, generation),
         dismisses_attention,
         live_sessions,
-        attached_ids,
+        writer,
     )
     .await
     {
@@ -8783,9 +8794,9 @@ async fn prepare_key_input(
     (data, generation): (&[u8], Option<u64>),
     dismisses_attention: bool,
     live_sessions: &LiveSessionRegistry,
-    attached_ids: &AttachedSessionIds,
+    writer: &SharedWriter,
 ) -> Option<LegacyInputHandles> {
-    if !attached_contains(attached_ids, session_id).await {
+    if !session_attached(live_sessions, session_id, writer).await {
         tracing::warn!(%session_id, "client sent KeyInput for unattached session");
         return None;
     }
@@ -8839,6 +8850,7 @@ fn legacy_input_handles(session: &LiveSession, generation: u64) -> LegacyInputHa
         handoff: Arc::clone(&session.handles.input_handoff),
         term: Arc::clone(&session.handles.term),
         tty: Arc::clone(&session.handles.resize_fd),
+        sinks: Arc::clone(&session.handles.client_writer),
     }
 }
 
@@ -8863,7 +8875,7 @@ async fn prepare_paste_input(
         send_error(context.writer, "Paste exceeds the 4 MiB limit; no input was written").await;
         return None;
     }
-    if !attached_contains(context.attached_ids, session_id).await {
+    if !session_attached(&context.server.live_sessions, session_id, context.writer).await {
         return None;
     }
     prepare_legacy_input(session_id, true, generation, &context.server.live_sessions).await
@@ -8899,13 +8911,10 @@ async fn prepare_focus_event(
     session_id: SessionId,
     focused: bool,
     live_sessions: &LiveSessionRegistry,
-    attached_ids: &AttachedSessionIds,
+    writer: &SharedWriter,
 ) -> Option<LegacyInputHandles> {
-    if !attached_contains(attached_ids, session_id).await {
-        return None;
-    }
     let sessions = live_sessions.read().await;
-    let session = sessions.get(&session_id)?;
+    let session = sessions.get(&session_id).filter(|session| session.is_attached(writer))?;
     session.handles.has_focus.store(focused, Ordering::Relaxed);
     let authority =
         session.handles.input_authority.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -8919,12 +8928,11 @@ async fn handle_focus_changed(
     gained: Option<SessionId>,
     lost: Option<SessionId>,
     live_sessions: &LiveSessionRegistry,
-    attached_ids: &AttachedSessionIds,
+    writer: &SharedWriter,
 ) {
     for (id, focused) in [(lost, false), (gained, true)] {
         let Some(id) = id else { continue };
-        let Some(handles) = prepare_focus_event(id, focused, live_sessions, attached_ids).await
-        else {
+        let Some(handles) = prepare_focus_event(id, focused, live_sessions, writer).await else {
             continue;
         };
         // Asked here as well as inside the transaction, so a session that
@@ -9035,10 +9043,10 @@ fn signal_if_handoff_session(session_id: SessionId, session: &LiveSession) {
 async fn handle_close_session(
     session_id: SessionId,
     server: &IpcServerState,
-    attached_ids: &AttachedSessionIds,
+    (writer, attached_ids): (&SharedWriter, &AttachedSessionIds),
 ) {
     let IpcServerState { workspace_manager, live_sessions, window_shares, .. } = server;
-    if !attached_contains(attached_ids, session_id).await {
+    if !session_attached(live_sessions, session_id, writer).await {
         tracing::warn!(%session_id, "client sent CloseSession for unattached session");
         return;
     }
@@ -9314,7 +9322,7 @@ async fn handle_resize_message(
     };
     match mode {
         Some(scribe_config::SharingMode::FreeForAll) => {
-            if attached_contains(context.attached_ids, session_id).await {
+            if session_attached(&context.server.live_sessions, session_id, context.writer).await {
                 store_participant_viewport(
                     context.server,
                     context.window_id,
@@ -9326,8 +9334,7 @@ async fn handle_resize_message(
             }
         }
         _ => {
-            handle_resize(session_id, size, &context.server.live_sessions, context.attached_ids)
-                .await;
+            handle_resize(session_id, size, &context.server.live_sessions, context.writer).await;
         }
     }
 }
@@ -9460,9 +9467,9 @@ async fn handle_resize(
     session_id: SessionId,
     size: TerminalSize,
     live_sessions: &LiveSessionRegistry,
-    attached_ids: &AttachedSessionIds,
+    writer: &SharedWriter,
 ) {
-    if !attached_contains(attached_ids, session_id).await {
+    if !session_attached(live_sessions, session_id, writer).await {
         tracing::warn!(%session_id, "client sent Resize for unattached session");
         return;
     }
@@ -9687,14 +9694,9 @@ async fn handle_search_request(
     limit: u32,
     context: &ClientDispatchContext<'_>,
 ) {
-    if !attached_contains(context.attached_ids, session_id).await {
-        tracing::warn!(%session_id, "client sent SearchRequest for unattached session");
-        return;
-    }
-
     let sessions = context.server.live_sessions.read().await;
-    let Some(session) = sessions.get(&session_id) else {
-        warn!(%session_id, "SearchRequest for unknown session");
+    let Some(session) = sessions.get(&session_id).filter(|s| s.is_attached(context.writer)) else {
+        tracing::warn!(%session_id, "client sent SearchRequest for unattached session");
         return;
     };
     let term = Arc::clone(&session.handles.term);
@@ -9743,15 +9745,12 @@ fn grid_dimension(extent: usize) -> u16 {
 /// Advisory: the reader drops the same entry on the session's next output, so a
 /// client that dies with its overlay open costs at most one snapshot until then.
 async fn handle_search_closed(session_id: SessionId, context: &ClientDispatchContext<'_>) {
-    if !attached_contains(context.attached_ids, session_id).await {
+    let sessions = context.server.live_sessions.read().await;
+    let Some(session) = sessions.get(&session_id).filter(|s| s.is_attached(context.writer)) else {
         tracing::warn!(%session_id, "client sent SearchClosed for unattached session");
         return;
-    }
-
-    let sessions = context.server.live_sessions.read().await;
-    if let Some(session) = sessions.get(&session_id) {
-        session.handles.search_cache.invalidate();
-    }
+    };
+    session.handles.search_cache.invalidate();
 }
 
 fn search_snapshot(snapshot: &ScreenSnapshot, query: &str, limit: u32) -> Vec<SearchMatch> {
@@ -9906,7 +9905,6 @@ async fn handle_subscribe(
     workspace_manager: &Arc<RwLock<WorkspaceManager>>,
     writer: &SharedWriter,
     live_sessions: &LiveSessionRegistry,
-    attached_ids: &AttachedSessionIds,
 ) -> bool {
     let mut changed = false;
     let mut seen = HashSet::new();
@@ -9914,7 +9912,7 @@ async fn handle_subscribe(
         if !seen.insert(session_id) {
             continue;
         }
-        if !attached_contains(attached_ids, session_id).await {
+        if !session_attached(live_sessions, session_id, writer).await {
             warn!(%session_id, "Subscribe denied for unattached session");
             continue;
         }
@@ -9951,9 +9949,8 @@ async fn handle_request_snapshot(
     session_id: SessionId,
     writer: &SharedWriter,
     live_sessions: &LiveSessionRegistry,
-    attached_ids: &AttachedSessionIds,
 ) {
-    if !attached_contains(attached_ids, session_id).await {
+    if !session_attached(live_sessions, session_id, writer).await {
         send_error(writer, &format!("RequestSnapshot denied for unattached session {session_id}"))
             .await;
         return;
@@ -15600,10 +15597,8 @@ mod tests {
         let writer = test_shared_writer(server_write);
 
         let (session_id, live_sessions, _slaves) = live_session_with_sink(120, 30, &writer).await;
-        let attached: AttachedSessionIds =
-            Arc::new(Mutex::new(std::iter::once(session_id).collect()));
 
-        handle_request_snapshot(session_id, &writer, &live_sessions, &attached).await;
+        handle_request_snapshot(session_id, &writer, &live_sessions).await;
 
         let received = tokio::time::timeout(
             std::time::Duration::from_secs(3),
@@ -15980,9 +15975,12 @@ mod tests {
             decision: scribe_common::protocol::ClipboardDecision::AlwaysAllow,
         };
 
-        // The peer attached the session while it held the window and still
-        // lists it; the window's share no longer has the peer.
+        // The peer attached the session while it held the window and nothing
+        // has attached over it since, so it is attached still; the window's
+        // share no longer has the peer.
         let (peer, _peer_client) = ci_test_writer();
+        attach_alongside(&fixture.server.live_sessions, fixture.left_session, &peer).await;
+        assert!(session_attached(&fixture.server.live_sessions, fixture.left_session, &peer).await);
         let stale_attached: AttachedSessionIds =
             Arc::new(Mutex::new(HashSet::from([fixture.left_session])));
         let mut lost = ClientDispatchContext {
@@ -18361,13 +18359,113 @@ mod tests {
             tokio::time::sleep(std::time::Duration::from_millis(10)).await;
         }
 
-        let queue = writer.queue();
         {
             let sessions = live_sessions.read().await;
             let session = sessions.get(&session_id).expect("session reached the live registry");
-            lock_sinks(&session.handles.client_writer).set_sole(Arc::clone(writer), queue);
+            attach_sole_sink(session, writer);
         }
         (session_id, live_sessions, vec![pty.slave])
+    }
+
+    /// Leave `writer` attached to `session` as its creator would be: the sole
+    /// sink, live, with the attachment admitted.
+    pub(super) fn attach_sole_sink(session: &LiveSession, writer: &SharedWriter) {
+        let mut sinks = lock_sinks(&session.handles.client_writer);
+        sinks.set_sole(Arc::clone(writer), writer.queue());
+        sinks.admit(writer);
+    }
+
+    /// Leave `writer` attached to `session_id` beside whoever already is, as
+    /// a completed shared attach would: a live sink, admitted.
+    pub(super) async fn attach_alongside(
+        live_sessions: &LiveSessionRegistry,
+        session_id: SessionId,
+        writer: &SharedWriter,
+    ) {
+        let sessions = live_sessions.read().await;
+        let mut sinks = lock_sinks(&sessions[&session_id].handles.client_writer);
+        sinks.begin_attach(writer, writer.queue(), true);
+        sinks.finish_attach(writer, 0, session_id);
+        sinks.admit(writer);
+    }
+
+    /// The attach check itself refuses a connection another controller's
+    /// attach displaced. The connection used to keep the session in a set of
+    /// its own that nothing revoked, so this check passed and only the
+    /// window-control check behind it stood between the connection and the
+    /// session.
+    #[tokio::test]
+    async fn a_connection_another_attach_displaced_fails_the_attach_check_itself() {
+        let (displaced, mut displaced_client) = ci_test_writer();
+        let (id, live_sessions, _slaves) = live_session_with_sink(80, 24, &displaced).await;
+        assert!(session_attached(&live_sessions, id, &displaced).await);
+
+        // The new controller's exclusive attach, as a takeover is followed by.
+        let (controller, _controller_client) = ci_test_writer();
+        let ids = AttachedSessionIds::default();
+        let attached = crate::attach_flow::attach_sessions(
+            &[id],
+            &[],
+            &live_sessions,
+            crate::attach_flow::AttachClientContext {
+                writer: &controller,
+                attached_ids: &ids,
+                additive: false,
+            },
+        )
+        .await;
+        assert!(
+            !session_attached(&live_sessions, id, &controller).await,
+            "an attach is admitted by its handler, after the whole batch"
+        );
+        admit_attached_sessions(&live_sessions, attached, &controller).await;
+
+        assert!(session_attached(&live_sessions, id, &controller).await);
+        assert!(!session_attached(&live_sessions, id, &displaced).await);
+        handle_request_snapshot(id, &displaced, &live_sessions).await;
+        let refused = next_frame(&mut displaced_client, "the refusal").await;
+        assert!(
+            matches!(&refused, ServerMessage::Error { message, .. } if message.contains("unattached")),
+            "{refused:?}"
+        );
+    }
+
+    /// A session's exit ends every participant's attachment. It used to
+    /// remove the session only from the set of whichever connection attached
+    /// last, so in a shared window every other participant kept a dead id.
+    #[tokio::test]
+    async fn a_session_exit_ends_every_participants_attachment() {
+        let (host, mut host_client) = ci_test_writer();
+        let (guest, mut guest_client) = ci_test_writer();
+        let (id, live_sessions, _slaves) = live_session_with_sink(80, 24, &host).await;
+        attach_alongside(&live_sessions, id, &guest).await;
+        let handles = live_sessions.read().await[&id].exit_handles();
+
+        finalize_session_exit(
+            &handles.exit_gate,
+            SessionExitContext {
+                session_id: id,
+                client_writer: &handles.client_writer,
+                attachment: &handles.attachment,
+                live_sessions: &live_sessions,
+                window_shares: &new_window_shares(),
+                workspace_manager: &Arc::new(RwLock::new(WorkspaceManager::new(Vec::new()))),
+            },
+            ChildExit::UNKNOWN,
+        )
+        .await;
+
+        for (who, writer, client) in
+            [("host", &host, &mut host_client), ("guest", &guest, &mut guest_client)]
+        {
+            let exited = next_frame(client, "the exit").await;
+            assert!(matches!(exited, ServerMessage::SessionExited { .. }), "{who}: {exited:?}");
+            assert!(
+                !lock_sinks(&handles.client_writer).is_attached(writer),
+                "{who} kept the session"
+            );
+            assert!(!session_attached(&live_sessions, id, writer).await, "{who}");
+        }
     }
 
     /// Start one handoff-restored session from explicit `defaults`. The slave
@@ -18681,15 +18779,7 @@ mod tests {
             .await;
         let _ = read_message::<ServerMessage, _>(&mut client_read).await.unwrap();
         let window_id = live_sessions.read().await[&session_id].env_window_id;
-        let attached_ids = HashSet::from([session_id]);
-        clear_focused_issues_for_disconnect(
-            &live_sessions,
-            &shares,
-            window_id,
-            &attached_ids,
-            &writer,
-        )
-        .await;
+        clear_focused_issues_for_disconnect(&live_sessions, &shares, window_id, &writer).await;
         assert!(matches!(
             read_message::<ServerMessage, _>(&mut client_read).await.unwrap(),
             ServerMessage::IssueFocused { session_id: id, issue_id: None } if id == session_id
@@ -18883,15 +18973,13 @@ mod tests {
         let writer = test_shared_writer(server_write);
 
         let (session_id, live_sessions, _slaves) = live_session_with_sink(120, 30, &writer).await;
-        let attached: AttachedSessionIds =
-            Arc::new(Mutex::new(std::iter::once(session_id).collect()));
 
         let report = |cols: u16| TerminalSize { cols, rows: 30, cell_width: 8, cell_height: 16 };
         // Leading apply, then two reports the pacer holds: only the newest of
         // them matures, as the size the drag stopped on.
-        handle_resize(session_id, report(100), &live_sessions, &attached).await;
-        handle_resize(session_id, report(90), &live_sessions, &attached).await;
-        handle_resize(session_id, report(80), &live_sessions, &attached).await;
+        handle_resize(session_id, report(100), &live_sessions, &writer).await;
+        handle_resize(session_id, report(90), &live_sessions, &writer).await;
+        handle_resize(session_id, report(80), &live_sessions, &writer).await;
 
         let grid = await_screen_repair(&mut client_read).await;
         assert_eq!(
@@ -18992,19 +19080,16 @@ mod tests {
         let writer = test_shared_writer(server_write);
 
         let (session_id, live_sessions, _slaves) = live_session_with_sink(120, 30, &writer).await;
-        let attached: AttachedSessionIds =
-            Arc::new(Mutex::new(std::iter::once(session_id).collect()));
         let report = |cols: u16| TerminalSize { cols, rows: 30, cell_width: 8, cell_height: 16 };
 
         // Mid-drag: a leading apply, then a report the pacer holds behind an
         // armed trailing timer.
-        handle_resize(session_id, report(100), &live_sessions, &attached).await;
-        handle_resize(session_id, report(90), &live_sessions, &attached).await;
+        handle_resize(session_id, report(100), &live_sessions, &writer).await;
+        handle_resize(session_id, report(90), &live_sessions, &writer).await;
         let armed_at = std::time::Instant::now();
 
         // The dragging client disconnects with that timer still counting down.
-        let ids: HashSet<SessionId> = std::iter::once(session_id).collect();
-        detach_sessions(&live_sessions, &ids, &writer).await;
+        detach_sessions(&live_sessions, &writer).await;
 
         // A new client attaches at its own geometry, which the attach-time
         // resize drives straight into the `Term`.
@@ -20176,7 +20261,7 @@ mod tests {
         );
 
         let owner = &fixture.writer;
-        detach_client_window(window, &fixture.server, &fixture.attached_ids, owner, false).await;
+        detach_client_window(window, &fixture.server, owner, false).await;
 
         let notice = next_frame(&mut guest_client, "the share ending").await;
         assert!(matches!(
@@ -20659,12 +20744,10 @@ mod tests {
         session_ids: &[SessionId],
     ) -> AttachedSessionIds {
         let attached_ids: AttachedSessionIds = Arc::new(Mutex::new(HashSet::new()));
-        let queue = writer.queue();
         let live = live_sessions.read().await;
         for &session_id in session_ids {
             if let Some(session) = live.get(&session_id) {
-                lock_sinks(&session.handles.client_writer)
-                    .set_sole(Arc::clone(writer), queue.clone());
+                attach_sole_sink(session, writer);
                 *session.handles.attachment.lock().await = Some(Arc::clone(&attached_ids));
             }
         }
@@ -20748,7 +20831,6 @@ mod tests {
                 &server.workspace_manager,
                 &fixture.writer,
                 &server.live_sessions,
-                &fixture.attached_ids,
             )
             .await;
             assert!(matches!(next_frame(&mut fixture.client_read, "fallback CWD").await,
@@ -21205,6 +21287,7 @@ mod tests {
             let mut sinks = lock_sinks(&live[&session_id].handles.client_writer);
             sinks.begin_attach(&writer, queue.clone(), true);
             sinks.finish_attach(&writer, 0, session_id);
+            sinks.admit(&writer);
         }
         TransferViewerFixture { client_read, attached_ids }
     }
@@ -22204,6 +22287,7 @@ mod tests {
             let mut sinks = lock_sinks(&live[&session_id].handles.client_writer);
             sinks.begin_attach(&writer, queue.clone(), true);
             sinks.finish_attach(&writer, 0, session_id);
+            sinks.admit(&writer);
         }
         drop(live);
         MoveViewer { client_read, attached_ids }
@@ -22397,9 +22481,6 @@ mod tests {
     #[tokio::test]
     async fn a_stale_source_disconnect_cannot_detach_the_destination() {
         let mut fixture = move_fixture(2, [None; 4]).await;
-        // The set the source connection held before the move; its disconnect
-        // cleanup replays exactly this against the registry.
-        let stale_source_ids = attached_snapshot(&fixture.source_attached).await;
         assert_eq!(
             fixture.run(115, 2, WorkspaceMoveOperation::Swap).await,
             RecordedWorkspaceMove { result: WorkspaceMoveResult::Moved, source_closed: false }
@@ -22415,8 +22496,9 @@ mod tests {
         )
         .await;
 
-        detach_sessions(&fixture.server.live_sessions, &stale_source_ids, &fixture.source_writer)
-            .await;
+        // The source connection's disconnect cleanup asks every live session
+        // for its sink, the moved one included.
+        detach_sessions(&fixture.server.live_sessions, &fixture.source_writer).await;
 
         let live = fixture.server.live_sessions.read().await;
         assert!(

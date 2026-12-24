@@ -28,13 +28,12 @@
 //!
 //! A lane job runs only when the connection's task polls [`Pending::drive`],
 //! and it waits on locks other code needs: the session's input barrier, PTY
-//! writer and `Term`, the window's attached set, the workspace manager and
-//! the share registry. A tokio lock is handed to the first waiter in line
-//! whether or not anyone polls it. So if the task waits on anything else
-//! while a job is in line for a lock, the job is handed the lock and sits on
-//! it, and whatever queued behind it never runs. When that is the task's own
-//! frame handler, the connection never ends and the session's locks are held
-//! for good.
+//! writer and `Term`, the workspace manager and the share registry. A tokio
+//! lock is handed to the first waiter in line whether or not anyone polls it.
+//! So if the task waits on anything else while a job is in line for a lock,
+//! the job is handed the lock and sits on it, and whatever queued behind it
+//! never runs. When that is the task's own frame handler, the connection
+//! never ends and the session's locks are held for good.
 //!
 //! The task therefore never awaits anything that can take one of those locks
 //! without polling the lanes in the same `select!`: the frame read, the
@@ -46,9 +45,9 @@
 
 use super::{
     ClientDispatchContext, ClientMessage, ConnState, HashMap, HashSet, LegacyInputData,
-    LegacyInputHandles, SessionId, VecDeque, WindowId, attached_contains, connection_may_type,
-    guard, owned_session_id, prepare_focus_event, prepare_key_input, prepare_paste_input,
-    pty_input, session_message_is_authorized, session_owned_by_window, share_connection_may_type,
+    LegacyInputHandles, SessionId, VecDeque, WindowId, connection_may_type, guard, lock_sinks,
+    owned_session_id, prepare_focus_event, prepare_key_input, prepare_paste_input, pty_input,
+    session_message_is_authorized, session_owned_by_window, share_connection_may_type,
 };
 use futures_util::{StreamExt as _, future::BoxFuture, stream::FuturesUnordered};
 use std::io;
@@ -251,7 +250,7 @@ pub(super) async fn admit<'a>(
                 (data, *generation),
                 *dismisses_attention,
                 sessions,
-                conn.attached_ids,
+                conn.writer,
             )
             .await;
             let kind = match &handles {
@@ -282,8 +281,7 @@ async fn admit_focus<'a>(
     context: &ClientDispatchContext<'_>,
 ) -> Option<Input<'a>> {
     let id = owned_session_id(context, target).await?;
-    let handles =
-        prepare_focus_event(id, focused, &conn.server.live_sessions, conn.attached_ids).await?;
+    let handles = prepare_focus_event(id, focused, &conn.server.live_sessions, conn.writer).await?;
     let msg = ClientMessage::FocusChanged {
         gained: focused.then_some(id),
         lost: (!focused).then_some(id),
@@ -507,7 +505,11 @@ impl Job<'_> {
     /// control of the window on every attempt to start the write.
     async fn write(&self) -> io::Result<()> {
         let entitled = async {
-            attached_contains(self.conn.attached_ids, self.id).await
+            // The session's own record, read without waiting: a takeover's
+            // re-point, a workspace move, the window's close and the
+            // session's exit have each ended the attachment by now.
+            let attached = lock_sinks(&self.handles.sinks).is_attached(self.conn.writer);
+            attached
                 && session_owned_by_window(
                     &self.conn.server.workspace_manager,
                     self.id,

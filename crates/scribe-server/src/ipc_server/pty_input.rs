@@ -67,6 +67,9 @@ pub(super) struct LegacyInputHandles {
     /// The PTY master, for asking the terminal its modes. Nothing is written
     /// through it.
     pub(super) tty: Arc<std::os::fd::OwnedFd>,
+    /// The session's sink set, which records whether the sender is still
+    /// attached when the input's turn comes.
+    pub(super) sinks: super::ClientWriter,
 }
 
 /// One desktop input, as its frame carried it.
