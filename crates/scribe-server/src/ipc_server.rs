@@ -15427,6 +15427,76 @@ mod tests {
         assert!(workspaces.read().await.workspace_info(regions[0]).is_some());
     }
 
+    /// A desktop that lost its window keeps its window id and the sessions it
+    /// had attached. Asking about the window, or for a new workspace in it,
+    /// is answered only while the sender still belongs to the window: these
+    /// four used to be served to anyone holding the id.
+    // @lat: [[test#Test Harness#A Peer Without Its Window]]
+    #[tokio::test]
+    async fn a_peer_that_lost_its_window_is_told_nothing_about_it() {
+        let mut fixture = transfer_fixture([None, None]).await;
+        let (lost, mut lost_client) = ci_test_writer();
+        let (session, workspace) = (fixture.left_session, fixture.left_workspace);
+        let frames = || {
+            [
+                ClientMessage::ListSessions,
+                ClientMessage::Subscribe { session_ids: vec![session] },
+                ClientMessage::RequestBeadsBoard {
+                    workspace_id: workspace,
+                    protocol_version: BEADS_BOARD_PROTOCOL_VERSION,
+                },
+                ClientMessage::CreateWorkspace,
+            ]
+        };
+
+        // Displaced, or welcomed to a window someone else holds: not in its
+        // share either way. Its attached set still names the sessions.
+        let mut stranger = ClientDispatchContext {
+            server: &fixture.server,
+            writer: &lost,
+            attached_ids: &fixture.attached_ids,
+            window_id: fixture.source_window,
+            is_remote: true,
+        };
+        for frame in frames() {
+            dispatch_message(frame, &mut stranger).await;
+        }
+        let answered = tokio::time::timeout(
+            std::time::Duration::from_millis(200),
+            read_message::<ServerMessage, _>(&mut lost_client),
+        );
+        assert!(answered.await.is_err(), "a peer without the window was answered");
+
+        // The same frames from the connection the share names are served:
+        // the list first, and the new workspace last.
+        let mut member = ClientDispatchContext {
+            server: &fixture.server,
+            writer: &fixture.writer,
+            attached_ids: &fixture.attached_ids,
+            window_id: fixture.source_window,
+            is_remote: true,
+        };
+        for frame in frames() {
+            dispatch_message(frame, &mut member).await;
+        }
+        let known = [workspace, fixture.right_workspace];
+        let mut served = Vec::new();
+        while !served.iter().any(|frame| {
+            matches!(frame, ServerMessage::WorkspaceInfo { workspace_id, .. }
+                if !known.contains(workspace_id))
+        }) {
+            served.push(next_frame(&mut fixture.client_read, "the member's replies").await);
+        }
+        assert!(matches!(
+            served.first(),
+            Some(ServerMessage::SessionList { sessions, .. }) if sessions.len() == 2
+        ));
+        assert!(served.iter().any(|frame| {
+            matches!(frame, ServerMessage::BeadsBoard { workspace_id, .. }
+                if *workspace_id == workspace)
+        }));
+    }
+
     #[tokio::test]
     async fn a_peer_that_lost_its_window_cannot_replace_its_layout() {
         let window_id = WindowId::new();
