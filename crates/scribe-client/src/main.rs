@@ -2721,6 +2721,10 @@ struct TerminalView {
     /// tab row when the shared model actually changed.
     rendered_tabs: TabSessions,
     tab_projects: HashMap<SessionId, PathBuf>,
+    /// Tabs whose directory was known when `tab_projects` was computed. The
+    /// others are missing from it because nothing has placed them yet, not
+    /// because they are outside every root.
+    placed_tabs: HashSet<SessionId>,
     project_revision: Option<u64>,
     project_badges: HashMap<PathBuf, GroupBadge>,
     project_selections: HashSet<SessionId>,
@@ -3789,6 +3793,7 @@ impl TerminalView {
             // next redraw so the tab row always mirrors live server state.
             rendered_tabs: TabSessions::new(),
             tab_projects: HashMap::new(),
+            placed_tabs: HashSet::new(),
             project_revision: None,
             project_badges: HashMap::new(),
             project_selections: HashSet::new(),
@@ -29618,6 +29623,58 @@ mod tests {
         assert_eq!(unnamed.label, UNNAMED_WORKSPACE_LABEL);
         assert_eq!(unnamed.accent, muted);
         assert!(TerminalView::workspace_group_badge(None, &[], fallback, muted, false).is_none());
+    }
+
+    // @lat: [[client#Client#GPUI Client Spike#Project groups in one region]]
+    #[gpui::test]
+    fn a_new_tab_keeps_the_region_board_until_its_directory_names_another_project(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let backend = suspend_test_backend();
+        let shared = backend.shared.clone();
+        let window = suspend_test_window(cx, &backend);
+        let region = WorkspaceId::new();
+        let [first, opened] = std::array::from_fn(|_| SessionId::new());
+        let set_cwd =
+            |id, cwd: &str| shared.chrome_metadata.lock().unwrap().set_cwd(id, cwd.into());
+        for id in [first, opened] {
+            shared.tabs.lock().unwrap().insert_active(TabEntry::new(id, region, "bash".into()));
+        }
+        set_cwd(first, "/work/api/src");
+        window
+            .update(cx, |probe, _, cx| {
+                probe.0.update(cx, |view, cx| {
+                    let mut config = scribe_common::config::ScribeConfig::default();
+                    config.workspaces.roots = vec!["/work".into()];
+                    view.config = ConfigRuntime::detached(
+                        scribe_client::config::ClientConfig::from_config(config),
+                    );
+                    let tree = topology_leaf(region, vec![first, opened]);
+                    view.shell.adopt_server_tree(&tree, &[first, opened].into_iter().collect(), cx);
+                    view.shell.apply_workspace_info(
+                        &WorkspaceInfo {
+                            workspace_id: region,
+                            name: Some("api".into()),
+                            accent: None,
+                            project_root: Some("/work/api".into()),
+                        },
+                        cx,
+                    );
+                    view.shell.show_tab(region, opened, cx);
+                    let live = |terminal: &mut TerminalView, ctx: &mut Context<TerminalView>| {
+                        terminal.sync_tabs(ctx);
+                        terminal.beads_live_regions(ctx).contains(&region)
+                    };
+                    assert!(live(view, cx), "the opened tab has not said where it is");
+                    set_cwd(opened, "/work/api");
+                    assert!(live(view, cx));
+                    set_cwd(opened, "/work/other");
+                    assert!(!live(view, cx), "the region is still filed under the other project");
+                    set_cwd(opened, "/tmp");
+                    assert!(!live(view, cx), "a tab outside every root shows no project");
+                });
+            })
+            .unwrap();
     }
 
     // @lat: [[client#Client#GPUI Client Spike#Project groups in one region]]
