@@ -1,4 +1,5 @@
 apps/mobile/rust/src/frb_generated.rs|#![allow(non_camel_case_types,unused,non_snake_case,clippy::needless_return,clippy::redundant_closure_call,clippy::redundant_closure,clippy::useless_conversion,clippy::unit_arg,clippy::unused_unit,clippy::double_parens,clippy::let_and_return,clippy::too_many_arguments,clippy::match_single_binding,clippy::clone_on_copy,clippy::let_unit_value,clippy::deref_addrof,clippy::explicit_auto_deref,clippy::borrow_deref_ref,clippy::uninlined_format_args,clippy::needless_borrow,mismatched_lifetime_syntaxes)]
+apps/mobile/rust/src/lib.rs|#[allow(clippy::disallowed_macros,clippy::excessive_nesting,clippy::unimplemented,clippy::unwrap_used)]
 crates/scribe-client/src/main.rs|#[allow(clippy::excessive_nesting)]
 crates/scribe-client/src/main.rs|#[allow(clippy::too_many_lines)]
 crates/scribe-client/src/main.rs|#[allow(clippy::too_many_lines)]

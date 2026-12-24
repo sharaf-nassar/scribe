@@ -44,18 +44,48 @@ jobs:
           flutter pub get --enforce-lockfile
           flutter analyze
 
-      # What the app asks of a phone is written once and generated into
-      # Dart, Kotlin and Swift. The committed output must be what the
-      # definition produces, or the three have been edited apart.
-      - name: Check the phone interface is generated
+      # The generator of the bridge to the app's Rust side is built from
+      # source, which takes minutes, so it is kept between runs with the
+      # cargo-expand it calls, under a key naming both versions. Left to
+      # install cargo-expand itself it tries the newest, which needs a newer
+      # Rust than the app is pinned to, on every run.
+      - name: Restore the bridge generator
+        id: bridge-generator
+        uses: actions/cache@v6
+        with:
+          path: ~/.cache/scribe-bridge-generator
+          key: bridge-generator-${{ runner.os }}-frb-2.13.0-expand-1.0.112-rust-1.95.0
+
+      - name: Build the bridge generator
+        if: steps.bridge-generator.outputs.cache-hit != 'true'
+        run: |
+          cargo install flutter_rust_bridge_codegen --version 2.13.0 --locked --root "$HOME/.cache/scribe-bridge-generator"
+          cargo install cargo-expand --version 1.0.112 --locked --root "$HOME/.cache/scribe-bridge-generator"
+
+      # Two things are written once and generated into the code that uses
+      # them: what the app asks of a phone, into Dart, Kotlin and Swift, and
+      # the app's Rust side, into the Dart that calls it. The committed output
+      # must be what the definitions produce. A stale bridge still compiles:
+      # it panics, or leaves a field out, when the phone is first sent what
+      # the stale copy lacks.
+      - name: Check the generated code is current
         working-directory: apps/mobile
         run: |
+          export PATH="$HOME/.cache/scribe-bridge-generator/bin:$PATH"
           dart run pigeon --input pigeons/device.dart
+          flutter_rust_bridge_codegen generate
           git diff --exit-code -- .
 
       # The app's Rust side is its own Cargo workspace, so the repository's
-      # tests do not reach it. The widget tests then load the library built
-      # for this machine.
+      # format, lint and test runs do not reach it. Its lint table is in
+      # rust/Cargo.toml, and its generated file is exempt in rust/src/lib.rs.
+      - name: Lint the Rust side
+        working-directory: apps/mobile
+        run: |
+          cargo fmt --manifest-path rust/Cargo.toml --check
+          cargo clippy --manifest-path rust/Cargo.toml --all-targets --locked -- -D warnings
+
+      # The widget tests load the Rust library built for this machine.
       - name: Test
         working-directory: apps/mobile
         run: |
