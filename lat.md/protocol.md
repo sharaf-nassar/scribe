@@ -791,6 +791,16 @@ Generation 1 is the first build to announce one. Such a build needs none of the 
 
 `protocol_generation_is_additive_in_both_directions` in `protocol/tests/capabilities.rs` pins that announcing a generation adds exactly one trailing key to the handshake bytes pinned before the field existed. The golden fixture's `local_hello_generation` and `local_welcome_generation` records pin the same on the fixture side, beside the unchanged `local_hello_new` and `local_welcome_new`.
 
+### AI value downgrades
+
+A new `AiProvider` or `AiState` value is the case that needs a downgrade, and where each server frame keeps such values is decided in one place: `ai_metadata_mut` in [[crates/scribe-common/src/protocol.rs]].
+
+It matches every `ServerMessage` variant without a wildcard arm. The variants that carry nothing are one pattern macro, `server_frames_without_ai_metadata`, so a new variant does not compile until it is added to that list or given an arm, and a variant that starts to carry an AI value has to be taken off the list. [[crates/scribe-common/src/protocol.rs#ServerMessage#make_pi_provider_compatible]] and [[crates/scribe-common/src/protocol.rs#ServerMessage#make_background_wait_compatible]] both act on what it returns, and [[crates/scribe-common/src/protocol.rs#ServerMessage#carries_ai_metadata]] is the same split as a cheap test.
+
+The server applies them in [[crates/scribe-server/src/ipc_server/output.rs#OutputSink#compatible_message]] and restates no variant: a frame is copied only when it carries AI values and the peer lacks a capability. `AgentResponse` is on the carries-nothing list on purpose. Its snapshot states are downgraded where the reply is built, by the request's own `ai_background_wait`, in [[crates/scribe-common/src/agent.rs#AgentResponse#make_background_wait_compatible]], which matches every payload without a wildcard for the same reason.
+
+Two boundaries are outside this: server-to-server handoff state declares a version for the values it carries ([[test#Test Harness#Pi Provider Compatibility#Remote and handoff version gates]]), and the client's restore snapshot rewrites a Pi launch in [[crates/scribe-client/src/restore_replay.rs#legacy_persisted_kind]].
+
 ### Inventory
 
 Every local shim in [[crates/scribe-common/src/protocol.rs]] and what it is waiting for.

@@ -170,3 +170,90 @@ fn pi_compatibility_helpers_choose_structured_or_legacy_metadata() {
     };
     assert!(!live.make_pi_provider_compatible(false));
 }
+
+/// The five frames that carry an AI provider or state, each as Pi in a
+/// background wait where the frame has room for one.
+fn frames_carrying_ai_values(session_id: SessionId) -> Vec<ServerMessage> {
+    let waiting =
+        || AiProcessState::new_with_provider(AiProvider::Pi, AiState::WaitingForBackground);
+    vec![
+        ServerMessage::AiStateChanged { session_id, ai_state: waiting() },
+        ServerMessage::TaskLabelChanged {
+            session_id,
+            provider: AiProvider::Pi,
+            task_label: "ship Pi".to_owned(),
+        },
+        ServerMessage::TaskLabelCleared { session_id, provider: AiProvider::Pi },
+        ServerMessage::PromptReceived {
+            session_id,
+            provider: AiProvider::Pi,
+            text: "ship Pi".to_owned(),
+        },
+        ServerMessage::SessionList {
+            sessions: vec![SessionInfo {
+                session_id,
+                workspace_id: WorkspaceId::new(),
+                launch_id: None,
+                shell_name: "bash".to_owned(),
+                title: None,
+                icon_title: None,
+                context: None,
+                task_label: None,
+                codex_task_label: None,
+                cwd: None,
+                git_branch: None,
+                ai_state: Some(waiting()),
+                ai_provider_hint: None,
+                ai_launch_origin: None,
+                shell_tool: None,
+                prompt_state: None,
+            }],
+            workspace_tree: None,
+            workspaces: Vec::new(),
+        },
+    ]
+}
+
+/// The background-wait state a frame still reports, if it reports a state.
+fn reported_state(message: &ServerMessage) -> Option<&AiState> {
+    match message {
+        ServerMessage::AiStateChanged { ai_state, .. } => Some(&ai_state.state),
+        ServerMessage::SessionList { sessions, .. } => {
+            sessions.first().and_then(|session| session.ai_state.as_ref()).map(|ai| &ai.state)
+        }
+        _ => None,
+    }
+}
+
+// @lat: [[test#Test Harness#Pi Provider Compatibility#One classification of AI frames]]
+#[test]
+fn every_frame_carrying_ai_values_is_classified_once_for_both_downgrades() {
+    let session_id = SessionId::new();
+    for frame in frames_carrying_ai_values(session_id) {
+        assert!(frame.carries_ai_metadata(), "{frame:?}");
+
+        // A peer that advertised both capabilities is sent the frame as it is.
+        let mut capable = frame.clone();
+        assert!(capable.make_pi_provider_compatible(true));
+        assert!(matches!(reported_state(&capable), None | Some(AiState::WaitingForBackground)));
+
+        // Without Pi, a live Pi frame is withheld and a session row is
+        // rewritten; either way no Pi value is left to decode.
+        let mut without_pi = frame.clone();
+        let kept = without_pi.make_pi_provider_compatible(false);
+        assert_eq!(kept, matches!(frame, ServerMessage::SessionList { .. }), "{frame:?}");
+
+        // Without background wait, whatever state the frame carries is one an
+        // older client can decode.
+        let mut without_wait = frame.clone();
+        without_wait.make_background_wait_compatible();
+        assert!(matches!(reported_state(&without_wait), None | Some(AiState::Processing)));
+    }
+
+    // A frame with no AI values is left alone by both.
+    let mut plain = ServerMessage::Bell { session_id };
+    assert!(!plain.carries_ai_metadata());
+    assert!(plain.make_pi_provider_compatible(false));
+    plain.make_background_wait_compatible();
+    assert!(matches!(plain, ServerMessage::Bell { .. }));
+}

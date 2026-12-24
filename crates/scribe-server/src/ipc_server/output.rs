@@ -12,7 +12,6 @@ use std::collections::{HashSet, VecDeque};
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 
-use scribe_common::ai_state::AiProvider;
 use scribe_common::error::ScribeError;
 use scribe_common::framing::write_server_message;
 use scribe_common::ids::SessionId;
@@ -815,6 +814,10 @@ impl OutputSink {
     /// Downgrade `msg` to what this connection can decode, or `None` to
     /// withhold it. Every rule that depends on a `Hello` capability is here, so
     /// no sender has to check one before it enqueues.
+    ///
+    /// Which frames carry AI values, and what each downgrade does to them, is
+    /// decided beside [`ServerMessage`] itself. Only a frame that carries some,
+    /// bound for a peer missing an AI capability, is copied.
     fn compatible_message<'a>(&self, msg: &'a ServerMessage) -> Option<Cow<'a, ServerMessage>> {
         let caps = self.caps();
         if matches!(msg, ServerMessage::LanApprovalDismiss { .. })
@@ -822,41 +825,19 @@ impl OutputSink {
         {
             return None;
         }
-        let mut msg = Self::pi_compatible_message(caps, msg)?;
-        if !caps.has(Cap::AiBackgroundWait)
-            && matches!(
-                *msg,
-                ServerMessage::AiStateChanged { .. } | ServerMessage::SessionList { .. }
-            )
-        {
-            msg.to_mut().make_background_wait_compatible();
-        }
-        Some(msg)
-    }
-
-    fn pi_compatible_message(
-        caps: ConnectionCaps,
-        msg: &ServerMessage,
-    ) -> Option<Cow<'_, ServerMessage>> {
-        if caps.has(Cap::PiProvider) {
+        let (pi_provider, background_wait) =
+            (caps.has(Cap::PiProvider), caps.has(Cap::AiBackgroundWait));
+        if (pi_provider && background_wait) || !msg.carries_ai_metadata() {
             return Some(Cow::Borrowed(msg));
         }
-        match msg {
-            ServerMessage::AiStateChanged { ai_state, .. }
-                if ai_state.provider == AiProvider::Pi =>
-            {
-                None
-            }
-            ServerMessage::TaskLabelChanged { provider: AiProvider::Pi, .. }
-            | ServerMessage::TaskLabelCleared { provider: AiProvider::Pi, .. }
-            | ServerMessage::PromptReceived { provider: AiProvider::Pi, .. } => None,
-            ServerMessage::SessionList { .. } => {
-                let mut compatible = msg.clone();
-                compatible.make_pi_provider_compatible(false);
-                Some(Cow::Owned(compatible))
-            }
-            _ => Some(Cow::Borrowed(msg)),
+        let mut compatible = msg.clone();
+        if !compatible.make_pi_provider_compatible(pi_provider) {
+            return None;
         }
+        if !background_wait {
+            compatible.make_background_wait_compatible();
+        }
+        Some(Cow::Owned(compatible))
     }
 
     /// Enqueue one `ServerMessage` for the drain task. Never blocks on the link.
