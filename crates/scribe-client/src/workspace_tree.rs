@@ -11,8 +11,6 @@
 //! takes the topology from [`WorkspaceTree::to_tree`] and fills each region's
 //! tabs in from the live strip.
 
-use std::collections::HashMap;
-
 use gpui::Context;
 use scribe_common::ids::WorkspaceId;
 use scribe_common::protocol::{WorkspaceTreeError, WorkspaceTreeNode};
@@ -65,7 +63,7 @@ impl WorkspaceTree {
     /// The slots of this model carry no tabs, so every leaf comes out with an
     /// empty tab payload; `PaneShell::wire_tree` fills it in.
     pub fn to_tree(&self) -> WorkspaceTreeNode {
-        self.layout.to_tree(&HashMap::new())
+        self.layout.to_tree()
     }
 
     /// Set the focused workspace and notify observers.

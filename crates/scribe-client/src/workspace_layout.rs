@@ -1,16 +1,12 @@
-//! Two-level workspace layout: window splits into workspace regions,
-//! each workspace region contains tabbed sessions with per-tab pane layouts.
+//! The window level of the layout: how the viewport divides into workspace
+//! regions.
 //!
-//! The window level divides the viewport into workspace regions via
-//! [`WindowLayout`]. Each region holds a [`WorkspaceSlot`] containing
-//! tabbed sessions ([`TabState`]). Each tab owns a [`LayoutTree`] for
-//! sub-pane splits within that session.
-//!
-//! The running window uses only the region topology and the slot metadata
-//! (name, accent, project root): its tabs live in `TabSessions` and its panes
-//! in `PaneShell`'s per-tab trees. The slot tab list is filled only on a
-//! scratch layout, as the conversion format a cold-restart snapshot is
-//! written from and replayed into.
+//! [`WindowLayout`] holds the region topology, and each region a
+//! [`WorkspaceSlot`] with that workspace's metadata (name, accent, project
+//! root). It holds no tabs and no panes: a region's tabs live in
+//! `TabSessions` and each tab's pane split in `PaneShell`'s per-tab trees.
+//! A cold-restart snapshot carries its tabs beside the layout, in
+//! `restore_replay::TabDrafts`.
 
 use std::collections::{HashMap, HashSet};
 
@@ -21,8 +17,8 @@ use scribe_common::protocol::{
 
 use crate::divider;
 use crate::layout::{
-    FocusDirection, LayoutNode, LayoutTree, PaneId, Rect, SplitDirection, SplitNode, SplitView,
-    alloc_pane_id, candidate_distance, clamp_ratio, equalize, first_leaf, set_ratio_between,
+    FocusDirection, LayoutNode, PaneId, Rect, SplitDirection, SplitNode, SplitView, alloc_pane_id,
+    candidate_distance, clamp_ratio, equalize, first_leaf, set_ratio_between,
     wrapped_candidate_distance,
 };
 use crate::workspace_drag::WorkspaceDropZone;
@@ -75,29 +71,11 @@ impl SplitNode for WindowNode {
 /// One workspace region of the window.
 pub struct WorkspaceSlot {
     pub workspace_id: WorkspaceId,
-    /// Snapshot/restore scratch only; empty on the live window's layout.
-    pub tabs: Vec<TabState>,
-    /// Index into `tabs`; like it, meaningful only on a scratch layout.
-    pub active_tab: usize,
     pub accent_color: [f32; 4],
     pub name: Option<String>,
     /// Absolute path to the project directory (root + first CWD component).
     /// Set by the server when a session CWD matches a configured workspace root.
     pub project_root: Option<std::path::PathBuf>,
-}
-
-// ---------------------------------------------------------------------------
-// Tab state
-// ---------------------------------------------------------------------------
-
-/// One tab (session) within a workspace.
-pub struct TabState {
-    pub session_id: SessionId,
-    pub pane_layout: LayoutTree,
-    /// Snapshot-only: written by `PaneShell::snapshot_layout` and read on
-    /// restore. The live focused pane is `PaneShell::focused`; reading this
-    /// field at runtime returns whatever the last snapshot recorded.
-    pub restored_focused_pane: PaneId,
 }
 
 // ---------------------------------------------------------------------------
@@ -112,8 +90,6 @@ impl WindowLayout {
     pub fn new(workspace_id: WorkspaceId, accent: Option<[f32; 4]>) -> Self {
         let slot = WorkspaceSlot {
             workspace_id,
-            tabs: Vec::new(),
-            active_tab: 0,
             accent_color: accent.unwrap_or(FALLBACK_ACCENT),
             name: None,
             project_root: None,
@@ -137,13 +113,12 @@ impl WindowLayout {
         Self { root, focused_workspace: focused }
     }
 
-    /// Serialise the current layout tree to a `WorkspaceTreeNode` for
-    /// reporting to the server.
+    /// Serialise the region topology to a `WorkspaceTreeNode`.
     ///
-    /// `pane_to_session` maps each `PaneId` to the session it hosts, enabling
-    /// per-tab pane split trees to be serialised alongside the workspace tree.
-    pub fn to_tree(&self, pane_to_session: &HashMap<PaneId, SessionId>) -> WorkspaceTreeNode {
-        node_to_tree(&self.root, pane_to_session)
+    /// Every leaf is tab-less: whoever reports or saves the tree fills the
+    /// leaves from where the tabs live.
+    pub fn to_tree(&self) -> WorkspaceTreeNode {
+        node_topology_to_tree(&self.root)
     }
 
     /// Return all workspace IDs in tree order (left-to-right depth-first).
@@ -161,39 +136,6 @@ impl WindowLayout {
     /// Set the focused workspace. No-op if the ID is already focused.
     pub fn set_focused_workspace(&mut self, id: WorkspaceId) {
         self.focused_workspace = id;
-    }
-
-    /// Return a mutable reference to the active tab of a specific workspace.
-    pub fn active_tab_for_workspace_mut(
-        &mut self,
-        workspace_id: WorkspaceId,
-    ) -> Option<&mut TabState> {
-        self.find_workspace_mut(workspace_id).and_then(WorkspaceSlot::active_tab_mut)
-    }
-
-    /// Add a tab to the specified workspace, restoring a previously serialised
-    /// pane layout.
-    ///
-    /// Returns the new `(SessionId, PaneId)` pairs — one per leaf in the
-    /// restored pane tree — or `None` if the workspace was not found.
-    /// The first entry in the returned vec is the root session's pane.
-    pub fn add_tab_with_pane_tree(
-        &mut self,
-        workspace_id: WorkspaceId,
-        session_id: SessionId,
-        pane_tree: &PaneTreeNode,
-    ) -> Option<Vec<(SessionId, PaneId)>> {
-        let (layout_root, pairs) = pane_tree_to_layout_node(pane_tree);
-        let first_pane_id = pairs.first().map(|&(_, pid)| pid)?;
-        let layout = LayoutTree::from_root(layout_root, first_pane_id);
-        let ws = self.find_workspace_mut(workspace_id)?;
-        ws.tabs.push(TabState {
-            session_id,
-            pane_layout: layout,
-            restored_focused_pane: first_pane_id,
-        });
-        ws.active_tab = ws.tabs.len().saturating_sub(1);
-        Some(pairs)
     }
 
     /// Remove an empty workspace from the layout tree.
@@ -338,8 +280,6 @@ impl WindowLayout {
         let new_id = WorkspaceId::new();
         let new_slot = WorkspaceSlot {
             workspace_id: new_id,
-            tabs: Vec::new(),
-            active_tab: 0,
             accent_color: accent.unwrap_or(FALLBACK_ACCENT),
             name: None,
             project_root: None,
@@ -365,28 +305,12 @@ impl WindowLayout {
         find_workspace_in_mut(&mut self.root, id)
     }
 
-    /// Set the active tab index for a workspace.
-    ///
-    /// Returns `false` if the workspace was not found or `index` is out of
-    /// bounds. Returns `true` on success.
-    pub fn set_active_tab(&mut self, workspace_id: WorkspaceId, index: usize) -> bool {
-        let Some(ws) = self.find_workspace_mut(workspace_id) else {
-            return false;
-        };
-        if index >= ws.tabs.len() {
-            return false;
-        }
-        ws.active_tab = index;
-        true
-    }
-
     /// Rearrange one workspace through the shared protocol-tree operations.
     ///
     /// Edge drops extract and reinsert the source leaf, re-equalizing ratios;
     /// center drops exchange leaves in place and preserve every ratio. The
-    /// client-owned slots are then lowered back onto the edited topology so tab
-    /// state, pane trees, metadata, and active-tab selection stay attached to
-    /// their workspace IDs.
+    /// client-owned slots are then lowered back onto the edited topology so
+    /// each workspace's metadata stays attached to its workspace ID.
     pub fn rearrange_workspace(
         &mut self,
         source_workspace_id: WorkspaceId,
@@ -467,14 +391,7 @@ pub const fn workspace_move_no_neighbor_message(direction: FocusDirection) -> &'
 }
 
 fn empty_workspace_slot(workspace_id: WorkspaceId) -> WorkspaceSlot {
-    WorkspaceSlot {
-        workspace_id,
-        tabs: Vec::new(),
-        active_tab: 0,
-        accent_color: FALLBACK_ACCENT,
-        name: None,
-        project_root: None,
-    }
+    WorkspaceSlot { workspace_id, accent_color: FALLBACK_ACCENT, name: None, project_root: None }
 }
 
 fn collect_workspace_tree_ids(node: &WorkspaceTreeNode, out: &mut HashSet<WorkspaceId>) {
@@ -518,17 +435,6 @@ fn node_from_topology_with_slots(
             first: Box::new(node_from_topology_with_slots(first, slots)),
             second: Box::new(node_from_topology_with_slots(second, slots)),
         },
-    }
-}
-
-// ---------------------------------------------------------------------------
-// WorkspaceSlot implementation
-// ---------------------------------------------------------------------------
-
-impl WorkspaceSlot {
-    /// Return a mutable reference to the active tab, if any.
-    pub fn active_tab_mut(&mut self) -> Option<&mut TabState> {
-        self.tabs.get_mut(self.active_tab)
     }
 }
 
@@ -615,8 +521,6 @@ fn split_workspace_node(
                 // Temporary placeholder; overwritten immediately below.
                 WindowNode::Workspace(WorkspaceSlot {
                     workspace_id: target_id,
-                    tabs: Vec::new(),
-                    active_tab: 0,
                     accent_color: FALLBACK_ACCENT,
                     name: None,
                     project_root: None,
@@ -658,8 +562,6 @@ fn remove_workspace_node(node: &mut WindowNode, target_id: WorkspaceId) -> bool 
             second.as_mut(),
             WindowNode::Workspace(WorkspaceSlot {
                 workspace_id: target_id,
-                tabs: Vec::new(),
-                active_tab: 0,
                 accent_color: FALLBACK_ACCENT,
                 name: None,
                 project_root: None,
@@ -675,8 +577,6 @@ fn remove_workspace_node(node: &mut WindowNode, target_id: WorkspaceId) -> bool 
             first.as_mut(),
             WindowNode::Workspace(WorkspaceSlot {
                 workspace_id: target_id,
-                tabs: Vec::new(),
-                active_tab: 0,
                 accent_color: FALLBACK_ACCENT,
                 name: None,
                 project_root: None,
@@ -715,8 +615,6 @@ fn node_from_tree(tree: &WorkspaceTreeNode) -> WindowNode {
     match tree {
         WorkspaceTreeNode::Leaf { workspace_id, .. } => WindowNode::Workspace(WorkspaceSlot {
             workspace_id: *workspace_id,
-            tabs: Vec::new(),
-            active_tab: 0,
             accent_color: FALLBACK_ACCENT,
             name: None,
             project_root: None,
@@ -743,63 +641,6 @@ fn node_topology_to_tree(node: &WindowNode) -> WorkspaceTreeNode {
             ratio: *ratio,
             first: Box::new(node_topology_to_tree(first)),
             second: Box::new(node_topology_to_tree(second)),
-        },
-    }
-}
-
-/// Recursively serialise a `WindowNode` tree to a `WorkspaceTreeNode`.
-fn node_to_tree(
-    node: &WindowNode,
-    pane_to_session: &HashMap<PaneId, SessionId>,
-) -> WorkspaceTreeNode {
-    match node {
-        WindowNode::Workspace(slot) => {
-            let session_ids: Vec<SessionId> = slot.tabs.iter().map(|tab| tab.session_id).collect();
-            let pane_trees: Vec<Option<PaneTreeNode>> = slot
-                .tabs
-                .iter()
-                .map(|tab| {
-                    let tree = layout_node_to_pane_tree(tab.pane_layout.root(), pane_to_session);
-                    // Only store split trees; single-pane tabs are represented as None.
-                    tree.into_stored()
-                })
-                .collect();
-            WorkspaceTreeNode::Leaf {
-                workspace_id: slot.workspace_id,
-                session_ids,
-                pane_trees,
-                active_tab_index: slot.active_tab,
-            }
-        }
-        WindowNode::Split { direction, ratio, first, second } => WorkspaceTreeNode::Split {
-            direction: direction_to_protocol(*direction),
-            ratio: *ratio,
-            first: Box::new(node_to_tree(first, pane_to_session)),
-            second: Box::new(node_to_tree(second, pane_to_session)),
-        },
-    }
-}
-
-/// Convert a `LayoutNode` subtree to a `PaneTreeNode` using the given pane→session mapping.
-///
-/// When a `PaneId` is not found in the map (e.g. pending session not yet confirmed),
-/// the node is omitted by falling back to a synthetic leaf for the tab's root session.
-/// Callers should ensure the map is complete before serialising.
-fn layout_node_to_pane_tree(
-    node: &LayoutNode,
-    pane_to_session: &HashMap<PaneId, SessionId>,
-) -> PaneTreeNode {
-    match node {
-        LayoutNode::Leaf(pane_id) => {
-            // Use a placeholder session if the mapping is incomplete.
-            let session_id = pane_to_session.get(pane_id).copied().unwrap_or_else(SessionId::new);
-            PaneTreeNode::Leaf { session_id }
-        }
-        LayoutNode::Split { direction, ratio, first, second } => PaneTreeNode::Split {
-            direction: direction_to_protocol(*direction),
-            ratio: *ratio,
-            first: Box::new(layout_node_to_pane_tree(first, pane_to_session)),
-            second: Box::new(layout_node_to_pane_tree(second, pane_to_session)),
         },
     }
 }
@@ -1024,17 +865,13 @@ fn wrapped_workspace_candidate_in_direction(
 mod tests {
     use super::*;
 
-    fn empty_pane_map() -> HashMap<PaneId, SessionId> {
-        HashMap::new()
-    }
-
     /// Single-leaf tree survives a `to_tree` → `from_tree` roundtrip.
     #[test]
     fn roundtrip_single_leaf() {
         let ws_id = WorkspaceId::new();
         let layout = WindowLayout::new(ws_id, None);
 
-        let wire = layout.to_tree(&empty_pane_map());
+        let wire = layout.to_tree();
         let restored = WindowLayout::from_tree(&wire);
 
         let ids = restored.workspace_ids_in_order();
@@ -1051,7 +888,7 @@ mod tests {
         let ws_b =
             layout.split_workspace(SplitDirection::Horizontal, None).expect("split should succeed");
 
-        let wire = layout.to_tree(&empty_pane_map());
+        let wire = layout.to_tree();
         let restored = WindowLayout::from_tree(&wire);
 
         let ids = restored.workspace_ids_in_order();
@@ -1083,7 +920,7 @@ mod tests {
             .split_workspace(SplitDirection::Horizontal, None)
             .expect("second split should succeed");
 
-        let wire = layout.to_tree(&empty_pane_map());
+        let wire = layout.to_tree();
         let restored = WindowLayout::from_tree(&wire);
 
         // Leaf order must match: A (top), B (bottom-left), C (bottom-right).
@@ -1155,7 +992,7 @@ mod tests {
         let b_after = rect_for(&layout, viewport, ws_b).expect("B exists");
         assert_eq!(a_after, a_before, "A's outer ratio is unchanged");
         assert!((b_after.width - 270.0).abs() < 0.01, "B inherits C's parent extent");
-        match layout.to_tree(&empty_pane_map()) {
+        match layout.to_tree() {
             WorkspaceTreeNode::Split { ratio, .. } => assert_eq!(ratio.to_bits(), 0.7f32.to_bits()),
             WorkspaceTreeNode::Leaf { .. } => panic!("expected outer split"),
         }
@@ -1204,7 +1041,7 @@ mod tests {
         };
 
         let layout = WindowLayout::from_tree(&tree);
-        let roundtripped = layout.to_tree(&empty_pane_map());
+        let roundtripped = layout.to_tree();
 
         // Extract ratio from the roundtripped tree.
         match roundtripped {
@@ -1213,95 +1050,6 @@ mod tests {
             }
             WorkspaceTreeNode::Leaf { .. } => panic!("expected Split, got Leaf"),
         }
-    }
-
-    /// `to_tree` carries `active_tab_index` and the client-side restore path
-    /// (`add_tab_with_pane_tree` ×N + `set_active_tab` from the leaf) yields a
-    /// workspace whose `active_tab` matches the originally focused tab —
-    /// not the last-pushed tab, which is `add_tab_with_pane_tree`'s default.
-    #[test]
-    fn roundtrip_active_tab_index() {
-        use scribe_common::protocol::PaneTreeNode;
-
-        let ws_id = WorkspaceId::new();
-        let sid_first = SessionId::new();
-        let sid_middle = SessionId::new();
-        let sid_last = SessionId::new();
-
-        let mut layout = WindowLayout::new(ws_id, None);
-        // Replace the auto-created initial tab with three explicit tabs so
-        // the test reads as "three tabs, middle one active".
-        if let Some(ws) = layout.find_workspace_mut(ws_id) {
-            ws.tabs.clear();
-        }
-        let leaf_pane_tree = |sid| PaneTreeNode::Leaf { session_id: sid };
-        layout.add_tab_with_pane_tree(ws_id, sid_first, &leaf_pane_tree(sid_first));
-        layout.add_tab_with_pane_tree(ws_id, sid_middle, &leaf_pane_tree(sid_middle));
-        layout.add_tab_with_pane_tree(ws_id, sid_last, &leaf_pane_tree(sid_last));
-        assert!(layout.set_active_tab(ws_id, 1), "set active to middle tab");
-
-        let wire = layout.to_tree(&empty_pane_map());
-        let leaf_active = match &wire {
-            WorkspaceTreeNode::Leaf { active_tab_index, session_ids, .. } => {
-                assert_eq!(session_ids.len(), 3, "all three tabs serialised");
-                *active_tab_index
-            }
-            WorkspaceTreeNode::Split { .. } => panic!("expected Leaf"),
-        };
-        assert_eq!(leaf_active, 1, "wire carries active_tab_index");
-
-        // Reconstruct via the client path: from_tree creates the empty slot,
-        // then add_tab_with_pane_tree pushes tabs (each one auto-sets
-        // active_tab = last), then the post-pass restores active_tab_index.
-        let mut restored = WindowLayout::from_tree(&wire);
-        for sid in [sid_first, sid_middle, sid_last] {
-            restored.add_tab_with_pane_tree(ws_id, sid, &leaf_pane_tree(sid));
-        }
-        assert_eq!(
-            restored.find_workspace(ws_id).map(|ws| ws.active_tab),
-            Some(2),
-            "without the post-pass, restore lands on the last-pushed tab — \
-             this asserts the pre-fix symptom for regression coverage",
-        );
-        assert!(restored.set_active_tab(ws_id, leaf_active));
-        assert_eq!(
-            restored.find_workspace(ws_id).map(|ws| ws.active_tab),
-            Some(1),
-            "post-pass restores the originally active tab",
-        );
-    }
-
-    /// Pane split tree roundtrips through `to_tree` → `from_tree` via `add_tab_with_pane_tree`.
-    #[test]
-    fn roundtrip_pane_tree() {
-        use scribe_common::protocol::{LayoutDirection, PaneTreeNode};
-
-        let ws_id = WorkspaceId::new();
-        let sid_root = SessionId::new();
-        let sid_split = SessionId::new();
-
-        // Build a pane tree: horizontal split, root on left, split on right.
-        let pane_tree = PaneTreeNode::Split {
-            direction: LayoutDirection::Horizontal,
-            ratio: 0.6,
-            first: Box::new(PaneTreeNode::Leaf { session_id: sid_root }),
-            second: Box::new(PaneTreeNode::Leaf { session_id: sid_split }),
-        };
-
-        let mut layout = WindowLayout::new(ws_id, None);
-        let pairs = layout
-            .add_tab_with_pane_tree(ws_id, sid_root, &pane_tree)
-            .expect("workspace should exist");
-
-        // Should get two (sid, pane_id) pairs.
-        assert_eq!(pairs.len(), 2);
-        assert_eq!(pairs[0].0, sid_root);
-        assert_eq!(pairs[1].0, sid_split);
-
-        // Verify the pane layout has two leaves.
-        let tab = layout.find_workspace(ws_id).and_then(|ws| ws.tabs.get(ws.active_tab)).unwrap();
-        let pane_ids = tab.pane_layout.all_pane_ids();
-        assert_eq!(pane_ids.len(), 2);
     }
 
     // @lat: [[test#Test Harness#GPUI Workspace Drag]]
@@ -1335,12 +1083,6 @@ mod tests {
             }),
         };
         let mut layout = WindowLayout::from_tree(&tree);
-        let first_session = SessionId::new();
-        let active = SessionId::new();
-        for session_id in [first_session, active] {
-            layout.add_tab_with_pane_tree(ws_a, session_id, &PaneTreeNode::Leaf { session_id });
-        }
-        assert!(layout.set_active_tab(ws_a, 1));
         let slot = layout.find_workspace_mut(ws_a).expect("source slot");
         slot.name = Some("source".to_owned());
         slot.accent_color = [0.1, 0.2, 0.3, 1.0];
@@ -1350,13 +1092,11 @@ mod tests {
         assert_eq!(layout.focused_workspace_id(), ws_a);
         let moved = layout.find_workspace(ws_a).expect("moved source slot");
         assert_eq!(moved.name.as_deref(), Some("source"));
-        assert_eq!(moved.active_tab, 1);
-        assert_eq!(moved.tabs.get(moved.active_tab).map(|tab| tab.session_id), Some(active));
         for (actual, expected) in moved.accent_color.into_iter().zip([0.1_f32, 0.2, 0.3, 1.0]) {
             assert_eq!(actual.to_bits(), expected.to_bits());
         }
 
-        match layout.to_tree(&empty_pane_map()) {
+        match layout.to_tree() {
             WorkspaceTreeNode::Split { ratio: root_ratio, first: first_node, .. } => {
                 assert!((root_ratio - 0.7).abs() < f32::EPSILON);
                 match *first_node {
@@ -1373,9 +1113,9 @@ mod tests {
     #[test]
     fn edge_rearrange_equalizes_structural_move_and_self_drop_is_unchanged() {
         let (mut layout, ws_a, ws_b, ws_c, _) = three_workspace_row();
-        let original = layout.to_tree(&empty_pane_map());
+        let original = layout.to_tree();
         assert_eq!(layout.rearrange_workspace(ws_a, ws_a, WorkspaceDropZone::Center), Ok(false));
-        assert_eq!(layout.to_tree(&empty_pane_map()), original);
+        assert_eq!(layout.to_tree(), original);
 
         assert_eq!(layout.rearrange_workspace(ws_c, ws_a, WorkspaceDropZone::Left), Ok(true));
         assert_eq!(layout.workspace_ids_in_order(), vec![ws_c, ws_a, ws_b]);
@@ -1407,7 +1147,7 @@ mod tests {
     fn directional_move_does_not_wrap_and_reports_no_neighbor_feedback() {
         let (mut layout, ws_a, _, ws_c, viewport) = three_workspace_row();
         layout.set_focused_workspace(ws_a);
-        let before = layout.to_tree(&empty_pane_map());
+        let before = layout.to_tree();
 
         assert_eq!(layout.find_workspace_in_direction(FocusDirection::Left, viewport), Some(ws_c));
         assert_eq!(
@@ -1418,7 +1158,7 @@ mod tests {
             layout.move_focused_workspace_in_direction(FocusDirection::Left, viewport),
             Ok(false)
         );
-        assert_eq!(layout.to_tree(&empty_pane_map()), before);
+        assert_eq!(layout.to_tree(), before);
         assert_eq!(
             workspace_move_no_neighbor_message(FocusDirection::Left),
             "No workspace to the left"
@@ -1428,7 +1168,7 @@ mod tests {
     #[test]
     fn directional_move_matches_equivalent_workspace_drag() {
         let (mut drag, ws_a, ws_b, _, viewport) = three_workspace_row();
-        let mut palette = WindowLayout::from_tree(&drag.to_tree(&empty_pane_map()));
+        let mut palette = WindowLayout::from_tree(&drag.to_tree());
         drag.set_focused_workspace(ws_b);
         palette.set_focused_workspace(ws_b);
 
@@ -1437,7 +1177,7 @@ mod tests {
             palette.move_focused_workspace_in_direction(FocusDirection::Left, viewport),
             Ok(true)
         );
-        assert_eq!(palette.to_tree(&empty_pane_map()), drag.to_tree(&empty_pane_map()));
+        assert_eq!(palette.to_tree(), drag.to_tree());
     }
 
     fn three_workspace_row() -> (WindowLayout, WorkspaceId, WorkspaceId, WorkspaceId, Rect) {

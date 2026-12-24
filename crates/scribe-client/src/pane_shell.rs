@@ -32,19 +32,18 @@ use std::collections::{HashMap, HashSet, VecDeque};
 
 use gpui::{App, AppContext as _, Entity};
 use scribe_client::divider::{self, Divider};
-use scribe_client::layout::{
-    FocusDirection, LayoutNode, LayoutTree, PaneEdges, PaneId, Rect, SplitDirection,
-};
+use scribe_client::layout::{FocusDirection, LayoutNode, PaneEdges, PaneId, Rect, SplitDirection};
 use scribe_client::pane_tree::PaneTree;
 use scribe_client::prompt_bar::PromptBarData;
 use scribe_client::restore_replay::{
-    PaneRestore, RebuiltWindow, ReplayLaunch, new_shell_binding, snapshot_window_restore,
+    PaneRestore, RebuiltWindow, ReplayLaunch, TabDraft, TabDrafts, new_shell_binding,
+    snapshot_window_restore,
 };
 use scribe_client::restore_state::{LaunchBinding, WindowRestoreState};
 use scribe_client::tab_session::{TabEntry, TabSessions};
 use scribe_client::workspace_drag::WorkspaceDropZone;
 use scribe_client::workspace_layout::{
-    TabState, WindowLayout, WorkspaceDivider, WorkspaceSlot, pane_tree_to_layout_node,
+    WindowLayout, WorkspaceDivider, WorkspaceSlot, pane_tree_to_layout_node,
 };
 use scribe_client::workspace_tree::WorkspaceTree;
 use scribe_common::{
@@ -180,7 +179,7 @@ pub struct RetiredPanes {
 /// The two always travel together — a pane record is keyed by the id the layout
 /// minted for it — so they are one parameter rather than two.
 struct SnapshotTarget<'a> {
-    layout: &'a mut WindowLayout,
+    tabs: &'a mut TabDrafts,
     panes: &'a mut HashMap<PaneId, PaneRestore>,
 }
 
@@ -239,17 +238,10 @@ impl TabTrees {
 
     /// Rebuild one saved tab's tree, keyed by the placeholder session id its
     /// replayed `CreateSession` answer replaces.
-    fn restore_tab(
-        &mut self,
-        workspace_id: WorkspaceId,
-        tab: &mut TabState,
-        shown: bool,
-        cx: &mut App,
-    ) {
+    fn restore_tab(&mut self, workspace_id: WorkspaceId, tab: TabDraft, shown: bool, cx: &mut App) {
         let placeholder = tab.session_id;
-        let wanted_focus = tab.restored_focused_pane;
-        let pane_layout = std::mem::replace(&mut tab.pane_layout, LayoutTree::new());
-        let tree = cx.new(|_| PaneTree::from_tree(pane_layout));
+        let wanted_focus = tab.focused_pane;
+        let tree = cx.new(|_| PaneTree::from_tree(tab.pane_layout));
         let panes = tree.read(cx);
         let focused_pane = if panes.all_pane_ids().contains(&wanted_focus) {
             wanted_focus
@@ -1798,11 +1790,10 @@ impl PaneShell {
     /// Serialise this window's live regions and panes into a cold-restart
     /// snapshot.
     ///
-    /// The shell keeps panes in [`PaneTree`] entities rather than in the
-    /// workspace model's tab list, while the ported snapshot format is written
-    /// against [`WindowLayout`] — so a scratch layout is filled from the live
-    /// trees (one region → one tab whose pane tree is the region's whole split,
-    /// the same shape [`Self::wire_tree`] reports to the server) and handed to
+    /// The regions come straight from the live [`WindowLayout`]. The tabs do
+    /// not live there, so each strip tab's pane tree is lowered into a
+    /// [`TabDrafts`] entry, through the same [`pane_node_to_wire`] lowering
+    /// [`Self::wire_tree`] reports to the server with, and both are handed to
     /// [`snapshot_window_restore`]. Panes still waiting for a session are
     /// pruned, exactly as they are on the wire: replaying a pane whose session
     /// never existed would recreate a launch the user never made.
@@ -1818,28 +1809,21 @@ impl PaneShell {
         sources: &SnapshotSources<'_>,
         cx: &App,
     ) -> WindowRestoreState {
-        let workspace = self.workspace.read(cx);
-        let mut layout = WindowLayout::from_tree(&workspace.to_tree());
+        let layout = self.workspace.read(cx).layout();
+        let mut tabs = TabDrafts::default();
         let mut panes: HashMap<PaneId, PaneRestore> = HashMap::new();
-        for workspace_id in workspace.layout().workspace_ids_in_order() {
-            if let (Some(live), Some(target)) =
-                (workspace.find_workspace(workspace_id), layout.find_workspace_mut(workspace_id))
-            {
-                target.name.clone_from(&live.name);
-                target.accent_color = live.accent_color;
-            }
+        for workspace_id in layout.workspace_ids_in_order() {
             self.snapshot_region(
                 workspace_id,
-                &mut SnapshotTarget { layout: &mut layout, panes: &mut panes },
+                &mut SnapshotTarget { tabs: &mut tabs, panes: &mut panes },
                 sources,
                 cx,
             );
         }
-        layout.set_focused_workspace(workspace.focused_workspace_id());
-        snapshot_window_restore(window_id, &layout, &panes)
+        snapshot_window_restore(window_id, layout, &tabs, &panes)
     }
 
-    /// Copy every tab's pane tree into the scratch layout and record its panes.
+    /// Copy every tab's pane tree into the drafts and record its panes.
     fn snapshot_region(
         &self,
         workspace_id: WorkspaceId,
@@ -1851,7 +1835,7 @@ impl PaneShell {
         for tab in region.tabs() {
             self.snapshot_tab(tab, target, sources, cx);
         }
-        target.layout.set_active_tab(
+        target.tabs.set_active_tab(
             workspace_id,
             region
                 .active_session()
@@ -1860,7 +1844,7 @@ impl PaneShell {
         );
     }
 
-    /// Copy one tab's pane tree into the scratch layout as its own saved tab.
+    /// Copy one tab's pane tree into the drafts as its own saved tab.
     fn snapshot_tab(
         &self,
         entry: &TabEntry,
@@ -1869,12 +1853,12 @@ impl PaneShell {
         cx: &App,
     ) {
         let (workspace_id, tab) = (entry.workspace_id, entry.session_id);
-        let SnapshotTarget { layout, panes } = target;
+        let SnapshotTarget { tabs, panes } = target;
         let Some(tree) = self.tab_tree(tab) else { return };
         let Some(wire) = pane_node_to_wire(tree.read(cx).tree().root(), &self.sessions) else {
             return;
         };
-        let Some(pairs) = layout.add_tab_with_pane_tree(workspace_id, tab, &wire) else { return };
+        let Some(pairs) = tabs.add_tab(workspace_id, tab, &wire) else { return };
         let focused_session = self.tab_focused_session(tab);
         let mut focused_pane = None;
         for (session_id, pane_id) in pairs {
@@ -1898,10 +1882,8 @@ impl PaneShell {
                 },
             );
         }
-        if let (Some(pane), Some(saved_tab)) =
-            (focused_pane, layout.active_tab_for_workspace_mut(workspace_id))
-        {
-            saved_tab.restored_focused_pane = pane;
+        if let (Some(pane), Some(saved_tab)) = (focused_pane, tabs.active_tab_mut(workspace_id)) {
+            saved_tab.focused_pane = pane;
         }
     }
 
@@ -1919,7 +1901,7 @@ impl PaneShell {
         mut rebuilt: RebuiltWindow,
         cx: &mut App,
     ) -> Vec<ReplayLaunch> {
-        let topology = rebuilt.layout.to_tree(&HashMap::new());
+        let topology = rebuilt.layout.to_tree();
         let focused_workspace = rebuilt.layout.focused_workspace_id();
         let region_ids = rebuilt.layout.workspace_ids_in_order();
         let mut tab_trees = TabTrees::default();
@@ -1927,12 +1909,13 @@ impl PaneShell {
         let mut restored_active = HashMap::new();
         let mut slots = Vec::new();
         for workspace_id in &region_ids {
-            let Some(slot) = rebuilt.layout.find_workspace_mut(*workspace_id) else { continue };
+            let Some(slot) = rebuilt.layout.find_workspace(*workspace_id) else { continue };
             slots.push((*workspace_id, slot.name.clone(), slot.accent_color));
-            let active = slot.active_tab;
+            let region = rebuilt.tabs.take_region(*workspace_id);
+            let active = region.active_tab;
             restored_active
-                .extend(slot.tabs.get(active).map(|tab| (*workspace_id, tab.session_id)));
-            for (index, tab) in slot.tabs.iter_mut().enumerate() {
+                .extend(region.tabs.get(active).map(|tab| (*workspace_id, tab.session_id)));
+            for (index, tab) in region.tabs.into_iter().enumerate() {
                 // The snapshot's session ids are placeholders the replay's own
                 // `CreateSession` answers replace; each tab's tree is keyed by
                 // one until `sync_tabs` sees that tab in the strip.
