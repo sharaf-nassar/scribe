@@ -377,3 +377,130 @@ fn invalid_bindings_are_skipped_not_fatal() {
     let input = pressed_first(&bindings.split_vertical);
     assert_eq!(translate_layout_shortcut(&input, &bindings), Some(LayoutAction::SplitVertical));
 }
+
+/// A keybindings config in which exactly `bound` answer to `chord` and every
+/// other action answers to nothing, built through the same key names a
+/// `config.toml` uses.
+fn config_binding(bound: &[String], chord: &str) -> KeybindingsConfig {
+    let mut table = serde_json::to_value(KeybindingsConfig::default()).expect("serialize");
+    let map = table.as_object_mut().expect("a table of actions");
+    for (name, combos) in map.iter_mut() {
+        *combos =
+            if bound.contains(name) { serde_json::json!([chord]) } else { serde_json::json!([]) };
+    }
+    serde_json::from_value(table).expect("a keybindings table")
+}
+
+/// Every action name in `[keybindings]`.
+fn config_action_names() -> Vec<String> {
+    let table = serde_json::to_value(KeybindingsConfig::default()).expect("serialize");
+    table.as_object().expect("a table of actions").keys().cloned().collect()
+}
+
+/// The order in which actions claim a chord they share, first claimant first.
+///
+/// Read from the dispatcher itself: bind every remaining action to one chord,
+/// see which fires, take it out, repeat.
+fn dispatch_order() -> Vec<String> {
+    const CHORD: &str = "ctrl+alt+shift+home";
+    let input = input_for(&Keybinding::parse(CHORD).expect("valid"), KeyState::Pressed);
+    let fired = |bound: &[String]| {
+        translate_key_action(&input, &Bindings::parse(&config_binding(bound, CHORD)))
+    };
+    let mut remaining = config_action_names();
+    let alone: Vec<(String, KeyAction)> = remaining
+        .iter()
+        .map(|name| {
+            let action = fired(std::slice::from_ref(name));
+            (name.clone(), action.unwrap_or_else(|| panic!("{name} is bound and fires nothing")))
+        })
+        .collect();
+    let mut order = Vec::new();
+    while !remaining.is_empty() {
+        let winner = fired(&remaining).expect("a bound chord fires something");
+        let name = alone
+            .iter()
+            .find_map(|(name, action)| (*action == winner).then_some(name))
+            .expect("the winner is one of the actions")
+            .clone();
+        remaining.retain(|candidate| *candidate != name);
+        order.push(name);
+    }
+    order
+}
+
+/// Which action a chord fires when a config binds it to several is decided by
+/// position in the dispatch tables, and nothing else says so. The whole order
+/// is written out here so that reorganising those tables cannot change it
+/// unnoticed. It also proves completeness from the config side: every key
+/// under `[keybindings]` fires something, and no two fire the same thing.
+// @lat: [[test#GPUI Client Headless Suites#GPUI keybindings dispatch#Dispatch precedence is pinned]]
+#[test]
+fn a_shared_chord_goes_to_the_same_action_it_always_did() {
+    let order = dispatch_order();
+    let expected = [
+        // Panes
+        "split_vertical",
+        "split_horizontal",
+        "close_pane",
+        "cycle_pane",
+        "focus_left",
+        "focus_right",
+        "focus_up",
+        "focus_down",
+        "equalize",
+        // Workspaces
+        "workspace_split_vertical",
+        "workspace_split_horizontal",
+        "workspace_focus_left",
+        "workspace_focus_right",
+        "workspace_focus_up",
+        "workspace_focus_down",
+        // Tabs and windows
+        "new_window",
+        "new_claude_tab",
+        "new_claude_resume_tab",
+        "new_codex_tab",
+        "new_codex_resume_tab",
+        "new_pi_tab",
+        "new_tab",
+        "close_tab",
+        "next_tab",
+        "prev_tab",
+        "select_tab_1",
+        "select_tab_2",
+        "select_tab_3",
+        "select_tab_4",
+        "select_tab_5",
+        "select_tab_6",
+        "select_tab_7",
+        "select_tab_8",
+        "select_tab_9",
+        // Clipboard, scrollback and zoom
+        "copy",
+        "paste",
+        "scroll_up",
+        "scroll_down",
+        "scroll_top",
+        "scroll_bottom",
+        "prompt_jump_up",
+        "prompt_jump_down",
+        "jump_to_failure",
+        "zoom_in",
+        "zoom_out",
+        "zoom_reset",
+        // Overlays, after every layout action
+        "command_palette",
+        "settings",
+        "find",
+        // Fixed escape sequences, last
+        "word_left",
+        "word_right",
+        "delete_word_backward",
+        "delete_word_backward_ctrl",
+        "delete_word_forward",
+        "line_start",
+        "line_end",
+    ];
+    assert_eq!(order, expected);
+}
