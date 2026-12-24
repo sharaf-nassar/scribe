@@ -2532,12 +2532,12 @@ Most windows here were opened by the owning machine's user and shared, and the s
 
 | The owning machine | Window a remote desktop started | Its own window, shared |
 |---|---|---|
-| Kills the window, or closes its last session | `ShareEnded { WindowClosed }`, `WindowTakenOver`; the sessions end | The same |
+| Kills the window, closes its last session, or moves its last workspace into another window | `ShareEnded { WindowClosed }`, `WindowTakenOver`; the sessions end, or go on in the other window | The same |
 | Quits Scribe | `ShareEnded { OwnerClosed }`, `WindowTakenOver`; sessions go on, unheld | The same |
 | Its client crashes, is updated, or drops | `ShareRoster` without it; the remote goes on and controls the window | As for quitting |
 | Switches sharing off | `ShareEnded { ModeChangedToSingleController }`, `WindowTakenOver`; the owning machine holds it | The same |
 
-After either pair of frames nothing of the remote is left on the window: no place in the share, no sink, no mirror feed ([[crates/scribe-server/src/ipc_server.rs#end_share_for]]). Killing a window puts the remotes out before its sessions end ([[crates/scribe-server/src/ipc_server.rs#put_remotes_out]]). They used to be sent only each session's exit, and a remote window closes itself on its last one, so it vanished without a word. [[crates/scribe-server/src/ipc_server.rs#handle_quit_all]] marks every share the owning machine is in to end with its client, and asks only this machine's clients to exit: a remote desktop alone in a window keeps it, where it used to be told to quit as if it were part of this machine's app.
+After either pair of frames nothing of the remote is left on the window: no place in the share, no sink, no mirror feed ([[crates/scribe-server/src/ipc_server.rs#end_share_for]]). Killing a window puts the remotes out before its sessions end ([[crates/scribe-server/src/ipc_server.rs#put_remotes_out]]), and moving its last workspace away tells them in place of the `WindowClosed` a second client on this machine gets. They used to be sent only each session's exit, and a remote window closes itself on its last one, so it vanished without a word. [[crates/scribe-server/src/ipc_server.rs#handle_quit_all]] marks every share the owning machine is in to end with its client, and asks only this machine's clients to exit: a remote desktop alone in a window keeps it, where it used to be told to quit as if it were part of this machine's app.
 
 An owning machine that comes back with a plain claim naming a window it left running this way, which is what a restore or a redial sends, joins it again and is still told of its other windows. Any other plain local claim of a connected window gets a different one, and that is what this one got before, an empty window beside the real one.
 

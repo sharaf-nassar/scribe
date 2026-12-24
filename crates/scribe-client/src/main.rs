@@ -8027,8 +8027,8 @@ impl TerminalView {
     /// after an upgrade. A claim that loses to another machine displaces this
     /// client again, which re-raises the banner.
     ///
-    /// A window whose sessions ended with it has nothing to take back, and
-    /// the banner says so: the same action closes it.
+    /// A window that is gone from the host has nothing to take back, and the
+    /// banner says so: the same action closes it.
     fn reclaim_window(&mut self, cx: &mut Context<Self>) {
         let gone =
             self.shared.remote.lock().is_ok_and(|remote| {
@@ -26812,7 +26812,7 @@ mod tests {
             let said = banner(&[ended(reason), taken.clone()]);
             assert_eq!(said, banner(&[ended(reason)]), "an older host's lone notice");
             assert_eq!(said.1, Some(reason));
-            assert!(said.0.starts_with("Sharing ended"), "{}", said.0);
+            assert!(!said.0.starts_with("Controlled by"), "{}", said.0);
         }
         let mode = ShareEndReason::ModeChangedToSingleController;
         assert_eq!(banner(&[ended(mode), taken.clone()]).0, "Controlled by workstation");
@@ -26820,7 +26820,7 @@ mod tests {
     }
 
     /// The banner's one action does what it says: a window its host left can
-    /// be claimed again, and one whose sessions are gone closes instead of
+    /// be claimed again, and one that is gone from the host closes instead of
     /// claiming an id the host has forgotten.
     // @lat: [[client#Remote Control#Displaced and Lost Control#A share that ended]]
     #[gpui::test]

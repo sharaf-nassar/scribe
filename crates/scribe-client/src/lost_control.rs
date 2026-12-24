@@ -55,8 +55,10 @@ impl LostControlState {
         self.ended
     }
 
-    /// Whether the window is gone with its sessions, so there is nothing to
-    /// take back and the banner's one action is to close.
+    /// Whether the window itself is gone from the host, so there is nothing to
+    /// take back and the banner's one action is to close. It was killed, or its
+    /// last workspace was moved into another window; the host does not say
+    /// which, and the banner claims neither.
     #[must_use]
     pub const fn window_is_gone(&self) -> bool {
         matches!(self.ended, Some(ShareEndReason::WindowClosed))
@@ -68,8 +70,9 @@ impl LostControlState {
     #[must_use]
     pub fn headline(&self) -> String {
         match self.ended {
-            Some(reason @ (ShareEndReason::OwnerClosed | ShareEndReason::WindowClosed)) => {
-                share_end_notice(reason).to_owned()
+            Some(reason @ ShareEndReason::OwnerClosed) => share_end_notice(reason).to_owned(),
+            Some(ShareEndReason::WindowClosed) => {
+                format!("This window was closed on {}", self.device_name)
             }
             Some(ShareEndReason::ModeChangedToSingleController) | None => {
                 format!("Controlled by {}", self.device_name)
@@ -84,9 +87,7 @@ impl LostControlState {
             Some(ShareEndReason::OwnerClosed) => {
                 "Its sessions are still running. Press Enter or click to reopen it here"
             }
-            Some(ShareEndReason::WindowClosed) => {
-                "Its sessions have ended. Press Enter or click to close this window"
-            }
+            Some(ShareEndReason::WindowClosed) => "Press Enter or click to close it here",
             Some(ShareEndReason::ModeChangedToSingleController) | None => {
                 "Press Enter or click to take back control"
             }
