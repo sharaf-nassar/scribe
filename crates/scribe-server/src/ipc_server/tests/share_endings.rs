@@ -1,0 +1,242 @@
+//! What a remote desktop is told, and is left with, when the owning machine's
+//! view of a window they share goes away.
+//!
+//! The window is one the remote desktop created and the owning machine then
+//! opened, unless a test says otherwise. Whatever happens the remote must end
+//! in one of two states: still in the window, with output, input and control,
+//! or out of it, told why and then displaced, with nothing left attached.
+
+use super::clipboard_target::{Adopted, adopted, allowing, program_reads, remote};
+use super::reader_replies::{Asked, Controller, WRITE};
+use super::*;
+
+const SILENCE: std::time::Duration = std::time::Duration::from_millis(300);
+
+/// Everything `desktop` is sent until it has been sent nothing for a while.
+async fn told(desktop: &mut Controller) -> Vec<ServerMessage> {
+    let mut frames = Vec::new();
+    while let Ok(frame) = tokio::time::timeout(SILENCE, read_message(&mut desktop.client)).await {
+        frames.push(frame.unwrap());
+    }
+    frames
+}
+
+/// The frames a desktop learns its place in the window from, by name.
+fn standing(frames: &[ServerMessage]) -> Vec<String> {
+    frames
+        .iter()
+        .filter_map(|frame| match frame {
+            ServerMessage::ShareRoster { participants, .. } => {
+                Some(format!("roster of {}", participants.len()))
+            }
+            ServerMessage::ShareEnded { reason, .. } => Some(format!("ended: {reason:?}")),
+            ServerMessage::WindowTakenOver { .. } => Some("displaced".to_owned()),
+            ServerMessage::WindowClosed { .. } => Some("closed".to_owned()),
+            ServerMessage::QuitRequested => Some("quit".to_owned()),
+            ServerMessage::SessionExited { .. } => Some("exited".to_owned()),
+            _ => None,
+        })
+        .collect()
+}
+
+/// Whether `desktop` is still in the window: of its share, and attached to its
+/// left session with a sink.
+async fn is_in_the_window(desktop: &Controller, session: SessionId) -> (bool, bool) {
+    let server = &desktop.server;
+    let window = desktop.window_id;
+    let member =
+        connection_may_attach(&server.window_shares, window, &desktop.writer).await.is_some();
+    let sessions = server.live_sessions.read().await;
+    let attached = sessions
+        .get(&session)
+        .is_some_and(|live| lock_sinks(&live.handles.client_writer).contains(&desktop.writer));
+    (member, attached)
+}
+
+/// The owning machine only opened a view of a window the remote user was
+/// working in, so that client crashing, being updated or losing its connection
+/// takes the view away and nothing else. The remote is told who is left, and
+/// goes on with output, input, control of the window and its copies.
+// @lat: [[server#Remote Control#Sharing#When the owning machine's view goes]]
+#[tokio::test]
+async fn a_remote_keeps_the_window_it_created_when_the_owning_machines_view_drops() {
+    let Adopted { fixture, mut program, mut laptop, mut owner } = adopted(allowing()).await;
+    let session = fixture.left_session;
+    owner.types(session).await;
+    told(&mut laptop).await;
+
+    detach_client_window(owner.window_id, &fixture.server, &owner.writer, false).await;
+
+    assert_eq!(standing(&told(&mut laptop).await), ["roster of 1"]);
+    assert_eq!(is_in_the_window(&laptop, session).await, (true, true));
+    assert_eq!(is_in_the_window(&owner, session).await, (false, false), "a dead sink was left");
+    let shares = fixture.server.window_shares.read().await;
+    assert!(shares[&laptop.window_id].is_controlled_by(&laptop.writer), "nobody controls it");
+    drop(shares);
+
+    program.write_all(b"still here").await.unwrap();
+    let output = told(&mut laptop).await;
+    assert!(output.iter().any(|frame| matches!(frame, ServerMessage::PtyOutput { .. })));
+    let data = b"typed after".to_vec();
+    let key = ClientMessage::KeyInput {
+        session_id: session,
+        data,
+        dismisses_attention: false,
+        generation: None,
+    };
+    laptop.sends(key).await;
+    program_reads(&mut program, b"typed after").await;
+    program.write_all(WRITE).await.unwrap();
+    assert_eq!(laptop.asked().await, Asked::Write);
+    assert!(owner.is_left_alone().await, "the copy also went to the client that left");
+}
+
+/// The owning machine comes back to that window with a plain claim naming it,
+/// which is what a restore or a redial sends. It used to be answered with a
+/// different, empty window, because the one it named was connected. It rejoins
+/// the share, and still learns which other windows to reopen. A second local
+/// client making the same claim is not taken for the owner coming back.
+// @lat: [[server#Remote Control#Sharing#When the owning machine's view goes]]
+#[tokio::test]
+async fn the_owning_machine_comes_back_to_the_window_it_left() {
+    let Adopted { fixture, program: _program, mut laptop, owner } = adopted(allowing()).await;
+    detach_client_window(owner.window_id, &fixture.server, &owner.writer, false).await;
+    let other = WindowId::new();
+    {
+        let mut manager = fixture.server.workspace_manager.write().await;
+        manager.assign_session_to_window(other, SessionId::new());
+    }
+    told(&mut laptop).await;
+
+    let claim = || HelloClaim {
+        requested_window_id: Some(owner.window_id),
+        intent: ClaimIntent::Plain,
+        terminal_images: TerminalImageCapabilities::default(),
+        controller: &ControllerIdentity::Local,
+    };
+    let (back, mut back_client) = ci_test_writer();
+    assert_eq!(handle_client_hello(claim(), &fixture.server, &back).await, owner.window_id);
+    let welcome = next_frame(&mut back_client, "the welcome").await;
+    assert!(
+        matches!(&welcome, ServerMessage::Welcome { other_windows, .. } if *other_windows == [other]),
+        "{welcome:?}"
+    );
+    assert_eq!(standing(&told(&mut laptop).await), ["roster of 2"]);
+
+    let (second, _second_client) = ci_test_writer();
+    assert_ne!(handle_client_hello(claim(), &fixture.server, &second).await, owner.window_id);
+}
+
+/// Quitting Scribe on the owning machine ends its shares, whoever started
+/// them. The remote is told so when that client goes, and can claim the window
+/// again: its sessions kept running and nobody holds it.
+// @lat: [[server#Remote Control#Sharing#When the owning machine's view goes]]
+#[tokio::test]
+async fn quitting_on_the_owning_machine_ends_the_share_and_leaves_the_window_to_reclaim() {
+    let Adopted { fixture, program: _program, mut laptop, mut owner } = adopted(allowing()).await;
+    told(&mut laptop).await;
+    told(&mut owner).await;
+
+    owner.sends(ClientMessage::QuitAll).await;
+    assert_eq!(standing(&told(&mut owner).await), ["quit"]);
+    assert_eq!(standing(&told(&mut laptop).await), Vec::<String>::new(), "asked to quit too");
+    detach_client_window(owner.window_id, &fixture.server, &owner.writer, false).await;
+
+    assert_eq!(standing(&told(&mut laptop).await), ["ended: OwnerClosed", "displaced"]);
+    assert_eq!(is_in_the_window(&laptop, fixture.left_session).await, (false, false));
+
+    let mut again = Controller::joins(&fixture, remote(), ClaimIntent::Takeover).await;
+    assert_eq!(is_in_the_window(&again, fixture.left_session).await, (true, true));
+    assert_eq!(standing(&told(&mut again).await), ["roster of 1"]);
+}
+
+/// A quit is about the owning machine's app. A remote desktop alone in a
+/// window is neither asked to exit nor put out of it.
+// @lat: [[server#Remote Control#Sharing#When the owning machine's view goes]]
+#[tokio::test]
+async fn a_quit_leaves_a_remote_alone_in_its_window() {
+    let Adopted { fixture, program: _program, mut laptop, owner } = adopted(allowing()).await;
+    detach_client_window(owner.window_id, &fixture.server, &owner.writer, false).await;
+    told(&mut laptop).await;
+
+    handle_quit_all(WindowId::new(), &fixture.server.window_shares).await;
+
+    assert_eq!(standing(&told(&mut laptop).await), Vec::<String>::new());
+    assert_eq!(is_in_the_window(&laptop, fixture.left_session).await, (true, true));
+}
+
+/// Kill Window ends the window's sessions, for everyone. A remote desktop used
+/// to be sent only the sessions' exits, and its window closed itself on the
+/// last one without a word. It is told first that the window was closed, and
+/// is out of it before the sessions end.
+// @lat: [[server#Remote Control#Sharing#When the owning machine's view goes]]
+#[tokio::test]
+async fn closing_a_window_tells_the_remotes_in_it_before_its_sessions_end() {
+    let Adopted { fixture, program: _program, mut laptop, mut owner } = adopted(allowing()).await;
+    told(&mut laptop).await;
+    told(&mut owner).await;
+
+    owner.sends(ClientMessage::CloseWindow { window_id: owner.window_id }).await;
+
+    assert_eq!(standing(&told(&mut laptop).await), ["ended: WindowClosed", "displaced"]);
+    assert_eq!(is_in_the_window(&laptop, fixture.left_session).await, (false, false));
+    let closed = standing(&told(&mut owner).await);
+    assert_eq!(closed.first().map(String::as_str), Some("closed"), "{closed:?}");
+}
+
+/// Closing the last tab closes the window, and to the remotes in it that is
+/// what happened. Closing one of several is theirs to see like any exit.
+// @lat: [[server#Remote Control#Sharing#When the owning machine's view goes]]
+#[tokio::test]
+async fn closing_a_windows_last_session_tells_the_remotes_the_window_closed() {
+    let Adopted { fixture, program: _program, mut laptop, owner } = adopted(allowing()).await;
+    let both = vec![fixture.left_session, fixture.right_session];
+    owner.sends(ClientMessage::AttachSessions { session_ids: both, dimensions: Vec::new() }).await;
+    told(&mut laptop).await;
+
+    owner.sends(ClientMessage::CloseSession { session_id: fixture.right_session }).await;
+    assert_eq!(is_in_the_window(&laptop, fixture.left_session).await, (true, true));
+    assert_eq!(standing(&told(&mut laptop).await), Vec::<String>::new());
+
+    owner.sends(ClientMessage::CloseSession { session_id: fixture.left_session }).await;
+    assert_eq!(standing(&told(&mut laptop).await), ["ended: WindowClosed", "displaced"]);
+}
+
+/// A window the owning machine opened and shared is its own: its client
+/// leaving, for whatever reason, ends the share for the guests, as it does for
+/// a window that became the owning machine's when it took sole control of it.
+// @lat: [[server#Remote Control#Sharing#When the owning machine's view goes]]
+#[tokio::test]
+async fn a_share_of_the_owning_machines_own_window_ends_with_its_client() {
+    let Adopted { fixture, program: _program, laptop, owner } = adopted(allowing()).await;
+    let switch = |mode| {
+        let snapshot = SharingSnapshot { mode, ..SharingSnapshot::default() };
+        reconcile_shares_for_mode_change(&fixture.server, snapshot)
+    };
+    switch(scribe_config::SharingMode::SingleController).await;
+    assert_eq!(is_in_the_window(&laptop, fixture.left_session).await, (false, false));
+    switch(scribe_config::SharingMode::FreeForAll).await;
+    let mut guest = Controller::joins(&fixture, remote(), ClaimIntent::Plain).await;
+    told(&mut guest).await;
+
+    detach_client_window(owner.window_id, &fixture.server, &owner.writer, false).await;
+
+    assert_eq!(standing(&told(&mut guest).await), ["ended: OwnerClosed", "displaced"]);
+    assert_eq!(is_in_the_window(&guest, fixture.left_session).await, (false, false));
+}
+
+/// Losing the window takes a tab mirror the remote had open with it: its feed
+/// is output of a session that is no longer the remote's to watch.
+// @lat: [[server#Remote Control#Sharing#When the owning machine's view goes]]
+#[tokio::test]
+async fn a_remote_put_out_of_the_window_loses_its_tab_mirror() {
+    let Adopted { fixture, program: _program, laptop, owner } = adopted(allowing()).await;
+    let size = TerminalSize { cols: 80, rows: 24, ..TerminalSize::default() };
+    laptop.sends(ClientMessage::MirrorViewport { session_id: fixture.left_session, size }).await;
+    assert!(!fixture.server.mirror_streams.lock().await.is_empty(), "no mirror was opened");
+
+    owner.sends(ClientMessage::QuitAll).await;
+    detach_client_window(owner.window_id, &fixture.server, &owner.writer, false).await;
+
+    assert!(fixture.server.mirror_streams.lock().await.is_empty(), "the feed outlived it");
+}

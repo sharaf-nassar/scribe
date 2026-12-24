@@ -582,6 +582,23 @@ fn a_displaced_connection_passes_only_what_lets_the_window_leave() {
     assert_eq!(rule(&mut gate, &taken_over(), ADOPTED), Admit::Displaced);
 }
 
+/// A share that ended is the last word on the window by itself. Hosts from
+/// before 2026-12-24 sent nothing after it when their own window closed.
+#[test]
+fn a_share_that_ended_displaces_the_connection_with_nothing_after_it() {
+    let bell = ServerMessage::Bell { session_id: scribe_common::ids::SessionId::new() };
+    let ended = ServerMessage::ShareEnded {
+        window_id: WindowId::new(),
+        reason: scribe_common::protocol::ShareEndReason::OwnerClosed,
+    };
+    let mut gate = RemoteGate::new(false, None);
+    assert_eq!(rule(&mut gate, &ended, LISTED), Admit::Displaced);
+    for dropped in [&bell, &ended] {
+        assert_eq!(rule(&mut gate, dropped, LISTED), Admit::Skip);
+    }
+    assert_eq!(rule(&mut gate, &taken_over(), LISTED), Admit::Displaced);
+}
+
 #[test]
 fn a_displaced_redial_ends_when_its_window_is_released() {
     let window = WindowId::new();

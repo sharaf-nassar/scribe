@@ -396,7 +396,16 @@ impl ShareChrome {
 
     /// Mirror a fresh `ShareRoster`. A roster that drains back to a single
     /// participant tears the roster surfaces down.
+    ///
+    /// A guest is told when the owning machine's client leaves a share that
+    /// goes on without it: nothing else on this side changes, and the closing
+    /// of a window on another desk is not something it can see.
     pub fn apply_roster(&mut self, state: ShareState) {
+        let hosted = |share: &ShareState| share.participants.iter().any(|seat| seat.is_local);
+        if self.is_guest() && self.state.as_ref().is_some_and(hosted) && !hosted(&state) {
+            self.hint = Some(ControlHint::new(HOST_LEFT_NOTICE.to_owned()));
+            self.session_hint = None;
+        }
         self.state = (state.mode == SharingMode::FreeForAll).then_some(state);
     }
 
@@ -456,6 +465,11 @@ impl ShareChrome {
         false
     }
 }
+
+/// What a guest is told when the owning machine's client leaves a share that
+/// goes on without it.
+const HOST_LEFT_NOTICE: &str =
+    "The owning machine closed its view of this window \u{2014} you can keep working here";
 
 /// The transient notice text for a `ShareEnded` reason.
 #[must_use]

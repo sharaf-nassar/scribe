@@ -8016,7 +8016,19 @@ impl TerminalView {
     /// server's session list then rebuilds the window exactly as it does
     /// after an upgrade. A claim that loses to another machine displaces this
     /// client again, which re-raises the banner.
+    ///
+    /// A window whose sessions ended with it has nothing to take back, and
+    /// the banner says so: the same action closes it.
     fn reclaim_window(&mut self, cx: &mut Context<Self>) {
+        let gone =
+            self.shared.remote.lock().is_ok_and(|remote| {
+                remote.displaced().is_some_and(LostControlState::window_is_gone)
+            });
+        if gone {
+            tracing::info!("closing a remote window its host closed");
+            self.route_close_action(CloseAction::Disconnect);
+            return;
+        }
         let reclaimed = self.shared.remote.lock().ok().is_some_and(|mut remote| remote.reclaim());
         if !reclaimed {
             return;
@@ -19309,12 +19321,16 @@ where
 {
     let tear = out_rx.tear_watch();
     loop {
-        // A refusal that lands between two writes still tears this stream; the
-        // race with an in-progress write is handled inside `write_or_tear`.
-        if out_rx.take_tear_request() {
-            return Err(OUTBOUND_TEAR_REASON.to_owned());
-        }
-        let Some(message) = out_rx.recv().await else {
+        // A tear asked for between two writes ends this stream too, at once: a
+        // reclaim asks for one on a connection that may have nothing to send
+        // until its next probe, and used to wait for that. The race with an
+        // in-progress write is handled inside `write_or_tear`.
+        let next = tokio::select! {
+            biased;
+            () = tear.wait() => return Err(OUTBOUND_TEAR_REASON.to_owned()),
+            next = out_rx.recv() => next,
+        };
+        let Some(message) = next else {
             return Err("IPC writer channel closed".to_owned());
         };
         match write_or_tear(&mut writer, &message, &tear).await {
@@ -21152,7 +21168,11 @@ async fn admit_remote(
         }
         Admit::Displaced => {
             ctx.sink.reset_session_controls();
-            on_remote_message(ctx, message.clone());
+            if matches!(message, ServerMessage::ShareEnded { .. }) {
+                dispatch_share_message(message.clone(), ctx);
+            } else {
+                on_remote_message(ctx, message.clone());
+            }
             watch.inventory_received();
             return Ok(Gated::Next);
         }
@@ -22550,8 +22570,11 @@ fn on_remote_message(ctx: &ReaderCtx, message: ServerMessage) {
             // Logged because the banner is pixels only: a scripted E2E can then
             // prove the notice reached the chrome and not just the socket.
             tracing::info!(%device_name, "window taken over by another controller");
+            let device_name = controller_label(ctx, device_name);
             update_remote_chrome(ctx, |remote| {
-                remote.displace(LostControlState::new(device_name));
+                // A share that ended said why just before this frame.
+                let reason = remote.displaced().and_then(LostControlState::share_ended);
+                remote.displace(LostControlState::after_share(device_name, reason));
             });
         }
         ServerMessage::RunAction { action } => {
@@ -22913,9 +22936,23 @@ fn dispatch_share_message(message: ServerMessage, ctx: &ReaderCtx) {
         ServerMessage::ShareEnded { window_id, reason } => {
             tracing::info!(%window_id, ?reason, "share ended");
             update_share_chrome(ctx, |share| share.end(reason));
+            if let Some(target) = &ctx.shared.remote_target {
+                let lost = LostControlState::after_share(target.label.clone(), Some(reason));
+                update_remote_chrome(ctx, |remote| remote.displace(lost));
+            }
         }
         // Unreachable: the caller only routes the two variants above here.
         other => unhandled_server_message(&other),
+    }
+}
+
+/// The name of a window's new controller as this machine knows it. The host
+/// calls its own client "this machine", which on a remote window's screen
+/// would name the wrong one.
+fn controller_label(ctx: &ReaderCtx, device_name: String) -> String {
+    match &ctx.shared.remote_target {
+        Some(target) if device_name == "this machine" => target.label.clone(),
+        _ => device_name,
     }
 }
 
@@ -26698,6 +26735,88 @@ mod tests {
                 BridgeJob::Read { request_id: PromptId(7), selection },
             ]
         );
+    }
+
+    /// Taking a window back ends the stream there and then. The writer only
+    /// looked for that before and during a write, so with nothing to send the
+    /// reclaim sat until the connection's next probe, up to half a minute.
+    // @lat: [[client#Remote Control#Displaced and Lost Control]]
+    #[tokio::test(start_paused = true)]
+    async fn a_reclaim_ends_an_idle_stream_at_once() {
+        let mut backend = suspend_test_backend();
+        let sink = backend.sink.clone();
+        while backend.ipc.out_rx.try_recv().is_some() {}
+        let (_host, stream) = tokio::io::duplex(64);
+        let ended = {
+            let writer = run_writer(stream, &mut backend.ipc.out_rx);
+            tokio::pin!(writer);
+            let idle = tokio::time::timeout(Duration::from_millis(50), &mut writer).await;
+            assert!(idle.is_err(), "the writer had something to send");
+            sink.redial();
+            tokio::time::timeout(Duration::from_millis(50), writer).await
+        };
+        assert_eq!(ended.unwrap().unwrap_err(), OUTBOUND_TEAR_REASON);
+    }
+
+    /// The three ways the owning machine puts a remote window out, and what
+    /// that window says about each. A share that ends is the last word on the
+    /// window whether or not `WindowTakenOver` follows it, and that frame's own
+    /// "this machine" is the host, which this side knows by another name.
+    // @lat: [[client#Remote Control#Displaced and Lost Control#A share that ended]]
+    #[test]
+    fn a_remote_window_says_how_it_lost_the_window() {
+        use scribe_common::protocol::ShareEndReason;
+        let ended = |reason| ServerMessage::ShareEnded { window_id: WindowId::new(), reason };
+        let taken = ServerMessage::WindowTakenOver {
+            device_name: "this machine".into(),
+            login_name: scribe_common::protocol::LegacyLogin,
+        };
+        let banner = |frames: &[ServerMessage]| {
+            let shared = remote_window_told(frames).shared;
+            assert!(!shared.share.lock().unwrap().shared_grid(), "the roster outlived the share");
+            let remote = shared.remote.lock().unwrap();
+            let state = remote.displaced().expect("the window froze with no banner").clone();
+            (state.headline(), state.share_ended())
+        };
+
+        for reason in [ShareEndReason::OwnerClosed, ShareEndReason::WindowClosed] {
+            let said = banner(&[ended(reason), taken.clone()]);
+            assert_eq!(said, banner(&[ended(reason)]), "an older host's lone notice");
+            assert_eq!(said.1, Some(reason));
+            assert!(said.0.starts_with("Sharing ended"), "{}", said.0);
+        }
+        let mode = ShareEndReason::ModeChangedToSingleController;
+        assert_eq!(banner(&[ended(mode), taken.clone()]).0, "Controlled by workstation");
+        assert_eq!(banner(&[taken]), ("Controlled by workstation".to_owned(), None));
+    }
+
+    /// The banner's one action does what it says: a window its host left can
+    /// be claimed again, and one whose sessions are gone closes instead of
+    /// claiming an id the host has forgotten.
+    // @lat: [[client#Remote Control#Displaced and Lost Control#A share that ended]]
+    #[gpui::test]
+    fn enter_reopens_a_window_its_host_left_and_closes_one_that_is_gone(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        use scribe_common::protocol::ShareEndReason;
+        for (reason, exit) in [
+            (ShareEndReason::OwnerClosed, None),
+            (ShareEndReason::WindowClosed, Some(ExitReason::QuitRequested)),
+        ] {
+            let frames = [ServerMessage::ShareEnded { window_id: WindowId::new(), reason }];
+            let backend = remote_window_told(&frames);
+            let window = suspend_test_window(cx, &backend);
+            window
+                .update(cx, |probe, window, ctx| {
+                    probe.0.update(ctx, |view, view_cx| {
+                        let enter = key_down("enter", gpui::Modifiers::default());
+                        view.handle_root_key_down(&enter, window, view_cx);
+                    });
+                })
+                .unwrap();
+            assert_eq!(backend.shared.reclaim.load(Ordering::Acquire), exit.is_none());
+            assert_eq!(backend.shared.lifecycle.lock().unwrap().take_exit(), exit);
+        }
     }
 
     /// Everything one connection was told, then a redial. The handshake that

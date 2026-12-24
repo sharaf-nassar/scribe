@@ -363,8 +363,8 @@ pub enum Admit {
     /// restored is acknowledged only `after_drain`: once the replayed output
     /// has been applied.
     Reply { after_drain: bool },
-    /// Another controller holds the window: raise the banner, and tell the
-    /// watchdog this is all the inventory there will be.
+    /// The window is no longer this connection's: raise the banner, and tell
+    /// the watchdog this is all the inventory there will be.
     Displaced,
     /// The connection is over for this reason.
     End(LinkEnd),
@@ -392,8 +392,8 @@ enum Standing {
     Restoring,
     /// The window is this connection's and has been restored.
     Live,
-    /// Another controller holds the window. Nothing on this connection
-    /// undoes that; only a new one can claim it.
+    /// Another controller holds the window, or its share ended. Nothing on
+    /// this connection undoes that; only a new one can claim it.
     Displaced,
 }
 
@@ -420,6 +420,14 @@ impl RemoteGate {
             ServerMessage::Welcome { .. } => Admit::Dispatch,
             _ if !seen.adopted => Admit::Reject("remote application frame arrived before Welcome"),
             ServerMessage::WindowList { windows } => self.probe_reply(windows, seen),
+            // A share that ended is this connection's last word on the window
+            // too: the host refuses what it asks about it from then on. The
+            // host says `WindowTakenOver` next, but hosts from before
+            // 2026-12-24 left it at this when their own window closed.
+            ServerMessage::ShareEnded { .. } if self.standing != Standing::Displaced => {
+                self.standing = Standing::Displaced;
+                Admit::Displaced
+            }
             ServerMessage::WindowTakenOver { .. } => {
                 self.standing = Standing::Displaced;
                 Admit::Displaced

@@ -185,6 +185,27 @@ fn an_ended_share_leaves_a_transient_notice() {
     assert!(!chrome.expire_hint());
 }
 
+/// The owning machine's client can leave a share that goes on without it. The
+/// guest who stays is told, since nothing else on this side shows it; the
+/// owning machine is not told that about itself, nor a guest about another.
+// @lat: [[test#GPUI Client Headless Suites#GPUI window sharing#Owner's view closing is announced]]
+#[test]
+fn a_guest_is_told_when_the_owning_machine_leaves_a_share_that_goes_on() {
+    let left_with = |self_id, stays: u64| {
+        let mut chrome = ShareChrome::new();
+        chrome.set_self_id(Some(self_id));
+        let both = shared_state();
+        let mut after = both.clone();
+        after.participants.retain(|seat| seat.participant_id == stays);
+        chrome.apply_roster(both);
+        assert!(chrome.hint_deadline().is_none());
+        chrome.apply_roster(after);
+        chrome.hint_deadline().is_some()
+    };
+    assert!(left_with(2, 2), "the guest was not told");
+    assert!(!left_with(1, 1), "the owning machine was told it had left");
+}
+
 // @lat: [[test#Test Harness#Mobile Presence]]
 #[test]
 fn connected_devices_are_named_in_the_band_and_listed_on_hover() {

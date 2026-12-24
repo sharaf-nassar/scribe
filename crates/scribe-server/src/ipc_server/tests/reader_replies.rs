@@ -929,7 +929,7 @@ pub(super) struct Controller {
     pub(super) server: IpcServerState,
     pub(super) window_id: WindowId,
     pub(super) writer: SharedWriter,
-    client: tokio::net::UnixStream,
+    pub(super) client: tokio::net::UnixStream,
 }
 
 impl Controller {

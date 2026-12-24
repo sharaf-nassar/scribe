@@ -3356,7 +3356,7 @@ The list is the same [[crates/scribe-client/src/command_palette.rs#CommandPalett
 
 That claim sets `Hello.join_window`, so a window other devices share is joined instead of being answered with a different window ([[protocol#Remote Protocol#Local Share Join Intent]]). An exclusive window has one controller, so the claim is marked as a reclaim and carries `takeover`; the displaced device keeps its one-action reclaim.
 
-Taking a window from another device is only ever done by a row that said so. Each row's action records whether it showed Take control, and a confirmation that would now need a takeover the row did not announce reopens the list with a notice instead. A held Enter never confirms, because the Enter that opens the list would otherwise run its highlighted row. A window opened this way ignores a saved minimized state or virtual desktop, since the user asked to see it now. Only the first handshake that reaches the wire joins: once claimed it is an ordinary local window, and a redial that still joined could seat the client beside its own dying connection, whose teardown ends the share. The opened window is the owning user's own view and keeps the owner's CI controls, unlike a `SCRIBE_JOIN_WINDOW` viewer. Once a local client holds a shared window it is that share's owner, so closing it ends the share for the other devices.
+Taking a window from another device is only ever done by a row that said so. Each row's action records whether it showed Take control, and a confirmation that would now need a takeover the row did not announce reopens the list with a notice instead. A held Enter never confirms, because the Enter that opens the list would otherwise run its highlighted row. A window opened this way ignores a saved minimized state or virtual desktop, since the user asked to see it now. Only the first handshake that reaches the wire joins: once claimed it is an ordinary local window, and a redial that still joined could seat the client beside its own dying connection, whose teardown ends the share. The opened window is the owning user's own view and keeps the owner's CI controls, unlike a `SCRIBE_JOIN_WINDOW` viewer. Once a local client holds a shared window it is that share's owner: killing the window or quitting Scribe ends the share for the other devices, while a device that had the window first keeps it if this client merely goes away ([[server#Remote Control#Sharing#When the owning machine's view goes]]).
 
 A remote desktop window has no such row: its process is not connected to this machine's server, and the connect picker already lists the host's windows.
 
@@ -3376,7 +3376,7 @@ The opened window is passive until someone here uses it. A shared grid is the sm
 
 It does not keep the focus it was given for appearing. The window that was active when it opened is activated again from [[crates/scribe-client/src/main.rs#TerminalView#on_activation]]. An activation within one second of opening is taken to be the window manager's, not the user's. The window that did the opening shows a toast naming the device.
 
-From then on it is an ordinary local window. The local client is the share's owner, so quitting Scribe here ends the share for the other device, and Kill Window ends its sessions. The other device is told the share ended and then that the window was taken from it, and it stops receiving the window ([[server#Server#Startup#Frame Policy Tables]]).
+From then on it is an ordinary local window. The local client is the share's owner, so quitting Scribe here ends the share for the other device, and Kill Window ends its sessions. Either way the other device is told which it was and is out of the window ([[client#Remote Control#Displaced and Lost Control#A share that ended]]). If this client crashes, is updated or loses its connection, the other device keeps working: it created the window, and only a view of it is gone ([[server#Remote Control#Sharing#When the owning machine's view goes]]).
 
 `tests/e2e/visual/remote-window-adopt.sh` covers it: see [[test#Test Harness#Visual E2E Tests#Remote-created windows open here]].
 
@@ -4697,7 +4697,21 @@ When the server sends `WindowTakenOver`,  builds a : the last frame is dimmed an
 
 This frozen path is what take control means between desktops: an exclusive takeover, or the owner switching from share back to take control, which detaches every remote participant. A shared join keeps every machine live and drives the roster instead.
 
-Reclaim is one redial. A displaced connection is no longer the window's, so [[crates/scribe-client/src/main.rs#TerminalView#reclaim_window]] clears the banner, marks the reclaim and ends the stream on purpose through the sink's `redial`; [[crates/scribe-client/src/main.rs#redial_for_reclaim]] then gives that request one dial at once on any transport, and that dial's `Hello` alone claims the window with `takeover = true`. The session list rebuilds the window as it does after a server upgrade. A reclaim whose dial never reaches its handshake is dropped and handled as an ordinary outage, and a claim that loses to another machine displaces this client again, which re-raises the banner. Before 2026-12-18 the GPUI client sent a control claim here, which the server honoured only in the since-removed take-turns mode, so a displaced window could not be taken back under the default mode.
+Reclaim is one redial. A displaced connection is no longer the window's, so [[crates/scribe-client/src/main.rs#TerminalView#reclaim_window]] clears the banner, marks the reclaim and ends the stream on purpose through the sink's `redial`, at once even when nothing is being sent; [[crates/scribe-client/src/main.rs#redial_for_reclaim]] then gives that request one dial at once on any transport, and that dial's `Hello` alone claims the window with `takeover = true`. The session list rebuilds the window as it does after a server upgrade. A reclaim whose dial never reaches its handshake is dropped and handled as an ordinary outage, and a claim that loses to another machine displaces this client again, which re-raises the banner. Before 2026-12-18 the GPUI client sent a control claim here, which the server honoured only in the since-removed take-turns mode, so a displaced window could not be taken back under the default mode.
+
+#### A share that ended
+
+When a window is lost because its share ended, the banner gives the reason instead of naming a controller nobody is, and its one action fits: reopen a window the owner left, close one whose sessions are gone.
+
+| `ShareEnded` reason | Headline | Enter or click |
+|---|---|---|
+| `OwnerClosed` | Sharing ended — the owner closed the window | Claims the window again; its sessions kept running |
+| `WindowClosed` | Sharing ended — the shared window closed | Closes this window; its sessions ended with it |
+| `ModeChangedToSingleController` | Controlled by the owning machine | Takes control back |
+
+[[crates/scribe-client/src/remote_connection.rs#RemoteGate#admit]] treats `ShareEnded` itself as the loss of the window, because hosts from before 2026-12-24 sent nothing after it when their own window closed and the remote went on typing into nothing. The `WindowTakenOver` that follows keeps the reason. The host calls its own client "this machine", which on a remote window's banner is replaced by the name this machine knows the host by.
+
+A share can also go on without the owning machine's client ([[server#Remote Control#Sharing#When the owning machine's view goes]]). Then only the roster changes, and [[crates/scribe-client/src/share.rs#ShareChrome#apply_roster]] says so with a transient hint.
 
 ### Opening local Scribe from a remote window
 
