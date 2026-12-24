@@ -154,7 +154,14 @@ write_step yazi-ssh "$SSH 'timeout --foreground -k 1 5 yazi $STEPS/pictures || t
 # are on by default, so a plain client relaunch announces the renderer.
 # ---------------------------------------------------------------------------
 kill "${SCRIBE_CLIENT_PID:?visual entrypoint did not export SCRIBE_CLIENT_PID}" 2>/dev/null || true
-wait "$SCRIBE_CLIENT_PID" 2>/dev/null || true
+# The entrypoint owns that client, so `wait` cannot. Until it is gone it still
+# holds the terminal singleton, and a client started now hands over to it and
+# exits without ever opening a window.
+for _ in $(seq 1 100); do
+    kill -0 "$SCRIBE_CLIENT_PID" 2>/dev/null || break
+    sleep 0.1
+done
+! kill -0 "$SCRIBE_CLIENT_PID" 2>/dev/null || fail "the entrypoint's client never exited"
 : >"$CLIENT_LOG"
 LIBGL_ALWAYS_SOFTWARE=1 \
     scribe-client >"$CLIENT_LOG" 2>&1 &
