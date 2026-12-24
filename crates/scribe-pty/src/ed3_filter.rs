@@ -117,6 +117,15 @@ impl Ed3Filter {
         self.state = 0;
     }
 
+    /// Whether bytes are being withheld in a partial match.
+    ///
+    /// What is withheld is always the start of one control sequence, so the
+    /// stream is never between sequences while this is true.
+    #[must_use]
+    pub const fn is_holding(&self) -> bool {
+        self.state > 0
+    }
+
     /// Flush any bytes held in a partial match state.
     ///
     /// Call at end-of-stream to recover bytes that were withheld pending a
