@@ -59,8 +59,7 @@ impl ClipboardSession {
                 session.env_window_id,
                 WindowShare::new_single_controller(Participant::local(&writer)),
             );
-            let queue = writer.queue();
-            lock_sinks(&session.handles.client_writer).set_sole(Arc::clone(&writer), queue);
+            lock_sinks(&session.handles.client_writer).set_sole(Arc::clone(&writer));
         }
         // Frames are read by one task and handed over a channel, so a wait
         // that times out never abandons a frame half read.

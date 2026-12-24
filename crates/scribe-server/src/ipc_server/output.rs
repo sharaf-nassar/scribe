@@ -68,30 +68,46 @@ const OUTPUT_FRAME_NOMINAL_BYTES: usize = 256;
 /// Every method takes `&self` and none awaits, so a [`SharedWriter`] is a plain
 /// `Arc` of this: a frame can be queued from inside any lock. The `Arc`'s
 /// pointer is the connection's identity, compared with `Arc::ptr_eq`.
-pub struct ClientSink(OutputSink);
+pub struct ClientSink {
+    queue: OutputSink,
+    /// See [`ClientSink::key`].
+    key: usize,
+}
+
+/// The next [`ClientSink::key`]. A server would have to accept a connection
+/// every nanosecond for centuries to wrap it.
+static NEXT_CLIENT_KEY: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(1);
 
 impl ClientSink {
     /// Wrap a connection's enqueue handle as its client sink.
     pub(crate) fn new(sink: OutputSink) -> Self {
-        Self(sink)
+        let key = NEXT_CLIENT_KEY.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        Self { queue: sink, key }
     }
 
     /// Clone the lock-free enqueue handle, for a holder that needs the queue
     /// itself rather than this connection's identity.
     pub(crate) fn queue(&self) -> OutputSink {
-        self.0.clone()
+        self.queue.clone()
+    }
+
+    /// A number that names this connection in a table that outlives it, such
+    /// as the agent API's pending actions. It is never given to a second
+    /// connection, which the `Arc`'s address is once this one is dropped.
+    pub(crate) fn key(&self) -> usize {
+        self.key
     }
 
     /// What this connection advertised in its `Hello`.
     pub(super) fn caps(&self) -> ConnectionCaps {
-        self.0.caps()
+        self.queue.caps()
     }
 
     /// Hand one `ServerMessage` to this connection's bounded output queue.
     /// Never blocks on the socket: overflow is absorbed inside the queue, so
     /// this returns `false` only when the connection is already closed.
     pub(crate) fn send(&self, msg: &ServerMessage) -> bool {
-        self.0.enqueue(msg)
+        self.queue.enqueue(msg)
     }
 
     /// Ask the drain task to send this session a fresh full `SessionReplay`.
@@ -101,7 +117,7 @@ impl ClientSink {
     /// never receives a replay, so without this the seeded history would exist
     /// only server-side.
     pub(crate) fn mark_session_replay_dirty(&self, session_id: SessionId) {
-        self.0.mark_dirty(session_id);
+        self.queue.mark_dirty(session_id);
     }
 }
 
@@ -148,11 +164,9 @@ struct BufferedFrame {
 
 /// One attached sink and its per-session delivery state.
 struct AttachedSink {
-    /// The connection's `SharedWriter`, kept purely as the `Arc::ptr_eq` identity
-    /// token attach/detach match on.
+    /// The connection: the `Arc::ptr_eq` identity attach and detach match on,
+    /// and the way into its output queue.
     writer: SharedWriter,
-    /// Lock-free enqueue handle into that connection's output queue.
-    queue: OutputSink,
     state: SinkState,
     /// Whether this sink's connection is *attached* to the session: the attach
     /// or create that installed the sink has completed, and nothing has
@@ -201,13 +215,12 @@ impl AttachedSinks {
     ///
     /// The sink is not yet attached: the create path calls
     /// [`AttachedSinks::admit`] once the session is announced and registered.
-    pub(super) fn set_sole(&mut self, writer: SharedWriter, queue: OutputSink) {
+    pub(super) fn set_sole(&mut self, writer: SharedWriter) {
         self.sinks.clear();
         // A freshly created session has no scene, so this sink's empty scene
         // already matches and it owes no replay.
         self.sinks.push(AttachedSink {
             writer,
-            queue,
             state: SinkState::Live,
             admitted: false,
             replayed_through: 0,
@@ -227,12 +240,7 @@ impl AttachedSinks {
     /// replaced, so the input it queued before re-attaching is still its own.
     /// A connection attaching for the first time is not attached until the
     /// caller [`admit`](AttachedSinks::admit)s it after the replay.
-    pub(super) fn begin_attach(
-        &mut self,
-        writer: &SharedWriter,
-        queue: OutputSink,
-        additive: bool,
-    ) {
+    pub(super) fn begin_attach(&mut self, writer: &SharedWriter, additive: bool) {
         let admitted = self.is_attached(writer);
         if !additive {
             self.sinks.clear();
@@ -240,7 +248,6 @@ impl AttachedSinks {
         self.sinks.retain(|s| !Arc::ptr_eq(&s.writer, writer));
         self.sinks.push(AttachedSink {
             writer: Arc::clone(writer),
-            queue,
             state: SinkState::Buffering(BufferedFrames::default()),
             admitted,
             replayed_through: 0,
@@ -273,13 +280,13 @@ impl AttachedSinks {
         sink.replayed_through = sink.replayed_through.max(snapshot_commit);
         if buffered.overflowed {
             sink.owes_image_replay = true;
-            sink.queue.mark_dirty(session_id);
+            sink.writer.queue.mark_dirty(session_id);
         }
         for frame in buffered.frames {
             if frame.commit.is_some_and(|commit| commit <= snapshot_commit) {
                 continue;
             }
-            sink.queue.enqueue(&frame.msg);
+            sink.writer.queue.enqueue(&frame.msg);
         }
     }
 
@@ -317,7 +324,7 @@ impl AttachedSinks {
     ) -> usize {
         let mut delivered = 0;
         for sink in &mut self.sinks {
-            if !sink.queue.image_capabilities().supports(required) {
+            if !sink.writer.queue.image_capabilities().supports(required) {
                 continue;
             }
             if sink.owes_image_replay {
@@ -341,7 +348,7 @@ impl AttachedSinks {
         self.sinks
             .iter()
             .filter(|sink| {
-                sink.owes_image_replay && sink.queue.image_capabilities().supports(required)
+                sink.owes_image_replay && sink.writer.queue.image_capabilities().supports(required)
             })
             .count()
     }
@@ -361,11 +368,12 @@ impl AttachedSinks {
     ) -> usize {
         let mut delivered = 0;
         for sink in &mut self.sinks {
-            if !sink.owes_image_replay || !sink.queue.image_capabilities().supports(required) {
+            if !sink.owes_image_replay || !sink.writer.queue.image_capabilities().supports(required)
+            {
                 continue;
             }
             let queued = match &mut sink.state {
-                SinkState::Live => sink.queue.enqueue_image_replay(records, degraded),
+                SinkState::Live => sink.writer.queue.enqueue_image_replay(records, degraded),
                 SinkState::Buffering(buffered) => buffer_image_replay(buffered, records),
             };
             if queued {
@@ -458,7 +466,9 @@ impl AttachedSinks {
                 && match recipient {
                     RepairTarget::All => true,
                     RepairTarget::Request(writer) => Arc::ptr_eq(writer, &sink.writer),
-                    RepairTarget::Overflow { queue, .. } => Arc::ptr_eq(queue, &sink.queue.0),
+                    RepairTarget::Overflow { queue, .. } => {
+                        Arc::ptr_eq(queue, &sink.writer.queue.0)
+                    }
                 }
             {
                 sink.state = SinkState::Buffering(BufferedFrames::default());
@@ -479,7 +489,7 @@ impl AttachedSinks {
     ) {
         for sink in &mut self.sinks {
             if writers.iter().any(|writer| Arc::ptr_eq(writer, &sink.writer)) {
-                sink.queue.enqueue(replay);
+                sink.writer.queue.enqueue(replay);
                 sink.owes_image_replay |=
                     matches!(recipient, RepairTarget::Overflow { with_images: true, .. });
             }
@@ -507,12 +517,12 @@ fn deliver_frame(sink: &mut AttachedSink, commit: Option<u64>, msg: &ServerMessa
     }
     match &mut sink.state {
         SinkState::Live => {
-            sink.queue.enqueue(msg);
+            sink.writer.queue.enqueue(msg);
         }
         SinkState::Buffering(buffered) => {
             if !buffered.push(commit, msg) {
-                sink.queue.0.failed.notify_one();
-                sink.queue.shutdown();
+                sink.writer.queue.0.failed.notify_one();
+                sink.writer.queue.shutdown();
             }
         }
     }
@@ -530,7 +540,7 @@ fn deliver_session_frame(
     msg: &ServerMessage,
 ) -> bool {
     match &mut sink.state {
-        SinkState::Live => sink.queue.enqueue_session_frame(session_id, msg),
+        SinkState::Live => sink.writer.queue.enqueue_session_frame(session_id, msg),
         SinkState::Buffering(buffered) => {
             buffered.push(None, msg);
             // An overflowed attach buffer is resynced by `finish_attach`, and
@@ -1237,7 +1247,7 @@ pub(super) async fn shutdown_output_queue(
 
 #[cfg(test)]
 mod tests {
-    use super::super::tests::{live_session_with_sink, pty_frame, test_writer};
+    use super::super::tests::{live_session_with_sink, pty_frame};
     use super::super::{send_image_replay, send_to_client};
     use super::*;
     use scribe_common::framing::{MAX_MESSAGE_SIZE, read_message};
@@ -1317,8 +1327,7 @@ mod tests {
         let client_writer = Arc::new(std::sync::Mutex::new(AttachedSinks {
             sinks: vec![AttachedSink {
                 admitted: true,
-                writer: test_writer(),
-                queue: queue.clone(),
+                writer: Arc::new(ClientSink::new(queue.clone())),
                 state: SinkState::Live,
                 replayed_through: 0,
                 owes_image_replay: true,
@@ -1528,7 +1537,7 @@ mod tests {
         };
         let other = bare_output_sink();
         let peer = Arc::new(ClientSink::new(other.clone()));
-        lock_sinks(&sinks).begin_attach(&peer, other.clone(), true);
+        lock_sinks(&sinks).begin_attach(&peer, true);
         lock_sinks(&sinks).finish_attach(&peer, 0, id);
         queue.mark_dirty(id);
         let (server, mut client) = tokio::io::duplex(4096);
@@ -1566,25 +1575,36 @@ mod tests {
         queue.0.lock().frames.len()
     }
 
+    /// A table that outlives a connection names it by its key, so a key must
+    /// not come round again the way the address of a freed `Arc` does.
+    #[test]
+    fn a_dropped_connections_key_is_not_given_to_the_next() {
+        let (first, _first_queue) = bare_connection();
+        let key = first.key();
+        drop(first);
+        let (second, _second_queue) = bare_connection();
+        assert_ne!(second.key(), key);
+    }
+
     /// A sink takes output from the moment it is installed, but its connection
     /// is attached, and so may address the session, only once the attach that
     /// installed it has completed and been admitted.
     #[test]
     fn a_connection_is_attached_only_once_its_attach_is_admitted() {
         let id = SessionId::new();
-        let (writer, queue) = bare_connection();
+        let (writer, _queue) = bare_connection();
         let mut sinks = AttachedSinks::default();
 
-        sinks.begin_attach(&writer, queue.clone(), false);
+        sinks.begin_attach(&writer, false);
         assert!(sinks.contains(&writer) && !sinks.is_attached(&writer), "still buffering");
         sinks.finish_attach(&writer, 0, id);
         assert!(!sinks.is_attached(&writer), "a flushed replay is not yet an attachment");
         assert!(sinks.admit(&writer));
         assert!(sinks.is_attached(&writer));
 
-        let (creator, creator_queue) = bare_connection();
+        let (creator, _creator_queue) = bare_connection();
         let mut created = AttachedSinks::default();
-        created.set_sole(Arc::clone(&creator), creator_queue);
+        created.set_sole(Arc::clone(&creator));
         assert!(!created.is_attached(&creator), "a created session's sink is admitted by create");
         assert!(created.admit(&creator) && created.is_attached(&creator));
     }
@@ -1594,13 +1614,13 @@ mod tests {
     /// it queued before re-attaching is not refused in the middle.
     #[test]
     fn a_reattach_keeps_its_connection_attached_while_the_sink_is_replaced() {
-        let (writer, queue) = bare_connection();
+        let (writer, _queue) = bare_connection();
         let mut sinks = AttachedSinks::default();
-        sinks.begin_attach(&writer, queue.clone(), true);
+        sinks.begin_attach(&writer, true);
         sinks.admit(&writer);
 
         for additive in [true, false] {
-            sinks.begin_attach(&writer, queue.clone(), additive);
+            sinks.begin_attach(&writer, additive);
             assert!(sinks.is_attached(&writer), "additive={additive}");
         }
     }
@@ -1610,13 +1630,13 @@ mod tests {
     /// remembers can name the session, and a late `admit` finds no sink.
     #[test]
     fn an_exclusive_attach_ends_the_displaced_connections_attachment() {
-        let (displaced, displaced_queue) = bare_connection();
-        let (controller, controller_queue) = bare_connection();
+        let (displaced, _displaced_queue) = bare_connection();
+        let (controller, _controller_queue) = bare_connection();
         let mut sinks = AttachedSinks::default();
-        sinks.begin_attach(&displaced, displaced_queue, false);
+        sinks.begin_attach(&displaced, false);
         sinks.admit(&displaced);
 
-        sinks.begin_attach(&controller, controller_queue, false);
+        sinks.begin_attach(&controller, false);
 
         assert!(!sinks.is_attached(&displaced));
         assert!(!sinks.admit(&displaced), "a replaced sink cannot be admitted afterwards");
@@ -1628,13 +1648,13 @@ mod tests {
     /// ends only the leaving connection's attachment.
     #[test]
     fn a_shared_join_and_a_detach_touch_only_their_own_connection() {
-        let (host, host_queue) = bare_connection();
-        let (guest, guest_queue) = bare_connection();
+        let (host, _host_queue) = bare_connection();
+        let (guest, _guest_queue) = bare_connection();
         let mut sinks = AttachedSinks::default();
-        sinks.begin_attach(&host, host_queue, true);
+        sinks.begin_attach(&host, true);
         sinks.admit(&host);
 
-        sinks.begin_attach(&guest, guest_queue, true);
+        sinks.begin_attach(&guest, true);
         assert!(sinks.is_attached(&host) && !sinks.is_attached(&guest));
         sinks.admit(&guest);
         assert!(sinks.is_attached(&guest));
@@ -1652,8 +1672,8 @@ mod tests {
         let (closer, closer_queue) = bare_connection();
         let (viewer, viewer_queue) = bare_connection();
         let mut sinks = AttachedSinks::default();
-        for (writer, queue) in [(&closer, &closer_queue), (&viewer, &viewer_queue)] {
-            sinks.begin_attach(writer, queue.clone(), true);
+        for writer in [&closer, &viewer] {
+            sinks.begin_attach(writer, true);
             sinks.finish_attach(writer, 0, id);
             sinks.admit(writer);
         }

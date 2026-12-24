@@ -443,8 +443,10 @@ pub struct Participant {
     pub transport: ParticipantTransport,
     /// A participant can display several differently sized panes in one window.
     viewports: HashMap<SessionId, TerminalSize>,
-    /// Dormant tabs can publish directory metadata once Welcome has been queued.
-    cwd_queue: Option<OutputSink>,
+    /// Set once `Welcome` has been queued. Directory metadata of tabs this
+    /// connection is not attached to is sent only after that, so nothing
+    /// reaches a client ahead of its handshake reply.
+    welcomed: bool,
     /// Installed after Welcome only for a client advertising `ci_run_bar`.
     ci: Option<ci_replay::CiSubscription>,
 }
@@ -462,7 +464,7 @@ impl Participant {
             identity,
             transport,
             viewports: HashMap::new(),
-            cwd_queue: None,
+            welcomed: false,
             ci: None,
             session_controls: SessionControlSupport::Unsupported,
         }
@@ -1558,7 +1560,7 @@ impl AttachAuthority {
         if !self.permits(&shares, &workspaces, session_id, writer) {
             return false;
         }
-        lock_sinks(client_writer).begin_attach(writer, writer.queue(), additive);
+        lock_sinks(client_writer).begin_attach(writer, additive);
         true
     }
 
@@ -4968,8 +4970,7 @@ async fn handle_client_hello(
                 (beads_detail, beads_write, beads_detail),
                 (writer.caps().has(Cap::AgentApi), welcome_notice(server, claim.controller)),
             );
-            let queue = writer.queue();
-            queue.enqueue(&welcome);
+            writer.send(&welcome);
             if let Some(participant) = server
                 .window_shares
                 .write()
@@ -4977,7 +4978,7 @@ async fn handle_client_hello(
                 .get_mut(&window_id)
                 .and_then(|share| share.participant_for_writer_mut(writer))
             {
-                participant.cwd_queue = Some(queue);
+                participant.welcomed = true;
             }
             if writer.caps().has(Cap::CiRunBar) {
                 ci_replay::attach(server, window_id, writer).await;
@@ -5046,7 +5047,7 @@ async fn handle_legacy_client(
     // holds a single local participant with gating off — byte-identical to the
     // pre-015 `connected_clients` + `window_controllers` inserts.
     let mut participant = Participant::local(writer);
-    participant.cwd_queue = Some(writer.queue());
+    participant.welcomed = true;
     server
         .window_shares
         .write()
@@ -8605,8 +8606,7 @@ pub async fn inject_recovered_replay(
 fn initial_client_writer(writer: Option<&SharedWriter>) -> ClientWriter {
     let mut sinks = AttachedSinks::default();
     if let Some(writer) = writer {
-        let queue = writer.queue();
-        sinks.set_sole(Arc::clone(writer), queue);
+        sinks.set_sole(Arc::clone(writer));
     }
     Arc::new(std::sync::Mutex::new(sinks))
 }
@@ -11988,7 +11988,7 @@ fn try_send_message(writer: &SharedWriter, msg: &ServerMessage) -> bool {
 }
 
 fn action_client_key(writer: &SharedWriter) -> usize {
-    Arc::as_ptr(writer).cast::<()>() as usize
+    writer.key()
 }
 
 /// Fan a `ServerMessage` out to every sink attached to a session (feature 015 T007,
@@ -12063,8 +12063,7 @@ pub async fn begin_sink_attach(
     writer: &SharedWriter,
     additive: bool,
 ) {
-    let queue = writer.queue();
-    lock_sinks(client_writer).begin_attach(writer, queue, additive);
+    lock_sinks(client_writer).begin_attach(writer, additive);
 }
 
 /// Release a buffering sink once its replay is on the wire (see
@@ -15164,13 +15163,12 @@ async fn publish_cwd_report(
         let participants =
             window.and_then(|id| shares.get(&id)).into_iter().flat_map(|s| s.participants.values());
         for participant in participants {
-            let Some(queue) = &participant.cwd_queue else { continue };
-            if sinks.contains(&participant.writer) {
+            if !participant.welcomed || sinks.contains(&participant.writer) {
                 continue;
             }
-            queue.enqueue(&message);
+            participant.writer.send(&message);
             if let Some(name) = &named {
-                queue.enqueue(name);
+                participant.writer.send(name);
             }
         }
         named.and(window)
@@ -18445,10 +18443,9 @@ mod tests {
         let (_server_read, server_write) = tokio::io::split(server);
         let (client_read, _client_write) = tokio::io::split(client);
         let writer = test_shared_writer(server_write);
-        let queue = writer.queue();
 
         let mut sinks = AttachedSinks::default();
-        sinks.begin_attach(&writer, queue, false);
+        sinks.begin_attach(&writer, false);
         for (commit, msg) in emitted {
             sinks.fan_out(*commit, msg);
         }
@@ -18561,10 +18558,9 @@ mod tests {
         let (_server_read, server_write) = tokio::io::split(server);
         let (mut client_read, _client_write) = tokio::io::split(client);
         let writer = test_shared_writer(server_write);
-        let queue = writer.queue();
 
         let mut sinks = AttachedSinks::default();
-        sinks.begin_attach(&writer, queue, false);
+        sinks.begin_attach(&writer, false);
         sinks.finish_attach(&writer, 0, session_id);
         let client_writer: ClientWriter = Arc::new(std::sync::Mutex::new(sinks));
 
@@ -18725,7 +18721,7 @@ mod tests {
     /// sink, live, with the attachment admitted.
     pub(super) fn attach_sole_sink(session: &LiveSession, writer: &SharedWriter) {
         let mut sinks = lock_sinks(&session.handles.client_writer);
-        sinks.set_sole(Arc::clone(writer), writer.queue());
+        sinks.set_sole(Arc::clone(writer));
         sinks.admit(writer);
     }
 
@@ -18747,7 +18743,7 @@ mod tests {
     ) {
         let sessions = live_sessions.read().await;
         let mut sinks = lock_sinks(&sessions[&session_id].handles.client_writer);
-        sinks.begin_attach(writer, writer.queue(), true);
+        sinks.begin_attach(writer, true);
         sinks.finish_attach(writer, 0, session_id);
         sinks.admit(writer);
     }
@@ -20606,7 +20602,7 @@ mod tests {
         {
             let sessions = fixture.server.live_sessions.read().await;
             let session = sessions.get(&fixture.left_session).expect("live session");
-            lock_sinks(&session.handles.client_writer).set_sole(Arc::clone(&guest), guest.queue());
+            lock_sinks(&session.handles.client_writer).set_sole(Arc::clone(&guest));
         }
         assert!(has_sink(&fixture.server, fixture.left_session, &guest).await);
         assert!(
@@ -21211,15 +21207,13 @@ mod tests {
         let (other, mut bystander) = ci_test_writer();
         let (joining, mut before_welcome) = ci_test_writer();
         let mut viewer_participant = Participant::local(&viewer);
-        viewer_participant.cwd_queue = Some(viewer.queue());
+        viewer_participant.welcomed = true;
         let mut other_participant = Participant::local(&other);
-        other_participant.cwd_queue = Some(other.queue());
-        let owner_queue = fixture.writer.queue();
+        other_participant.welcomed = true;
         {
             let mut shares = server.window_shares.write().await;
             let share = shares.get_mut(&fixture.source_window).unwrap();
-            share.participant_for_writer_mut(&fixture.writer).unwrap().cwd_queue =
-                Some(owner_queue);
+            share.participant_for_writer_mut(&fixture.writer).unwrap().welcomed = true;
             share.add_participant(viewer_participant);
             share.add_participant(Participant::local(&joining));
             shares.insert(WindowId::new(), WindowShare::new_single_controller(other_participant));
@@ -21605,11 +21599,10 @@ mod tests {
             share.add_participant(viewer);
         }
         drop(shares);
-        let queue = writer.queue();
         let live = fixture.server.live_sessions.read().await;
         for session_id in [fixture.left_session, fixture.right_session] {
             let mut sinks = lock_sinks(&live[&session_id].handles.client_writer);
-            sinks.begin_attach(&writer, queue.clone(), true);
+            sinks.begin_attach(&writer, true);
             sinks.finish_attach(&writer, 0, session_id);
             sinks.admit(&writer);
         }
@@ -22139,7 +22132,7 @@ mod tests {
             .unwrap();
         {
             let mut sinks = lock_sinks(&live[&session].handles.client_writer);
-            sinks.begin_attach(&outsider, outsider.queue(), true);
+            sinks.begin_attach(&outsider, true);
             sinks.finish_attach(&outsider, 0, session);
         }
         let mut pacer = lock_resize_pacer(&live[&session].resize_pacer);
@@ -22600,11 +22593,10 @@ mod tests {
             share.mode = scribe_config::SharingMode::FreeForAll;
             share.control = ControlState::FreeForAll;
         }
-        let queue = writer.queue();
         let live = fixture.server.live_sessions.read().await;
         for &session_id in session_ids {
             let mut sinks = lock_sinks(&live[&session_id].handles.client_writer);
-            sinks.begin_attach(&writer, queue.clone(), true);
+            sinks.begin_attach(&writer, true);
             sinks.finish_attach(&writer, 0, session_id);
             sinks.admit(&writer);
         }

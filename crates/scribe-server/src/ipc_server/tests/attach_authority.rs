@@ -162,7 +162,7 @@ async fn a_creator_that_lost_its_window_is_not_left_attached_to_what_it_created(
     {
         let sessions = fixture.server.live_sessions.read().await;
         let mut sinks = lock_sinks(&sessions[&id].handles.client_writer);
-        sinks.set_sole(Arc::clone(&creator), creator.queue());
+        sinks.set_sole(Arc::clone(&creator));
     }
     // Not in the window's share: displaced, or removed from it, mid-create.
     let context = ClientDispatchContext {
