@@ -8002,6 +8002,12 @@ The litter is a status line, an open menu with filter, highlight and preview, an
 
 With the preset menu open and a preset previewed under the pointer, Escape closes the menu and drops the preview and the keyboard highlight. Before the fix the preview stayed painted over the page.
 
+### A choice menu closes as a whole
+
+Closing the open choice menu leaves nothing of it: no open key, highlight, filter text, composition or hovered preview.
+
+Successive Escape presses against a menu with filter text unwind one layer each: the filter text and its composition, then the whole menu with its preview and highlight, then the page search behind it, then nothing.
+
 ### Text inputs keep their parts together
 
 A settings text input's text, in-flight composition and rejection are one value, so replacing the text cannot leave a composition range or an error that belonged to the old text.

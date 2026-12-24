@@ -106,9 +106,11 @@ use crate::settings::smart_selection_editor::{
 use crate::settings::values::{current_value, keybinding_combos};
 use crate::tab_bar::srgba;
 
+mod choice_menu;
 mod input_field;
 mod server_actions;
 
+use choice_menu::ChoiceMenu;
 use input_field::InputField;
 use server_actions::{
     ActionsInFlight, CHECK_FOR_UPDATES_ACTION, SERVER_ACTION_TIMEOUT, ServerAction, TrustMutation,
@@ -322,11 +324,6 @@ pub struct SettingsWindow {
     config: ScribeConfig,
     theme: Theme,
     theme_presets: Vec<PresetEntry>,
-    /// The theme under the pointer in the preset menu. While it is set the
-    /// palette grid and the terminal preview render *it* rather than the saved
-    /// theme, so a preset is judged before it is committed. Cleared when the
-    /// pointer leaves the row or the menu closes; it never touches config.
-    preview_theme: Option<Theme>,
     /// Where this window was computed to open, re-asserted once from the first
     /// frame. A window manager may ignore a move issued before the window is
     /// mapped, so the anchor is applied again once it exists.
@@ -356,8 +353,9 @@ pub struct SettingsWindow {
     focus_handle: FocusHandle,
     search_handle: FocusHandle,
     search_query: String,
-    /// The theme menu's filter. It never shows a rejection.
-    choice_filter: InputField,
+    /// The one choice dropdown that can be open, with its filter, highlight,
+    /// scroll position and hovered preview.
+    choice_menu: ChoiceMenu,
     /// The Workspaces page's path field.
     workspace_root: InputField,
     /// The one inline text editor, shared by text, color, and numeric controls:
@@ -394,22 +392,12 @@ pub struct SettingsWindow {
     /// frames so the scroller can report how far its content overflows and so a
     /// page switch can rewind it to the top.
     scroll_handle: ScrollHandle,
-    /// Config key of the choice control whose dropdown is currently open, or
-    /// `None` when no menu is showing. At most one menu is open at a time.
-    open_choice: Option<String>,
-    /// Token of the open menu row moved by Up/Down. This stays separate from
-    /// the applied value so keyboard browsing never previews or commits early.
-    choice_highlight: Option<String>,
     /// Closed `theme.preset` cycling paints this value before it reaches disk.
     pending_theme_preset: Option<String>,
     /// Bumped by every step, flush, or discard so a stale timer cannot apply.
     theme_preset_generation: u64,
     /// Dropping a superseded task cancels its timer, matching the find overlay.
     theme_preset_task: Option<gpui::Task<()>>,
-    /// Scroll position of that dropdown. Shared because only one is ever open,
-    /// and rewound on open so the live value is on screen even in the ~190-entry
-    /// theme preset list.
-    choice_scroll: ScrollHandle,
     /// Config key of the color selector whose anchored palette is open.
     open_color: Option<String>,
     /// Hue shown by the custom saturation/brightness palette.
@@ -995,7 +983,6 @@ impl SettingsWindow {
             config,
             theme,
             theme_presets,
-            preview_theme: None,
             pending_position: None,
             colors,
             page: SettingsPage::Appearance,
@@ -1012,7 +999,7 @@ impl SettingsWindow {
             focus_handle: cx.focus_handle(),
             search_handle: cx.focus_handle().tab_index(0),
             search_query: String::new(),
-            choice_filter: InputField::new(cx.focus_handle()),
+            choice_menu: ChoiceMenu::new(cx.focus_handle()),
             workspace_root: InputField::new(cx.focus_handle().tab_index(0)),
             edit: InputField::new(edit_handle),
             _edit_blur: edit_blur,
@@ -1027,12 +1014,9 @@ impl SettingsWindow {
             resize_edge: None,
             should_move: false,
             scroll_handle: ScrollHandle::new(),
-            open_choice: None,
-            choice_highlight: None,
             pending_theme_preset: None,
             theme_preset_generation: 0,
             theme_preset_task: None,
-            choice_scroll: ScrollHandle::new(),
             open_color: None,
             color_hue: 0.0,
             content_scrollbar: ScrollbarState::new(),
@@ -2116,7 +2100,7 @@ impl SettingsWindow {
         match target {
             NativeInputTarget::WorkspaceRoot => &self.workspace_root,
             NativeInputTarget::Inline => &self.edit,
-            NativeInputTarget::ChoiceFilter => &self.choice_filter,
+            NativeInputTarget::ChoiceFilter => self.choice_menu.filter(),
         }
     }
 
@@ -2124,7 +2108,7 @@ impl SettingsWindow {
         match target {
             NativeInputTarget::WorkspaceRoot => &mut self.workspace_root,
             NativeInputTarget::Inline => &mut self.edit,
-            NativeInputTarget::ChoiceFilter => &mut self.choice_filter,
+            NativeInputTarget::ChoiceFilter => self.choice_menu.filter_mut(),
         }
     }
 
@@ -2184,7 +2168,7 @@ impl SettingsWindow {
 
     fn cancel_native_input(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.active_input == Some(NativeInputTarget::ChoiceFilter) {
-            let closed = self.choice_filter.text().is_empty();
+            let closed = self.choice_menu.filter().text().is_empty();
             self.dismiss_transient_state(cx);
             if closed {
                 window.focus(&self.focus_handle, cx);
@@ -2381,9 +2365,9 @@ impl SettingsWindow {
         // An open choice owns navigation before either its filter input or the
         // page traversal can see it. Printable filter text still propagates to
         // GPUI's native input path.
-        if self.open_choice.is_some() {
+        if self.choice_menu.is_open() {
             let handled = self.handle_open_choice_key(event, window, cx)
-                || (self.choice_filter.is_focused(window)
+                || (self.choice_menu.filter().is_focused(window)
                     && self.handle_native_input_key(event, window, cx));
             if handled {
                 cx.stop_propagation();
@@ -2392,7 +2376,7 @@ impl SettingsWindow {
         }
         if (self.workspace_root.is_focused(window)
             || self.edit.is_focused(window)
-            || self.choice_filter.is_focused(window))
+            || self.choice_menu.filter().is_focused(window))
             && self.handle_native_input_key(event, window, cx)
         {
             cx.stop_propagation();
@@ -2456,18 +2440,10 @@ impl SettingsWindow {
         if self.close_color_picker(cx) {
             return true;
         }
-        match dismiss_choice_or_search(
-            self.choice_filter.editing().0,
-            &mut self.open_choice,
-            &mut self.search_query,
-        ) {
-            Some(DismissedTransient::ChoiceFilter) => {
-                self.choice_filter.clear_composition();
-                self.align_choice_highlight();
-            }
-            // The same close every other path uses. Escape used to take only
-            // the open key, which left the hovered preset's preview painted
-            // over the page after the menu that owned it was gone.
+        match self.choice_menu.dismiss(&mut self.search_query) {
+            Some(DismissedTransient::ChoiceFilter) => self.align_choice_highlight(),
+            // The menu has closed whole. What is left is the window's side of
+            // the close: the filter is no longer the active input.
             Some(DismissedTransient::ChoiceMenu) => {
                 self.clear_choice_menu_state();
             }
@@ -4267,7 +4243,7 @@ impl SettingsWindow {
         // A hovered preset repaints the grid without touching config, so the
         // cell reads its colour from the previewed theme's own slot rather than
         // from the value the file still holds.
-        let previewed = self.preview_theme.as_ref().and_then(|theme| {
+        let previewed = self.choice_menu.preview().and_then(|theme| {
             ansi_slot(&control.key).and_then(|slot| theme.ansi_colors.get(slot).copied())
         });
         let swatch = previewed
@@ -4339,7 +4315,7 @@ impl SettingsWindow {
     /// The theme the colour surfaces paint from: the hovered preset while the
     /// preset menu is being browsed, the saved theme otherwise.
     fn displayed_theme(&self) -> &Theme {
-        self.preview_theme.as_ref().unwrap_or(&self.theme)
+        self.choice_menu.preview().unwrap_or(&self.theme)
     }
 
     /// A live sample of the palette being edited, so a change is judged against
@@ -6455,7 +6431,7 @@ impl SettingsWindow {
         let declared = options.to_vec();
         let pointer_target = SettingsFocusTarget::Control(control.clone());
         let close_target = pointer_target.clone();
-        let open = self.open_choice.as_deref() == Some(control.key.as_str());
+        let open = self.choice_menu.is_open_for(&control.key);
         let button = div()
             .id(("choice", key_hash(&control.key)))
             .focusable()
@@ -6528,18 +6504,18 @@ impl SettingsWindow {
     /// is its own — otherwise the row being left erases the preview its
     /// neighbour has just set and the page snaps back mid-browse.
     fn hover_preview(&mut self, preset: &Theme, entered: bool, cx: &mut Context<Self>) {
-        let showing = theme_identity(self.preview_theme.as_ref());
+        let showing = theme_identity(self.choice_menu.preview());
         let mine = theme_identity(Some(preset));
         if entered {
             if showing == mine {
                 return;
             }
-            self.preview_theme = Some(preset.clone());
+            self.choice_menu.set_preview(Some(preset.clone()));
         } else {
             if showing != mine {
                 return;
             }
-            self.preview_theme = None;
+            self.choice_menu.set_preview(None);
         }
         cx.notify();
     }
@@ -6552,8 +6528,10 @@ impl SettingsWindow {
     ) -> (Vec<gpui::AnyElement>, bool) {
         let token = self.control_value(&control.key).as_str().unwrap_or("").to_owned();
         let theme_menu = control.key == "theme.preset";
-        let filtered =
-            filter_choice_options(options, if theme_menu { self.choice_filter.text() } else { "" });
+        let filtered = filter_choice_options(
+            options,
+            if theme_menu { self.choice_menu.filter().text() } else { "" },
+        );
         let filtered_count = filtered.len();
         let rows = filtered
             .into_iter()
@@ -6584,7 +6562,7 @@ impl SettingsWindow {
         let &ChoiceRow { control, option, label, token, index, count, theme_menu } = spec;
         let colors = self.colors;
         let selected = option == token;
-        let highlighted = self.choice_highlight.as_deref() == Some(option.as_str());
+        let highlighted = self.choice_menu.highlight() == Some(option.as_str());
         let (commit_key, commit_value) = (control.key.clone(), option.clone());
         let preview =
             theme_preset_preview(&self.config, &control.key, token, option, &self.theme_presets)
@@ -6680,7 +6658,7 @@ impl SettingsWindow {
                 this.close_choice_menu(ctx);
                 choice_window.focus(&this.focus_handle, ctx);
             }))
-            .when(theme_menu, |menu| menu.track_focus(self.choice_filter.handle()))
+            .when(theme_menu, |menu| menu.track_focus(self.choice_menu.filter().handle()))
             .w(px(if theme_menu { THEME_MENU_WIDTH } else { CHOICE_WIDTH }))
             .mt(px(34.0))
             .max_h(px(CHOICE_MENU_MAX_HEIGHT))
@@ -6698,7 +6676,7 @@ impl SettingsWindow {
                     .flex_1()
                     .min_h(px(0.0))
                     .overflow_y_scroll()
-                    .track_scroll(&self.choice_scroll)
+                    .track_scroll(self.choice_menu.scroll())
                     .py(px(4.0))
                     .flex()
                     .flex_col()
@@ -6707,7 +6685,10 @@ impl SettingsWindow {
             )
         } else {
             // Preserve the direct-child scroller used by compact choice menus.
-            menu.overflow_y_scroll().track_scroll(&self.choice_scroll).py(px(4.0)).children(rows)
+            menu.overflow_y_scroll()
+                .track_scroll(self.choice_menu.scroll())
+                .py(px(4.0))
+                .children(rows)
         };
         gpui::deferred(gpui::anchored().snap_to_window_with_margin(px(12.0)).child(menu))
             .with_priority(1)
@@ -6716,11 +6697,11 @@ impl SettingsWindow {
 
     fn render_choice_filter(&self, window: &Window, cx: &mut Context<Self>) -> gpui::AnyElement {
         let colors = self.colors;
-        let focus = self.choice_filter.handle().clone();
+        let focus = self.choice_menu.filter().handle().clone();
         let input_focus = focus.clone();
         let settings_entity = cx.entity();
         let focused = focus.is_focused(window);
-        let value = self.choice_filter.text().to_owned();
+        let value = self.choice_menu.filter().text().to_owned();
         div()
             .px(px(4.0))
             .pt(px(4.0))
@@ -6789,18 +6770,18 @@ impl SettingsWindow {
             }
             self.clear_inline_edit();
         }
-        if self.open_choice.as_deref() == Some(key) {
+        if self.choice_menu.is_open_for(key) {
             self.clear_choice_menu_state();
             window.focus(&self.focus_handle, cx);
         } else {
             self.open_color = None;
             self.clear_choice_menu_state();
-            self.open_choice = Some(key.to_owned());
+            self.choice_menu.open(key);
             self.align_choice_scroll(key, options);
             if key == "theme.preset" {
                 self.active_input = Some(NativeInputTarget::ChoiceFilter);
                 self.input_selection = NativeInputSelection::Caret;
-                window.focus(self.choice_filter.handle(), cx);
+                window.focus(self.choice_menu.filter().handle(), cx);
             }
         }
         cx.notify();
@@ -6814,12 +6795,12 @@ impl SettingsWindow {
         let value = self.control_value(key);
         let token = value.as_str().unwrap_or("");
         let index = options.iter().position(|(candidate, _)| candidate == token).unwrap_or(0);
-        self.choice_highlight = options.get(index).map(|(candidate, _)| candidate.clone());
-        self.choice_scroll.set_offset(point(px(0.0), choice_scroll_offset(index)));
+        self.choice_menu.set_highlight(options.get(index).map(|(candidate, _)| candidate.clone()));
+        self.choice_menu.scroll_to(choice_scroll_offset(index));
     }
 
     fn open_choice_control(&self) -> Option<Control> {
-        let open_key = self.open_choice.as_deref()?;
+        let open_key = self.choice_menu.open_key()?;
         let SettingsFocusTarget::Control(control) = self.focused_target()? else {
             return None;
         };
@@ -6831,7 +6812,7 @@ impl SettingsWindow {
 
     fn align_choice_highlight(&mut self) {
         let Some(control) = self.open_choice_control() else {
-            self.choice_highlight = None;
+            self.choice_menu.set_highlight(None);
             return;
         };
         let ControlKind::Choice(declared) = &control.kind else {
@@ -6839,16 +6820,17 @@ impl SettingsWindow {
         };
         let selected = self.control_value(&control.key).as_str().unwrap_or("").to_owned();
         let options = self.choice_options(&control.key, declared);
-        let query = if control.key == "theme.preset" { self.choice_filter.text() } else { "" };
+        let query =
+            if control.key == "theme.preset" { self.choice_menu.filter().text() } else { "" };
         let filtered = filter_choice_options(&options, query);
-        let highlighted = self.choice_highlight.as_deref();
+        let highlighted = self.choice_menu.highlight();
         let index = highlighted
             .and_then(|token| filtered.iter().position(|(candidate, _)| candidate == token))
             .or_else(|| filtered.iter().position(|(candidate, _)| candidate == &selected))
             .or((!filtered.is_empty()).then_some(0));
-        self.choice_highlight =
-            index.and_then(|index| filtered.get(index)).map(|row| row.0.clone());
-        self.choice_scroll.set_offset(point(px(0.0), index.map_or(px(0.0), choice_scroll_offset)));
+        let next = index.and_then(|index| filtered.get(index)).map(|row| row.0.clone());
+        self.choice_menu.set_highlight(next);
+        self.choice_menu.scroll_to(index.map_or(px(0.0), choice_scroll_offset));
     }
 
     fn move_choice_menu_highlight(&mut self, direction: isize, cx: &mut Context<Self>) {
@@ -6860,22 +6842,24 @@ impl SettingsWindow {
         };
         let selected = self.control_value(&control.key).as_str().unwrap_or("").to_owned();
         let options = self.choice_options(&control.key, declared);
-        let query = if control.key == "theme.preset" { self.choice_filter.text() } else { "" };
+        let query =
+            if control.key == "theme.preset" { self.choice_menu.filter().text() } else { "" };
         let filtered = filter_choice_options(&options, query);
         let current = self
-            .choice_highlight
-            .as_deref()
+            .choice_menu
+            .highlight()
             .and_then(|token| filtered.iter().position(|(candidate, _)| candidate == token))
             .or_else(|| filtered.iter().position(|(candidate, _)| candidate == &selected));
         let Some(next) = move_choice_highlight(current, filtered.len(), direction) else {
-            self.choice_highlight = None;
+            self.choice_menu.set_highlight(None);
             return;
         };
         let Some((token, _)) = filtered.get(next) else {
             return;
         };
-        self.choice_highlight = Some(token.clone());
-        self.choice_scroll.set_offset(point(px(0.0), choice_scroll_offset(next)));
+        let token = token.clone();
+        self.choice_menu.set_highlight(Some(token));
+        self.choice_menu.scroll_to(choice_scroll_offset(next));
         cx.notify();
     }
 
@@ -6887,11 +6871,12 @@ impl SettingsWindow {
             return;
         };
         let options = self.choice_options(&control.key, declared);
-        let query = if control.key == "theme.preset" { self.choice_filter.text() } else { "" };
+        let query =
+            if control.key == "theme.preset" { self.choice_menu.filter().text() } else { "" };
         let filtered = filter_choice_options(&options, query);
         let Some(token) = self
-            .choice_highlight
-            .as_deref()
+            .choice_menu
+            .highlight()
             .filter(|token| filtered.iter().any(|(candidate, _)| candidate == token))
             .map(str::to_owned)
         else {
@@ -6903,10 +6888,7 @@ impl SettingsWindow {
     }
 
     fn clear_choice_menu_state(&mut self) -> bool {
-        let was_open = self.open_choice.take().is_some();
-        self.preview_theme = None;
-        self.choice_highlight = None;
-        self.choice_filter.clear();
+        let was_open = self.choice_menu.close();
         if self.active_input == Some(NativeInputTarget::ChoiceFilter) {
             self.active_input = None;
             self.input_selection = NativeInputSelection::Caret;
@@ -9293,10 +9275,10 @@ mod tests {
     fn litter_with_transients(settings: &mut super::SettingsWindow) {
         settings.page = SettingsPage::Colors;
         settings.status = Some("left over".to_owned());
-        settings.open_choice = Some("theme.preset".to_owned());
-        settings.choice_highlight = Some("custom".to_owned());
-        settings.choice_filter.set_text("sol");
-        settings.preview_theme = Some(scribe_common::theme::minimal_dark());
+        settings.choice_menu.open("theme.preset");
+        settings.choice_menu.set_highlight(Some("custom".to_owned()));
+        settings.choice_menu.filter_mut().set_text("sol");
+        settings.choice_menu.set_preview(Some(scribe_common::theme::minimal_dark()));
         settings.open_color = Some("theme.cursor".to_owned());
         settings.capture_action = Some("copy".to_owned());
         settings.capture_error = Some("refused".to_owned());
@@ -9309,10 +9291,10 @@ mod tests {
             (
                 settings.page,
                 &settings.status,
-                &settings.open_choice,
-                &settings.choice_highlight,
-                settings.choice_filter.text(),
-                settings.preview_theme.is_some(),
+                settings.choice_menu.open_key(),
+                settings.choice_menu.highlight(),
+                settings.choice_menu.filter().text(),
+                settings.choice_menu.preview().is_some(),
                 &settings.open_color,
                 &settings.capture_action,
                 &settings.capture_error,
@@ -9330,9 +9312,9 @@ mod tests {
             (
                 SettingsPage::Keybindings,
                 None::<String>,
-                None::<String>,
-                None::<String>,
-                String::new(),
+                None::<&str>,
+                None::<&str>,
+                "",
                 false,
                 None::<String>,
                 None::<String>,
@@ -9375,19 +9357,22 @@ mod tests {
                     window,
                     window_cx,
                 );
-                assert_eq!(settings.open_choice.as_deref(), Some("theme.preset"));
+                assert_eq!(settings.choice_menu.open_key(), Some("theme.preset"));
                 // The pointer rests on a preset row: the page previews it.
                 settings.hover_preview(&scribe_common::theme::minimal_dark(), true, window_cx);
-                settings.choice_highlight = Some("custom".to_owned());
-                assert!(settings.preview_theme.is_some());
+                settings.choice_menu.set_highlight(Some("custom".to_owned()));
+                assert!(settings.choice_menu.preview().is_some());
 
                 // Escape with an empty filter closes the menu. The row under
                 // the pointer is removed with it and sends no hover-leave, so
                 // the close itself has to drop the preview.
                 assert!(settings.dismiss_transient_state(window_cx));
-                assert!(settings.open_choice.is_none());
-                assert!(settings.preview_theme.is_none(), "the hovered preset is still previewed");
-                assert!(settings.choice_highlight.is_none());
+                assert!(!settings.choice_menu.is_open());
+                assert!(
+                    settings.choice_menu.preview().is_none(),
+                    "the hovered preset is still previewed"
+                );
+                assert!(settings.choice_menu.highlight().is_none());
                 assert!(settings.active_input.is_none());
             })
             .expect("settings window");
