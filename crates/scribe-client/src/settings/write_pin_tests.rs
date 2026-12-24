@@ -221,9 +221,9 @@ fn keys_without_a_control_still_write_what_they_name() {
 #[test]
 fn out_of_range_writes_land_where_this_table_says() {
     let ceiling = scribe_common::config::CLIPBOARD_MAX_WRITE_BYTES_CEILING;
-    let cases: [(&str, Value, Value); 22] = [
+    let cases: [(&str, Value, Value); 25] = [
         ("appearance.scrollbar_width", json!(100), json!(20)),
-        ("appearance.scrollbar_width", json!(0), json!(2)),
+        ("appearance.scrollbar_width", json!(-4), json!(0)),
         ("appearance.tab_bar_padding", json!(99), json!(20)),
         ("appearance.tab_bar_padding", json!(-3), json!(0)),
         ("appearance.status_bar_height", json!(1), json!(8)),
@@ -242,9 +242,11 @@ fn out_of_range_writes_land_where_this_table_says() {
         ("update.check_interval_hours", json!(1000), json!(168)),
         ("terminal.clipboard.max_write_bytes", json!(ceiling + 1), json!(ceiling)),
         ("ai_states.error.timeout_secs", json!(-5), json!(0)),
-        // Not clamped by the write path today.
         ("appearance.font_size", json!(60), json!(60)),
-        ("terminal.scrollback_lines", json!(5_000_000), json!(5_000_000)),
+        ("appearance.font_size", json!(100), json!(72)),
+        ("appearance.font_size", json!(2), json!(6)),
+        ("appearance.font_weight", json!(5000), json!(900)),
+        ("terminal.scrollback_lines", json!(5_000_000), json!(100_000)),
     ];
     for (key, input, expected) in cases {
         let mut config = ScribeConfig::default();
@@ -255,6 +257,40 @@ fn out_of_range_writes_land_where_this_table_says() {
             same_value(&stored, &expected),
             "{key}: {input} stored as {stored}, not {expected}"
         );
+    }
+}
+
+// @lat: [[test#GPUI Settings Window#Shared numeric ranges#A stepper and its write path share one range]]
+#[test]
+fn every_stepper_writes_inside_the_range_it_shows() {
+    let steppers: Vec<Control> = value_controls()
+        .into_iter()
+        .filter(|control| matches!(control.kind, ControlKind::Stepper { .. }))
+        .collect();
+    assert!(steppers.len() >= 28, "expected every declared stepper, got {}", steppers.len());
+
+    for control in &steppers {
+        let ControlKind::Stepper { min, max, step, .. } = control.kind else { continue };
+        let key = control.key.as_str();
+
+        // Outside the range a write lands on the nearer end, or is refused
+        // outright when the field's type cannot hold the number (a negative
+        // count, a port past 65535). It is never stored as given.
+        for (outside, end) in [(max + step * 10.0, max), (min - step * 10.0, min)] {
+            let mut config = ScribeConfig::default();
+            if apply_config_key(&mut config, key, &number(outside)).is_ok() {
+                let stored = current_value(&config, key);
+                assert!(same_value(&stored, &number(end)), "{key}: {outside} stored as {stored}");
+            }
+        }
+        // And both ends themselves are writable.
+        for end in [min, max] {
+            let mut config = ScribeConfig::default();
+            apply_config_key(&mut config, key, &number(end))
+                .unwrap_or_else(|error| panic!("{key} refused its own bound {end}: {error}"));
+            let stored = current_value(&config, key);
+            assert!(same_value(&stored, &number(end)), "{key}: bound {end} stored as {stored}");
+        }
     }
 }
 

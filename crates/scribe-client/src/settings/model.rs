@@ -7,6 +7,16 @@
 //! exact dotted config key the apply path understands, and the GPUI window
 //! renders them generically.
 
+use scribe_common::config::{
+    AI_STATE_PULSE_MS_SETTINGS_RANGE, AI_STATE_TIMEOUT_SECS_SETTINGS_RANGE, Bound,
+    CLIPBOARD_MAX_WRITE_BYTES_BOUND, FOCUS_BORDER_WIDTH_BOUND, FONT_SIZE_BOUND, FONT_WEIGHT_BOUND,
+    INDICATOR_HEIGHT_BOUND, LINE_PADDING_BOUND, NOTIFICATION_TIMEOUT_SECS_SETTINGS_RANGE,
+    OPACITY_BOUND, PROMPT_BAR_FONT_SIZE_BOUND, REMOTE_PARTICIPANT_LIMIT_SETTINGS_RANGE,
+    REMOTE_PORT_SETTINGS_RANGE, SCROLLBACK_LINES_BOUND, SCROLLBAR_WIDTH_BOUND,
+    STATUS_BAR_HEIGHT_BOUND, TAB_BAR_PADDING_BOUND, TAB_HEIGHT_BOUND,
+    UPDATE_CHECK_INTERVAL_HOURS_SETTINGS_RANGE,
+};
+
 /// The settings pages. `Notifications` keeps its previous discriminant so
 /// removing the standalone Releases page does not renumber existing AccessKit IDs.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -135,9 +145,24 @@ fn toggle(key: &str, label: &str) -> Control {
     Control::new(key, label, ControlKind::Toggle)
 }
 
-fn stepper(key: &str, label: &str, bounds: (f64, f64, f64, u8)) -> Control {
-    let (min, max, step, decimals) = bounds;
+/// A stepper over one of the shared ranges in [`scribe_common::config`], the
+/// same constant the write path clamps with. `step` and `decimals` are how the
+/// control moves and prints; they are not part of the range.
+fn stepper<T: Copy + Into<f64>>(
+    key: &str,
+    label: &str,
+    range: Bound<T>,
+    (step, decimals): (f64, u8),
+) -> Control {
+    let (min, max) = (range.min.into(), range.max.into());
     Control::new(key, label, ControlKind::Stepper { min, max, step, decimals })
+}
+
+/// A `u64` range as the `u32` one a stepper can widen losslessly. Every
+/// `u64` setting with a stepper has a range that fits.
+fn narrow(range: Bound<u64>) -> Bound<u32> {
+    let side = |value: u64| u32::try_from(value).unwrap_or(u32::MAX);
+    Bound::new(side(range.min), side(range.max))
 }
 
 fn choice(key: &str, label: &str, options: Vec<(&'static str, &'static str)>) -> Control {
@@ -255,23 +280,33 @@ pub fn page_controls(page: SettingsPage) -> Vec<Control> {
 fn appearance_controls() -> Vec<Control> {
     vec![
         text("appearance.font_family", "Font family"),
-        stepper("appearance.font_size", "Font size", (6.0, 48.0, 1.0, 0)),
-        stepper("appearance.font_weight", "Font weight", (100.0, 900.0, 100.0, 0)),
-        stepper("appearance.bold_weight", "Bold weight", (100.0, 900.0, 100.0, 0)),
+        stepper("appearance.font_size", "Font size", FONT_SIZE_BOUND, (1.0, 0)),
+        stepper("appearance.font_weight", "Font weight", FONT_WEIGHT_BOUND, (100.0, 0)),
+        stepper("appearance.bold_weight", "Bold weight", FONT_WEIGHT_BOUND, (100.0, 0)),
         toggle("appearance.ligatures", "Ligatures"),
-        stepper("appearance.line_padding", "Line padding", (0.0, 20.0, 1.0, 0)),
+        stepper("appearance.line_padding", "Line padding", LINE_PADDING_BOUND, (1.0, 0)),
         choice(
             "appearance.cursor_shape",
             "Cursor shape",
             vec![("block", "Block"), ("beam", "Beam"), ("underline", "Underline")],
         ),
         toggle("appearance.cursor_blink", "Cursor blink"),
-        stepper("appearance.opacity", "Opacity", (0.0, 1.0, 0.05, 2)),
-        stepper("appearance.scrollbar_width", "Scrollbar width", (2.0, 20.0, 1.0, 0)),
-        stepper("appearance.tab_bar_padding", "Tab bar padding", (0.0, 20.0, 1.0, 0)),
-        stepper("appearance.status_bar_height", "Status bar height", (8.0, 48.0, 1.0, 0)),
-        stepper("appearance.tab_height", "Tab height", (16.0, 60.0, 1.0, 0)),
-        stepper("appearance.focus_border_width", "Focus border width", (1.0, 10.0, 1.0, 0)),
+        stepper("appearance.opacity", "Opacity", OPACITY_BOUND, (0.05, 2)),
+        stepper("appearance.scrollbar_width", "Scrollbar width", SCROLLBAR_WIDTH_BOUND, (1.0, 0)),
+        stepper("appearance.tab_bar_padding", "Tab bar padding", TAB_BAR_PADDING_BOUND, (1.0, 0)),
+        stepper(
+            "appearance.status_bar_height",
+            "Status bar height",
+            STATUS_BAR_HEIGHT_BOUND,
+            (1.0, 0),
+        ),
+        stepper("appearance.tab_height", "Tab height", TAB_HEIGHT_BOUND, (1.0, 0)),
+        stepper(
+            "appearance.focus_border_width",
+            "Focus border width",
+            FOCUS_BORDER_WIDTH_BOUND,
+            (1.0, 0),
+        ),
         color("appearance.focus_border_color", "Focus border color"),
     ]
 }
@@ -306,14 +341,19 @@ fn colors_controls() -> Vec<Control> {
 fn ai_controls() -> Vec<Control> {
     let mut controls = vec![
         toggle("terminal.prompt_bar", "Prompt bar"),
-        stepper("terminal.prompt_bar_font_size", "Prompt bar font size", (8.0, 32.0, 1.0, 0)),
+        stepper(
+            "terminal.prompt_bar_font_size",
+            "Prompt bar font size",
+            PROMPT_BAR_FONT_SIZE_BOUND,
+            (1.0, 0),
+        ),
         choice(
             "terminal.prompt_bar_position",
             "Prompt bar position",
             vec![("top", "Top"), ("bottom", "Bottom")],
         ),
         toggle("terminal.preserve_ai_scrollback", "Preserve AI scrollback"),
-        stepper("terminal.indicator_height", "Indicator height", (1.0, 10.0, 1.0, 0)),
+        stepper("terminal.indicator_height", "Indicator height", INDICATOR_HEIGHT_BOUND, (1.0, 0)),
         toggle("terminal.claude_code_integration", "Claude Code integration"),
         toggle("terminal.codex_code_integration", "Codex integration"),
         toggle("terminal.pi_integration", "Pi integration"),
@@ -332,12 +372,14 @@ fn ai_controls() -> Vec<Control> {
         controls.push(stepper(
             &format!("ai_states.{state}.pulse_ms"),
             &format!("{label}: pulse (ms)"),
-            (0.0, 5000.0, 50.0, 0),
+            AI_STATE_PULSE_MS_SETTINGS_RANGE,
+            (50.0, 0),
         ));
         controls.push(stepper(
             &format!("ai_states.{state}.timeout_secs"),
             &format!("{label}: timeout (s)"),
-            (0.0, 120.0, 1.0, 1),
+            AI_STATE_TIMEOUT_SECS_SETTINGS_RANGE,
+            (1.0, 1),
         ));
     }
     controls
@@ -348,7 +390,8 @@ fn terminal_controls() -> Vec<Control> {
         stepper(
             "terminal.scrollback_lines",
             "Scrollback lines",
-            (0.0, f64::from(scribe_common::config::MAX_SCROLLBACK_LINES), 1000.0, 0),
+            SCROLLBACK_LINES_BOUND,
+            (1000.0, 0),
         ),
         toggle("terminal.copy_on_select", "Copy on select"),
         toggle("terminal.claude_copy_cleanup", "AI copy cleanup"),
@@ -370,7 +413,8 @@ fn terminal_controls() -> Vec<Control> {
         stepper(
             "terminal.clipboard.max_write_bytes",
             "Clipboard max write bytes",
-            (0.0, 536_870_912.0, 1_048_576.0, 0),
+            narrow(CLIPBOARD_MAX_WRITE_BYTES_BOUND),
+            (1_048_576.0, 0),
         ),
         toggle("terminal.clipboard.focus_gate_writes", "Focus-gate clipboard writes"),
         toggle("terminal.status_bar_stats.cpu", "Status bar: CPU"),
@@ -469,7 +513,12 @@ fn agent_api_controls() -> Vec<Control> {
 fn update_controls() -> Vec<Control> {
     vec![
         toggle("update.enabled", "Automatic updates"),
-        stepper("update.check_interval_hours", "Check interval (hours)", (1.0, 168.0, 1.0, 0)),
+        stepper(
+            "update.check_interval_hours",
+            "Check interval (hours)",
+            narrow(UPDATE_CHECK_INTERVAL_HOURS_SETTINGS_RANGE),
+            (1.0, 0),
+        ),
         action("action.check_for_updates", "Check for updates"),
     ]
 }
@@ -491,16 +540,21 @@ fn notification_controls() -> Vec<Control> {
             "Timeout mode",
             vec![("system_default", "System default"), ("custom", "Custom"), ("never", "Never")],
         ),
-        stepper("notifications.timeout_secs", "Timeout (seconds)", (0.0, 120.0, 1.0, 0)),
+        stepper(
+            "notifications.timeout_secs",
+            "Timeout (seconds)",
+            NOTIFICATION_TIMEOUT_SECS_SETTINGS_RANGE,
+            (1.0, 0),
+        ),
     ]
 }
 
 fn remote_controls() -> Vec<Control> {
     vec![
         toggle("remote.enabled", "Tailnet remote control"),
-        stepper("remote.port", "Tailnet port", (1024.0, 65535.0, 1.0, 0)),
+        stepper("remote.port", "Tailnet port", REMOTE_PORT_SETTINGS_RANGE, (1.0, 0)),
         toggle("remote.lan.enabled", "LAN remote control"),
-        stepper("remote.lan.port", "LAN port", (1024.0, 65535.0, 1.0, 0)),
+        stepper("remote.lan.port", "LAN port", REMOTE_PORT_SETTINGS_RANGE, (1.0, 0)),
         choice(
             "remote.sharing_mode",
             "When another device connects",
@@ -514,7 +568,8 @@ fn remote_controls() -> Vec<Control> {
         stepper(
             "remote.participant_limit",
             "Computers per shared window (0 = no limit)",
-            (0.0, 64.0, 1.0, 0),
+            REMOTE_PARTICIPANT_LIMIT_SETTINGS_RANGE,
+            (1.0, 0),
         ),
     ]
 }

@@ -7786,6 +7786,16 @@ All but the last two bars are idle stubs at level zero in the dim label colour, 
 
 The full width leaves the group untouched. Three bars short, CPU and GPU each lose bars while the shorter network graphs keep theirs and nothing drops. Thirty-two bars short every graph sits at the four-bar `MIN_SPARK_WIDTH` floor with every section still present; one pixel past that the GPU chip drops while the surviving graphs stay at the floor. A width that only holds the branch keeps exactly the branch, and zero width empties the group. Every fitted group measures within half a pixel of the width it was given.
 
+## Config bounds
+
+Tests that a config read from a file is inside every enforced bound, and that loading does not narrow what the runtime honours as given.
+
+### A loaded config is inside every bound
+
+A file with every bounded value far above its range loads with each at its maximum, and one with each far below loads at its minimum.
+
+The values the runtime acts on as given come through unchanged: a 60 s pulse, a 9000 s timeout, a year-long update interval, ports 80 and 443, a participant limit of 500. The two runtime floors apply: a 1 s update interval loads as 300 s and a negative state timeout as zero. A default config is unchanged by the clamp, and an unset prompt-bar size stays unset.
+
 ## GPUI Settings Window
 
 Unit tests for the GPUI settings window that replaces the deleted `scribe-settings` GTK/wry app, proving the current page model routes controls correctly and that a second launch hands off focus rather than opening a duplicate. See .
@@ -7966,11 +7976,23 @@ Covered: the update channel, the older spellings of the prompt-bar and AI-state 
 
 #### Out-of-range writes
 
-One table states where an out-of-range value lands for each key the write path bounds, and which keys it stores as given.
+One table states where an out-of-range value lands for each key the write path bounds.
 
 #### Refused writes
 
 An unknown key under each prefix, a value of the wrong shape, and a keybinding action the config has no field for are refused and leave the config byte-identical.
+
+### Shared numeric ranges
+
+A stepper's range and the range its write path clamps to are one constant, and a step never moves a value against the pressed direction.
+
+#### A stepper and its write path share one range
+
+For every declared stepper, a write beyond either end of the range it shows is stored at that end, or refused when the field's type cannot hold the number, and both ends themselves are writable.
+
+#### A step never moves against its direction
+
+Inside the range a press is a clamped step. From a value above the range, `+` leaves it where it is and `−` steps it down; below the range the mirror image holds.
 
 ### Server actions run off the UI thread
 
