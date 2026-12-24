@@ -15430,7 +15430,8 @@ mod tests {
     /// A desktop that lost its window keeps its window id and the sessions it
     /// had attached. Asking about the window, or for a new workspace in it,
     /// is answered only while the sender still belongs to the window: these
-    /// four used to be served to anyone holding the id.
+    /// used to be served to anyone holding the id, a session's screen
+    /// included.
     // @lat: [[test#Test Harness#A Peer Without Its Window]]
     #[tokio::test]
     async fn a_peer_that_lost_its_window_is_told_nothing_about_it() {
@@ -15441,6 +15442,7 @@ mod tests {
             [
                 ClientMessage::ListSessions,
                 ClientMessage::Subscribe { session_ids: vec![session] },
+                ClientMessage::RequestSnapshot { session_id: session },
                 ClientMessage::RequestBeadsBoard {
                     workspace_id: workspace,
                     protocol_version: BEADS_BOARD_PROTOCOL_VERSION,

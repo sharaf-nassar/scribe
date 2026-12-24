@@ -184,9 +184,11 @@ pub(super) fn guard(msg: &ClientMessage) -> Guard {
         // The window's workspaces and layout, a tab mirror of one of its
         // sessions, and the answer to a clipboard prompt one of them raised.
         // Then what describes the window to whoever asks: its session list,
-        // a subscription to its sessions' metadata, a workspace's Beads
-        // board, and a new workspace for it. A desktop that lost its window
-        // drops every reply to these unread, so it loses nothing.
+        // a subscription to its sessions' metadata, a session's screen, a
+        // workspace's Beads board, and a new workspace for it. A desktop that
+        // lost its window drops every reply to these unread, so it loses
+        // nothing. `RequestSnapshot`'s own check is the connection's attached
+        // set, which is exactly what such a peer keeps.
         ClientMessage::CloseWorkspace { .. }
         | ClientMessage::MoveSession { .. }
         | ClientMessage::ReportWorkspaceTree { .. }
@@ -197,6 +199,7 @@ pub(super) fn guard(msg: &ClientMessage) -> Guard {
         | ClientMessage::ClipboardBridgeReadReply { .. }
         | ClientMessage::ListSessions
         | ClientMessage::Subscribe { .. }
+        | ClientMessage::RequestSnapshot { .. }
         | ClientMessage::RequestBeadsBoard { .. }
         | ClientMessage::CreateWorkspace => Guard::PeerMember,
         // `AttachSessions` denies per session, with a reply, in
@@ -208,7 +211,6 @@ pub(super) fn guard(msg: &ClientMessage) -> Guard {
         | ClientMessage::SessionControlDecision { .. }
         | ClientMessage::MirrorStreamAttach { .. }
         | ClientMessage::MirrorFrame { .. }
-        | ClientMessage::RequestSnapshot { .. }
         | ClientMessage::RequestBeadsIssueDetail { .. }
         | ClientMessage::RequestBeadsEpicGraph { .. }
         | ClientMessage::BeadsIssueWrite { .. }
@@ -438,7 +440,7 @@ mod tests {
     ];
 
     /// The frames dispatch checks nothing of: their handlers authorize them.
-    const HANDLER: [&str; 41] = [
+    const HANDLER: [&str; 40] = [
         "ActionCompleted",
         "AddCurrentNetworkTrusted",
         "AgentPromptResponse",
@@ -472,7 +474,6 @@ mod tests {
         "RemoveTrustedNetwork",
         "RequestBeadsEpicGraph",
         "RequestBeadsIssueDetail",
-        "RequestSnapshot",
         "RevokeTrustedDevice",
         "SessionControlDecision",
         "SessionControlsReady",
@@ -483,7 +484,7 @@ mod tests {
     ];
 
     /// The frames a peer may send only while it still belongs to its window.
-    const PEER_MEMBER: [&str; 12] = [
+    const PEER_MEMBER: [&str; 13] = [
         "ClipboardBridgeReadReply",
         "ClipboardPromptResponse",
         "CloseWorkspace",
@@ -495,6 +496,7 @@ mod tests {
         "MoveSession",
         "ReportWorkspaceTree",
         "RequestBeadsBoard",
+        "RequestSnapshot",
         "Subscribe",
     ];
 

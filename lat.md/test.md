@@ -273,7 +273,7 @@ A window that asks for its session list is told which of its sessions an agent i
 
 A remote desktop that no longer belongs to its window is not told about the window and cannot add to it.
 
-`a_peer_that_lost_its_window_is_told_nothing_about_it` in `crates/scribe-server/src/ipc_server.rs` dispatches `ListSessions`, `Subscribe`, `RequestBeadsBoard` and `CreateWorkspace` as a remote connection that holds the window id and a stale attached set but is not in the share, and reads no frame back; the same four from the connection the share names produce the session list, the board and a new workspace. The guard table's pinned name lists in `message_policy.rs` carry the same four in the membership class.
+`a_peer_that_lost_its_window_is_told_nothing_about_it` in `crates/scribe-server/src/ipc_server.rs` dispatches `ListSessions`, `Subscribe`, `RequestSnapshot`, `RequestBeadsBoard` and `CreateWorkspace` as a remote connection that holds the window id and a stale attached set but is not in the share, and reads no frame back; the same five from the connection the share names produce the session list, the board and a new workspace. The guard table's pinned name lists in `message_policy.rs` carry the same five in the membership class.
 
 ## Mobile Connection Trust
 
