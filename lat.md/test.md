@@ -3805,6 +3805,8 @@ A lit-pixel phase runs first and fails separately when the window holds no pane 
 
 A single-line paste carrying an escape byte paints the confirmation and remains absent from the PTY before and after Escape. A plain single line reaches the PTY directly.
 
+The gate only asks about a pane that has not enabled bracketed paste, so the script first runs `cat -v` there. It waits for the client to log that the shared session is in a pane before typing, and requires the shell's echo of the command before going on: typed earlier the keys were lost, the shell kept bracketed paste on, and the paste going through as designed was reported as a gate failure.
+
 ### An unparseable config starts the client fail-closed
 
 `tests/e2e/visual/config-fail-closed.sh` appends invalid TOML to the config, whose intent was `paste_confirmation = false`, and drives the real client.
