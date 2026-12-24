@@ -8,6 +8,7 @@ mod output;
 mod pty_input;
 mod pty_replies;
 mod remote_policy;
+mod remote_reconcile;
 mod session_access;
 mod session_handles;
 mod session_layout;
@@ -118,6 +119,7 @@ use output::{RepairTarget, keep_batch_cost, shutdown_output_queue};
 use pty_input::{LegacyInputData, LegacyInputHandles};
 use pty_replies::{ClipboardReply, PtyReplies, PtyReply};
 use remote_policy::{RemoteAccess, remote_access};
+use remote_reconcile::{Reconcile, RetryCause, Schedule, Wake};
 use session_handles::SessionHandles;
 
 /// Buffer size for PTY reads. 64 KiB balances throughput and latency.
@@ -1864,8 +1866,8 @@ pub struct RemoteControl {
     /// Feature 014 T021 trusted-networks activation store: the add/remove/list
     /// surface behind the local-only `AddCurrentNetworkTrusted` /
     /// `RemoveTrustedNetwork` / `ListTrustedNetworks` handlers, AND the very same
-    /// store the supervisor's [`apply_lan`](Self::apply_lan) activation gate and
-    /// the network-change watcher read — held here so a live add/remove and the
+    /// store the supervisor's [`apply_lan`](Self::apply_lan) activation gate
+    /// reads — held here so a live add/remove and the
     /// gate observe ONE store, and removing the current network can poke a reload
     /// that takes the LAN transport dormant (FR-018). Shared behind a
     /// `std::sync::Mutex`; the `netdev` read + store I/O runs on the blocking pool.
@@ -1890,7 +1892,63 @@ struct ConnectedDevice {
 
 /// The currently-bound remote listener, owned by the [`remote_supervisor`] task.
 struct RemoteListenerState {
+    transport: Transport,
     running: Option<RunningRemoteListener>,
+    /// Why the last pass left this transport wanted and down. The supervisor
+    /// looks again on a timer, so the reason is logged as a warning once and
+    /// at debug level for as long as it stays the same.
+    waiting_on: Option<RetryCause>,
+}
+
+impl RemoteListenerState {
+    const fn new(transport: Transport) -> Self {
+        Self { transport, running: None, waiting_on: None }
+    }
+
+    /// Whether the listener already serves `port` on exactly `addrs`. Judged
+    /// by the addresses it was asked to bind, not by the ones that bound: a
+    /// listener missing one address must not be torn down and rebound on
+    /// every look at the network.
+    fn serves(&self, port: u16, addrs: &[IpAddr]) -> bool {
+        self.running
+            .as_ref()
+            .is_some_and(|running| running.port == port && addr_set_matches(&running.wanted, addrs))
+    }
+
+    /// Stop counting addresses that failed to bind as asked for, so the next
+    /// pass binds the whole set again. Done on a reload, which has always
+    /// retried a listener that came up short.
+    fn forget_failed_binds(&mut self) {
+        if let Some(running) = &mut self.running {
+            running.wanted.clone_from(&running.addrs);
+        }
+    }
+
+    /// This pass left the transport wanted and down because of `cause`.
+    fn retry(&mut self, cause: RetryCause, detail: &dyn std::fmt::Display) -> Reconcile {
+        let transport = self.transport;
+        if self.waiting_on.replace(cause) == Some(cause) {
+            debug!(?transport, ?cause, "remote access still down: {detail}");
+        } else if cause.waits_for_reload() {
+            warn!(
+                ?transport,
+                ?cause,
+                "remote access enabled but not started: {detail}; trying again at the next \
+                 config change"
+            );
+        } else {
+            warn!(?transport, ?cause, "remote access enabled but not started: {detail}; retrying");
+        }
+        Reconcile::Retry(cause)
+    }
+
+    /// This pass left the transport where the config wants it.
+    fn settled(&mut self, outcome: Reconcile) -> Reconcile {
+        if self.waiting_on.take().is_some() && outcome == Reconcile::Converged {
+            info!(transport = ?self.transport, "remote access started after retrying");
+        }
+        outcome
+    }
 }
 
 /// Feature 015 (D6): the owning machine's sharing settings the claim path reads to
@@ -1913,10 +1971,12 @@ impl Default for SharingSnapshot {
     }
 }
 
-/// One bound listener generation: the port, the tailnet addresses actually
-/// bound, and one accept task per address (aborting them closes the sockets).
+/// One bound listener generation: the port, the addresses it was asked to
+/// bind, the ones actually bound, and one accept task per bound address
+/// (aborting them closes the sockets).
 struct RunningRemoteListener {
     port: u16,
+    wanted: Vec<IpAddr>,
     addrs: Vec<IpAddr>,
     accept_tasks: Vec<tokio::task::JoinHandle<()>>,
 }
@@ -2051,57 +2111,67 @@ impl RemoteControl {
     /// server (research D8). `state` is the supervisor task's own tailnet
     /// listener state (no shared lock). Operates solely on the tailnet transport;
     /// the LAN transport is reconciled independently by
-    /// [`apply_lan`](Self::apply_lan).
+    /// [`apply_lan`](Self::apply_lan). The returned [`Reconcile`] tells the
+    /// supervisor whether to look again.
     async fn apply_tailnet(
         self: &Arc<Self>,
         state: &mut RemoteListenerState,
         cfg: &scribe_config::RemoteConfig,
         runtime: &mut RemoteRuntime,
         sup: RemoteSupervise<'_>,
-    ) {
+    ) -> Reconcile {
         if !cfg.enabled {
             self.disable(Transport::Tailnet, state).await;
-            return;
+            return state.settled(Reconcile::Off);
         }
+        // Enabled: enumerate this machine's tailnet bind addresses.
+        let lookup = crate::tailnet::bind_addresses().await.map_err(|error| error.to_string());
+        self.bind_tailnet(state, TailnetTarget { port: cfg.port, lookup }, runtime, sup).await
+    }
 
-        // Enabled: enumerate this machine's tailnet bind addresses. Any LocalAPI
-        // failure fails closed — there is no wildcard fallback (FR-002).
-        let addrs = match crate::tailnet::bind_addresses().await {
+    /// The enabled half of [`apply_tailnet`](Self::apply_tailnet), given what
+    /// the Tailscale daemon answered. Any lookup failure fails closed — there
+    /// is no wildcard fallback (FR-002).
+    async fn bind_tailnet(
+        self: &Arc<Self>,
+        state: &mut RemoteListenerState,
+        target: TailnetTarget,
+        runtime: &mut RemoteRuntime,
+        sup: RemoteSupervise<'_>,
+    ) -> Reconcile {
+        let TailnetTarget { port, lookup } = target;
+        let addrs = match lookup {
+            Ok(addrs) if addrs.is_empty() => {
+                self.stop(Transport::Tailnet, state).await;
+                return state
+                    .retry(RetryCause::NoTailnetAddress, &"no tailnet addresses are available");
+            }
             Ok(addrs) => addrs,
-            Err(e) => {
-                warn!(
-                    "remote access enabled but tailnet address lookup failed ({e}); listener not started"
-                );
-                self.stop(Transport::Tailnet, state);
-                return;
+            Err(error) => {
+                self.stop(Transport::Tailnet, state).await;
+                let detail = format!("tailnet address lookup failed ({error})");
+                return state.retry(RetryCause::TailnetLookup, &detail);
             }
         };
-        if addrs.is_empty() {
-            warn!(
-                "remote access enabled but no tailnet addresses are available; listener not started"
-            );
-            self.stop(Transport::Tailnet, state);
-            return;
-        }
 
         let Some(identity) = runtime.identity().await else {
-            self.stop(Transport::Tailnet, state);
-            return;
+            self.stop(Transport::Tailnet, state).await;
+            return state.retry(RetryCause::Identity, &IDENTITY_UNAVAILABLE);
         };
 
         // No-op when already bound to the same port + address set.
-        if let Some(running) = &state.running
-            && running.port == cfg.port
-            && addr_set_matches(&running.addrs, &addrs)
-        {
-            return;
+        if state.serves(port, &addrs) {
+            return state.settled(Reconcile::Converged);
         }
 
         // First start, or a port/address change: tear the old listener down and
         // rebind fresh.
-        self.stop(Transport::Tailnet, state);
+        self.stop(Transport::Tailnet, state).await;
         let accept = self.accept_context(Transport::Tailnet, &identity, sup);
-        self.start(state, RemoteBind { port: cfg.port, addrs }, accept).await;
+        match self.start(state, RemoteBind { port, addrs }, accept).await {
+            Ok(_bound) => state.settled(Reconcile::Converged),
+            Err(detail) => state.retry(RetryCause::Bind, &detail),
+        }
     }
 
     /// Reconcile the LAN transport with the `[remote.lan]` config (feature 014
@@ -2111,21 +2181,22 @@ impl RemoteControl {
     /// `remote.lan.port` and advertises over mDNS, and when dormant (disabled,
     /// untrusted network, or an unidentifiable/keyring-less state) it tears the
     /// listener down and sends the mDNS goodbye. Started/stopped/rebound live off
-    /// this path — driven by BOTH the `ConfigReloaded` reload and the network-change
-    /// watcher poke (both funnel through [`request_reload`](Self::request_reload)) —
-    /// never a server restart. Operates solely on the LAN transport; the tailnet
-    /// transport is reconciled independently by [`apply_tailnet`](Self::apply_tailnet).
+    /// this path — driven by BOTH the `ConfigReloaded` reload and the supervisor's
+    /// own look at the network every [`network::DEFAULT_NETWORK_POLL_INTERVAL`]
+    /// while LAN access is on — never a server restart. Operates solely on the
+    /// LAN transport; the tailnet transport is reconciled independently by
+    /// [`apply_tailnet`](Self::apply_tailnet).
     async fn apply_lan(
         self: &Arc<Self>,
         state: &mut RemoteListenerState,
         cfg: &scribe_config::LanRemoteConfig,
         runtime: &mut RemoteRuntime,
         sup: RemoteSupervise<'_>,
-    ) {
+    ) -> Reconcile {
         // Off (the default): tear any LAN listener + advertising down.
         if !cfg.enabled {
             self.deactivate_lan(state, runtime, Some(LanDormantReason::Disabled)).await;
-            return;
+            return state.settled(Reconcile::Off);
         }
 
         // Enabled: activate only on a trusted network, bound to that network's
@@ -2143,18 +2214,30 @@ impl RemoteControl {
         })
         .await
         .unwrap_or_default();
+        self.bind_lan(state, LanTarget { port: cfg.port, trusted, addrs }, runtime, sup).await
+    }
 
+    /// The enabled half of [`apply_lan`](Self::apply_lan), given what the one
+    /// look at the network found.
+    async fn bind_lan(
+        self: &Arc<Self>,
+        state: &mut RemoteListenerState,
+        target: LanTarget,
+        runtime: &mut RemoteRuntime,
+        sup: RemoteSupervise<'_>,
+    ) -> Reconcile {
+        let LanTarget { port, trusted, addrs } = target;
         if !trusted {
-            debug!("LAN access enabled but the current network is not trusted; staying dormant");
+            if state.running.is_some() {
+                debug!("LAN access enabled but the current network is not trusted; going dormant");
+            }
             self.deactivate_lan(state, runtime, Some(LanDormantReason::NetworkUntrusted)).await;
-            return;
+            return state.settled(Reconcile::Dormant);
         }
         if addrs.is_empty() {
-            warn!(
-                "LAN access enabled on a trusted network but no physical-LAN address is available; listener not started"
-            );
             self.deactivate_lan(state, runtime, None).await;
-            return;
+            let detail = "the trusted network has no physical-LAN address";
+            return state.retry(RetryCause::NoLanAddress, &detail);
         }
 
         // Materialize the device identity lazily on first activation; fail closed
@@ -2163,34 +2246,38 @@ impl RemoteControl {
         // (analysis I2).
         let Some(identity) = runtime.identity().await else {
             self.deactivate_lan(state, runtime, None).await;
-            return;
+            return state.retry(RetryCause::Identity, &IDENTITY_UNAVAILABLE);
         };
 
         // No-op when already bound to the same port + physical-LAN address set —
         // advertising is already up (mirrors `apply_tailnet`).
-        if let Some(running) = &state.running
-            && running.port == cfg.port
-            && addr_set_matches(&running.addrs, &addrs)
-        {
-            return;
+        if state.serves(port, &addrs) {
+            return state.settled(Reconcile::Converged);
         }
 
         // First activation, or a port/address change (a roam or DHCP renew):
         // rebind fresh and re-advertise. Live LAN connections are kept across a
         // rebind — only a full disable severs them — matching the tailnet path.
         let accept = self.accept_context(Transport::Lan, &identity, sup);
-        self.stop(Transport::Lan, state);
-        let bound = self.start(state, RemoteBind { port: cfg.port, addrs }, accept).await;
-        if bound.is_empty() {
-            return;
-        }
+        self.stop(Transport::Lan, state).await;
+        let bound = match self.start(state, RemoteBind { port, addrs }, accept).await {
+            Ok(bound) => bound,
+            Err(detail) => {
+                // Nothing is listening, so nothing may be advertised: the advert
+                // and the peer view of the listener just stopped go with it.
+                runtime.stop_advertising();
+                self.publish_lan_peers(None);
+                return state.retry(RetryCause::Bind, &detail);
+            }
+        };
         // Advertise the bound physical-LAN address(es) so peers discover this host
         // only while the transport is genuinely active (FR-018), then publish the
         // now-browsing peer view so the local-only `ListLanPeers` handler reads
         // live discovery; a missing handle (mDNS unavailable) leaves it cleared,
         // and the handler then reports no peers.
-        runtime.advertise(&bound, cfg.port);
+        runtime.advertise(&bound, port);
         self.publish_lan_peers(runtime.peer_handle());
+        state.settled(Reconcile::Converged)
     }
 
     /// Assemble `transport`'s per-connection accept context from this machine's
@@ -2437,41 +2524,47 @@ impl RemoteControl {
     /// spawn its accept loop, and mark that transport enabled. Each accepted
     /// connection's `tokio-rustls` mutual handshake, device-approval gate, and
     /// hand-off to [`serve_connection`] run in [`remote_accept_loop`] →
-    /// [`handle_remote_client`]. Returns the addresses that bound: none means the
-    /// transport stays down and its `enabled` is left clear.
+    /// [`handle_remote_client`]. Returns the addresses that bound. When none
+    /// did the transport stays down with its `enabled` left clear, and the
+    /// error says why each bind failed; the caller logs it, once.
     async fn start(
         &self,
         state: &mut RemoteListenerState,
         bind: RemoteBind,
         accept: RemoteAccept,
-    ) -> Vec<IpAddr> {
+    ) -> Result<Vec<IpAddr>, String> {
         let RemoteBind { port, addrs } = bind;
         let transport = accept.transport;
         let mut accept_tasks = Vec::new();
         let mut bound_addrs = Vec::new();
-        for ip in addrs {
-            let sockaddr = SocketAddr::new(ip, port);
+        let mut failures = Vec::new();
+        for ip in &addrs {
+            let sockaddr = SocketAddr::new(*ip, port);
             match TcpListener::bind(sockaddr).await {
                 Ok(listener) => {
                     accept_tasks.push(tokio::spawn(remote_accept_loop(listener, accept.clone())));
-                    bound_addrs.push(ip);
+                    bound_addrs.push(*ip);
                     info!(%sockaddr, ?transport, "remote-control listener bound");
                 }
-                Err(e) => {
-                    warn!(%sockaddr, ?transport, "failed to bind remote-control listener: {e}");
-                }
+                Err(error) => failures.push(format!("{sockaddr}: {error}")),
             }
         }
         if accept_tasks.is_empty() {
-            warn!(?transport, "remote access enabled but every bind failed; transport inactive");
-            return bound_addrs;
+            return Err(format!("every bind failed ({})", failures.join("; ")));
+        }
+        for failure in failures {
+            warn!(?transport, "failed to bind remote-control listener on {failure}");
         }
         // Publish the accepting state only once a listener is actually up, so the
         // disable-race check never reports `enabled` for a down listener.
         self.transport_control(transport).enabled.store(true, Ordering::SeqCst);
-        state.running =
-            Some(RunningRemoteListener { port, addrs: bound_addrs.clone(), accept_tasks });
-        bound_addrs
+        state.running = Some(RunningRemoteListener {
+            port,
+            wanted: addrs,
+            addrs: bound_addrs.clone(),
+            accept_tasks,
+        });
+        Ok(bound_addrs)
     }
 
     /// Stop accepting on `transport`'s listener: clear that transport's `enabled`
@@ -2482,12 +2575,19 @@ impl RemoteControl {
     /// [`sever_all_connections`](Self::sever_all_connections); this tears down
     /// only the accept side (shared with the rebind path, which keeps live
     /// connections). Only the named transport's `enabled` flag and listener state
-    /// are touched.
-    fn stop(&self, transport: Transport, state: &mut RemoteListenerState) {
+    /// are touched. Returns once the sockets are closed: a rebind that keeps an
+    /// address would otherwise race its own previous listener for the port and
+    /// find it in use.
+    async fn stop(&self, transport: Transport, state: &mut RemoteListenerState) {
         self.transport_control(transport).enabled.store(false, Ordering::SeqCst);
         if let Some(running) = state.running.take() {
-            for task in running.accept_tasks {
+            for task in &running.accept_tasks {
                 task.abort();
+            }
+            for task in running.accept_tasks {
+                // Cancelled is the expected end; anything else is not ours to
+                // report here. Either way the task and its socket are gone.
+                drop(task.await);
             }
             info!(
                 port = running.port,
@@ -2508,7 +2608,7 @@ impl RemoteControl {
         // Stop accepting and close the listener sockets first (no new connections),
         // then sever the connections that are already established — only this
         // transport's, via its own sever registry.
-        self.stop(transport, state);
+        self.stop(transport, state).await;
         let severed = self.sever_all_connections(transport).await;
         // The tailnet transport audits the sever here; the LAN transport's
         // counterpart is the `lan: dormant …` line `deactivate_lan` emits.
@@ -2594,6 +2694,11 @@ struct RemoteRuntime {
     /// Held in an `Arc` so each listener's [`LanTls`] can share it cheaply across
     /// every accepted connection's handshake.
     identity: Option<Arc<DeviceIdentity>>,
+    /// The identity could not be read or made, and nothing has asked for it
+    /// again since. While set, [`identity`](Self::identity) answers `None`
+    /// without going near the keyring: a locked keyring can prompt on every
+    /// read, and a first run seals a new key on every attempt.
+    identity_refused: bool,
     /// The mDNS advertise + browse handle, present only while the LAN transport
     /// is active. Dropping it sends the mDNS goodbye and shuts the daemon down.
     discovery: Option<LanDiscovery>,
@@ -2603,16 +2708,25 @@ impl RemoteRuntime {
     /// The device identity, generated and sealed on first use. `None` — with the
     /// reason logged — when the state dir or keyring is unavailable, so the
     /// caller keeps its transport down: nothing is served without mutual TLS.
+    /// One failure answers `None` to everyone until
+    /// [`ask_for_identity_again`](Self::ask_for_identity_again).
     async fn identity(&mut self) -> Option<Arc<DeviceIdentity>> {
-        if self.identity.is_none() {
+        if self.identity.is_none() && !self.identity_refused {
             match crate::lan::identity::load_or_generate().await {
                 Ok(identity) => self.identity = Some(Arc::new(identity)),
                 Err(error) => {
                     warn!(%error, "device identity unavailable; keeping remote access down");
+                    self.identity_refused = true;
                 }
             }
         }
         self.identity.clone()
+    }
+
+    /// Let the next [`identity`](Self::identity) call read the keyring again.
+    /// Called for a reload only, never for a timed recheck.
+    const fn ask_for_identity_again(&mut self) {
+        self.identity_refused = false;
     }
 
     /// Advertise this machine on the LAN over mDNS with the bound physical-LAN
@@ -2679,6 +2793,14 @@ impl RemoteRuntime {
 /// notify order, so the server is never restarted and concurrent reloads can
 /// never race.
 ///
+/// Between reloads it is level-triggered: [`Schedule`] has it look again at a
+/// transport that is wanted and down, with a backoff, and at the LAN transport
+/// every [`network::DEFAULT_NETWORK_POLL_INTERVAL`] while LAN access is on, so
+/// a roam or a new address is followed without a config edit. A timed look
+/// reconciles only the transport that is due and never reads the keyring
+/// again after a failure; with both transports off, or the Tailscale one
+/// settled, it does nothing until the next reload.
+///
 /// Both startup paths — a fresh `run_normal_server` and a post-upgrade
 /// `run_upgrade_receiver` — funnel through the same `run_server_loop`, so this
 /// supervisor also runs after a hot-reload handoff and re-derives BOTH the
@@ -2695,40 +2817,27 @@ pub async fn remote_supervisor(control: Arc<RemoteControl>, server: IpcServerSta
     // One listener state per transport (feature 014): the tailnet and LAN
     // listeners are reconciled independently each cycle so a change to one never
     // disturbs the other.
-    let mut tailnet_state = RemoteListenerState { running: None };
-    let mut lan_state = RemoteListenerState { running: None };
+    let mut tailnet_state = RemoteListenerState::new(Transport::Tailnet);
+    let mut lan_state = RemoteListenerState::new(Transport::Lan);
     // The lazily-built runtime both transports share (device identity + mDNS
     // handle), owned by this task so the identity is only materialized once a
     // transport actually goes active.
     let mut runtime = RemoteRuntime::default();
-    // The trusted-networks store backs the LAN activation gate (`apply_lan`), the
-    // network-change watcher, AND the local-only add/remove/list handlers, so it
-    // lives on the shared `RemoteControl` (loaded from disk in `RemoteControl::new`,
-    // re-derived on a post-handoff start): a live add/remove and the gate observe
-    // ONE store, so removing the current network pokes a reload that goes dormant.
-    //
-    // Wire the network-change watcher to the supervisor: when the trusted-network
-    // status flips (a roam), it pokes a reload so `apply_lan` re-evaluates and the
-    // LAN transport goes dormant/active promptly — NOT only on a config reload
-    // (analysis C5, FR-018/SC-007). The `false` baseline is safe: a spurious first
-    // poke coalesces into the next apply, which is idempotent. Held for the life of
-    // the (never-returning) supervisor task.
-    let _network_watcher = {
-        let control_for_poke = Arc::clone(&control);
-        network::spawn_network_watcher(
-            Arc::clone(&control.trusted_networks),
-            network::DEFAULT_NETWORK_POLL_INTERVAL,
-            false,
-            move |_trusted_now| control_for_poke.request_reload(),
-        )
-    };
+    // The trusted-networks store backs the LAN activation gate (`apply_lan`) AND
+    // the local-only add/remove/list handlers, so it lives on the shared
+    // `RemoteControl` (loaded from disk in `RemoteControl::new`, re-derived on a
+    // post-handoff start): a live add/remove and the gate observe ONE store, so
+    // removing the current network pokes a reload that goes dormant.
+    let mut schedule = Schedule::new();
+    // The startup pass is a reload: both transports, from scratch.
+    let mut wake = Wake::Reload;
     loop {
         // The config the server last applied, never a fresh read of the file:
         // `handle_config_reloaded` replaces it before it pokes this task, and a
-        // poke from the network watcher has nothing new to read. Reading the
-        // file here used to skip the whole reconcile whenever it did not parse,
-        // so a roam onto an untrusted network left the LAN listener up for as
-        // long as `config.toml` had a typo in it.
+        // timed look has nothing new to read. Reading the file here used to
+        // skip the whole reconcile whenever it did not parse, so a roam onto an
+        // untrusted network left the LAN listener up for as long as
+        // `config.toml` had a typo in it.
         let cfg = server.config.get();
         // Feature 015 (D6): refresh the sharing snapshot so a Hello handled
         // after this reload builds its `WindowShare` in the current mode.
@@ -2740,13 +2849,47 @@ pub async fn remote_supervisor(control: Arc<RemoteControl>, server: IpcServerSta
             reconcile_shares_for_mode_change(&server, control.sharing_snapshot()).await;
             mobile_control::sharing_changed(&server).await;
         }
+        if wake == Wake::Reload {
+            // Someone acted on this machine: the one moment the keyring may be
+            // asked again, and a listener that came up short is bound afresh.
+            runtime.ask_for_identity_again();
+            tailnet_state.forget_failed_binds();
+            lan_state.forget_failed_binds();
+        }
         let sup = RemoteSupervise { networks: &control.trusted_networks, server: &server };
-        control.apply_tailnet(&mut tailnet_state, &cfg.remote, &mut runtime, sup).await;
-        control.apply_lan(&mut lan_state, &cfg.remote.lan, &mut runtime, sup).await;
-        // Wait for the next config change or network-trust flip. `Notify` remembers
-        // a poke that arrives mid-apply, so no reload is missed.
-        control.reload.notified().await;
+        // LAN first: it reads only this machine's interfaces, so a wedged
+        // tailscaled (a 5 s timeout per lookup) never delays taking LAN dormant.
+        if schedule.is_due(Transport::Lan, wake) {
+            let outcome = control.apply_lan(&mut lan_state, &cfg.remote.lan, &mut runtime, sup);
+            schedule.record(Transport::Lan, wake, outcome.await);
+        }
+        if schedule.is_due(Transport::Tailnet, wake) {
+            let outcome = control.apply_tailnet(&mut tailnet_state, &cfg.remote, &mut runtime, sup);
+            schedule.record(Transport::Tailnet, wake, outcome.await);
+        }
+        // Wait for the next config change or the next recheck. `Notify`
+        // remembers a poke that arrives mid-apply, so no reload is missed.
+        wake = schedule.next_wake(&control.reload).await;
     }
+}
+
+/// What the retry log says while the device identity is missing; the keyring
+/// error itself was logged by [`RemoteRuntime::identity`] when it was asked.
+const IDENTITY_UNAVAILABLE: &str = "the device identity is unavailable";
+
+/// What [`RemoteControl::bind_tailnet`] is to bring up: the configured port
+/// and what the Tailscale daemon said this machine's addresses are.
+struct TailnetTarget {
+    port: u16,
+    lookup: Result<Vec<IpAddr>, String>,
+}
+
+/// What [`RemoteControl::bind_lan`] is to bring up: the configured port and
+/// the one look at the network, its trust and its physical-LAN addresses.
+struct LanTarget {
+    port: u16,
+    trusted: bool,
+    addrs: Vec<IpAddr>,
 }
 
 /// Whether two tailnet address lists cover the same set (order-independent).
@@ -4269,7 +4412,7 @@ async fn handle_transient_list_lan_peers(server: &IpcServerState, writer: &Share
 /// Feature 014 T021: serve a transient `ListTrustedNetworks` — this machine's
 /// trusted networks plus whether its CURRENT network is trusted, read from the
 /// shared trusted-networks store on the [`RemoteControl`] (the same store the
-/// supervisor's `apply_lan` gate and network-change watcher read). Local-socket
+/// supervisor's `apply_lan` gate reads). Local-socket
 /// only by construction — a non-`Hello` first frame is refused over any remote
 /// transport in `establish_client_window`, so a remote peer cannot read a third
 /// machine's trust state. Replies once and closes.
@@ -14975,6 +15118,7 @@ mod tests {
     mod reader_panic;
     mod reader_replies;
     mod remote_pty;
+    mod remote_reconcile;
     mod session_graphics;
     mod session_input;
     mod session_observer;
