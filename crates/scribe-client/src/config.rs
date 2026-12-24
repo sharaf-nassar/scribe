@@ -181,6 +181,17 @@ impl ConfigReloadPlan {
         self.bits & Self::FILE_REJECTED != 0
     }
 
+    /// `true` when this machine's server should be told to read the file too.
+    ///
+    /// Not after a rejected reload. This window kept its settings because it
+    /// could not use the file, and the server reads the same file: announcing
+    /// would have it re-read a file caught half-written, which the server
+    /// still takes as an empty one, and so as defaults.
+    #[must_use]
+    pub const fn announces_to_server(self) -> bool {
+        !self.file_rejected()
+    }
+
     /// `true` when any live surface changed and a repaint is warranted.
     #[must_use]
     pub const fn any_changed(self) -> bool {

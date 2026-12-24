@@ -414,4 +414,9 @@ fn a_reload_reads_a_truncated_file_as_one_it_could_not_read() {
     // It is the one refused reload that is not announced: the content is on
     // its way, and a toast for every truncating save would be noise.
     assert!(runtime.take_notice().is_none());
+    // Nor is the server told to read it: it would take the empty file as
+    // defaults. The save's second half is a reload that is announced.
+    assert!(!plan.announces_to_server());
+    let written = runtime.reload_from(Ok(ScribeConfig::default()));
+    assert!(written.announces_to_server());
 }
