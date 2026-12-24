@@ -142,14 +142,14 @@ print(total)
 PY
 }
 
-# Count `KeyInput` frames whose bytes contain `$1`. A paste reaches the server
-# as ordinary key input, so this is where "the paste really left the client"
-# is observable as a frame rather than as a screenshot.
-count_key_input_containing() {
+# Count `PasteInput` frames carrying exactly `$1`. A server with session
+# controls takes a paste as one frame, so this is where "the paste really left
+# the client, once and whole" is observable rather than as a screenshot.
+count_pastes_of() {
     python3 - "$RECORD" "$1" <<'PY'
 import json, sys
 
-path, needle = sys.argv[1], sys.argv[2].encode()
+path, wanted = sys.argv[1], sys.argv[2]
 total = 0
 try:
     handle = open(path)
@@ -165,14 +165,7 @@ with handle:
         if row.get("dir") != "client":
             continue
         message = row.get("message", {})
-        if message.get("type") != "KeyInput":
-            continue
-        data = message.get("data") or []
-        try:
-            raw = bytes(data)
-        except (TypeError, ValueError):
-            continue
-        if needle in raw:
+        if message.get("type") == "PasteInput" and message.get("text") == wanted:
             total += 1
 print(total)
 PY
@@ -371,11 +364,13 @@ shot /output/05-before-selection.png
 # generous span of it starting at the left margin; trailing blanks are trimmed
 # out of the extracted text, so overshooting the word is harmless.
 # The needle band starts at the top of the cleared grid, just under the tab
-# strip, so the drag runs down the first rows of the viewport.
+# strip, so the drag runs down the first rows of the viewport. It starts inside
+# the first column: the pane card's margin and padding put the grid 17px in, and
+# a press short of that lands on the card, which selects nothing.
 DRAG_TOP=$(( WIN_Y + 80 ))
 DRAG_BOTTOM=$(( WIN_Y + 220 ))
 COPIES_BEFORE=$(count_log "copied to the host clipboard")
-xdotool mousemove $(( WIN_X + 12 )) "$DRAG_TOP"
+xdotool mousemove $(( WIN_X + 20 )) "$DRAG_TOP"
 xdotool mousedown 1
 sleep 0.3
 xdotool mousemove $(( WIN_X + 300 )) $(( (DRAG_TOP + DRAG_BOTTOM) / 2 ))
@@ -410,11 +405,11 @@ echo "PHASE 3 PASS: release and the copy chord reached the host clipboard"
 
 # ── Phase 4: the paste chord types the clipboard into the pane ────
 set_clipboard "$PASTE_PAYLOAD"
-PASTES_BEFORE=$(count_key_input_containing "$PASTE_PAYLOAD")
+PASTES_BEFORE=$(count_pastes_of "$PASTE_PAYLOAD")
 focus
 send_keys ctrl+shift+v
-wait_for_count "$PASTES_BEFORE" 20 count_key_input_containing "$PASTE_PAYLOAD" \
-    || fail "PHASE 4: the pasted bytes never reached the wire as KeyInput"
+wait_for_count "$PASTES_BEFORE" 20 count_pastes_of "$PASTE_PAYLOAD" \
+    || fail "PHASE 4: the pasted bytes never reached the wire as PasteInput"
 if grep -E "action not wired into the GPUI shell.*PasteClipboard" "$CLIENT_LOG"; then
     fail "PHASE 4: LayoutAction::PasteClipboard is still being dropped"
 fi
