@@ -26,6 +26,7 @@
 //! pane's firehose never stalls another's.
 
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Instant;
 
@@ -62,7 +63,7 @@ use scribe_client::vi_mode::{self, ViMotion};
 use scribe_client::viewport::{LiveRows, ViewportMap};
 use vte::ansi::{Color, CursorShape as TerminalCursorShape, Handler as _};
 
-use crate::session_lifecycle::PromptAnchor;
+use crate::session_lifecycle::{Evictions, PromptAnchor};
 use crate::sync_frames::{
     FeedOutputResult, OutputTarget, SyncFrameQueue, flush_before_rebuild,
     present_next_burst as present_queued_burst,
@@ -359,6 +360,9 @@ pub struct DisplayOnlyTerminal {
     /// configured `terminal.scrollback_lines` through
     /// [`Self::set_scrollback_lines`].
     scrollback_lines: usize,
+    /// Rows this grid has dropped off the top of its scrollback without an
+    /// explicit trim. See [`Self::evictions`].
+    evictions: Evictions,
     /// Scrollback rows above the viewport a tab mirror taller than this pane
     /// asked to see; `0` (no mirror) publishes none.
     history_rows: usize,
@@ -372,12 +376,32 @@ fn default_scrollback_lines() -> usize {
     Config::default().scrolling_history
 }
 
+/// Ring rows kept above the configured scrollback so an eviction can be seen.
+///
+/// Once Alacritty's ring is full it drops the oldest row for every row that
+/// scrolls in, and the history size stops changing, so nothing can tell how
+/// many rows left. The display ring is therefore this much larger than
+/// `scrollback_lines`, and [`DisplayOnlyTerminal::settle_overflow`] trims it
+/// back after every step that can scroll, which turns each eviction into a
+/// counted trim. Kept under the grid storage's own 1,000-row cache, so that
+/// trim never frees or reallocates a row.
+const EVICTION_HEADROOM: usize = 512;
+
+/// How many rows the display ring holds for `scrollback_lines` of scrollback.
+fn ring_capacity(scrollback_lines: usize) -> usize {
+    scrollback_lines.saturating_add(EVICTION_HEADROOM)
+}
+
+/// Gives every display grid its own id, so eviction counts from two grids are
+/// never compared.
+static NEXT_GRID_ID: AtomicU64 = AtomicU64::new(1);
+
 /// The display grid's `Term` options at a given scrollback capacity.
 fn display_term_config(scrollback_lines: usize) -> Config {
     Config {
         kitty_keyboard: true,
         osc52: Osc52::Disabled,
-        scrolling_history: scrollback_lines,
+        scrolling_history: ring_capacity(scrollback_lines),
         ..Config::default()
     }
 }
@@ -401,6 +425,7 @@ impl DisplayOnlyTerminal {
             content_revision: 0,
             content_stale: false,
             scrollback_lines,
+            evictions: Evictions { grid: NEXT_GRID_ID.fetch_add(1, Ordering::Relaxed), rows: 0 },
             history_rows: 0,
             history: Arc::default(),
             split_scroll: SplitScrollEligibility::default(),
@@ -432,12 +457,27 @@ impl DisplayOnlyTerminal {
     /// nothing else notices when a redraw overwrites the cells they point at —
     /// the highlight would otherwise keep painting whatever now occupies those
     /// rows instead of disappearing with the content it described.
+    ///
+    /// The bytes are parsed in steps short enough that ordinary output cannot
+    /// fill the ring's headroom, and [`Self::settle_overflow`] counts the rows
+    /// each step pushed past the configured scrollback. Away from a full ring
+    /// the whole frame is one step.
     pub fn advance_output(&mut self, bytes: &[u8]) -> FeedOutputResult {
         if !bytes.is_empty() {
             self.bump_content_revision();
         }
-        self.output_processor.advance(&mut self.term, bytes);
-        let needs_redraw = self.output_processor.sync_bytes_count() < bytes.len();
+        let mut needs_redraw = false;
+        let mut rest = bytes;
+        loop {
+            let (step, later) = rest.split_at(self.overflow_safe_len(rest.len()));
+            self.output_processor.advance(&mut self.term, step);
+            needs_redraw |= self.output_processor.sync_bytes_count() < step.len();
+            self.settle_scroll_overflow();
+            rest = later;
+            if rest.is_empty() {
+                break;
+            }
+        }
         self.content_stale |= needs_redraw;
         if needs_redraw && !self.selection_dragging {
             self.selection.clear();
@@ -466,7 +506,14 @@ impl DisplayOnlyTerminal {
     /// here authoritative when queued output includes a real ED 3. A scrolled
     /// anchor is shifted by any oldest rows the replacement dropped, while a
     /// live-bottom viewport stays at the live bottom.
+    ///
+    /// The replay rewrites the ring from empty, so what its parse pushed
+    /// through the ring says nothing about the rows that were there before.
+    /// The eviction count moves by the oldest rows the replacement no longer
+    /// holds, the same amount the scrolled anchor moves by. A reshaped grid
+    /// re-wraps its rows, so no row count carries across it.
     fn rebuild(&mut self, bytes: &[u8], columns: usize, lines: usize, kept_rows: usize) -> bool {
+        let evicted_before = self.evictions.rows;
         let old_history = self.history_size();
         let viewport_top = (self.display_offset() > 0).then(|| self.viewport_top_abs());
         let reshaped = columns > 0 && lines > 0 && self.dimensions() != (columns, lines);
@@ -480,8 +527,12 @@ impl DisplayOnlyTerminal {
         let rebuilt = self.advance_output(bytes).needs_redraw;
         let trimmed = self.trim_history_without_publish(kept_rows) > 0;
         let new_history = self.history_size();
+        let dropped = old_history.saturating_sub(new_history);
+        self.evictions.rows = evicted_before;
+        if !reshaped {
+            self.count_evicted(dropped);
+        }
         let restored = viewport_top.is_some_and(|old_top| {
-            let dropped = old_history.saturating_sub(new_history);
             self.scroll_to_abs_without_publish(old_top.saturating_sub(dropped).min(new_history))
         });
         self.content_stale |= reshaped || trimmed || restored;
@@ -633,6 +684,7 @@ impl DisplayOnlyTerminal {
                     usize::try_from(rows.unsigned_abs()).unwrap_or(usize::MAX).min(end - start);
                 if rows > 0 {
                     self.term.grid_mut().scroll_up::<Color>(&region, positions);
+                    self.settle_scroll_overflow();
                 } else {
                     self.term.grid_mut().scroll_down(&region, positions);
                 }
@@ -673,6 +725,10 @@ impl DisplayOnlyTerminal {
             return;
         }
         self.term.resize(TerminalDimensions { columns, lines });
+        // A reflow can push rows past the configured scrollback. They are
+        // trimmed like any overflow; a re-wrapped grid has no exact row count
+        // to report, so a full ring is not treated as a lost count here.
+        self.settle_overflow();
         self.bump_content_revision();
         self.selection.clear();
         self.make_content();
@@ -761,6 +817,9 @@ impl DisplayOnlyTerminal {
         self.scrollback_lines = scrollback_lines;
         let before = self.history_size();
         self.term.set_options(display_term_config(scrollback_lines));
+        // The ring keeps headroom above the configured size, so the options
+        // alone shrink it only to there.
+        self.trim_history_without_publish(scrollback_lines);
         let dropped = before.saturating_sub(self.history_size());
         if dropped > 0 {
             self.bump_content_revision();
@@ -778,12 +837,83 @@ impl DisplayOnlyTerminal {
         let max_rows = self.scrollback_lines;
         let grid = self.term.grid_mut();
         grid.update_history(kept_rows.min(max_rows));
-        grid.update_history(max_rows);
+        grid.update_history(ring_capacity(max_rows));
         let dropped = before.saturating_sub(self.history_size());
         if dropped > 0 {
             self.selection.clear();
         }
         dropped
+    }
+
+    /// How many bytes the next parse step may take.
+    ///
+    /// One byte scrolls at most one row in ordinary output (a line feed, or a
+    /// character wrapping at the last column), so a step shorter than the room
+    /// left in the ring cannot fill it. Only a stream of multi-row scroll
+    /// sequences can, and [`Self::settle_overflow`] reports that.
+    fn overflow_safe_len(&self, len: usize) -> usize {
+        let room = ring_capacity(self.scrollback_lines).saturating_sub(self.history_size());
+        len.min(room.saturating_sub(1).max(1))
+    }
+
+    /// Trim the ring back to the configured scrollback after a step that may
+    /// have scrolled rows into it, counting the rows that left the top.
+    ///
+    /// Returns `true` when the ring was full: it may then have evicted rows
+    /// before this trim could count them.
+    ///
+    /// A selection is left alone, unlike in [`Self::trim_history`]: its lines
+    /// are relative to the live screen and this trim never leaves fewer rows
+    /// of history than the step began with, so every selected line is still
+    /// addressable, and a drag in progress survives streaming output.
+    fn settle_overflow(&mut self) -> bool {
+        let scrollback = self.scrollback_lines;
+        let before = self.history_size();
+        if before <= scrollback {
+            return false;
+        }
+        let ring = ring_capacity(scrollback);
+        let grid = self.term.grid_mut();
+        grid.update_history(scrollback);
+        grid.update_history(ring);
+        self.count_evicted(before.saturating_sub(self.history_size()));
+        before >= ring
+    }
+
+    /// [`Self::settle_overflow`] after a scroll whose row count is exact
+    /// unless the ring filled, in which case every recorded position is
+    /// retired ([`Self::forget_row_positions`]).
+    fn settle_scroll_overflow(&mut self) {
+        if self.settle_overflow() {
+            self.forget_row_positions();
+        }
+    }
+
+    /// Add `rows` to the count of rows dropped without an explicit trim.
+    fn count_evicted(&mut self, rows: usize) {
+        let rows = u64::try_from(rows).unwrap_or(u64::MAX);
+        self.evictions.rows = self.evictions.rows.saturating_add(rows);
+    }
+
+    /// Count an eviction of unknown size as every row this grid can address.
+    ///
+    /// Anchors recorded so far all name a row at or below
+    /// `history + screen_lines`, so this retires them rather than leaving any
+    /// pointing at a row that is no longer the one it marked.
+    fn forget_row_positions(&mut self) {
+        self.count_evicted(self.history_size().saturating_add(self.term.screen_lines()));
+    }
+
+    /// How many rows this grid has dropped off the top of its scrollback
+    /// without an explicit trim: evicted by a full ring, or no longer held
+    /// after a rebuild.
+    ///
+    /// Absolute rows count from the oldest surviving row, so an anchor stays
+    /// on its row by subtracting the rows counted since it was recorded
+    /// ([`crate::session_lifecycle::PromptMarks::settle_evictions`]).
+    #[must_use]
+    pub fn evictions(&self) -> Evictions {
+        self.evictions
     }
 
     /// The viewport measurements the overlay scrollbar sizes its thumb from.
@@ -817,6 +947,7 @@ impl DisplayOnlyTerminal {
     #[must_use]
     pub fn prompt_anchor(&self) -> PromptAnchor {
         PromptAnchor {
+            evictions: self.evictions,
             history: self.history_size(),
             screen_lines: self.term.screen_lines(),
             cursor_row: self.cursor_line(),
@@ -1425,6 +1556,9 @@ pub struct PaneFrame {
     pub image_scene: Arc<CommittedImageScene>,
     /// Viewport measurements the overlay scrollbar sizes its thumb from.
     pub metrics: ScrollMetrics,
+    /// The grid's eviction count at this capture, which absolute-row anchors
+    /// are settled against before they are compared with [`Self::metrics`].
+    pub evictions: Evictions,
     /// The active selection projected onto the painted viewport.
     pub selection_spans: Vec<SelectionSpan>,
     /// Cursor placement the IME anchors a composition on.
@@ -1455,6 +1589,7 @@ impl PaneFrame {
             content: terminal.content(),
             image_scene: terminal.image_scene(),
             metrics: terminal.scroll_metrics(),
+            evictions: terminal.evictions(),
             selection_spans: terminal.selection_spans(),
             cursor: terminal.cursor_placement(),
             dimensions: terminal.dimensions(),
@@ -2110,6 +2245,114 @@ mod tests {
         assert_eq!(terminal.content().row_text(0).trim_end(), "l03");
     }
 
+    /// A 20x4 grid with eight rows of scrollback, fed `lines` numbered lines.
+    fn small_ring_with_numbered_lines(lines: usize) -> DisplayOnlyTerminal {
+        let mut terminal = DisplayOnlyTerminal::with_scrollback(20, 4, 8);
+        let body = (1..=lines).map(|n| format!("l{n:04}")).collect::<Vec<_>>().join("\r\n");
+        terminal.feed_output(body.as_bytes());
+        terminal
+    }
+
+    /// The text of absolute row `abs_row`, read by scrolling it into view.
+    fn text_at_abs(terminal: &mut DisplayOnlyTerminal, abs_row: usize) -> String {
+        terminal.scroll_to_abs(abs_row);
+        let row = abs_row.saturating_sub(terminal.viewport_top_abs());
+        let text = terminal.content().row_text(row).trim_end().to_owned();
+        terminal.scroll(Scroll::Bottom);
+        text
+    }
+
+    // @lat: [[test#GPUI Terminal Viewport#A full ring counts the rows it evicts]]
+    #[gpui::test]
+    fn a_full_ring_counts_the_rows_it_evicts() {
+        // Eleven lines leave seven rows of history: the ring is not full yet.
+        let mut terminal = small_ring_with_numbered_lines(11);
+        assert_eq!((terminal.history_size(), terminal.evictions().rows), (7, 0));
+
+        // Forty lines push 36 rows through a ring that keeps eight.
+        let mut saturated = small_ring_with_numbered_lines(40);
+        assert_eq!(saturated.history_size(), 8, "the ring still holds the configured rows");
+        assert_eq!(saturated.evictions().rows, 28);
+        assert_eq!(text_at_abs(&mut saturated, 0), "l0029");
+
+        // One frame far larger than the ring's headroom is still counted
+        // exactly, because it is parsed in steps that cannot fill the ring.
+        let big = small_ring_with_numbered_lines(5000);
+        assert_eq!(big.history_size(), 8);
+        assert_eq!(big.evictions().rows, 5000 - 4 - 8);
+
+        // An explicit trim is reported by its caller, not counted here.
+        assert_eq!(terminal.trim_history(4), 3);
+        assert_eq!(terminal.evictions().rows, 0);
+        assert_ne!(terminal.evictions().grid, saturated.evictions().grid);
+    }
+
+    // @lat: [[test#GPUI Terminal Viewport#Marks follow their rows after the ring saturates]]
+    #[gpui::test]
+    fn marks_follow_their_rows_after_the_ring_saturates() {
+        let mut terminal = small_ring_with_numbered_lines(10);
+        let mut marks = PromptMarks::new();
+        let session = SessionId::new();
+        // The cursor is on `l0010`: a prompt drawn there is marked on that row.
+        marks.record(session, PromptMarkKind::PromptStart, None, terminal.prompt_anchor());
+        let marked = marks.marks(session)[0].abs_pos;
+        assert_eq!(text_at_abs(&mut terminal, marked), "l0010");
+
+        // Six more lines fill the ring and evict four rows. The stored row is
+        // now four rows too low until the marks settle against the grid.
+        terminal.feed_output(b"\r\nl0011\r\nl0012\r\nl0013\r\nl0014\r\nl0015\r\nl0016");
+        assert_eq!(terminal.evictions().rows, 4);
+        assert_eq!(text_at_abs(&mut terminal, marked), "l0014", "the unsettled mark drifted");
+        marks.settle_evictions(session, terminal.evictions());
+        let settled = marks.marks(session)[0].abs_pos;
+        assert_eq!(text_at_abs(&mut terminal, settled), "l0010");
+
+        // A second prompt is recorded in the same space as the first.
+        marks.record(session, PromptMarkKind::PromptStart, None, terminal.prompt_anchor());
+        let rows: Vec<_> = marks.marks(session).iter().map(|mark| mark.abs_pos).collect();
+        assert_eq!(text_at_abs(&mut terminal, rows[0]), "l0010");
+        assert_eq!(text_at_abs(&mut terminal, rows[1]), "l0016");
+
+        // Once `l0010` itself leaves the ring, its mark is retired.
+        terminal.feed_output(b"\r\nl0017\r\nl0018\r\nl0019\r\nl0020\r\nl0021\r\nl0022");
+        marks.settle_evictions(session, terminal.evictions());
+        let left: Vec<_> = marks.marks(session).iter().map(|mark| mark.abs_pos).collect();
+        assert_eq!(left.len(), 1);
+        assert_eq!(text_at_abs(&mut terminal, left[0]), "l0016");
+    }
+
+    // @lat: [[test#GPUI Terminal Viewport#An uncountable eviction retires every mark]]
+    #[gpui::test]
+    fn an_uncountable_eviction_retires_every_mark() {
+        let mut terminal = DisplayOnlyTerminal::with_scrollback(20, 24, 8);
+        terminal.feed_output(b"prompt");
+        let mut marks = PromptMarks::new();
+        let session = SessionId::new();
+        marks.record(session, PromptMarkKind::PromptStart, None, terminal.prompt_anchor());
+
+        // `CSI 24 S` scrolls a whole screen in five bytes, so one parse step
+        // can fill the ring and evict rows nothing counted.
+        terminal.feed_output("\x1b[24S".repeat(200).as_bytes());
+        assert_eq!(terminal.history_size(), 8);
+        marks.settle_evictions(session, terminal.evictions());
+        assert!(marks.marks(session).is_empty(), "a mark survived an eviction of unknown size");
+    }
+
+    // @lat: [[test#GPUI Terminal Viewport#A live drag survives output through a full ring]]
+    #[gpui::test]
+    fn a_live_drag_survives_output_through_a_full_ring() {
+        let mut terminal = small_ring_with_numbered_lines(40);
+        // A drag in progress while output streams through the full ring: the
+        // counted trim must not drop the selection the way an explicit one does.
+        terminal.scroll(Scroll::Top);
+        terminal.begin_selection(ViewportPoint { row: 0, col: 0 }, SelectionMode::Word);
+        let evicted = terminal.evictions().rows;
+        terminal.feed_output(b"\r\nmore\r\nrows");
+        assert_eq!(terminal.evictions().rows, evicted + 2);
+        assert!(terminal.has_selection());
+        assert_eq!(terminal.selection_text().as_deref(), Some("l0031"));
+    }
+
     // @lat: [[test#GPUI Terminal Viewport#Scrollback trim drops rows and shifts marks]]
     #[gpui::test]
     fn scrollback_trim_drops_rows_and_shifts_marks() {
@@ -2123,7 +2366,7 @@ mod tests {
                 session,
                 PromptMarkKind::PromptStart,
                 None,
-                PromptAnchor { history: row, screen_lines: 3, cursor_row: 0, cursor_col: 0 },
+                PromptAnchor { history: row, screen_lines: 3, ..PromptAnchor::default() },
             );
         }
 

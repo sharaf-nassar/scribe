@@ -296,6 +296,12 @@ The marks are anchored by the drain, not the reader, because an absolute row onl
 
 A `TrimScrollback` is applied there too, and it is two operations, not one.  first replicates the trim on the display grid — the server suppressed the AI session's ED 3, so the sequence never reached the client and the grid would otherwise keep rows the server has already forgotten — and reports how many of *its own* oldest rows that removed.  then shifts every surviving anchor by exactly that count through , retiring the marks whose rows are gone. The drop is measured on the client's ring rather than taken from the server's reported history, because the server names only the size it kept.
 
+A row can also leave the top with no trim at all. Once the ring holds `terminal.scrollback_lines` rows, every new row evicts the oldest, and a rebuild can come back with fewer rows than the grid had. Either way each absolute row drops by one per row lost, and Alacritty reports neither. The display ring is therefore kept `EVICTION_HEADROOM` rows larger than the configured scrollback, and [[crates/scribe-client/src/terminal.rs#DisplayOnlyTerminal#settle_overflow]] trims it back after every parse step, which turns each eviction into a counted trim. [[crates/scribe-client/src/terminal.rs#DisplayOnlyTerminal#advance_output]] parses a frame in steps short enough that ordinary output cannot fill that headroom, so the count is exact; a burst of multi-row scroll sequences that does fill it is counted as every row the grid holds, which retires the marks rather than leave them on the wrong rows.
+
+The count is [[crates/scribe-client/src/terminal.rs#DisplayOnlyTerminal#evictions]], tagged with the grid that kept it. [[crates/scribe-client/src/session_lifecycle.rs#PromptMarks#settle_evictions]] subtracts the rows counted since a session's marks were last settled. Every reader settles first: the drain before it records a mark, a jump before it compares, and the scrollbar before it places ticks, against the count captured in the frame it paints. An explicit trim is not counted there; its caller still reports it through `on_trim`.
+
+Three shifts stay unhandled. A resize re-wraps rows, so no row count carries across it. `clear` (ED 3) and a terminal reset empty the scrollback without a trim. A rebuild that both drops old rows and adds new ones is only seen by its net change in size.
+
 All three jumps share , which resolves the focused session, compares the marks against , dissolves the split-scroll pin a landing would otherwise outlive, and moves the viewport with . `jump_to_failure` with no failed command is a deliberate no-op rather than a jump to the nearest thing (FR-011). A legacy `ScrollBottom` stays decodable but is ignored while the viewport is scrolled, preserving the viewed anchor and split-scroll state.
 
 Verified against the running app in .
@@ -303,6 +309,16 @@ Verified against the running app in .
 #### Mark state machine resolves exits
 
 `A` opens a record, `D` resolves the most-recent open one from its exit code (`Some(0)` success, `Some(≠0)` failure, `None` unchanged), and a `D` arriving once every record is resolved rewrites nothing.
+
+#### Marks settle against the grid's eviction count
+
+A session's marks move down by the rows its grid evicted since they were last settled, exactly once per row.
+
+A settle with no marks creates no store, the first count only sets the baseline, an older count from a frame the drain has moved past is ignored, a new mark settles the old ones first, and a count from a replaced grid resets the baseline instead of shifting.
+
+#### A rebuild that drops rows moves the marks
+
+A mark recorded under twelve rows of history is found eight rows lower once a rebuild leaves four, and a rebuild that drops nothing leaves it where it was.
 
 #### Jump picks the neighbouring mark
 
