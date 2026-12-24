@@ -387,7 +387,8 @@ one that has just ended; when the link itself proves gone it is replaced.
 `demo_test.dart` asks the demo computer for a session it does not have, so
 the code crosses the real bridge. An error that is no `Failure`, met while
 reading a screen, the session list or a project, must end the link with a
-message, be reported, and redial nothing.
+message, be reported, and redial nothing. In Rust, a computer that ends the
+connection must be told apart from a refusal and count as a lost link.
 
 The driver passes `--no-uninstall` to `flutter test` and `--keep-app-running`
 to `flutter drive`, because both otherwise uninstall the app when they finish

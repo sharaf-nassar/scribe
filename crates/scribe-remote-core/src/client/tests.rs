@@ -167,6 +167,32 @@ async fn answer(
     received
 }
 
+/// A computer that ends the connection is not refusing the request it was
+/// reading: the link is gone, and the caller is told so apart from a refusal
+/// on a link that stays up, which is what lets a phone dial again.
+#[tokio::test]
+async fn a_computer_ending_the_connection_is_told_apart_from_a_refusal() {
+    let (stream, mut peer) = tokio::io::duplex(1024);
+    let mut observer = project_observer(stream);
+    let host = tokio::spawn(async move {
+        answer(&mut peer, |request_id| Response::Refused {
+            request_id,
+            reason: Refusal::InvalidRequest,
+        })
+        .await;
+        answer(&mut peer, |_| Response::Shutdown { reason: Refusal::AccessRevoked }).await;
+        peer
+    });
+    let refused = observer.sessions().await;
+    assert!(matches!(refused, Err(ClientError::Refused(Refusal::InvalidRequest))), "{refused:?}");
+    assert!(observer.stream.is_some(), "a refusal leaves the link up");
+    let ended = observer.sessions().await;
+    assert!(matches!(ended, Err(ClientError::Shutdown(Refusal::AccessRevoked))), "{ended:?}");
+    assert!(observer.stream.is_none());
+    assert!(matches!(observer.sessions().await, Err(ClientError::Closed)));
+    drop(host.await.unwrap());
+}
+
 fn sample_project(problem: &str) -> crate::project::Project {
     use crate::project::{BoardHead, Project, Totals};
     let totals = Totals { backlog: 0, ready: 2, in_progress: 0, blocked: 0, done: 0 };
