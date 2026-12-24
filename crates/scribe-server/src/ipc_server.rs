@@ -5386,13 +5386,27 @@ where
             is_remote,
         };
         if input_lanes::is_input(&msg) {
-            // A continuously readable socket must not starve earlier input.
-            if futures_util::poll!(std::pin::pin!(inputs.drive())).is_ready() {
-                return LoopExit::Disconnected;
-            }
-            if inputs.admit(msg, conn, &context).await.is_err() {
-                send_error(conn.writer, "Remote input backlog full; disconnecting").await;
-                return LoopExit::Disconnected;
+            // The check waits on the window's locks, and a lane job can be
+            // ahead in line for one of them, so the lanes are polled with it.
+            // They are polled first: a continuously readable socket must not
+            // starve earlier input.
+            let admission = input_lanes::admit(msg, conn, &context);
+            tokio::pin!(admission);
+            let admitted = tokio::select! {
+                biased;
+                () = inputs.drive() => return LoopExit::Disconnected,
+                admitted = &mut admission => admitted,
+            };
+            match inputs.queue(admitted) {
+                Ok(false) => {}
+                Ok(true) => {
+                    send_error(conn.writer, "Session input backlog full; input was discarded")
+                        .await;
+                }
+                Err(()) => {
+                    send_error(conn.writer, "Remote input backlog full; disconnecting").await;
+                    return LoopExit::Disconnected;
+                }
             }
         } else {
             // Requests that wait on `bd` are queued for the connection's Beads
@@ -5409,11 +5423,16 @@ where
                 () = &mut dispatch => continue,
             };
             // Cancel a peer's uncommitted input immediately, but never abandon
-            // a workspace transaction mid-commit.
+            // a workspace transaction mid-commit. A local window's input is
+            // kept for `Pending::close`, and kept polled meanwhile: the
+            // handler may be in line for a lock behind one of its jobs.
             if is_remote {
                 inputs.cancel();
             }
-            dispatch.await;
+            tokio::select! {
+                () = &mut dispatch => {}
+                () = inputs.drive() => {}
+            }
             return exit;
         }
     }

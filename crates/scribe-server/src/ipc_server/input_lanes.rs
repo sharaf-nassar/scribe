@@ -21,11 +21,31 @@
 //! them synchronously. A started write finishes on its own (see
 //! [`pty_input::write`]). What happens when a lane fills, a write fails or
 //! the connection ends depends on the [`Sender`].
+//!
+//! # The rule for the task that owns the lanes
+//!
+//! A lane job runs only when the connection's task polls [`Pending::drive`],
+//! and it waits on locks other code needs: the session's input barrier, PTY
+//! writer and `Term`, the window's attached set, the workspace manager and
+//! the share registry. A tokio lock is handed to the first waiter in line
+//! whether or not anyone polls it. So if the task waits on anything else
+//! while a job is in line for a lock, the job is handed the lock and sits on
+//! it, and whatever queued behind it never runs. When that is the task's own
+//! frame handler, the connection never ends and the session's locks are held
+//! for good.
+//!
+//! The task therefore never awaits anything that can take one of those locks
+//! without polling the lanes in the same `select!`: the frame read, the
+//! admission check ([`admit`], which is why it borrows no lane), a frame's
+//! handler, and the handler it still has to finish after the connection has
+//! ended. Sending the window a frame only queues it and takes none of them.
+//! Jobs that wait behind a lane's head are never polled, so they hold
+//! nothing.
 
 use super::{
     ClientDispatchContext, ClientMessage, ConnState, HashMap, LegacyInputData, LegacyInputHandles,
     SessionId, VecDeque, WindowId, attached_contains, connection_may_type, guard, owned_session_id,
-    prepare_focus_event, prepare_key_input, prepare_paste_input, pty_input, send_error,
+    prepare_focus_event, prepare_key_input, prepare_paste_input, pty_input,
     session_message_is_authorized, session_owned_by_window, share_connection_may_type,
 };
 use futures_util::{StreamExt as _, future::BoxFuture, stream::FuturesUnordered};
@@ -142,6 +162,75 @@ fn is_interrupt(msg: &ClientMessage) -> bool {
     )
 }
 
+/// One checked input, ready to queue.
+pub(super) struct Input<'a> {
+    job: Job<'a>,
+    paste_bytes: usize,
+}
+
+/// What one frame writes: nothing, one input, or a focus report for the
+/// session that lost focus and one for the session that gained it.
+pub(super) type Admitted<'a> = [Option<Input<'a>>; 2];
+
+/// Check `msg` as dispatch would and return what it writes.
+///
+/// This waits on the window's locks and borrows no lane, so that the caller
+/// can poll the lanes while it does: see the module documentation.
+pub(super) async fn admit<'a>(
+    msg: ClientMessage,
+    conn: ConnState<'a>,
+    context: &ClientDispatchContext<'_>,
+) -> Admitted<'a> {
+    let window = context.window_id;
+    if !connection_may_type(&conn.server.window_shares, window, conn.writer, &msg).await
+        || !session_message_is_authorized(&msg, context).await
+    {
+        return [None, None];
+    }
+    let sessions = &conn.server.live_sessions;
+    let (id, handles, paste_bytes) = match &msg {
+        ClientMessage::KeyInput { session_id, data, generation, dismisses_attention } => {
+            let handles = prepare_key_input(
+                *session_id,
+                (data, *generation),
+                *dismisses_attention,
+                sessions,
+                conn.attached_ids,
+            )
+            .await;
+            (*session_id, handles, 0)
+        }
+        ClientMessage::PasteInput { session_id, text, generation } => {
+            let handles = prepare_paste_input(*session_id, text, *generation, context).await;
+            (*session_id, handles, text.len())
+        }
+        ClientMessage::FocusChanged { gained, lost } => {
+            let lost = admit_focus(*lost, false, conn, context).await;
+            return [lost, admit_focus(*gained, true, conn, context).await];
+        }
+        _ => return [None, None],
+    };
+    let input =
+        handles.map(|handles| Input { job: Job { id, window, conn, handles, msg }, paste_bytes });
+    [input, None]
+}
+
+async fn admit_focus<'a>(
+    target: Option<SessionId>,
+    focused: bool,
+    conn: ConnState<'a>,
+    context: &ClientDispatchContext<'_>,
+) -> Option<Input<'a>> {
+    let id = owned_session_id(context, target).await?;
+    let handles =
+        prepare_focus_event(id, focused, &conn.server.live_sessions, conn.attached_ids).await?;
+    let msg = ClientMessage::FocusChanged {
+        gained: focused.then_some(id),
+        lost: (!focused).then_some(id),
+    };
+    Some(Input { job: Job { id, window: context.window_id, conn, handles, msg }, paste_bytes: 0 })
+}
+
 impl<'a> Pending<'a> {
     pub(super) fn new(sender: Sender) -> Self {
         Self {
@@ -153,86 +242,30 @@ impl<'a> Pending<'a> {
         }
     }
 
-    /// Check `msg` as dispatch would and queue what it writes.
+    /// Queue what [`admit`] let through.
+    ///
+    /// Returns whether a local session's lane has just started refusing
+    /// input, which the caller tells the window once. Takes no lock and never
+    /// waits.
     ///
     /// # Errors
     ///
     /// Fails only for a remote connection whose backlog is full: the caller
     /// closes it.
-    pub(super) async fn admit(
-        &mut self,
-        msg: ClientMessage,
-        conn: ConnState<'a>,
-        context: &ClientDispatchContext<'_>,
-    ) -> Result<(), ()> {
-        let window = context.window_id;
-        if !connection_may_type(&conn.server.window_shares, window, conn.writer, &msg).await
-            || !session_message_is_authorized(&msg, context).await
-        {
-            return Ok(());
-        }
-        let sessions = &conn.server.live_sessions;
-        let (id, handles, paste_bytes) = match &msg {
-            ClientMessage::KeyInput { session_id, data, generation, dismisses_attention } => {
-                let handles = prepare_key_input(
-                    *session_id,
-                    (data, *generation),
-                    *dismisses_attention,
-                    sessions,
-                    conn.attached_ids,
-                )
-                .await;
-                (*session_id, handles, 0)
-            }
-            ClientMessage::PasteInput { session_id, text, generation } => {
-                let handles = prepare_paste_input(*session_id, text, *generation, context).await;
-                (*session_id, handles, text.len())
-            }
-            ClientMessage::FocusChanged { gained, lost } => {
-                self.focus(*lost, false, conn, context).await?;
-                self.focus(*gained, true, conn, context).await?;
-                return Ok(());
-            }
-            _ => return Ok(()),
-        };
-        let Some(handles) = handles else { return Ok(()) };
-        self.queue(Job { id, window, conn, handles, msg }, paste_bytes).await
-    }
-
-    async fn focus(
-        &mut self,
-        target: Option<SessionId>,
-        focused: bool,
-        conn: ConnState<'a>,
-        context: &ClientDispatchContext<'_>,
-    ) -> Result<(), ()> {
-        let Some(id) = owned_session_id(context, target).await else { return Ok(()) };
-        let Some(handles) =
-            prepare_focus_event(id, focused, &conn.server.live_sessions, conn.attached_ids).await
-        else {
-            return Ok(());
-        };
-        let msg = ClientMessage::FocusChanged {
-            gained: focused.then_some(id),
-            lost: (!focused).then_some(id),
-        };
-        self.queue(Job { id, window: context.window_id, conn, handles, msg }, 0).await
-    }
-
-    /// Queue `job`, or apply the sender's rule for a backlog that is full.
-    async fn queue(&mut self, job: Job<'a>, paste_bytes: usize) -> Result<(), ()> {
-        let (id, writer) = (job.id, job.conn.writer);
-        match self.push(job, paste_bytes) {
-            Ok(()) => Ok(()),
-            Err(Full::Connection) => Err(()),
-            Err(Full::Lane { first }) => {
-                if first {
+    pub(super) fn queue(&mut self, admitted: Admitted<'a>) -> Result<bool, ()> {
+        let mut refusal_began = false;
+        for Input { job, paste_bytes } in admitted.into_iter().flatten() {
+            let id = job.id;
+            match self.push(job, paste_bytes) {
+                Ok(()) | Err(Full::Lane { first: false }) => {}
+                Err(Full::Connection) => return Err(()),
+                Err(Full::Lane { first: true }) => {
                     warn!(%id, "session is not reading its input; discarding what does not fit");
-                    send_error(writer, "Session input backlog full; input was discarded").await;
+                    refusal_began = true;
                 }
-                Ok(())
             }
         }
+        Ok(refusal_began)
     }
 
     fn push(&mut self, job: Job<'a>, paste_bytes: usize) -> Result<(), Full> {
