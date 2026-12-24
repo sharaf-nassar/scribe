@@ -12357,17 +12357,38 @@ async fn handle_clipboard_load(
         queue_empty_pty_reply(state, &formatter);
         return;
     };
-    if policy_read == ClipboardMode::Prompt {
+    if policy_read == ClipboardMode::Prompt || !may_read_unasked(state, &target).await {
         handle_clipboard_load_prompt(state, &target, selection, formatter).await;
     } else {
         forward_clipboard_read_to(state, &target, selection, formatter).await;
     }
 }
 
-/// Prompt-mode dispatch for an OSC 52 read that goes to `target` (spec 010
-/// FR-016 / FR-017): defer onto the bounded queue when a same-op prompt is open, reuse the
-/// cached decision when still within the burst window, otherwise open a
-/// fresh prompt. Mirror of [`handle_clipboard_store_prompt`].
+/// Whether an "allow" in this machine's read policy covers `target`'s
+/// clipboard.
+///
+/// It is the owning machine's word about clipboards that are its own business:
+/// a local participant's, and that of a remote desktop that has the window to
+/// itself and controls it. In a window the owning machine is in too, a remote
+/// desktop that is typing is a guest, and its clipboard is read only when its
+/// own user says so. A copy needs no such care: it reveals nothing of the
+/// clipboard it lands on.
+async fn may_read_unasked(state: &PtyReaderState, target: &SharedWriter) -> bool {
+    with_clipboard_route(state, |share, _| {
+        let local = share
+            .participant_for_writer(target)
+            .is_some_and(|p| p.transport == ParticipantTransport::Local);
+        Some(local || (share.is_controlled_by(target) && share.local_participant().is_none()))
+    })
+    .await
+    .unwrap_or(false)
+}
+
+/// Prompt dispatch for an OSC 52 read that goes to `target`, in prompt mode or
+/// for a guest's clipboard in allow mode ([`may_read_unasked`]) (spec 010
+/// FR-016 / FR-017): defer onto the bounded queue when a same-op prompt is
+/// open, reuse the cached decision when still within the burst window,
+/// otherwise open a fresh prompt. Mirror of [`handle_clipboard_store_prompt`].
 async fn handle_clipboard_load_prompt(
     state: &mut PtyReaderState,
     target: &SharedWriter,

@@ -114,18 +114,16 @@ pub(super) fn allowing() -> ClipboardPolicyConfig {
 }
 
 /// The copy goes to the person working in the session, on their machine, and
-/// to nobody else; a paste asks the same person's clipboard. Once someone at
+/// to nobody else, with nobody asked when the policy allows copies. Once someone at
 /// the owning machine types in the window it is their session to copy from.
 // @lat: [[server#Sessions#Clipboard Gating#Who a request goes to]]
 #[tokio::test]
 async fn a_copy_goes_to_whoever_is_driving_the_session() {
     let Adopted { fixture, mut program, mut laptop, mut owner } = adopted(allowing()).await;
 
-    for (request, served) in [(WRITE, Asked::Write), (READ, Asked::Read)] {
-        program.write_all(request).await.unwrap();
-        assert_eq!(laptop.asked().await, served);
-        assert!(owner.is_left_alone().await, "the machine nobody is at was served {served:?}");
-    }
+    program.write_all(WRITE).await.unwrap();
+    assert_eq!(laptop.asked().await, Asked::Write);
+    assert!(owner.is_left_alone().await, "the machine nobody is at was served the copy");
 
     owner.types(fixture.left_session).await;
     program.write_all(WRITE).await.unwrap();
@@ -303,4 +301,48 @@ async fn under_take_control_a_copy_goes_to_the_controller() {
     program.write_all(WRITE).await.unwrap();
     assert_eq!(taken.asked().await, Asked::Write);
     assert!(laptop.is_left_alone().await);
+}
+
+/// This machine's "allow" for reads is its word about its own clipboard. A
+/// guest typing in a window this machine is in too is asked before a program
+/// is told what the guest's clipboard holds, and its own "always" is what
+/// spares it the next prompt. This machine's clipboard is still read unasked
+/// once someone here types.
+// @lat: [[server#Sessions#Clipboard Gating#Who a request goes to]]
+#[tokio::test]
+async fn a_guests_clipboard_is_read_only_on_its_own_word() {
+    let Adopted { fixture, mut program, mut laptop, mut owner } = adopted(allowing()).await;
+    program.write_all(READ).await.unwrap();
+    let Asked::Prompt(request_id) = laptop.asked().await else {
+        panic!("the guest's clipboard was asked for with nobody asked");
+    };
+    assert!(owner.is_left_alone().await, "the paste asked a machine nobody is at");
+    let decision = ClipboardDecision::AlwaysAllow;
+    laptop.sends(ClientMessage::ClipboardPromptResponse { request_id, decision }).await;
+    assert_eq!(laptop.asked().await, Asked::Read);
+
+    owner.types(fixture.left_session).await;
+    program.write_all(READ).await.unwrap();
+    assert_eq!(owner.asked().await, Asked::Read);
+    laptop.types(fixture.left_session).await;
+    program.write_all(READ).await.unwrap();
+    assert_eq!(laptop.asked().await, Asked::Read, "asked again after \"always allow\"");
+}
+
+/// A remote desktop that has the window to itself is not a guest in it: the
+/// policy it works under covers it, whether the share is open or it took the
+/// window over.
+// @lat: [[server#Sessions#Clipboard Gating#Who a request goes to]]
+#[tokio::test]
+async fn a_remote_with_the_window_to_itself_is_read_under_the_policy() {
+    let Adopted { fixture, mut program, mut laptop, owner } = adopted(allowing()).await;
+    detach_client_window(owner.window_id, &fixture.server, &owner.writer, false).await;
+    program.write_all(READ).await.unwrap();
+    assert_eq!(laptop.asked().await, Asked::Read);
+
+    fixture.server.remote_control.sharing.lock().unwrap().mode =
+        scribe_config::SharingMode::SingleController;
+    let mut taken = Controller::joins(&fixture, remote(), ClaimIntent::Takeover).await;
+    program.write_all(READ).await.unwrap();
+    assert_eq!(taken.asked().await, Asked::Read);
 }
