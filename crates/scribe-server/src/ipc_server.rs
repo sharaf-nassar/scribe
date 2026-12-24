@@ -5646,6 +5646,16 @@ async fn detach_client_window(
     }
     // Feature 015 (T032, deviation #2): notify each remote participant that the
     // owner ended the share.
+    //
+    // The share is gone with its owner, so these connections no longer belong
+    // to the window, and from here on what they ask about it is refused
+    // ([`Guard::PeerMember`]). `ShareEnded` alone is a notice: a desktop goes
+    // on asking and waits for answers. `WindowTakenOver` is the frame it acts
+    // on, as after a takeover or a switch back to single control: it stops
+    // asking, shows who holds the window and offers to claim it. `ShareEnded`
+    // goes first because a displaced desktop reads nothing after the other.
+    // Their sinks go too, since a displaced desktop expects no more output.
+    let holder = detach.released_controller.as_ref().unwrap_or(&ControllerIdentity::Local);
     for remote in &detach.owner_close_remotes {
         send_message(
             remote,
@@ -5655,6 +5665,8 @@ async fn detach_client_window(
             },
         )
         .await;
+        send_message(remote, &holder.window_taken_over()).await;
+        detach_writer_from_window_sessions(server, window_id, remote).await;
     }
     // Feature 015 (T019/T022/T014): a participant leaving a still-running share
     // regrows the min-of-viewports grid and re-broadcasts the roster to the
@@ -19943,6 +19955,66 @@ mod tests {
             claim(ClaimIntent::Takeover, &ControllerIdentity::Local, share),
             ClaimResolution::Takeover { window_id, .. } if window_id == window
         ));
+    }
+
+    /// Whether `writer` is one of the sinks a session's output fans out to.
+    async fn has_sink(
+        server: &IpcServerState,
+        session_id: SessionId,
+        writer: &SharedWriter,
+    ) -> bool {
+        let sessions = server.live_sessions.read().await;
+        let session = sessions.get(&session_id).expect("live session");
+        lock_sinks(&session.handles.client_writer).contains(writer)
+    }
+
+    /// The owner of a shared window disconnects. The share goes with it, so
+    /// its remote guests stop being members. Each is told so in the frame a
+    /// desktop acts on, after the notice that says why, and stops receiving
+    /// the window's output.
+    // @lat: [[test#Test Harness#A Peer Without Its Window]]
+    #[tokio::test]
+    async fn guests_of_a_share_its_owner_left_are_told_they_lost_the_window() {
+        let fixture = transfer_fixture([None, None]).await;
+        let (guest, mut guest_client) = ci_test_writer();
+        let window = fixture.source_window;
+        {
+            let mut shares = fixture.server.window_shares.write().await;
+            let share = shares.get_mut(&window).expect("the fixture's share");
+            share.mode = scribe_config::SharingMode::FreeForAll;
+            share.control = ControlState::FreeForAll;
+            share.add_participant(remote_peer(&guest));
+        }
+        {
+            let sessions = fixture.server.live_sessions.read().await;
+            let session = sessions.get(&fixture.left_session).expect("live session");
+            lock_sinks(&session.handles.client_writer).set_sole(Arc::clone(&guest), guest.queue());
+        }
+        assert!(has_sink(&fixture.server, fixture.left_session, &guest).await);
+        assert!(
+            connection_may_attach(&fixture.server.window_shares, window, &guest).await.is_some()
+        );
+
+        let owner = &fixture.writer;
+        detach_client_window(window, &fixture.server, &fixture.attached_ids, owner, false).await;
+
+        let notice = next_frame(&mut guest_client, "the share ending").await;
+        assert!(matches!(
+            notice,
+            ServerMessage::ShareEnded {
+                reason: scribe_common::protocol::ShareEndReason::OwnerClosed,
+                ..
+            }
+        ));
+        let displaced = next_frame(&mut guest_client, "the lost-control notice").await;
+        assert!(matches!(displaced, ServerMessage::WindowTakenOver { .. }));
+        assert!(
+            connection_may_attach(&fixture.server.window_shares, window, &guest).await.is_none()
+        );
+        assert!(
+            !has_sink(&fixture.server, fixture.left_session, &guest).await,
+            "a guest without the window kept its sink"
+        );
     }
 
     /// Sharing is on. The owning machine takes its window back, which always
