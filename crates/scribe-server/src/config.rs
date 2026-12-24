@@ -167,6 +167,11 @@ pub struct CurrentConfig {
     /// empty hands its number out, and [`Self::settle`] acts on it only
     /// while it is still the latest.
     attempts: std::sync::atomic::AtomicU64,
+    /// Whether the last read that was applied, or that put the server on the
+    /// fallback, found a file. A reload that finds none then has not found a
+    /// fresh install: the file has just gone, which is how some editors save
+    /// (move the original away, then create the new one).
+    file_seen: std::sync::atomic::AtomicBool,
     /// The file this config is loaded from and reloaded from. `None` for a
     /// config that was handed over already built, and when the platform has
     /// no config directory: there is then nothing to re-read.
@@ -181,19 +186,48 @@ pub struct CurrentConfig {
 /// cannot reach, and it may say deny where the defaults say allow. That case
 /// is an unusable file, not an absent one.
 fn read_config_file(path: &Path) -> Result<scribe_common::config::ScribeConfig, ScribeError> {
-    let target_missing =
-        std::fs::metadata(path).is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound);
-    if target_missing && std::fs::symlink_metadata(path).is_ok() {
-        return Err(ScribeError::ConfigError {
-            reason: format!("{} is a symlink to a file that does not exist", path.display()),
-        });
+    match read_config_text(path)? {
+        ConfigText::Written(text) => scribe_common::config::parse_config(&text, path),
+        ConfigText::Blank | ConfigText::Absent => {
+            Ok(scribe_common::config::ScribeConfig::default())
+        }
     }
-    scribe_common::config::load_config_from(path)
 }
 
-/// Whether `path` is a file with nothing in it. A missing file is not one.
-fn is_empty_file(path: &Path) -> bool {
-    std::fs::metadata(path).is_ok_and(|file| file.is_file() && file.len() == 0)
+/// What one read of the config file found.
+enum ConfigText {
+    /// Something to parse.
+    Written(String),
+    /// The file is there and holds nothing but whitespace.
+    Blank,
+    /// There is no file.
+    Absent,
+}
+
+/// Read the config file once and say what was there.
+///
+/// Whether the file is empty is decided from the text that will be parsed,
+/// not from a `stat` beforehand: between the two an editor could truncate the
+/// file, and the read would then parse an empty one after all.
+fn read_config_text(path: &Path) -> Result<ConfigText, ScribeError> {
+    match std::fs::read_to_string(path) {
+        Ok(text) if text.trim().is_empty() => Ok(ConfigText::Blank),
+        Ok(text) => Ok(ConfigText::Written(text)),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            if std::fs::symlink_metadata(path).is_ok() {
+                return Err(ScribeError::ConfigError {
+                    reason: format!(
+                        "{} is a symlink to a file that does not exist",
+                        path.display()
+                    ),
+                });
+            }
+            Ok(ConfigText::Absent)
+        }
+        Err(error) => Err(ScribeError::ConfigError {
+            reason: format!("failed to read {}: {error}", path.display()),
+        }),
+    }
 }
 
 /// What [`CurrentConfig::reload`] did.
@@ -202,8 +236,9 @@ pub enum Reload {
     Applied(Arc<ScribeConfig>),
     /// This server has no file to re-read, so nothing changed.
     NoFile,
-    /// The file is there and holds nothing. Nothing changed: the caller
-    /// waits a moment and asks [`CurrentConfig::settle`] with this.
+    /// The file holds nothing, or has gone where there was one. Nothing
+    /// changed: the caller waits a moment and asks [`CurrentConfig::settle`]
+    /// with this.
     Unsettled(ReloadAttempt),
 }
 
@@ -219,6 +254,7 @@ impl CurrentConfig {
         Self {
             applied: RwLock::new(Applied { config: Arc::new(config), fallback_error: None }),
             attempts: std::sync::atomic::AtomicU64::new(0),
+            file_seen: std::sync::atomic::AtomicBool::new(false),
             source: None,
         }
     }
@@ -241,7 +277,14 @@ impl CurrentConfig {
             },
             read_config_file,
         );
-        Self { source, ..Self::at_startup(loaded) }
+        // Anything but a plain absent file counts as a file having been
+        // there, an unreadable or unparsable one included.
+        let absent = source.as_deref().is_none_or(|path| {
+            matches!(std::fs::symlink_metadata(path), Err(e) if e.kind() == std::io::ErrorKind::NotFound)
+        });
+        let started = Self { source, ..Self::at_startup(loaded) };
+        started.file_seen.store(!absent, std::sync::atomic::Ordering::SeqCst);
+        started
     }
 
     /// [`Self::load_at_startup`] over an already-attempted load.
@@ -268,6 +311,7 @@ impl CurrentConfig {
                         fallback_error: Some(load_error.to_string()),
                     }),
                     attempts: std::sync::atomic::AtomicU64::new(0),
+                    file_seen: std::sync::atomic::AtomicBool::new(false),
                     source: None,
                 }
             }
@@ -308,10 +352,13 @@ impl CurrentConfig {
     /// for the caller to log: the server keeps running on what it last
     /// applied, which after a failed startup is still the fallback.
     ///
-    /// A file that is there and holds nothing is not applied yet either
-    /// ([`Reload::Unsettled`]). It parses as the defaults, which is right at
-    /// startup, but under a running server it is usually an editor that
-    /// saves by truncating in place and has not written yet. Applying the
+    /// A file that holds nothing but whitespace is not applied yet either
+    /// ([`Reload::Unsettled`]), and neither is a file that has gone where
+    /// the applied config was read from one. Both parse as the defaults,
+    /// which is right at startup, but under a running server they are
+    /// usually an editor in the middle of a save: one that truncates in
+    /// place and has not written yet, or one that moves the original away
+    /// and has not created the new file yet. Applying the
     /// defaults for that instant would switch remote access off under live
     /// remote connections when the user's file turns it on, loosen a
     /// clipboard policy the file tightens, and put every other setting back
@@ -323,10 +370,20 @@ impl CurrentConfig {
 
         let Some(path) = self.source.as_deref() else { return Ok(Reload::NoFile) };
         let attempt = ReloadAttempt(self.attempts.fetch_add(1, Ordering::SeqCst) + 1);
-        if is_empty_file(path) {
-            return Ok(Reload::Unsettled(attempt));
-        }
-        self.replace_with(read_config_file(path)).map(Reload::Applied)
+        let loaded = match read_config_text(path) {
+            Ok(ConfigText::Written(text)) => {
+                self.file_seen.store(true, Ordering::SeqCst);
+                scribe_common::config::parse_config(&text, path)
+            }
+            Ok(ConfigText::Blank) => return Ok(Reload::Unsettled(attempt)),
+            Ok(ConfigText::Absent) if self.file_seen.load(Ordering::SeqCst) => {
+                return Ok(Reload::Unsettled(attempt));
+            }
+            // Never was a file: still the defaults, as at startup.
+            Ok(ConfigText::Absent) => Ok(scribe_common::config::ScribeConfig::default()),
+            Err(error) => Err(error),
+        };
+        self.replace_with(loaded).map(Reload::Applied)
     }
 
     /// Finish a reload that found the file empty, a moment later.
@@ -334,10 +391,11 @@ impl CurrentConfig {
     /// If any reload has been attempted since `attempt`, that one has the
     /// file now and this does nothing (`Ok(None)`): the write that followed a
     /// truncation is the usual case. Otherwise the file is read as startup
-    /// reads it. Still empty, it means what an empty file means, the
-    /// defaults: someone emptied it on purpose, and keeping their old
-    /// settings in force until a restart would be wrong in the other
-    /// direction, with remote access left on after they removed it.
+    /// reads it. Still empty or still gone, it means what that means at
+    /// startup, the defaults: someone emptied or removed it on purpose, and
+    /// keeping their old settings in force until a restart would be wrong in
+    /// the other direction, with remote access left on after they removed
+    /// it.
     pub fn settle(&self, attempt: ReloadAttempt) -> Result<Option<Arc<ScribeConfig>>, ScribeError> {
         use std::sync::atomic::Ordering;
 
@@ -345,7 +403,17 @@ impl CurrentConfig {
         if self.attempts.load(Ordering::SeqCst) != attempt.0 {
             return Ok(None);
         }
-        self.replace_with(read_config_file(path)).map(Some)
+        let found = read_config_text(path);
+        if let Ok(text) = &found {
+            self.file_seen.store(!matches!(text, ConfigText::Absent), Ordering::SeqCst);
+        }
+        let loaded = found.and_then(|text| match text {
+            ConfigText::Written(text) => scribe_common::config::parse_config(&text, path),
+            ConfigText::Blank | ConfigText::Absent => {
+                Ok(scribe_common::config::ScribeConfig::default())
+            }
+        });
+        self.replace_with(loaded).map(Some)
     }
 
     /// [`Self::reload`] over an already-attempted load, so the keep-on-failure
@@ -758,6 +826,56 @@ enabled = true
         assert!(matches!(current.reload(), Ok(Reload::Applied(_))), "the write that follows loads");
         assert!(matches!(current.settle(caught), Ok(None)), "the overtaken look applied something");
         assert_eq!(current.get().scrollback_lines, 77);
+    }
+
+    /// The emptiness that matters is of the text that would be parsed, so a
+    /// file of nothing but whitespace is as empty as one of no bytes.
+    #[test]
+    fn a_file_of_only_whitespace_is_as_unsettled_as_an_empty_one() {
+        let (dir, current) = strict_config();
+        std::fs::write(dir.config_path(), " \n\t\n").unwrap();
+        let caught = unsettled(&current);
+        assert_eq!(current.get().scrollback_lines, 4242);
+        assert!(matches!(current.settle(caught), Ok(Some(_))));
+        assert_eq!(current.get().scrollback_lines, ScribeConfig::default().scrollback_lines);
+    }
+
+    /// Some editors save by moving the original away and then creating the
+    /// new file. A reload that lands in between finds no file, which for a
+    /// server that was running on one is not a fresh install: applying the
+    /// defaults there would switch remote access off under live connections.
+    /// It is unsettled like an empty file, and the write that follows
+    /// overtakes the second look.
+    #[test]
+    fn a_reload_while_the_file_is_briefly_gone_keeps_the_config_in_force() {
+        let (dir, current) = strict_config();
+
+        std::fs::remove_file(dir.config_path()).unwrap();
+        let caught = unsettled(&current);
+        assert_eq!(current.get().clipboard_policy.write_mode, ClipboardMode::Deny);
+
+        std::fs::write(dir.config_path(), "[terminal]\nscrollback_lines = 77\n").unwrap();
+        assert!(matches!(current.reload(), Ok(Reload::Applied(_))));
+        assert!(matches!(current.settle(caught), Ok(None)));
+        assert_eq!(current.get().scrollback_lines, 77);
+    }
+
+    /// A file that stays gone was removed on purpose and means the defaults
+    /// at the second look. From then on there is no file behind the config,
+    /// so a later reload that still finds none is the fresh-install case and
+    /// answers at once; and a server that never had a file is in that case
+    /// from the start.
+    #[test]
+    fn a_file_that_stays_gone_is_the_defaults_at_the_second_look() {
+        let (dir, current) = strict_config();
+        std::fs::remove_file(dir.config_path()).unwrap();
+        let caught = unsettled(&current);
+        assert!(matches!(current.settle(caught), Ok(Some(_))));
+        assert_eq!(current.get().clipboard_policy, ClipboardPolicyConfig::default());
+        assert!(matches!(current.reload(), Ok(Reload::Applied(_))), "no file was ever there now");
+
+        let never = CurrentConfig::load_from(Some(ScratchDir::new().config_path()));
+        assert!(matches!(never.reload(), Ok(Reload::Applied(_))), "an absent file was unsettled");
     }
 
     /// A file that is still empty when the second look comes was emptied on
