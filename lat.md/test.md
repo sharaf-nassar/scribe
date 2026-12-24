@@ -605,7 +605,7 @@ Overlay, dialog, and paste tests fail on observable output rather than leaving s
 
 `settings-entry.sh` and `settings-theme-picker.sh` check live behavior instead of collecting static page and hover screenshots. `settings-anchor.sh` measures the settings window's center on X11, both at first open and after moving its parent and raising settings again.
 
-`settings-singleton.sh` drives the standalone `--settings` process from outside: a second launch exits and the first window moves over the launcher rectangle it sent, the server's quit frame ends the process and leaves its geometry on disk, and the next launch opens at that size.
+`settings-singleton.sh` drives the standalone `--settings` process from outside: a second launch exits and the first window moves over the launcher rectangle it sent, the server's quit frame ends the process and leaves its geometry on disk, the next launch opens at that size, and a close requested through the window manager (Alt+F4) saves the geometry as well.
 
 The screenshot-only reconnect script was removed in favor of attach, server-lifecycle, and cold-restart assertions. Font zoom remains solely in `terminal-zoom.sh`, which checks both pixels and published cell geometry.
 

@@ -14,7 +14,8 @@
 #      the first window comes back over the launcher rectangle it was given;
 #   2. the quit frame the server sends closes the window and ends the process,
 #      and the geometry the window had is on disk afterwards;
-#   3. the next launch opens at that saved size.
+#   3. the next launch opens at that saved size;
+#   4. a close the window manager asks for saves the geometry as well.
 #
 # Placement is measured, not screenshotted, for the reason settings-anchor.sh
 # gives: X11 creation bounds are a hint, so only where the window landed counts.
@@ -131,9 +132,38 @@ WIN3=$(wait_for_settings_window)
 sleep 2
 eval "$(xdotool getwindowgeometry --shell "$WIN3" | sed 's/^/NEW_/')"
 scrot -o /output/singleton-02-relaunched.png
-kill "$THIRD_PID" 2>/dev/null
-[ "$NEW_WIDTH" = "$BIG_WIDTH" ] || fail "relaunch opened ${NEW_WIDTH}px wide, saved $BIG_WIDTH"
-[ "$NEW_HEIGHT" = "$BIG_HEIGHT" ] || fail "relaunch opened ${NEW_HEIGHT}px tall, saved $BIG_HEIGHT"
+if [ "$NEW_WIDTH" != "$BIG_WIDTH" ] || [ "$NEW_HEIGHT" != "$BIG_HEIGHT" ]; then
+    kill "$THIRD_PID" 2>/dev/null
+    fail "relaunch opened ${NEW_WIDTH}x${NEW_HEIGHT}, saved ${BIG_WIDTH}x${BIG_HEIGHT}"
+fi
 echo "PHASE 3 PASS: relaunch opened at the saved ${NEW_WIDTH}x${NEW_HEIGHT}"
+
+# ── 4. A close the window manager asks for saves the geometry too ─────
+# Alt+F4 is the window manager's own binding: it sends the window a close
+# request, which never passes through the in-window close control.
+xdotool windowsize "$WIN3" 1100 760
+sleep 1.5
+eval "$(xdotool getwindowgeometry --shell "$WIN3" | sed 's/^/WM_/')"
+[ "$WM_WIDTH" != "$BIG_WIDTH" ] || fail "the relaunched window did not take the second resize"
+xdotool windowactivate --sync "$WIN3" 2>/dev/null || xdotool windowfocus --sync "$WIN3" || true
+sleep 0.5
+xdotool key --clearmodifiers alt+F4
+GONE=0
+for _ in $(seq 1 40); do
+    if ! kill -0 "$THIRD_PID" 2>/dev/null; then
+        GONE=1
+        break
+    fi
+    sleep 0.25
+done
+if [ "$GONE" -ne 1 ]; then
+    kill "$THIRD_PID" 2>/dev/null
+    fail "the window manager's close request did not close the settings window"
+fi
+SAVED_W=$(sed -n 's/^width = //p' "$STATE_FILE")
+SAVED_H=$(sed -n 's/^height = //p' "$STATE_FILE")
+[ "$SAVED_W" = "$WM_WIDTH" ] || fail "a WM close saved width $SAVED_W, the window was $WM_WIDTH"
+[ "$SAVED_H" = "$WM_HEIGHT" ] || fail "a WM close saved height $SAVED_H, the window was $WM_HEIGHT"
+echo "PHASE 4 PASS: the window manager's close saved ${SAVED_W}x${SAVED_H}"
 
 echo "PASS: settings singleton focus, quit and saved geometry"
