@@ -4825,10 +4825,10 @@ impl TerminalView {
     /// the initiating terminal's live bounds as its centering anchor.
     ///
     /// The cross-process singleton ([`scribe_client::settings::singleton`])
-    /// is deliberately not consulted here. It is the `--settings` launch path's
-    /// guard, and its primary holds an exclusive `flock` for the whole window
-    /// lifetime, so acquiring it from the terminal window would park the live
-    /// shell on a lock rather than answer a keystroke.
+    /// is deliberately not consulted here. It belongs to the standalone
+    /// `--settings` process, which binds and serves `settings.sock`; a window
+    /// opened from a terminal neither binds nor serves it, and this handle
+    /// already answers a second request without a socket round trip.
     fn open_or_focus_settings(
         &mut self,
         anchor: Option<SettingsWindowAnchor>,
