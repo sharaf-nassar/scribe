@@ -8118,6 +8118,12 @@ While a trust refresh is in flight, a second refresh, Trust it, Remove and Revok
 
 The update check and the keystore probe still start, being different kinds, and the manual keystore check is refused while the gated toggle's probe runs. Finishing a kind frees it. Action keys that complete locally claim nothing.
 
+#### A worker that cannot start is a request that did not complete
+
+When the OS refuses a worker thread, the job is dropped unrun and its result channel closes, which callers already show as "the request did not complete". Nothing panics.
+
+A worker that starts delivers what its work returned, and one whose job is dropped before finishing closes the channel the same way.
+
 #### A failed trust read is no state at all
 
 A trust refresh that loses either the LAN-environment reply or the trusted-network reply produces no state, rather than one that reads "addable and not trusted".

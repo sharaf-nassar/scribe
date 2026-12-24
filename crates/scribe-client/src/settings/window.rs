@@ -2714,15 +2714,15 @@ impl SettingsWindow {
     /// The transport in [`server_action`] is synchronous `std` socket I/O, and
     /// the GPUI thread paints every window of this process, so `work` never
     /// runs there. It takes no window state; `done` runs on the GPUI thread
-    /// with what `work` returned, or `None` if the worker died first. A window
-    /// closed in the meantime simply drops the result.
+    /// with what `work` returned, or `None` if the worker died first or the OS
+    /// refused to start one. A window closed in the meantime simply drops the
+    /// result.
     fn spawn_server_work<T: Send + 'static>(
         cx: &mut Context<Self>,
         work: impl FnOnce() -> T + Send + 'static,
         done: impl FnOnce(&mut Self, Option<T>, &mut Context<Self>) + 'static,
     ) {
-        let (send, receive) = tokio::sync::oneshot::channel();
-        drop(std::thread::spawn(move || drop(send.send(work()))));
+        let receive = server_actions::run_on_worker(work, server_actions::spawn_worker_thread);
         cx.spawn(async move |settings, app| {
             let result = receive.await.ok();
             settings.update(app, |this, ctx| done(this, result, ctx)).ok();

@@ -242,6 +242,35 @@ pub(super) fn mutate_trust(what: &str, send: impl FnOnce() -> Result<(), String>
     fetch_trust().map_or(TrustMutation::Unconfirmed, TrustMutation::Refreshed)
 }
 
+/// What a worker is handed to run.
+pub(super) type WorkerJob = Box<dyn FnOnce() + Send + 'static>;
+
+/// Start a named thread for one server round trip.
+///
+/// `std::thread::spawn` panics when the OS refuses a thread. These workers
+/// start from clicks in the terminal client's own process, so a refusal has to
+/// come back as an error the caller can show, not take the client down.
+pub(super) fn spawn_worker_thread(job: WorkerJob) -> std::io::Result<()> {
+    std::thread::Builder::new().name("scribe-settings-action".to_owned()).spawn(job).map(drop)
+}
+
+/// Hand `work` to a worker and return where its result will arrive.
+///
+/// The receiver resolves to an error, which callers treat as "the request did
+/// not complete", in both ways a result can fail to arrive: the worker dies
+/// before sending, or `spawn` could not start one. In the second case the job
+/// is dropped unrun, and the sender it owns goes with it.
+pub(super) fn run_on_worker<T: Send + 'static>(
+    work: impl FnOnce() -> T + Send + 'static,
+    spawn: impl FnOnce(WorkerJob) -> std::io::Result<()>,
+) -> tokio::sync::oneshot::Receiver<T> {
+    let (send, receive) = tokio::sync::oneshot::channel();
+    if let Err(error) = spawn(Box::new(move || drop(send.send(work())))) {
+        tracing::warn!(%error, "could not start a settings worker thread");
+    }
+    receive
+}
+
 #[cfg(test)]
 mod tests {
     use super::{
@@ -259,6 +288,34 @@ mod tests {
 
     fn action(key: &str) -> ServerAction {
         ServerAction::for_key(key).expect("a server-backed action")
+    }
+
+    // @lat: [[test#GPUI Settings Window#Server actions run off the UI thread#A worker that cannot start is a request that did not complete]]
+    #[test]
+    fn a_refused_worker_thread_reports_no_result_instead_of_panicking() {
+        use tokio::sync::oneshot::error::TryRecvError;
+
+        // The OS refuses the thread: the job never runs and nothing arrives.
+        let mut refused = super::run_on_worker(
+            || panic!("a job that was never started must not run"),
+            |_job| Err::<(), _>(std::io::Error::from(std::io::ErrorKind::WouldBlock)),
+        );
+        let outcome: Result<(), TryRecvError> = refused.try_recv();
+        assert_eq!(outcome, Err(TryRecvError::Closed));
+
+        // A worker that starts delivers what the work returned.
+        let delivered = super::run_on_worker(|| 7_u8, super::spawn_worker_thread);
+        assert_eq!(delivered.blocking_recv(), Ok(7));
+
+        // And one that dies mid-work also arrives as "no result".
+        let died = super::run_on_worker(
+            || 9_u8,
+            |job| {
+                drop(job);
+                Ok(())
+            },
+        );
+        assert!(died.blocking_recv().is_err());
     }
 
     // @lat: [[test#GPUI Settings Window#Server actions run off the UI thread#One action of a kind at a time]]
