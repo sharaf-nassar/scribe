@@ -2694,6 +2694,92 @@ mod tests {
     use crate::agent::AgentPolicyMode;
     use crate::ai_state::AiProvider;
 
+    /// What a struct holds when its table is present but empty must be what
+    /// `Default` gives when the table is absent. Compared through `Debug`,
+    /// which every config struct derives and which shows every field.
+    fn assert_empty_table_is_default<T>(name: &str)
+    where
+        T: Default + std::fmt::Debug + serde::de::DeserializeOwned,
+    {
+        let parsed: T = toml::from_str("")
+            .unwrap_or_else(|error| panic!("{name} does not parse from an empty table: {error}"));
+        assert_eq!(
+            format!("{parsed:#?}"),
+            format!("{:#?}", T::default()),
+            "{name}: an empty table and an absent one give different defaults"
+        );
+    }
+
+    // @lat: [[test#Test Harness#Config bounds#An empty table equals the default]]
+    #[test]
+    fn every_config_struct_parses_from_an_empty_table_as_its_default() {
+        assert_empty_table_is_default::<ScribeConfig>("ScribeConfig");
+        assert_empty_table_is_default::<super::AppearanceConfig>("AppearanceConfig");
+        assert_empty_table_is_default::<super::AiStateStylesConfig>("AiStateStylesConfig");
+        assert_empty_table_is_default::<AiContextThresholds>("AiContextThresholds");
+        assert_empty_table_is_default::<super::StatusBarComputeStatsConfig>(
+            "StatusBarComputeStats",
+        );
+        assert_empty_table_is_default::<super::StatusBarUsageStatsConfig>("StatusBarUsageStats");
+        assert_empty_table_is_default::<super::StatusBarStatsConfig>("StatusBarStatsConfig");
+        assert_empty_table_is_default::<super::TerminalClipboardConfig>("TerminalClipboardConfig");
+        assert_empty_table_is_default::<super::SmartSelectionAction>("SmartSelectionAction");
+        assert_empty_table_is_default::<super::SmartSelectionRule>("SmartSelectionRule");
+        assert_empty_table_is_default::<super::SmartSelectionConfig>("SmartSelectionConfig");
+        assert_empty_table_is_default::<super::TerminalAiIntegrationConfig>(
+            "TerminalAiIntegration",
+        );
+        assert_empty_table_is_default::<super::TerminalAiSessionConfig>("TerminalAiSessionConfig");
+        assert_empty_table_is_default::<super::TerminalScrollConfig>("TerminalScrollConfig");
+        assert_empty_table_is_default::<super::TerminalPromptBarConfig>("TerminalPromptBarConfig");
+        assert_empty_table_is_default::<super::TerminalFocusConfig>("TerminalFocusConfig");
+        assert_empty_table_is_default::<super::TerminalEnvPersistenceConfig>(
+            "TerminalEnvPersistence",
+        );
+        assert_empty_table_is_default::<super::ClipboardPolicyConfig>("ClipboardPolicyConfig");
+        assert_empty_table_is_default::<super::TerminalConfig>("TerminalConfig");
+        assert_empty_table_is_default::<super::TerminalImagesConfig>("TerminalImagesConfig");
+        assert_empty_table_is_default::<super::ShellIntegrationConfig>("ShellIntegrationConfig");
+        assert_empty_table_is_default::<super::KeybindingsConfig>("KeybindingsConfig");
+        assert_empty_table_is_default::<super::WorkspacesConfig>("WorkspacesConfig");
+        assert_empty_table_is_default::<super::GithubCiConfig>("GithubCiConfig");
+        assert_empty_table_is_default::<super::UpdateConfig>("UpdateConfig");
+        assert_empty_table_is_default::<super::NotificationsConfig>("NotificationsConfig");
+        assert_empty_table_is_default::<super::AgentApiConfig>("AgentApiConfig");
+        assert_empty_table_is_default::<RemoteConfig>("RemoteConfig");
+        assert_empty_table_is_default::<super::LanRemoteConfig>("LanRemoteConfig");
+    }
+
+    // @lat: [[test#Test Harness#Config bounds#An empty table equals the default]]
+    #[test]
+    fn a_bare_table_header_in_the_file_changes_nothing() {
+        let absent = format!("{:#?}", ScribeConfig::default());
+        for header in [
+            "appearance",
+            "terminal",
+            "terminal.smart_selection",
+            "terminal.ai_states",
+            "terminal.context_thresholds",
+            "terminal.shell_integration",
+            "terminal.status_bar_stats",
+            "terminal.env_persistence",
+            "terminal.clipboard",
+            "terminal.images",
+            "keybindings",
+            "workspaces",
+            "github_ci",
+            "agent_api",
+            "update",
+            "notifications",
+            "remote",
+            "remote.lan",
+        ] {
+            let parsed: ScribeConfig = toml::from_str(&format!("[{header}]\n"))
+                .unwrap_or_else(|error| panic!("[{header}] alone does not parse: {error}"));
+            assert_eq!(format!("{parsed:#?}"), absent, "an empty [{header}] changed a default");
+        }
+    }
+
     /// The appearance values every bound applies to, as comparable numbers.
     fn bounded_appearance(config: &ScribeConfig) -> [f64; 10] {
         let a = &config.appearance;
