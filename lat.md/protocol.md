@@ -24,7 +24,7 @@ A payload that was consumed whole and did not decode comes back as `Ok(Frame::Un
 
 [[crates/scribe-common/src/framing.rs#Undecodable]] also says whether the payload's `type` tag names a message the reader's enum has no variant for (`unknown_type`). The tag is offered to the enum's own derived decoder with nothing else in the message, and serde's typed unknown-variant hook answers, so there is no variant table to drift and no error text to match. A reader that pairs replies with requests needs the distinction: a message it has no name for cannot be an answer it is waiting on, while a known message with an unreadable body could be.
 
-What to do with the frame is the reader's policy. The server skips every undecodable frame ([[server#Server#Startup#Frame Error Policy]]); the client skips only a message type it has no name for, on the local socket, within a bound ([[client#GPUI Client Spike#Session Lifecycle#Frames from a newer server]]). The four `read_frame` tests in [[crates/scribe-common/src/framing.rs]] pin the alignment, the classification, the unchanged `read_message` contract, and that a cut or oversized frame is an error rather than an undecodable frame.
+What to do with the frame is the reader's policy. The server skips every undecodable frame ([[server#Server#Startup#Frame Error Policy]]); the client skips only a message type it has no name for, on the local socket ([[client#GPUI Client Spike#Session Lifecycle#Frames from a newer server]]). The four `read_frame` tests in [[crates/scribe-common/src/framing.rs]] pin the alignment, the classification, the unchanged `read_message` contract, and that a cut or oversized frame is an error rather than an undecodable frame.
 
 ### Socket Path
 

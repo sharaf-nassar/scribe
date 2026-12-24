@@ -20214,11 +20214,6 @@ async fn forward_replay(ctx: &ReaderCtx, session_id: SessionId, replay: SessionR
 /// act on; here it is a newer server talking to an older window.
 static UNDECODABLE_SERVER_FRAMES: AtomicU64 = AtomicU64::new(0);
 
-/// How many frames in a row the reader skips before it gives the connection
-/// up. A newer server's extra notices arrive between messages this build can
-/// read; a peer that sends nothing else is not speaking this protocol.
-const MAX_CONSECUTIVE_SKIPPED_FRAMES: u32 = 64;
-
 /// How much of a skipped frame's message type is logged.
 const LOGGED_MESSAGE_TYPE_CHARS: usize = 64;
 
@@ -20241,14 +20236,24 @@ const LOGGED_MESSAGE_TYPE_CHARS: usize = 64;
 ///   an answer this build is waiting for, since this build has no request that
 ///   it answers.
 ///
-/// A known type with an undecodable body, a frame with no type at all, and
-/// more than [`MAX_CONSECUTIVE_SKIPPED_FRAMES`] skipped in a row still end the
-/// connection, as every undecodable frame did before.
+/// A known type with an undecodable body and a frame with no type at all still
+/// end the connection, as every undecodable frame did before.
+///
+/// There is deliberately no cap on how many frames are skipped, by count or by
+/// rate. A skipped frame costs what an accepted one does: it was read whole
+/// under the same [`scribe_common::framing::MAX_MESSAGE_SIZE`] bound and the
+/// stream is aligned behind it. A stream of garbage does not get this far: a
+/// junk length prefix is an oversized frame or a short read, and a junk
+/// payload is not a tagged message, all of which are fatal above. What is left
+/// is a well-formed run of tagged messages this build has no name for, which
+/// is exactly a newer server's notices, and nothing about their number tells
+/// them from anything else: an idle window receives no known frame between
+/// two of them, so a run-length cap turned a periodic notice into a periodic
+/// reconnect, the loop this function exists to end.
 async fn next_server_message<R>(reader: &mut R, is_remote: bool) -> Result<ServerMessage, String>
 where
     R: AsyncReadExt + Unpin,
 {
-    let mut skipped = 0_u32;
     loop {
         let Undecodable { source, unknown_type } =
             match read_frame(reader).await.map_err(|error| error.to_string())? {
@@ -20258,19 +20263,18 @@ where
         let Some(message_type) = unknown_type.filter(|_| !is_remote) else {
             return Err(scribe_common::error::ScribeError::from(source).to_string());
         };
-        skipped += 1;
-        if skipped > MAX_CONSECUTIVE_SKIPPED_FRAMES {
-            return Err(format!(
-                "server sent {skipped} messages in a row that this build cannot read"
-            ));
-        }
         let dropped = UNDECODABLE_SERVER_FRAMES.fetch_add(1, Ordering::Relaxed) + 1;
-        let message_type: String = message_type.chars().take(LOGGED_MESSAGE_TYPE_CHARS).collect();
-        tracing::warn!(
-            message_type,
-            dropped,
-            "server sent a message this build cannot read; restart this window to update it"
-        );
+        // A periodic notice would otherwise fill the log: say so at the first
+        // and then at each doubling of the running total.
+        if dropped.is_power_of_two() {
+            let message_type: String =
+                message_type.chars().take(LOGGED_MESSAGE_TYPE_CHARS).collect();
+            tracing::warn!(
+                message_type,
+                dropped,
+                "server sent a message this build cannot read; restart this window to update it"
+            );
+        }
     }
 }
 
@@ -23229,19 +23233,44 @@ mod tests {
 
     // @lat: [[client#GPUI Client Spike#Session Lifecycle#Frames from a newer server]]
     #[tokio::test]
-    async fn the_reader_gives_up_on_a_stream_of_nothing_but_unknown_messages() {
-        let run = |count: u32| async move {
-            let unknown: Vec<NewerServer> = (0..count).map(|_| from_the_future()).collect();
-            let mut bytes = framed(&unknown).await;
-            bytes.extend(framed(&[ServerMessage::QuitRequested]).await);
-            next_server_message(&mut bytes.as_slice(), false).await
-        };
+    async fn an_idle_window_outlives_any_number_of_unknown_notices() {
+        // An idle window receives nothing this build knows between two
+        // notices from a newer server. A cap on the run length ended the
+        // connection at the 65th and the redial replayed every session, again
+        // and again. However many arrive, the next known frame is delivered.
+        let notices: Vec<NewerServer> = (0..5_000).map(|_| from_the_future()).collect();
+        let mut bytes = framed(&notices).await;
+        bytes.extend(framed(&[ServerMessage::QuitRequested]).await);
+        let mut stream = bytes.as_slice();
+
         assert!(matches!(
-            run(MAX_CONSECUTIVE_SKIPPED_FRAMES).await,
+            next_server_message(&mut stream, false).await,
             Ok(ServerMessage::QuitRequested)
         ));
-        let error = run(MAX_CONSECUTIVE_SKIPPED_FRAMES + 1).await.unwrap_err();
-        assert!(error.contains("in a row"), "{error}");
+        assert!(stream.is_empty(), "every skipped notice was consumed whole");
+    }
+
+    // @lat: [[client#GPUI Client Spike#Session Lifecycle#Frames from a newer server]]
+    #[tokio::test]
+    async fn a_stream_of_garbage_still_ends_the_connection() {
+        // With no cap on skipped frames, garbage has to be stopped by what it
+        // is. A well-framed junk payload is not a tagged message.
+        let junk_payload = [0xc1_u8, 0xff, 0x00, 0x7f, 0x92];
+        let mut well_framed = u32::try_from(junk_payload.len()).unwrap().to_be_bytes().to_vec();
+        well_framed.extend(junk_payload);
+        assert!(next_server_message(&mut well_framed.as_slice(), false).await.is_err());
+
+        // Junk where a length prefix should be is an oversized frame...
+        let oversized = [0xff_u8; 64];
+        assert!(next_server_message(&mut oversized.as_slice(), false).await.is_err());
+        // ...or a frame the stream ends inside.
+        let short = [0x00_u8, 0x00, 0x10, 0x00, 0x01, 0x02];
+        assert!(next_server_message(&mut short.as_slice(), false).await.is_err());
+
+        // And none of that is forgiven for following frames that were skipped.
+        let mut after_notices = framed(&[from_the_future(), from_the_future()]).await;
+        after_notices.extend(&well_framed);
+        assert!(next_server_message(&mut after_notices.as_slice(), false).await.is_err());
     }
 
     // @lat: [[client#GPUI Client Spike#Session Lifecycle#Frames from a newer server]]
