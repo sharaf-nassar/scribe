@@ -358,3 +358,18 @@ async fn moving_a_windows_last_workspace_away_tells_the_remotes_in_it() {
     assert_eq!(standing(&told_on(&mut viewer_client).await), ["closed"]);
     assert!(!has_sink(&fixture.server, session, &guest).await);
 }
+
+/// A takeover ends the displaced remote's tab mirror as it ends its output. The
+/// feed went on, and with it the screen of a session it had lost.
+// @lat: [[server#Remote Control#Sharing#When the owning machine's view goes]]
+#[tokio::test]
+async fn a_takeover_ends_the_displaced_remotes_tab_mirror() {
+    let Adopted { fixture, program: _program, laptop, owner: _owner } = adopted(allowing()).await;
+    let size = TerminalSize { cols: 80, rows: 24, ..TerminalSize::default() };
+    laptop.sends(ClientMessage::MirrorViewport { session_id: fixture.left_session, size }).await;
+    assert!(!fixture.server.mirror_streams.lock().await.is_empty(), "no mirror was opened");
+
+    Controller::joins(&fixture, ControllerIdentity::Local, ClaimIntent::Takeover).await;
+
+    assert!(fixture.server.mirror_streams.lock().await.is_empty(), "the feed outlived it");
+}
