@@ -7942,6 +7942,36 @@ A geometry record written by the settings window reads back unchanged, with or w
 
 The record a close produces from a resized window is whole logical pixels and passes the same fit check the next open applies. A window whose platform hides its origin records the size alone. A legacy file carrying `open = true` and both coordinates parses to the same geometry.
 
+### Writes are observable
+
+The parity checklist re-applies each control's current value, so it cannot see a write that lands in the wrong field or one that succeeds and changes nothing. These tests write a value the key does not already hold and read it back.
+
+#### Every control
+
+For each value-holding control on every page, and each badge color, a different value is written (the other toggle state, another option, a step inside the bounds, `#123456`, new text) and the reader returns it.
+
+Every other control reads as it did before the write. Two couplings are declared: the prompt-bar font size follows the terminal font size while unset, and a theme color edit selects the custom preset.
+
+#### Every keybinding action
+
+Each of the 56 actions is written alone: the combo list it was given reads back and no other action's list moves.
+
+The bare-string form stores one combo, an empty list unbinds, a list past the per-action limit is cut to it, and a non-string value is refused.
+
+#### Keys without a control
+
+Keys the apply path accepts but no row renders still write what they name.
+
+Covered: the update channel, the older spellings of the prompt-bar and AI-state keys, the workspace root and badge commands, the whole-table Smart Selection write and reset, and the preset write that drops an inline theme.
+
+#### Out-of-range writes
+
+One table states where an out-of-range value lands for each key the write path bounds, and which keys it stores as given.
+
+#### Refused writes
+
+An unknown key under each prefix and a value of the wrong shape are refused and leave the config byte-identical.
+
 ### Server actions run off the UI thread
 
 The pieces of a settings server action that decide what may start and what a reply means are plain values, tested without a window.
