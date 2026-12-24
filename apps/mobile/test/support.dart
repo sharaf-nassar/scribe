@@ -134,6 +134,10 @@ class FakeRemote implements RemoteSession {
   /// While set, a send waits on it, as one still crossing the link does.
   Completer<void>? held;
 
+  /// Requests the computer has not answered yet, by method name: `attach`
+  /// and `sessions` wait on theirs.
+  final unanswered = <String, Completer<void>>{};
+
   void _ask(String request) {
     asked.add(request);
     final failure = failing[request];
@@ -149,11 +153,15 @@ class FakeRemote implements RemoteSession {
   @override
   Future<List<SessionRow>> sessions() async {
     _ask('sessions');
+    await unanswered['sessions']?.future;
     return rows;
   }
 
   @override
-  Future<void> attach({required String sessionId}) async => _ask('attach');
+  Future<void> attach({required String sessionId}) async {
+    _ask('attach');
+    await unanswered['attach']?.future;
+  }
 
   @override
   Future<void> detach() async => _ask('detach');

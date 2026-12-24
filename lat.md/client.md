@@ -4116,11 +4116,14 @@ gone too, leaving the session replaces it. A computer that ends the
 connection itself (`ClientError::Shutdown`) is a link that is gone, not a
 refusal: it gives one reason for every way it does so, so the app redials,
 and the dial is what says whether this device is still welcome. Anything a
-read loop meets that
+read loop or an open meets that
 is not a `Failure` is a fault in the app, such as generated bridge code
 older than its Rust: the link is given up in sight of the user and not
 redialled, and the fault is reported through `FlutterError`, where the loop
-once stopped silently under a screen that still looked live. What may be pasted is likewise decided once, by
+once stopped silently under a screen that still looked live. Leaving a
+session ends whatever open or send was still crossing the link for it, so
+`busy` cannot outlive the view that set it; a dial that has its link but
+not yet its list is made again for the list. What may be pasted is likewise decided once, by
 [[apps/mobile/rust/src/api/simple.rs#paste_problem]]: plain text of at most
 4000 bytes. The numbers a frame
 does carry (style bits, underline kinds, the default background, the image

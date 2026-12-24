@@ -350,6 +350,112 @@ void main() {
     }
   });
 
+  testWidgets('a fault met while opening a session ends the link in sight '
+      'too, and does not leave it busy', (tester) async {
+    final fault = StateError('unimplemented');
+    final remote = FakeRemote(rows: sampleSessions, screen: _screen('ready'));
+    final host = FakeHost()..answers.add(remote);
+    final link = Connection(dial: host.dial);
+    await link.connect(demoHost);
+
+    remote.failing['attach'] = fault;
+    await link.open(link.sessions.first);
+    expect(tester.takeException(), same(fault));
+    expect(link.busy, isFalse);
+    expect(link.online, isFalse);
+    expect(link.status, 'Disconnected');
+    expect(link.error, contains('ran into a problem'));
+    expect(link.retrying, isFalse);
+    link.dispose();
+  });
+
+  testWidgets('leaving a session while it is still being opened, or while '
+      'text is still crossing the link, leaves the link free', (tester) async {
+    final remote = FakeRemote(
+      rows: sampleSessions,
+      screen: _screen('ready', control: controllingState),
+    );
+    final host = FakeHost()..answers.add(remote);
+    final link = Connection(dial: host.dial);
+    await link.connect(demoHost);
+
+    // The computer has not answered the open when the user goes back.
+    remote.unanswered['attach'] = Completer<void>();
+    final opening = link.open(link.sessions.first);
+    await tester.pump();
+    expect(link.busy, isTrue);
+    await link.backToSessions();
+    expect(link.busy, isFalse);
+    remote.unanswered.remove('attach')!.complete();
+    await opening;
+    expect(link.busy, isFalse);
+    expect(link.selected, isNull);
+
+    // The link opens a session again, and is left with text still crossing.
+    await link.open(link.sessions.first);
+    expect(link.frame, isNotNull);
+    expect(link.controlling, isTrue);
+    final crossing = Completer<void>();
+    remote.held = crossing;
+    final sending = link.sendText('make deploy', submit: true);
+    await tester.pump();
+    expect(remote.asked.last, 'sendText');
+    expect(link.busy, isTrue);
+    await link.backToSessions();
+    expect(link.busy, isFalse);
+    remote.held = null;
+    crossing.complete();
+    expect(await sending, isFalse);
+    expect(link.busy, isFalse);
+    expect(link.online, isTrue);
+    expect(host.dials, 1);
+
+    // The text went over a link that stayed up, so leaving the computer
+    // later has nothing undelivered to warn of.
+    await link.open(link.sessions.first);
+    expect(link.frame, isNotNull);
+    link.leaveHost();
+    expect(link.deliveryWarning, isNull);
+    link.dispose();
+  });
+
+  testWidgets('leaving while a redial has its link but not yet its list '
+      'dials again for the list, and that link is the one watched', (
+    tester,
+  ) async {
+    final first = FakeRemote(rows: sampleSessions, screen: _screen('before'));
+    final second = FakeRemote(rows: sampleSessions, screen: _screen('after'))
+      ..unanswered['sessions'] = Completer<void>();
+    final third = FakeRemote(rows: sampleSessions);
+    final host = FakeHost()..answers.addAll([first, second, third]);
+    final link = await _opened(host);
+
+    first.failing['frame'] = _lost;
+    await tester.pump(_tick);
+    expect(link.retrying, isTrue);
+    await tester.pump(const Duration(milliseconds: 500));
+    expect(host.dials, 2);
+    expect(second.asked, contains('sessions'));
+    expect(link.busy, isTrue);
+
+    final leaving = link.backToSessions();
+    await tester.pump();
+    second.unanswered.remove('sessions')!.complete();
+    await leaving;
+    await tester.pump();
+    expect(host.dials, 3);
+    expect(link.online, isTrue);
+    expect(link.busy, isFalse);
+    expect(link.selected, isNull);
+    expect(link.status, 'Connected');
+
+    // The list is read from the link in use from here on.
+    third.rows = [sampleSessions.first];
+    await tester.pump(const Duration(seconds: 2));
+    expect(link.sessions, third.rows);
+    link.dispose();
+  });
+
   testWidgets('a refusal that leaves the link up is shown and the link kept', (
     tester,
   ) async {
