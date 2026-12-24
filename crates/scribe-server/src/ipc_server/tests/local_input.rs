@@ -363,6 +363,54 @@ async fn an_interrupt_never_discards_an_earlier_interrupt() {
     typed_behind_a_blocked_write(&mut fixture, &frames, b"started;\x03\x1c\x03").await;
 }
 
+/// Ctrl+V at a shell makes the terminal take the next byte as it is: Ctrl+V
+/// then Ctrl+C types a literal 0x03, with no signal and no flush. The lane
+/// follows the kernel and discards nothing for that key.
+#[tokio::test]
+async fn the_key_after_a_literal_next_is_not_an_interrupt() {
+    let mut fixture = transfer_fixture([None, None]).await;
+    let id = fixture.left_session;
+    let frames = [
+        key(id, b"started;"),
+        key(id, b"typed;"),
+        key(id, b"\x16"),
+        key(id, b"\x03"),
+        key(id, b";after"),
+    ];
+    typed_behind_a_blocked_write(&mut fixture, &frames, b"started;typed;\x16\x03;after").await;
+}
+
+/// Only the byte right after an unquoted literal-next is quoted. A second
+/// Ctrl+V is itself the quoted byte and quotes nothing, so the interrupt
+/// after it is one, and discards what was typed before it.
+#[tokio::test]
+async fn a_quoted_literal_next_does_not_quote_the_key_after_it() {
+    let mut fixture = transfer_fixture([None, None]).await;
+    let id = fixture.left_session;
+    let frames = [
+        key(id, b"started;"),
+        key(id, b"gone"),
+        key(id, b"\x16"),
+        key(id, b"\x16"),
+        key(id, b"\x03"),
+        key(id, b";after"),
+    ];
+    typed_behind_a_blocked_write(&mut fixture, &frames, b"started;\x03;after").await;
+}
+
+/// Without extended input processing the terminal has no literal-next key,
+/// and Ctrl+V quotes nothing.
+#[tokio::test]
+async fn a_terminal_without_literal_next_still_interrupts_after_ctrl_v() {
+    let mut fixture = transfer_fixture([None, None]).await;
+    let id = fixture.left_session;
+    set_terminal_modes(&fixture, |modes| {
+        modes.local_modes.remove(rustix::termios::LocalModes::IEXTEN);
+    });
+    let frames = [key(id, b"started;"), key(id, b"gone"), key(id, b"\x16"), key(id, b"\x03")];
+    typed_behind_a_blocked_write(&mut fixture, &frames, b"started;\x03").await;
+}
+
 /// A lane that overflowed refuses input until it empties, but not the
 /// interrupt: it clears the backlog and the lane takes input again.
 #[tokio::test]
