@@ -26,7 +26,7 @@
 
 use super::{
     Arc, AtomicBool, ClientSink, ClientWriter, ClipboardReplyFormatter, Cow, Mutex, Ordering,
-    SessionId, SharedWriter, VecDeque, WriteHalf, clipboard_reply_text, lock_sinks,
+    SessionId, SharedWriter, VecDeque, WriteHalf, clipboard_reply_allowed, lock_sinks,
 };
 use crate::session_control::SharedAuthority;
 use std::future::Future;
@@ -108,13 +108,17 @@ impl ClipboardReply {
         self
     }
 
-    /// What the program is told, as things stand now.
-    fn decide(&self) -> String {
+    /// Whether the program may be told the text, as things stand now.
+    fn allowed(&self) -> bool {
         let gone = self.remote.as_ref().is_some_and(|(sinks, from)| {
             !from.upgrade().is_some_and(|from| lock_sinks(sinks).is_attached(&from))
         });
-        let text = if gone { "" } else { &self.text };
-        clipboard_reply_text(self.authority.as_ref(), self.generation, &self.formatter, text)
+        !gone && clipboard_reply_allowed(self.authority.as_ref(), self.generation)
+    }
+
+    /// The answer the program is sent: the text, or an empty clipboard.
+    fn format(&self, allowed: bool) -> Vec<u8> {
+        (self.formatter)(if allowed { &self.text } else { "" }).into_bytes()
     }
 }
 
@@ -258,7 +262,9 @@ impl PtyReplies {
 /// so [`PtyReplies::hold`] can drop it and queue the reply again. An OSC 52
 /// answer's content is decided here, with the writer held, on every attempt to
 /// start the write: a PTY that takes nothing can keep an answer waiting through
-/// the end of the control or the share it was given under.
+/// the end of the control or the share it was given under. It is formatted
+/// again only when that decision changes. The reader polls this once per chunk
+/// of output, and an answer can be as large as the clipboard.
 async fn write_reply(
     pty: PtyWriter,
     session_id: SessionId,
@@ -266,18 +272,25 @@ async fn write_reply(
     begun: Arc<AtomicBool>,
 ) {
     let mut writer = pty.lock().await;
+    let mut bytes = match reply.as_ref() {
+        PtyReply::Bytes(bytes) => Cow::Borrowed(bytes.as_slice()),
+        PtyReply::Clipboard(_) => Cow::Borrowed(&[][..]),
+    };
+    let mut formatted_as = None;
     // One `write` first: dropped before it completes it has written nothing.
     let started = std::future::poll_fn(|cx| {
-        let bytes = match reply.as_ref() {
-            PtyReply::Bytes(bytes) => Cow::Borrowed(bytes.as_slice()),
-            PtyReply::Clipboard(reply) => Cow::Owned(reply.decide().into_bytes()),
-        };
-        let started = Pin::new(&mut *writer).poll_write(cx, &bytes);
-        started.map_ok(|written| (written, bytes))
+        if let PtyReply::Clipboard(reply) = reply.as_ref() {
+            let allowed = reply.allowed();
+            if formatted_as != Some(allowed) {
+                bytes = Cow::Owned(reply.format(allowed));
+                formatted_as = Some(allowed);
+            }
+        }
+        Pin::new(&mut *writer).poll_write(cx, &bytes)
     });
     let written = match started.await {
-        Ok((0, bytes)) if !bytes.is_empty() => Err(std::io::ErrorKind::WriteZero.into()),
-        Ok((written, bytes)) => {
+        Ok(0) if !bytes.is_empty() => Err(std::io::ErrorKind::WriteZero.into()),
+        Ok(written) => {
             begun.store(true, Ordering::Release);
             writer.write_all(bytes.get(written..).unwrap_or_default()).await
         }
@@ -415,6 +428,58 @@ mod tests {
         assert!(before.bytes().all(|byte| byte == b'x'));
         drain(&mut replies).await;
         assert_eq!(received(&mut program), "<>");
+    }
+
+    /// What a reader does with a reply a full PTY will not take.
+    async fn poll_while_full(replies: &mut PtyReplies) {
+        for _ in 0..5 {
+            assert!(futures_util::poll!(std::pin::pin!(replies.written())).is_pending());
+        }
+    }
+
+    /// While a full PTY keeps an answer waiting, the reader polls it once per
+    /// chunk of output. The answer follows whether it is allowed, both ways,
+    /// and is formatted only when that changes.
+    #[tokio::test]
+    async fn a_waiting_clipboard_reply_is_formatted_once_per_decision() {
+        use futures_util::FutureExt as _;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use tokio::io::AsyncWriteExt as _;
+        let (mut replies, writer, mut program) = queue();
+        let mut filler = writer.lock().await;
+        while filler.write(&[b'x'; 4096]).now_or_never().is_some() {}
+        drop(filler);
+        let remote = crate::ipc_server::test_shared_writer(tokio::io::sink());
+        remote.set_remote_device([7; 32]);
+        let sinks = super::ClientWriter::default();
+        let attach = || {
+            let mut sinks = super::lock_sinks(&sinks);
+            sinks.begin_attach(&remote, true);
+            sinks.admit(&remote);
+        };
+        attach();
+        let calls = Arc::new(AtomicUsize::new(0));
+        let counter = Arc::clone(&calls);
+        let formatter: super::ClipboardReplyFormatter = Arc::new(move |body| {
+            counter.fetch_add(1, Ordering::Relaxed);
+            format!("<{body}>")
+        });
+        let authority = crate::session_control::SharedAuthority::default();
+        let reply = ClipboardReply::new(Some(authority), formatter, "shared".to_owned());
+        replies.push(PtyReply::Clipboard(reply.while_attached(&sinks, &remote)));
+
+        let detach = || assert!(super::lock_sinks(&sinks).detach(&remote));
+        let changes: [&dyn Fn(); 3] = [&|| (), &detach, &attach];
+        for (before, change) in changes.iter().enumerate() {
+            change();
+            poll_while_full(&mut replies).await;
+            assert_eq!(calls.load(Ordering::Relaxed), before + 1);
+        }
+
+        assert!(received(&mut program).bytes().all(|byte| byte == b'x'));
+        drain(&mut replies).await;
+        assert_eq!(received(&mut program), "<shared>");
+        assert_eq!(calls.load(Ordering::Relaxed), 3);
     }
 
     /// A phone takes the session after the read was asked for. The answer
