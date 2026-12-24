@@ -1606,19 +1606,46 @@ impl AttachAuthority {
     /// of the two and removes the connection's sinks afterwards, so the
     /// install either comes first and is removed with the rest, or sees the
     /// change and does not happen.
+    ///
+    /// An exclusive attach also ends, under the same locks, whatever control
+    /// it takes over, by revoking the session's input authority. It does so
+    /// only when there is something to end:
+    ///
+    /// * a phone has a claim on record
+    ///   ([`InputAuthority::has_claim_on_record`](crate::session_control::InputAuthority::has_claim_on_record));
+    /// * it replaced another connection's sink, whose queued input must not
+    ///   be written after the takeover;
+    /// * no window owns the session yet, so this attach is adopting it. A
+    ///   phone's claim on such a session is allowed because it has no desktop
+    ///   sink, and one that asked that just before the sink went in could
+    ///   otherwise still be granted, to a desktop that may not be able to
+    ///   show it. No client has been told an orphan's generation, so moving
+    ///   it loses nobody's typing.
+    ///
+    /// Any other attach (a tab shown, a pane focused, a reconnect) changes no
+    /// control, and revoking there would drop what its user typed before the
+    /// new generation reached them. A shared join never revokes: sharing has
+    /// no lease, and the other desktops' keys must stay valid.
     pub async fn begin_sink_attach(
         &self,
-        session_id: SessionId,
-        client_writer: &ClientWriter,
+        entry: &AttachSessionData,
         writer: &SharedWriter,
         additive: bool,
     ) -> bool {
         let shares = self.window_shares.read().await;
         let workspaces = self.workspace_manager.read().await;
-        if !self.permits(&shares, &workspaces, session_id, writer) {
+        if !self.permits(&shares, &workspaces, entry.session_id, writer) {
             return false;
         }
-        lock_sinks(client_writer).begin_attach(writer, additive);
+        let displaced = lock_sinks(&entry.client_writer).begin_attach(writer, additive);
+        if !additive {
+            let adopting = workspaces.window_for_session(entry.session_id).is_none();
+            let mut input =
+                entry.input_authority.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            if displaced || adopting || input.has_claim_on_record() {
+                input.revoke();
+            }
+        }
         true
     }
 
@@ -4484,7 +4511,7 @@ async fn session_message_is_authorized(
         return false;
     }
     match generation {
-        Some(generation) => input_generation_present(generation, context).await,
+        Some(generation) => input_generation_current(session_id, generation, context).await,
         None => true,
     }
 }
@@ -7089,12 +7116,37 @@ fn ai_provider_uses_claude_picker_filter(ai_provider: Option<AiProvider>) -> boo
     matches!(ai_provider, Some(AiProvider::ClaudeCode))
 }
 
-async fn input_generation_present(
+/// Whether typed or pasted input for `session_id` names the session's present
+/// input generation, or comes from a client that never negotiated one.
+///
+/// Input it refuses is answered with the inventory it should have been typed
+/// under, so a client whose input a control change fenced learns the new
+/// generation, and who holds control, from its first dropped key. This is not
+/// the fence: [`prepare_legacy_input`] and the PTY write ask again.
+async fn input_generation_current(
+    session_id: SessionId,
     generation: Option<u64>,
     context: &ClientDispatchContext<'_>,
 ) -> bool {
-    if generation.is_some() {
-        return true;
+    if let Some(generation) = generation {
+        let fenced = {
+            let sessions = context.server.live_sessions.read().await;
+            sessions.get(&session_id).filter(|live| live.is_attached(context.writer)).is_some_and(
+                |live| {
+                    let authority = live
+                        .handles
+                        .input_authority
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    authority.generation() != generation
+                },
+            )
+        };
+        if fenced {
+            debug!(%session_id, generation, "input from before a control change was dropped");
+            session_access::send_inventory(context).await;
+        }
+        return !fenced;
     }
     let required = context
         .server

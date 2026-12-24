@@ -262,6 +262,24 @@ impl InputAuthority {
         }
     }
 
+    /// Whether a phone has a claim here that a desktop's exclusive attach must
+    /// end with [`Self::revoke`].
+    ///
+    /// This asks what is on record, not what is live. A lease whose time has
+    /// passed keeps its generation until its connection expires it
+    /// ([`permits_legacy_unbroken_at`]), and an attach that let it pass would
+    /// leave input queued around that lease valid. A petition is ended with
+    /// the attach so that its later grant cannot take control from the
+    /// desktop that just arrived.
+    ///
+    /// With neither on record control has not changed hands, and the caller
+    /// must leave the generation alone for this reason: moving it drops every
+    /// key typed before the client reads the new one.
+    #[must_use]
+    pub const fn has_claim_on_record(&self) -> bool {
+        self.lease.is_some() || self.request.is_some()
+    }
+
     /// Owner reclaim, ownership transfer and close revoke without granting a
     /// different mobile connection any input rights, and cancel any petition
     /// raised against the previous ownership.

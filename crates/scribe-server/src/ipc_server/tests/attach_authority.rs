@@ -619,6 +619,31 @@ async fn a_local_attach_of_a_session_no_window_owns_makes_it_the_windows() {
     assert!(session_attached(&server.live_sessions, id, &adopter).await);
 }
 
+/// Adopting a session gives it a window, which moves its input generation:
+/// a phone's claim checked while it had none must not be granted afterwards.
+/// Attaching it again changes nothing and moves nothing.
+// @lat: [[server#Server#Sessions#Detach and Reattach#An attach moves the input generation only to end control]]
+#[tokio::test]
+async fn only_the_attach_that_adopts_a_session_moves_its_input_generation() {
+    let (server, id, _, _slaves) = server_with_an_orphan().await;
+    let authority = {
+        let sessions = server.live_sessions.read().await;
+        // No sink at all, or the attach would move it for displacing one.
+        *lock_sinks(&sessions[&id].handles.client_writer) = AttachedSinks::default();
+        Arc::clone(&sessions[&id].handles.input_authority)
+    };
+    let before = authority.lock().unwrap().generation();
+    let (window_id, adopter, _client) = sole_controller_of_a_new_window(&server, false).await;
+    let mut context =
+        ClientDispatchContext { server: &server, writer: &adopter, window_id, is_remote: false };
+
+    for _ in 0..2 {
+        handle_attach_sessions(&[id], &[], &mut context).await;
+        assert!(session_attached(&server.live_sessions, id, &adopter).await);
+        assert_eq!(authority.lock().unwrap().generation(), before + 1);
+    }
+}
+
 /// A shared window with its owner, a second local client that joined the
 /// share, and a remote guest, all attached to the left session.
 async fn shared_with_a_local_joiner()

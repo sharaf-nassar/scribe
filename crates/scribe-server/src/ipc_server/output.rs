@@ -271,10 +271,15 @@ impl AttachedSinks {
     /// and so is its place among those who typed.
     /// A connection attaching for the first time is not attached until the
     /// caller [`admit`](AttachedSinks::admit)s it after the replay.
-    pub(super) fn begin_attach(&mut self, writer: &SharedWriter, additive: bool) {
+    ///
+    /// Returns whether this took another connection's sink out, which only an
+    /// exclusive attach does. It is answered here, by the step that does it,
+    /// because nothing can tell afterwards.
+    pub(super) fn begin_attach(&mut self, writer: &SharedWriter, additive: bool) -> bool {
         let admitted = self.is_attached(writer);
         let typed =
             self.sinks.iter().find(|s| Arc::ptr_eq(&s.writer, writer)).map_or(0, |s| s.typed);
+        let displaced = !additive && self.sinks.iter().any(|s| !Arc::ptr_eq(&s.writer, writer));
         if !additive {
             self.sinks.clear();
         }
@@ -289,6 +294,7 @@ impl AttachedSinks {
             // until the combined replay hands it one.
             owes_image_replay: true,
         });
+        displaced
     }
 
     /// Release a buffering sink once its replay is on the wire: drop the frames
