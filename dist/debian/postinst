@@ -32,7 +32,13 @@ SERVER_BIN_PATH="/usr/bin/${SERVER_BIN_NAME}"
 CLIENT_BIN_PATH="/usr/bin/${CLIENT_BIN_NAME}"
 SERVICE_NAME="${SERVER_BIN_NAME}"
 SHARE_DIR="/usr/share/${APP_SLUG}"
+# How long the successor has to take the sessions over from the old server.
+# One that has not by then is stopped: the old server is still serving them.
 HOT_RELOAD_READY_TIMEOUT_SECS="${HOT_RELOAD_READY_TIMEOUT_SECS:-30}"
+# How long a successor that HAS taken the sessions over may go on restoring
+# them before the upgrade is reported as degraded. Running out of this never
+# stops it: by then it is the only owner of every PTY.
+HOT_RELOAD_RESTORE_TIMEOUT_SECS="${HOT_RELOAD_RESTORE_TIMEOUT_SECS:-300}"
 # Opaque launch-contract stamp recorded for the running server. It is computed
 # from the runtime-critical maintainer-script behavior and installed service
 # unit so package installs hot-reload the server whenever those inputs change,
@@ -817,13 +823,77 @@ stop_client_processes() {
     sleep 1
 }
 
+# upgrade_successor_phase
+# How far the successor UPGRADE_PID has got. Prints "ready" once it serves,
+# "committed" once it has acknowledged the handoff — from then on it is the
+# only owner of every session, the old server exits on that ACK — and nothing
+# before that.
+#
+# The server states both in ${STATE_DIR}/upgrade-status as `<phase> <pid>`
+# (crates/scribe-server/src/updater/post_upgrade.rs). A file naming another
+# PID is a previous upgrade's leftover and says nothing about this one. The
+# two log lines are the fallback for a server that left no status file: a
+# binary that predates it, or one that could not write it. Both are logged at
+# `info`, so a raised RUST_LOG hides them, which is why they are only that.
+upgrade_successor_phase() {
+    local status_file="${STATE_DIR}/upgrade-status"
+    local phase="" pid=""
+
+    if [ -n "${UPGRADE_PID:-}" ] && [ -f "$status_file" ] && [ ! -L "$status_file" ]; then
+        { read -r phase pid _ < "$status_file"; } 2>/dev/null || true
+        [ "$pid" = "$UPGRADE_PID" ] || phase=""
+    fi
+
+    if [ "$phase" = "ready" ] || \
+        grep -q "IPC server listening" "${UPGRADE_LOG}" 2>/dev/null; then
+        printf 'ready\n'
+    elif [ "$phase" = "committed" ] || \
+        grep -q "handoff received" "${UPGRADE_LOG}" 2>/dev/null; then
+        printf 'committed\n'
+    fi
+    return 0
+}
+
+# wait_for_upgrade_ready SECONDS
+# Wait for a successor that already owns the sessions to start serving.
+# Returns 0 once it is ready, 1 if it died first, and 2 if it is still alive
+# and restoring when the time runs out.
+wait_for_upgrade_ready() {
+    local remaining="$1"
+
+    while :; do
+        [ "$(upgrade_successor_phase)" != "ready" ] || return 0
+        kill -0 "$UPGRADE_PID" 2>/dev/null || return 1
+        [ "$remaining" -gt 0 ] || return 2
+        sleep 1
+        remaining=$((remaining - 1))
+    done
+}
+
+# stop_uncommitted_upgrade_server
+# The only place this script signals a successor, and only one that never took
+# the sessions over. It looks once more first: the handoff may have committed
+# after the wait gave up, and stopping a committed successor closes every
+# session it holds. Returns 1, without signalling, when that is what it finds.
+stop_uncommitted_upgrade_server() {
+    if kill -0 "$UPGRADE_PID" 2>/dev/null && [ -n "$(upgrade_successor_phase)" ]; then
+        return 1
+    fi
+    kill "$UPGRADE_PID" 2>/dev/null || true
+}
+
 # spawn_upgrade_server BINARY
-# Launch `BINARY --upgrade` detached and wait for the successor to bind its
-# IPC socket. Sets UPGRADE_PID and UPGRADE_LOG. Returns 0 once the readiness
-# line appears, 1 if the watchdog expires or the process dies first.
+# Launch `BINARY --upgrade` detached and wait for the successor to take over
+# and serve. Sets UPGRADE_PID and UPGRADE_LOG. Returns
+#   0  the successor is ready;
+#   1  it did not take the sessions over within HOT_RELOAD_READY_TIMEOUT_SECS,
+#      or it died: the caller may stop it and must look at the old server;
+#   2  it took the sessions over but was still restoring them after a further
+#      HOT_RELOAD_RESTORE_TIMEOUT_SECS: the caller must leave it running.
 spawn_upgrade_server() {
     local binary="$1"
     local elapsed=0
+    local phase=""
 
     # The successor inherits this file as its stdio and keeps that fd for its
     # whole life, so the log has to outlive the readiness check. An earlier
@@ -846,6 +916,8 @@ spawn_upgrade_server() {
     chmod 0600 "${UPGRADE_LOG}" 2>/dev/null || true
     # The redirect is opened by the target user; chown so it can write.
     chown "${TARGET_UID}:${TARGET_UID}" "${UPGRADE_LOG}" 2>/dev/null || true
+    # A status file left by the previous upgrade describes another process.
+    rm -f "${STATE_DIR}/upgrade-status" 2>/dev/null || true
 
     # Launch the upgrade server detached from sudo.
     #
@@ -864,24 +936,29 @@ spawn_upgrade_server() {
         UPGRADE_PID=$!
     fi
 
-    # Wait for the new server to be fully ready. We check for "IPC server
-    # listening" (emitted after socket bind) rather than "session restoration
-    # complete" to ensure the new server is accepting connections before we
-    # declare success. Large live scrollback snapshots can make handoff
-    # restoration take much longer than 5 seconds, so use a longer watchdog.
+    # First wait for the successor to take the sessions over. Until it has,
+    # the old server still serves them and giving up is safe.
     while [ "$elapsed" -lt "$HOT_RELOAD_READY_TIMEOUT_SECS" ]; do
         sleep 1
         elapsed=$((elapsed + 1))
-        if grep -q "IPC server listening" "${UPGRADE_LOG}" 2>/dev/null; then
-            return 0
-        fi
+        phase="$(upgrade_successor_phase)"
+        [ -z "$phase" ] || break
         # Check if the upgrade process died
         if ! kill -0 "$UPGRADE_PID" 2>/dev/null; then
             return 1
         fi
     done
+    [ -n "$phase" ] || return 1
 
-    return 1
+    # It owns the sessions now. Restoring them takes as long as there are
+    # sessions and scrollback to rebuild, and an earlier revision that held
+    # this step to the watchdog above killed the successor — and with it every
+    # session — whenever restoration was slow or the readiness line was
+    # filtered out of the log. So this wait only decides what gets reported.
+    if [ "$phase" != "ready" ]; then
+        echo "  New server has taken over the terminal sessions; waiting for it to restore them..."
+    fi
+    wait_for_upgrade_ready "$HOT_RELOAD_RESTORE_TIMEOUT_SECS"
 }
 
 cleanup_upgrade_state() {
@@ -897,7 +974,8 @@ cleanup_upgrade_state() {
 # its binary or runtime contract changed, fall back to a consented cold restart
 # when the handoff fails, then relaunch the clients recorded by preinst. Reads
 # the paths and scan results `configure` set up and leaves its outcome in
-# SERVER_READY, SERVER_COLD_RESTARTED and SERVER_RESTART_DEFERRED. Kept above
+# SERVER_READY, SERVER_COLD_RESTARTED, SERVER_RESTART_DEFERRED and
+# SERVER_STILL_RESTORING. Kept above
 # the SERVER_RUNTIME_GENERATION assignment so
 # tests/install/postinst-regressions.sh can drive it against fixtures.
 upgrade_running_server() {
@@ -905,6 +983,7 @@ upgrade_running_server() {
     SERVER_READY=1
     SERVER_COLD_RESTARTED=0
     SERVER_RESTART_DEFERRED=0
+    SERVER_STILL_RESTORING=0
 
     # Compare the newly installed binary against the running one.
     # /proc/PID/exe still points to the old (deleted) binary on disk;
@@ -937,12 +1016,26 @@ upgrade_running_server() {
         else
             echo "${APP_DISPLAY_NAME} server runtime changed. Starting hot-reload..."
         fi
-        UPGRADE_OK=0
-        if spawn_upgrade_server "$UPGRADE_BIN"; then
-            UPGRADE_OK=1
-        fi
+        UPGRADE_RESULT=0
+        spawn_upgrade_server "$UPGRADE_BIN" || UPGRADE_RESULT=$?
+        case "$UPGRADE_RESULT" in
+            0|2)
+                ;;
+            *)
+                # Not taken over, or dead. Stop it — unless the handoff
+                # committed at the last moment, which makes it outcome 2.
+                if stop_uncommitted_upgrade_server; then
+                    UPGRADE_RESULT=1
+                else
+                    UPGRADE_RESULT=2
+                fi
+                ;;
+        esac
 
-        if [ "$UPGRADE_OK" = "1" ]; then
+        if [ "$UPGRADE_RESULT" != "1" ]; then
+            # The handoff committed: the successor owns every session and the
+            # old server has been told to exit. That is all the retirement
+            # below depends on, whether or not the successor serves yet.
             record_server_runtime_generation
             if [ "$SERVER_PROCESS_SCAN_OK" = "1" ]; then
                 # Mark a systemd-owned predecessor as intentionally
@@ -958,19 +1051,31 @@ upgrade_running_server() {
                     WORKSPACE_NOTES_CLEANUP_BLOCK_REASON="a captured old server process did not exit after hot handoff."
                 fi
             fi
-            echo "  ✓ ${APP_DISPLAY_NAME} server hot-reloaded successfully."
-            echo "    All terminal sessions have been preserved."
-
             # A conforming predecessor exits cleanly after the ACK.
             # Older processes can wedge during runtime teardown after
             # logging `scribe-server stopped`; the bounded identity
             # wait above retires those without touching the successor or
             # the handed-off PTY children.
+
+            if [ "$UPGRADE_RESULT" = "0" ]; then
+                echo "  ✓ ${APP_DISPLAY_NAME} server hot-reloaded successfully."
+                echo "    All terminal sessions have been preserved."
+            else
+                # Never stop this successor and never cold-restart over it:
+                # either closes every session, and it may still finish.
+                SERVER_READY=0
+                SERVER_STILL_RESTORING=1
+                echo ""
+                echo "  ⚠  ${APP_DISPLAY_NAME} server took over every terminal session but has not"
+                echo "     finished restoring them. It was left running (PID ${UPGRADE_PID});"
+                echo "     stopping or restarting it now would close every session."
+                echo "     Windows reconnect by themselves once it is ready. If they do not,"
+                echo "     read ${UPGRADE_LOG} before restarting anything."
+            fi
         else
-            # Handoff failed (likely version mismatch). Cold restart
-            # is mandatory — the new binary can't take over the old
-            # server's state.
-            kill "$UPGRADE_PID" 2>/dev/null || true
+            # Handoff failed (likely version mismatch) and the successor is
+            # stopped. Cold restart is mandatory — the new binary can't take
+            # over the old server's state.
             ORIGINAL_SERVER_ALIVE=0
             if [ -n "$SERVER_PID" ] && kill -0 "$SERVER_PID" 2>/dev/null; then
                 ORIGINAL_SERVER_ALIVE=1
@@ -1029,7 +1134,9 @@ upgrade_running_server() {
     # Relaunch client only if the binary changed.
     CLIENT_PIDS_FILE="${STATE_DIR}/upgrade-client-pids"
     CLIENT_PIDS=$(cat "${CLIENT_PIDS_FILE}" 2>/dev/null || true)
-    if [ "$SERVER_RESTART_DEFERRED" = "1" ] && [ -n "$CLIENT_PIDS" ]; then
+    if [ "$SERVER_STILL_RESTORING" = "1" ] && [ -n "$CLIENT_PIDS" ]; then
+        echo "  Skipping client relaunch until the server finishes restoring sessions."
+    elif [ "$SERVER_RESTART_DEFERRED" = "1" ] && [ -n "$CLIENT_PIDS" ]; then
         echo "  Skipping client relaunch until the deferred cold restart is approved."
     elif [ "$CLIENT_VULKAN_READY" != "1" ] && [ -n "$CLIENT_PIDS" ]; then
         echo "  Skipping client relaunch because the Vulkan probe failed."

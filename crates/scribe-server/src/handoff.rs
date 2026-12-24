@@ -1412,6 +1412,11 @@ pub fn receive_handoff() -> Result<ReceivedHandoff, ScribeError> {
     // Send ACK.
     send_ack(fd)?;
 
+    // From the ACK on this process is the only owner of the sessions, so the
+    // installer must hear it now: the lock wait below can outlast its watchdog,
+    // and one that saw no commit by then would stop this process.
+    crate::updater::post_upgrade::record_handoff_committed();
+
     // The old process releases its advisory lock only after observing the ACK
     // and defusing the handed-off PTYs. Keep the replacement out of its accept
     // loop until it owns that lock itself, so every post-upgrade server remains

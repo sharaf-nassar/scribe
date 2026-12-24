@@ -58,7 +58,7 @@ It rebuilds the session and workspace managers, filtering workspace and window m
 
 An upgrade server has no durable stdio of its own — Debian `postinst` redirects it to a state-dir `upgrade.log`, while the macOS LaunchAgents use `/dev/null` — so `--upgrade` startup mirrors tracing into `server.log` under the app state dir via [[crates/scribe-server/src/main.rs#open_server_log_file]], rotated once to `server.log.1` when it exceeds 8 MiB.
 
-`upgrade.log` is the postinst watchdog's readiness channel and stays the successor's stdio for the rest of its life, so `postinst` truncates it at spawn instead of deleting it after the ready check. Deleting it left the new server appending to an unlinked tmpfs inode.
+`upgrade.log` stays the successor's stdio for the rest of its life, so `postinst` truncates it at spawn instead of deleting it after the ready check. Deleting it left the new server appending to an unlinked tmpfs inode. It is only the watchdog's fallback channel now; the primary one is the status file described under [[server#Server#Handoff#Installer status file]].
 
 ## Agent API
 
@@ -1029,13 +1029,32 @@ The new server (with `--upgrade`) connects to the old server's handoff socket, s
 
 On Linux and macOS, the old server also verifies that the peer PID is a permitted Scribe server executable running with `--upgrade` before sending state or PTY fds. This prevents arbitrary same-UID clients from speaking the raw handoff protocol.
 
-An ACK confirms receipt. If the ACK is not received (version mismatch, peer crash), the old server logs the failure and loops back to accept the next connection — it keeps serving until a compatible upgrade succeeds or `postinst` cold-restarts it. The handoff version is tracked to detect incompatible format changes. After the ACK, restoration, and session activation succeed, the new server emits `"IPC server listening"` immediately before its accept loop starts. This is the Debian hot-reload watchdog's readiness signal; the socket itself was already bound before the ACK (see [[server#Server#Handoff#Socket Takeover]]), so clients queue in its backlog during restoration. The watchdog reads the line from the state-dir `upgrade.log` it truncated at spawn, while the upgraded server's durable tracing lives in the state-dir `server.log` (see [[server#Server#Startup#Upgrade Path]]).
+An ACK confirms receipt. If the ACK is not received (version mismatch, peer crash), the old server logs the failure and loops back to accept the next connection — it keeps serving until a compatible upgrade succeeds or `postinst` cold-restarts it. The handoff version is tracked to detect incompatible format changes. After the ACK, restoration, and session activation succeed, the new server emits `"IPC server listening"` immediately before its accept loop starts. The socket itself was already bound before the ACK (see [[server#Server#Handoff#Socket Takeover]]), so clients queue in its backlog during restoration. The upgraded server's durable tracing lives in the state-dir `server.log` (see [[server#Server#Startup#Upgrade Path]]).
 
-Readiness also commits predecessor retirement. Debian `postinst` stops the old
+The commit also authorises predecessor retirement. Debian `postinst` stops the old
 service main process under `KillMode=process`, waits for every exact PID/start
 identity captured before installation, then escalates TERM to KILL for an older
 detached server wedged in runtime teardown. These signals never target the
-successor or handed-off PTY children.
+successor or handed-off PTY children. Retirement runs once the successor is
+ready, or once it has committed and the restore wait has run out, because a
+predecessor that never released the singleton lock is what such a successor
+is waiting on.
+
+### Installer status file
+
+An `--upgrade` server tells its installer how far the takeover got through `upgrade-status` in the runtime dir, written by [[crates/scribe-server/src/updater/post_upgrade.rs#write_upgrade_status]] as one `<phase> <pid>` line replaced by rename.
+
+`committed` is published by [[crates/scribe-server/src/updater/post_upgrade.rs#record_handoff_committed]] inside [[crates/scribe-server/src/handoff.rs#receive_handoff]], immediately after the ACK is sent and before the blocking wait for the singleton lock: from the ACK on the old server exits and this process is the only owner of every PTY. `ready` is published by [[crates/scribe-server/src/updater/post_upgrade.rs#record_serving_after_handoff]] beside the `"IPC server listening"` line, and only by a process that acknowledged a handoff. A failed write is logged and never fails the handoff.
+
+Debian `postinst` (`spawn_upgrade_server`, `upgrade_successor_phase`) removes any leftover file before spawning, ignores a file whose PID is not the successor it spawned, and distinguishes three outcomes:
+
+- **Not committed** within `HOT_RELOAD_READY_TIMEOUT_SECS` (30 s), or dead: the old server still serves, so the successor is stopped and the consented cold-restart path decides. `stop_uncommitted_upgrade_server` is the only place a successor is signalled, and it re-reads the phase first.
+- **Committed but not ready** after a further `HOT_RELOAD_RESTORE_TIMEOUT_SECS` (300 s): the successor is never signalled and never cold-restarted over. The predecessor is retired, the runtime generation is recorded, no client is relaunched, and the install reports a degraded upgrade with the successor's PID and log path.
+- **Ready**: the predecessor is retired and changed clients are relaunched.
+
+The previous watchdog treated "readiness log line not seen in 30 s" as failure and sent SIGTERM to the successor before it had a handler, which closed every session whenever restoration was slow or `RUST_LOG` filtered the `info` line. The log lines remain as a fallback for a server that left no status file: `"IPC server listening"` reads as ready and `"handoff received"`, which is logged after the ACK, reads as committed.
+
+dpkg always runs the new package's `postinst` against the new package's binary, so status-file and log-grep installers never meet the other generation's server in a normal upgrade or downgrade. The fallback covers hand-assembled packages, a locally replaced binary, and a status file that could not be written.
 
 #### Launch origin compatibility
 
