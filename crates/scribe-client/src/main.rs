@@ -39,11 +39,11 @@ use scribe_client::ai_indicator::AiStateTracker;
 use scribe_client::animation::AnimationSettings;
 use scribe_client::app_shortcuts::{self, CloseWindow, Quit};
 use scribe_client::beads_board::{
-    BEADS_BOARD_GRIP, BeadsBoardColors, BeadsBoardRender, BeadsBoards, BoardStrip, FlowHoverSource,
-    HoverSource, LaneHoverSource,
+    BEADS_BOARD_GRIP, BeadsBoardColors, BeadsBoardRender, BeadsBoards, BoardStrip, HoverSource,
 };
 use scribe_client::beads_board_a2::{self, RailState};
-use scribe_client::beads_flow::{FlowBandControl, FlowNodeControl};
+use scribe_client::beads_flow::FlowBandControl;
+use scribe_client::beads_focus::{BoardFocus, BoardFocusSync};
 use scribe_client::beads_panel::{
     BeadsEditor, BeadsEditorKeyRoute, BeadsPanels, PanelLayer, PanelLayerInputs, PanelWriteIntent,
 };
@@ -2645,32 +2645,12 @@ struct TerminalView {
     /// The issue-detail twin of `beads_strip_views`: one cached overlay view
     /// per workspace with an open panel, diffed and mounted the same way.
     beads_panel_views: HashMap<WorkspaceId, Entity<PanelLayer>>,
-    /// Focus and activation for every Flow node currently painted, held here
-    /// so a node keeps one focus handle across frames. Pinned GPUI registers
-    /// only mounted handles, so a per-frame handle would reset Tab order on
+    /// Every visible board's stable Tab stops -- collapsed-lane controls,
+    /// rows, the Flow band's exit controls and Flow nodes -- held across
+    /// frames because GPUI drops an unmounted handle's Tab-stop registration,
+    /// so a fresh handle every frame would reset focus and Tab order on
     /// every repaint.
-    flow_node_controls: HashMap<WorkspaceId, HashMap<String, FlowNodeControl>>,
-    /// Stable Tab stops for each visible workspace's Blocked/Done collapsed-
-    /// lane control -- (blocked, done) -- for the same reason
-    /// `flow_node_controls` is cached rather than rebuilt: GPUI drops an
-    /// unmounted handle's Tab-stop registration, so a fresh handle every
-    /// frame would reset focus and Tab order on every repaint. One handle
-    /// per queue serves that queue's tab, its hover/focus-open drawer, and
-    /// the pinned lane's own unpin control across all three paint states.
-    lane_tab_focus: HashMap<WorkspaceId, (FocusHandle, FocusHandle)>,
-    /// Stable Tab stops for each visible Flow strip's `← LANES`/`LANES` exit
-    /// controls -- (back, lanes) -- for the same reason `lane_tab_focus` is
-    /// cached rather than rebuilt.
-    flow_band_focus: HashMap<WorkspaceId, (FocusHandle, FocusHandle)>,
-    /// The Flow node that held keyboard focus as of the last frame, per
-    /// workspace, so `sync_flow_focus` can tell a still-focused node from a
-    /// newly focused one and scroll only on the transition (A3-I6).
-    flow_focused_node: HashMap<WorkspaceId, String>,
-    /// Stable Tab stops for every Backlog/Ready/In-progress row, keyed by
-    /// issue id, for the same reason `lane_tab_focus` is cached rather than
-    /// rebuilt: a fresh handle every frame would reset Tab order and drop an
-    /// armed keyboard move's own focus on every repaint (A2-I6).
-    row_focus: HashMap<WorkspaceId, HashMap<String, FocusHandle>>,
+    board_focus: BoardFocus,
     /// Visible CI stacks measured against their owning regions.
     ci_regions: Vec<CiRegionFrame>,
     /// Stable tab stops for each region's toggle plus owner-only actions.
@@ -3660,11 +3640,7 @@ impl TerminalView {
             visible_beads_boards: Vec::new(),
             beads_strip_views: HashMap::new(),
             beads_panel_views: HashMap::new(),
-            flow_node_controls: HashMap::new(),
-            lane_tab_focus: HashMap::new(),
-            flow_band_focus: HashMap::new(),
-            flow_focused_node: HashMap::new(),
-            row_focus: HashMap::new(),
+            board_focus: BoardFocus::default(),
             ci_regions: Vec::new(),
             ci_action_focus: HashMap::new(),
             jump_button_focus: HashMap::new(),
@@ -15334,127 +15310,31 @@ impl TerminalView {
         self.shell.set_pinned_boards(strips);
     }
 
-    /// Ensure a stable Tab stop exists for each visible workspace's Blocked
-    /// and Done collapsed-lane control, and reconcile the window's actual
-    /// keyboard focus into `hover_lane`'s `LaneHoverSource::Focus` bit (A2-
-    /// I1's keyboard equivalent to hovering the tab).
+    /// Keep every visible board's Tab stops alive and fold the window's
+    /// keyboard focus into the board store, then scroll any Flow node that
+    /// just gained focus into view (A3-I6).
     ///
-    /// GPUI divs have no per-element focus-in/focus-out callback -- only
-    /// `Window::on_focus_in`/`on_focus_out` subscriptions, which need a
-    /// `&mut Window` no free-function board renderer ever has. Polling
-    /// `is_focused(window)` once per frame, here where `render` already
-    /// holds `window`, is what turns real keyboard focus into the same
-    /// drawer-opening state pointer hover already drives. `hover_lane`
-    /// itself is a no-op once nothing has changed, so calling it every frame
-    /// costs nothing once focus settles.
-    fn sync_lane_tab_focus(&mut self, window: &Window, cx: &App) {
-        let visible: HashSet<WorkspaceId> =
-            self.visible_beads_boards.iter().map(|(workspace_id, _)| *workspace_id).collect();
-        self.lane_tab_focus.retain(|workspace_id, _| visible.contains(workspace_id));
-        for workspace_id in &visible {
-            self.lane_tab_focus.entry(*workspace_id).or_insert_with(|| {
-                (cx.focus_handle().tab_stop(true), cx.focus_handle().tab_stop(true))
-            });
+    /// Runs after `sync_beads_board_strips` has settled which boards are
+    /// visible and before `render_beads_boards` reads the rail state this
+    /// poll can change. The scroll stays here because resolving a board's
+    /// rect needs the pane shell.
+    fn sync_board_focus(&mut self, window: &Window, cx: &App) {
+        let newly_focused = self.board_focus.sync(
+            BoardFocusSync {
+                visible: &self.visible_beads_boards,
+                boards: &self.shared.beads_boards,
+                panels: &self.shared.beads_panels,
+            },
+            window,
+            cx,
+        );
+        if newly_focused.is_empty() {
+            return;
         }
         let Ok(mut boards) = self.shared.beads_boards.lock() else { return };
-        for workspace_id in visible {
-            let Some((blocked_focus, done_focus)) = self.lane_tab_focus.get(&workspace_id) else {
-                continue;
-            };
-            boards.hover_lane(
-                workspace_id,
-                scribe_common::protocol::BeadsIssueQueue::Blocked,
-                LaneHoverSource::Focus,
-                blocked_focus.is_focused(window),
-            );
-            boards.hover_lane(
-                workspace_id,
-                scribe_common::protocol::BeadsIssueQueue::Done,
-                LaneHoverSource::Focus,
-                done_focus.is_focused(window),
-            );
+        for (workspace_id, issue_id) in &newly_focused {
+            self.scroll_flow_focus_into_view(*workspace_id, issue_id, &mut boards, cx);
         }
-    }
-
-    /// Ensure a stable Tab stop exists for every Backlog/Ready/In-progress
-    /// card -- the rows A2-I6's keyboard move can grab -- and prune one a
-    /// card no longer holds, the row-level twin of `sync_lane_tab_focus`.
-    fn sync_row_focus(&mut self, cx: &App) {
-        let Ok(boards) = self.shared.beads_boards.lock() else { return };
-        let live: HashMap<WorkspaceId, HashSet<String>> = self
-            .visible_beads_boards
-            .iter()
-            .map(|(workspace_id, _)| (*workspace_id, boards.eligible_row_ids(*workspace_id)))
-            .collect();
-        drop(boards);
-        self.row_focus.retain(|workspace_id, _| live.contains_key(workspace_id));
-        for (workspace_id, ids) in &live {
-            let handles = self.row_focus.entry(*workspace_id).or_default();
-            handles.retain(|issue_id, _| ids.contains(issue_id));
-            for issue_id in ids {
-                handles.entry(issue_id.clone()).or_insert_with(|| cx.focus_handle().tab_stop(true));
-            }
-        }
-    }
-
-    /// Ensure a stable Tab stop exists for each visible Flow strip's
-    /// `← LANES`/`LANES` exit controls, and fold keyboard focus on a Flow
-    /// node into the same hovered-node trace pointer hover already drives
-    /// (A3-I3: "hover and keyboard focus apply the same path trace"). Polled
-    /// here for the reason `sync_lane_tab_focus` documents: GPUI has no
-    /// per-element focus-in/out callback, only `Window::on_focus_in/out`
-    /// subscriptions a free-function board renderer cannot register.
-    fn sync_flow_focus(&mut self, window: &Window, cx: &App) {
-        let in_flow: HashSet<WorkspaceId> = {
-            let Ok(boards) = self.shared.beads_boards.lock() else { return };
-            self.visible_beads_boards
-                .iter()
-                .filter_map(|(workspace_id, _)| {
-                    boards.flow(*workspace_id).is_some().then_some(*workspace_id)
-                })
-                .collect()
-        };
-        self.flow_band_focus.retain(|workspace_id, _| in_flow.contains(workspace_id));
-        for workspace_id in &in_flow {
-            self.flow_band_focus.entry(*workspace_id).or_insert_with(|| {
-                (cx.focus_handle().tab_stop(true), cx.focus_handle().tab_stop(true))
-            });
-        }
-        let Ok(mut boards) = self.shared.beads_boards.lock() else { return };
-        let focused_this_frame = self.poll_flow_node_focus(window, &mut boards);
-        // Scroll only on the rising edge -- a node that already had focus
-        // last frame must not fight a wheel scroll the reader took since
-        // (A3-I6: Tab/Shift+Tab auto-scrolls the focused node into view,
-        // nothing else moves the strip on its own).
-        for (workspace_id, issue_id) in &focused_this_frame {
-            if self.flow_focused_node.get(workspace_id) != Some(issue_id) {
-                self.scroll_flow_focus_into_view(*workspace_id, issue_id, &mut boards, cx);
-            }
-        }
-        drop(boards);
-        self.flow_focused_node = focused_this_frame;
-    }
-
-    /// Feed every visible Flow node's live keyboard focus into the shared
-    /// hover trace (A3-I3), and report which node (if any) holds focus per
-    /// workspace this frame.
-    fn poll_flow_node_focus(
-        &self,
-        window: &Window,
-        boards: &mut BeadsBoards,
-    ) -> HashMap<WorkspaceId, String> {
-        let entries = self.flow_node_controls.iter().flat_map(|(workspace_id, controls)| {
-            controls.iter().map(move |(issue_id, control)| (*workspace_id, issue_id, control))
-        });
-        let mut focused = HashMap::new();
-        for (workspace_id, issue_id, control) in entries {
-            let is_focused = control.focus.is_focused(window);
-            boards.set_flow_hover(workspace_id, issue_id, FlowHoverSource::Focus, is_focused);
-            if is_focused {
-                focused.insert(workspace_id, issue_id.clone());
-            }
-        }
-        focused
     }
 
     /// A3-I6's scroll step for one workspace's newly focused node.
@@ -15728,49 +15608,6 @@ impl TerminalView {
             .collect()
     }
 
-    /// Give every painted Flow node a focus handle that outlives the frame.
-    ///
-    /// Run before the render pass rather than inside it: the board guard and
-    /// the control cache are both needed, and building handles under the lock
-    /// would hold it across GPUI allocation.
-    fn sync_flow_node_controls(&mut self, cx: &App) {
-        let open: Vec<(WorkspaceId, Vec<String>)> = self
-            .shared
-            .beads_boards
-            .lock()
-            .map(|boards| {
-                self.visible_beads_boards
-                    .iter()
-                    .filter_map(|(workspace_id, _)| {
-                        let flow = boards.flow(*workspace_id)?;
-                        let ids =
-                            flow.graph.nodes.iter().map(|node| node.id.clone()).collect::<Vec<_>>();
-                        Some((*workspace_id, ids))
-                    })
-                    .collect()
-            })
-            .unwrap_or_default();
-        let live: HashSet<WorkspaceId> =
-            open.iter().map(|(workspace_id, _)| *workspace_id).collect();
-        self.flow_node_controls.retain(|workspace_id, _| live.contains(workspace_id));
-        for (workspace_id, ids) in open {
-            let boards = Arc::clone(&self.shared.beads_boards);
-            let panels = Arc::clone(&self.shared.beads_panels);
-            let controls = self.flow_node_controls.entry(workspace_id).or_default();
-            controls.retain(|issue_id, _| ids.contains(issue_id));
-            let missing = ids.into_iter().filter(|issue_id| !controls.contains_key(issue_id));
-            for issue_id in missing.collect::<Vec<_>>() {
-                let control = flow_node_control(
-                    cx.focus_handle(),
-                    workspace_id,
-                    Arc::clone(&boards),
-                    Arc::clone(&panels),
-                );
-                controls.insert(issue_id, control);
-            }
-        }
-    }
-
     // @lat: [[client#Client#Beads Board CLI Data Source]]
     /// The Flow band's exit-control focus and callback for `workspace_id`.
     ///
@@ -15779,17 +15616,7 @@ impl TerminalView {
     /// shape serves both modes) but never mounts it, so a fresh throwaway
     /// pair costs nothing.
     fn flow_band_for(&self, workspace_id: WorkspaceId, cx: &App) -> FlowBandControl {
-        let (back_focus, lanes_focus) = self
-            .flow_band_focus
-            .get(&workspace_id)
-            .cloned()
-            .unwrap_or_else(|| (cx.focus_handle(), cx.focus_handle()));
-        flow_band_control(
-            back_focus,
-            lanes_focus,
-            workspace_id,
-            Arc::clone(&self.shared.beads_boards),
-        )
+        self.board_focus.flow_band(workspace_id, &self.shared.beads_boards, cx)
     }
 
     /// Get-or-create the workspace's cached strip view, updating it when the
@@ -15841,7 +15668,6 @@ impl TerminalView {
         &mut self,
         cx: &mut Context<Self>,
     ) -> (Vec<gpui::AnyElement>, Vec<gpui::AnyElement>) {
-        self.sync_flow_node_controls(cx);
         let visible = self.visible_beads_boards.clone();
         let live: HashSet<WorkspaceId> = visible.iter().map(|(id, _)| *id).collect();
         self.beads_strip_views.retain(|workspace_id, _| live.contains(workspace_id));
@@ -15861,7 +15687,7 @@ impl TerminalView {
             };
             let name = self.workspace_name(workspace_id).unwrap_or_else(|| "workspace".into());
             let Some((blocked_tab_focus, done_tab_focus)) =
-                self.lane_tab_focus.get(&workspace_id).cloned()
+                self.board_focus.lane_tabs(workspace_id)
             else {
                 continue;
             };
@@ -15892,14 +15718,10 @@ impl TerminalView {
                 lane_scroll: boards.lane_scroll(workspace_id),
                 blocked_tab_focus,
                 done_tab_focus,
-                row_focus: self.row_focus.get(&workspace_id).cloned().unwrap_or_default(),
+                row_focus: self.board_focus.rows(workspace_id),
                 scale,
                 colors,
-                flow_controls: self
-                    .flow_node_controls
-                    .get(&workspace_id)
-                    .cloned()
-                    .unwrap_or_default(),
+                flow_controls: self.board_focus.flow_nodes(workspace_id),
                 flow_band,
                 // Read here, under the guard this iteration holds. The strip
                 // paints later from its cache, and only an input handed to
@@ -16131,9 +15953,7 @@ impl TerminalView {
     }
 
     fn flow_node_has_keyboard_focus(&self, window: &Window) -> bool {
-        self.flow_node_controls
-            .values()
-            .any(|controls| controls.values().any(|control| control.focus.is_focused(window)))
+        self.board_focus.flow_node_has_focus(window)
     }
 
     /// Keep keyboard focus inside a modal, or restore it to terminal chrome
@@ -16378,9 +16198,7 @@ impl Render for TerminalView {
         self.sync_equalize_visibility(cx);
         self.sync_ci_run_strips(window, cx);
         self.sync_beads_board_strips(cx);
-        self.sync_lane_tab_focus(window, cx);
-        self.sync_row_focus(cx);
-        self.sync_flow_focus(window, cx);
+        self.sync_board_focus(window, cx);
         self.sync_grid_geometry(cx);
         // A prompt or CI state edge changes an internal strip without moving the
         // grid band, so the band probe never notices; republishing here keeps the
@@ -17594,70 +17412,6 @@ fn fail_unopened_bootstrap(shared: &Shared) {
         && let Err(error) = completion.report(AgentActionOutcome::Failed, None)
     {
         tracing::warn!(%error, "initial action failure report dropped");
-    }
-}
-
-/// One Flow node's focus handle and its activation seam.
-///
-/// Activation moves the frozen graph's cursor and retargets the open detail
-/// panel at the same issue. The epic and the layout are untouched, so the
-/// strip stays on the graph it opened with and only the panel follows.
-///
-/// The cursor move is the gate. It already refuses a re-click on the cursor
-/// and any id outside the frozen graph, so hanging the panel request off its
-/// result is what keeps a re-click free of a request rather than sending one
-/// that happens to produce the same view.
-fn flow_node_control(
-    focus: gpui::FocusHandle,
-    workspace_id: WorkspaceId,
-    boards: Arc<Mutex<BeadsBoards>>,
-    panels: Arc<Mutex<BeadsPanels>>,
-) -> FlowNodeControl {
-    let hover_boards = Arc::clone(&boards);
-    FlowNodeControl {
-        focus: focus.tab_stop(true),
-        on_activate: Arc::new(move |issue_id, window, _app| {
-            let Ok(mut boards) = boards.lock() else { return };
-            if !boards.move_flow_cursor(workspace_id, &issue_id) {
-                return;
-            }
-            drop(boards);
-            if let Ok(mut panels) = panels.lock() {
-                panels.navigate_to_issue(workspace_id, &issue_id);
-            }
-            window.refresh();
-        }),
-        on_hover: Arc::new(move |issue_id, entered, window, _app| {
-            let Ok(mut hovered) = hover_boards.lock() else { return };
-            if !hovered.set_flow_hover(workspace_id, &issue_id, FlowHoverSource::Pointer, entered) {
-                return;
-            }
-            drop(hovered);
-            // One refresh per real change repaints every node and wire
-            // together, so entering and leaving each land in a single frame.
-            window.refresh();
-        }),
-    }
-}
-
-/// The Flow band's `← LANES`/`LANES` exit controls: real pointer, keyboard,
-/// and AccessKit Buttons that return to A2 (specs/028's Flow return
-/// controls). Both share this one callback -- the destination is identical.
-fn flow_band_control(
-    back_focus: gpui::FocusHandle,
-    lanes_focus: gpui::FocusHandle,
-    workspace_id: WorkspaceId,
-    boards: Arc<Mutex<BeadsBoards>>,
-) -> FlowBandControl {
-    FlowBandControl {
-        back_focus: back_focus.tab_stop(true),
-        lanes_focus: lanes_focus.tab_stop(true),
-        on_exit: Arc::new(move |window, _app| {
-            let Ok(mut boards) = boards.lock() else { return };
-            if boards.exit_flow(workspace_id) {
-                window.refresh();
-            }
-        }),
     }
 }
 

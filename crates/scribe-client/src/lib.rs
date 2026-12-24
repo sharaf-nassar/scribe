@@ -61,6 +61,7 @@ pub mod app_shortcuts;
 pub mod beads_board;
 pub mod beads_board_a2;
 pub mod beads_flow;
+pub mod beads_focus;
 pub mod beads_panel;
 pub mod bell;
 pub mod box_drawing;
