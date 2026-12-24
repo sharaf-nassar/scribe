@@ -11489,21 +11489,58 @@ async fn refuse_create(writer: &SharedWriter, create_launch_id: Option<String>, 
 /// Uses `ClientWriter` (optional) so the task keeps running even when no
 /// client is connected. Output is silently dropped when detached, but the
 /// `Term` state continues to be updated.
+///
+/// A panic inside the loop is caught here and ends the session through the
+/// same finalizer as any other stop. The loop runs the terminal emulator, the
+/// graphics framer and the reply formatters over whatever the program prints,
+/// and a panic there used to end this task with nothing else told: the session
+/// stayed registered with nobody draining its PTY, so the pane froze without a
+/// word until the user closed it or the program died.
 async fn pty_reader_task(mut state: PtyReaderState) {
-    let mut buf = vec![0u8; PTY_READ_BUF_SIZE];
+    use futures_util::FutureExt as _;
 
-    let stop = loop {
-        match next_pty_read_action(&mut state, &mut buf).await {
-            PtyReadAction::Continue => {}
-            PtyReadAction::End(stop) => break stop,
-            PtyReadAction::Data(bytes_read) => {
-                let Some(bytes) = buf.get(..bytes_read) else { break ReaderStop::ReadError };
-                process_pty_chunk(&mut state, bytes).await;
-            }
+    // Unwind safety: after a panic the state is only handed to the finalizer,
+    // which reads the session's ids and its shared exit handles. Those are
+    // behind locks that are released by the unwind and do not poison (or are
+    // recovered where they do), and nothing the loop was mutating is read.
+    let running = std::panic::AssertUnwindSafe(run_pty_reader(&mut state)).catch_unwind();
+    let stop = match running.await {
+        Ok(stop) => stop,
+        Err(panic) => {
+            error!(
+                session_id = %state.session_id,
+                panic = panic_text(panic.as_ref()),
+                "PTY reader task panicked; ending its session"
+            );
+            ReaderStop::Panicked
         }
     };
 
     finalize_pty_reader(state, stop).await;
+}
+
+/// The reader's loop: read, process, repeat, until something ends it.
+async fn run_pty_reader(state: &mut PtyReaderState) -> ReaderStop {
+    let mut buf = vec![0u8; PTY_READ_BUF_SIZE];
+    loop {
+        match next_pty_read_action(state, &mut buf).await {
+            PtyReadAction::Continue => {}
+            PtyReadAction::End(stop) => return stop,
+            PtyReadAction::Data(bytes_read) => {
+                let Some(bytes) = buf.get(..bytes_read) else { return ReaderStop::ReadError };
+                process_pty_chunk(state, bytes).await;
+            }
+        }
+    }
+}
+
+/// The message a panic carried, when it carried text.
+fn panic_text(panic: &(dyn std::any::Any + Send)) -> &str {
+    panic
+        .downcast_ref::<&str>()
+        .copied()
+        .or_else(|| panic.downcast_ref::<String>().map(String::as_str))
+        .unwrap_or("panic with a non-text payload")
 }
 
 /// Why the reader loop stopped. Decides which exit path the reader takes into
@@ -11516,6 +11553,9 @@ enum ReaderStop {
     ReadError,
     /// Teardown cancelled this reader; the canceller drives the funnel.
     Cancelled,
+    /// The loop panicked. The PTY is intact and the child may be alive, but
+    /// nothing reads the session any more.
+    Panicked,
 }
 
 impl ReaderStop {
@@ -12502,6 +12542,12 @@ fn trim_term_scrollback_inner(
 /// never arm a watcher and keep that path with `exit_code: None`. Cancellation
 /// still calls the funnel: the canceller normally wins the CAS, but the reader
 /// is the backstop if it is torn down before the canceller gets there.
+///
+/// A reader that panicked calls the funnel too, watcher or not. Its child is
+/// probably still alive, so no exit is coming for a watcher to report, and a
+/// session nobody reads is over as far as its window is concerned: the funnel
+/// publishes `SessionExited`, removes the registry entry with its session
+/// slot, and hangs the program up, exactly as a close would.
 async fn finalize_pty_reader(state: PtyReaderState, stop: ReaderStop) {
     info!(session_id = %state.session_id, ?stop, "PTY reader task exited");
     // Release the watcher's drain wait before anything else, whichever way the
@@ -14926,6 +14972,7 @@ mod tests {
     mod ci_delivery;
     mod config_applied;
     mod local_input;
+    mod reader_panic;
     mod reader_replies;
     mod remote_pty;
     mod session_graphics;
