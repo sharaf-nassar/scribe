@@ -2348,16 +2348,25 @@ pub fn load_config_from(config_path: &Path) -> Result<ScribeConfig, ScribeError>
     };
 
     tracing::info!(?config_path, "loading config");
+    parse_config(&content, config_path)
+}
 
-    let mut config: ScribeConfig = toml::from_str(&content)
+/// Parse the text of a config file, as [`load_config_from`] does once it has
+/// read it. For a caller that has to decide something from the text it read
+/// (whether there is anything in it, say) and must then parse that same
+/// text, not read the file a second time. `config_path` is only named in
+/// logs.
+pub fn parse_config(content: &str, config_path: &Path) -> Result<ScribeConfig, ScribeError> {
+    let mut config: ScribeConfig = toml::from_str(content)
         .map_err(|e| ScribeError::ConfigError { reason: format!("config parse error: {e}") })?;
 
     config = config.clamped();
 
     #[cfg(target_os = "macos")]
-    if migrate_legacy_macos_keybindings(&mut config, &content) {
+    if migrate_legacy_macos_keybindings(&mut config, content) {
         tracing::info!(?config_path, "migrated legacy non-mac keybindings to macOS defaults");
     }
+    tracing::debug!(?config_path, "parsed config");
 
     Ok(config)
 }

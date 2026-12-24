@@ -10874,24 +10874,25 @@ async fn handle_config_reloaded(server: &IpcServerState) {
             debug!("config reload requested, but this server has no config file to re-read");
         }
         Ok(crate::config::Reload::Unsettled(attempt)) => {
-            info!("config.toml was found empty; keeping the config in force and looking again");
+            info!("config.toml is empty or gone; keeping the config in force and looking again");
             settle_config_reload_later(server.clone(), attempt);
         }
         Err(e) => warn!("config reload failed: {e}"),
     }
 }
 
-/// How long an empty `config.toml` is given to be written before it is taken
-/// to mean what it says. An editor that saves by truncating in place writes
-/// within milliseconds; someone who emptied the file on purpose does not
-/// notice the wait.
+/// How long an empty or vanished `config.toml` is given to be written before
+/// it is taken to mean what it says. An editor that saves by truncating in
+/// place, or by moving the original away first, writes within milliseconds;
+/// someone who emptied or removed the file on purpose does not notice the
+/// wait.
 const EMPTY_CONFIG_SETTLE: std::time::Duration = std::time::Duration::from_millis(1500);
 
 /// Look at `config.toml` once more after [`EMPTY_CONFIG_SETTLE`] and apply
 /// what it holds then, the defaults if it is still empty.
 ///
-/// A reload that finds the file empty cannot tell a save caught between its
-/// truncation and its write from a file emptied on purpose. Applying it at
+/// A reload that finds the file empty, or gone where there was one, cannot
+/// tell a save caught half way from a file emptied or removed on purpose. Applying it at
 /// once would run the server on the defaults for the instant of every such
 /// save; never applying it would leave the old settings in force, remote
 /// access included, after the user had removed them. Any reload in the
@@ -10903,7 +10904,7 @@ fn settle_config_reload_later(server: IpcServerState, attempt: crate::config::Re
         scribe_config::invalidate_config_snapshot();
         match server.config.settle(attempt) {
             Ok(Some(cfg)) => {
-                info!("config.toml is still empty; applying it as the defaults");
+                info!("config.toml settled; applying what it holds now");
                 Box::pin(apply_reloaded_config(&server, &cfg)).await;
             }
             Ok(None) => {}
