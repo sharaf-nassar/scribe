@@ -352,6 +352,8 @@ Everything that ends that right changes it under the write side of one of those 
 
 [[crates/scribe-server/src/ipc_server.rs#admit_attached_sessions]] asks once more as the batch is admitted, holding live sessions, window shares and workspace manager read-locked in that order, the order [[crates/scribe-server/src/ipc_server.rs#commit_workspace_move]] takes their write sides. A sink that went in while the connection still had the session is removed there instead of admitted. A create is an attach too and is admitted through the same check, because starting a PTY gives the creator time to lose its window.
 
+The gate's locks are released once the sink is in, and the attach still has a resize, an announcement and a replay build ahead of it. A sever that lands in that stretch takes the sink out, so each later step first asks whether its sink is still on the session ([[crates/scribe-server/src/attach_flow.rs#still_installed]]) and the attach stops when it is not: no lease is revoked, [[crates/scribe-server/src/ipc_server.rs#resize_term_while]] asks with the `Term` held and leaves the grid and the PTY as they were, and neither `SessionCreated` nor `SessionReplay` is sent.
+
 #### Lossless Attach
 
 Attach installs the sink BEFORE the replay snapshot and reconciles the two with a per-session commit cursor, so no output falls into the window between them.
