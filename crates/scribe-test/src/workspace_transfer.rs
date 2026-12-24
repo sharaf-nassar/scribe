@@ -404,6 +404,7 @@ fn assert_old_server_schema_compatibility(source_window: WindowId) -> Result<(),
         workspace_transfer: true,
         workspace_move: true,
         tab_transfer: true,
+        config_fallback: None,
     };
     let current_bytes = rmp_serde::to_vec_named(&current).map_err(|error| error.to_string())?;
     let _: LegacyServerMessage =

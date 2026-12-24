@@ -318,6 +318,10 @@ async fn run_updater_select_loop(
                 );
                 config = reloaded;
             }
+            // Every branch above is off once the handle is gone and polling
+            // is disabled: nothing can ever arrive again, so the task ends
+            // here instead of panicking in a `select!` with nothing to poll.
+            else => break,
         }
     }
 }
@@ -1185,6 +1189,31 @@ mod tests {
         let beta = UpdateConfig { channel: UpdateChannel::Beta, ..update_settings(true, 86_400) };
         handle.reconfigure(&beta);
         assert_eq!(seen.borrow_and_update().channel, UpdateChannel::Beta);
+    }
+
+    /// With polling off and the handle dropped, every branch of the loop's
+    /// `select!` is disabled. The task has to end there; it used to panic.
+    #[tokio::test]
+    async fn the_updater_task_ends_once_its_handle_is_gone_and_polling_is_off() {
+        let (install, install_rx) = tokio::sync::mpsc::channel(1);
+        let (dismiss, dismiss_rx) = tokio::sync::mpsc::channel(1);
+        let (check, check_rx) = tokio::sync::mpsc::channel(1);
+        let (settings, settings_rx) = tokio::sync::watch::channel(update_settings(false, 86_400));
+        let receivers = UpdaterReceivers {
+            install: install_rx,
+            dismiss: dismiss_rx,
+            check: check_rx,
+            settings: settings_rx,
+        };
+        drop(UpdaterHandle { install, dismiss, check, settings });
+
+        let task = tokio::spawn(run_updater_select_loop(
+            crate::ipc_server::new_window_shares(),
+            receivers,
+            http_client().clone(),
+        ));
+        let ended = tokio::time::timeout(Duration::from_secs(5), task).await;
+        assert!(matches!(ended, Ok(Ok(()))), "the task must end cleanly: {ended:?}");
     }
 
     /// Turning polling on, or changing its interval, starts the schedule over;

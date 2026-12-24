@@ -3770,6 +3770,10 @@ async fn claim_hello_window(
     if !claim_local_slot(local, LocalSlotKind::Client) {
         return None;
     }
+    // Before the capability is read and the `Welcome` is built, so both
+    // describe the config this connection will actually be served under.
+    let is_remote = matches!(controller, ControllerIdentity::Remote { .. });
+    retry_config_on_fallback(conn.server, is_remote).await;
     conn.writer.queue().set_caps(caps);
     let claim = HelloClaim {
         requested_window_id: window_id,
@@ -4457,7 +4461,7 @@ fn welcome_message(
     (window_id, other_windows, participant_id): (WindowId, Vec<WindowId>, Option<u64>),
     terminal_images: TerminalImageCapabilities,
     (beads_detail, beads_write, beads_flow): (bool, bool, bool),
-    agent_api: bool,
+    (agent_api, config_fallback): (bool, Option<String>),
 ) -> ServerMessage {
     ServerMessage::Welcome {
         session_controls: true,
@@ -4480,6 +4484,7 @@ fn welcome_message(
         // welcome advertises it; the client still gates its own commit on the
         // Hello capability it sent.
         tab_transfer: true,
+        config_fallback,
     }
 }
 
@@ -4547,7 +4552,7 @@ async fn handle_client_hello(
                 (window_id, other_windows, participant_id),
                 claim.terminal_images,
                 (beads_detail, beads_write, beads_detail),
-                writer.caps().has(Cap::AgentApi),
+                (writer.caps().has(Cap::AgentApi), welcome_notice(server, claim.controller)),
             );
             let queue = writer.queue();
             queue.enqueue(&welcome);
@@ -4587,7 +4592,7 @@ async fn handle_client_hello(
                 (window_id, Vec::new(), None),
                 claim.terminal_images,
                 (false, false, false),
-                writer.caps().has(Cap::AgentApi),
+                (writer.caps().has(Cap::AgentApi), None),
             );
             send_message(writer, &welcome).await;
             send_message(writer, &current.window_taken_over()).await;
@@ -7754,7 +7759,7 @@ async fn handle_create_session(
     let valid_target = |wm: &WorkspaceManager| {
         !context.is_remote || wm.accepts_remote_session(context.window_id, request.workspace_id)
     };
-    retry_config_on_fallback(context).await;
+    retry_config_on_fallback(context.server, context.is_remote).await;
     // Every refusal below names the request it refuses.
     let create_launch_id = request.env_envelope_id.clone();
     if context.is_remote && !valid_target(&*context.server.workspace_manager.read().await) {
@@ -7851,40 +7856,59 @@ async fn handle_create_session(
 }
 
 /// While the server is on the config fallback, look at the file again before
-/// a local create.
+/// a local `Hello` is answered or a local session is created.
 ///
 /// A client asks for a reload when it sees `config.toml` change, so a file
 /// repaired while no client was watching would otherwise leave the server on
-/// the fallback until the file changed again. Retrying here means the session
-/// about to be created starts from the real config as soon as there is one,
-/// and the notice it gets otherwise always states the file's current problem.
-/// A remote peer never makes this machine re-read its file.
-async fn retry_config_on_fallback(context: &ClientDispatchContext<'_>) {
-    if !context.is_remote && context.server.config.fallback_error().is_some() {
-        Box::pin(handle_config_reloaded(context.server)).await;
+/// the fallback until the file changed again. After a handoff the traffic
+/// that actually arrives is `Hello`, `ListSessions` and `AttachSessions`, so
+/// the `Hello` is where a reconnecting client finds out; a create retries too
+/// so the session about to be made starts from the real config as soon as
+/// there is one. Either way the reason the client is then told is the file's
+/// current problem. A remote peer never makes this machine re-read its file.
+// @lat: [[server#Configuration#Startup fallback]]
+async fn retry_config_on_fallback(server: &IpcServerState, is_remote: bool) {
+    if !is_remote && server.config.fallback_error().is_some() {
+        Box::pin(handle_config_reloaded(server)).await;
     }
 }
 
-/// How much of a config load error a terminal is shown.
+/// How much of a config load error a terminal or a client is shown.
 const CONFIG_NOTICE_REASON_CHARS: usize = 200;
 
-/// The lines a new session opens with while the server runs on the fail-closed
-/// config fallback, so the person at the terminal learns that `config.toml`
-/// was not applied and what that turned off.
-///
-/// Only the first line of the error is shown, with control characters
-/// removed: a TOML error goes on to quote the offending line of the file, and
-/// nothing from the file may reach a terminal as escape sequences.
-// @lat: [[server#Configuration#Startup fallback]]
-fn config_fallback_notice(load_error: &str) -> String {
-    let reason: String = load_error
+/// The one line of a config load error that leaves the server: its first
+/// line, without control characters, at a bounded length. A TOML error goes
+/// on to quote the offending line of the file, and nothing from the file may
+/// reach a terminal as escape sequences or a client as unbounded text.
+fn config_fallback_reason(load_error: &str) -> String {
+    load_error
         .lines()
         .next()
         .unwrap_or_default()
         .chars()
         .filter(|c| !c.is_control())
         .take(CONFIG_NOTICE_REASON_CHARS)
-        .collect();
+        .collect()
+}
+
+/// What a `Welcome` says about the config fallback: the sanitized reason for
+/// a local connection while the fallback is in force, nothing otherwise. A
+/// peer is never told about this machine's config file.
+fn welcome_notice(server: &IpcServerState, controller: &ControllerIdentity) -> Option<String> {
+    if matches!(controller, ControllerIdentity::Remote { .. }) {
+        return None;
+    }
+    server.config.fallback_error().as_deref().map(config_fallback_reason)
+}
+
+/// The lines a new session opens with while the server runs on the fail-closed
+/// config fallback, so the person at the terminal learns that `config.toml`
+/// was not applied and what that turned off.
+///
+/// Only [`config_fallback_reason`]'s one sanitized line of the error is shown.
+// @lat: [[server#Configuration#Startup fallback]]
+fn config_fallback_notice(load_error: &str) -> String {
+    let reason = config_fallback_reason(load_error);
     format!(
         "\x1b[0m\x1b[2m\u{2500}\u{2500} scribe: config.toml was not applied ({reason}) \u{2500}\u{2500}\r\n\
          \u{2500}\u{2500} restricted settings are in effect until it loads: no OSC 52 clipboard, \
@@ -10362,9 +10386,13 @@ async fn handle_config_reloaded(server: &IpcServerState) {
     // so returning here leaves every setting, and what a new session starts
     // from, exactly as the previous reload left it.
     let cfg = match server.config.reload() {
-        Ok(cfg) => {
+        Ok(Some(cfg)) => {
             info!("config reloaded successfully via client request");
             cfg
+        }
+        Ok(None) => {
+            debug!("config reload requested, but this server has no config file to re-read");
+            return;
         }
         Err(e) => {
             warn!("config reload failed: {e}");

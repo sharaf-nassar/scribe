@@ -2304,9 +2304,15 @@ pub fn load_config() -> Result<ScribeConfig, ScribeError> {
         return Ok(ScribeConfig::default());
     };
 
-    let config_path = config_dir.join("config.toml");
+    load_config_from(&config_dir.join("config.toml"))
+}
 
-    let content = match std::fs::read_to_string(&config_path) {
+/// [`load_config`] for an explicit file, for a caller that has to name the
+/// file it reads: one that reloads the same path later, or a test.
+///
+/// Returns `ScribeConfig::default()` if the file does not exist.
+pub fn load_config_from(config_path: &Path) -> Result<ScribeConfig, ScribeError> {
+    let content = match std::fs::read_to_string(config_path) {
         Ok(c) => c,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
             tracing::info!(?config_path, "no config file found, using defaults");

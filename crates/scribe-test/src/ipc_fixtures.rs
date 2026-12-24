@@ -278,6 +278,7 @@ fn insert_local_fixtures(
             workspace_transfer: true,
             workspace_move: false,
             tab_transfer: false,
+            config_fallback: None,
         },
     )
 }
