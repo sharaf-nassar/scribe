@@ -883,7 +883,7 @@ Because the terminal-navigation surfaces () all act on the live `Term`, they rea
 
 The GPUI rebuild ports the URL and OSC 8 scanner into the `lib` target so hover, Ctrl-highlight, and open affordances reuse the same  logic byte-for-byte across the cutover.
 
- is a verbatim port of the winit  onto Zed's Alacritty fork: the same scheme list (https/http/ftp/file/mailto/ssh/telnet), `WRAPLINE` join, trailing-punctuation stripping, per-row  geometry, hard-break continuation (), and OSC 8 precedence with `id=` reconnection and the 2048-byte URI cap (). Because the selection port lands in a separate bead, the two grid cell readers (, ) are defined locally instead of imported from `selection`.
+ is a verbatim port of the winit  onto Zed's Alacritty fork: the same scheme list (https/http/ftp/file/mailto/ssh/telnet), `WRAPLINE` join, trailing-punctuation stripping, per-row  geometry, hard-break continuation (), and OSC 8 precedence with `id=` reconnection and the 2048-byte URI cap (). The grid cell readers are the ones `selection` defines ([[crates/scribe-client/src/selection.rs#read_cell_char]], [[crates/scribe-client/src/selection.rs#read_cell_flags]]), shared with split-scroll and smart selection; smart selection also delimits a wrapped line with selection's [[crates/scribe-client/src/selection.rs#logical_line_at]].
 
 Activation is ported alongside detection:  (with the `:N` line-number suffix and `code --goto` fallback), , and the disallowed-scheme gate hook (, ). The live view resolves bare OSC 8 hover immediately into the status-bar preview while Ctrl keeps its click-arming affordance; regular URL and path text never gets a bare-hover preview.
 
