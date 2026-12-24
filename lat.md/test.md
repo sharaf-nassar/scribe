@@ -2436,6 +2436,14 @@ an unparseable value alone. The workspace-notes cleanup must delete only
 `workspace_notes.toml` and its `.tmp` siblings, be idempotent, and refuse a
 state directory that is a symlink.
 
+A symlink case plants a link to a victim file at the runtime-generation stamp,
+the restart-required flag and `upgrade.log`, and a link to a victim directory
+at the state directory itself. Each write must leave the victim's content,
+mode, owner and mtime untouched and end with a plain file of its own at the
+name; a dangling link must not be followed into a new file, the successor's
+stdout must be the replaced log, a symlinked state directory must be refused,
+and one owned by another uid must not count as safe.
+
 The last block drives `upgrade_running_server`, the `configure` path for a
 server that is already running, the way dpkg does: under `set -e`, against a
 fixture state directory, with `systemctl`, `pgrep`, predecessor retirement, the

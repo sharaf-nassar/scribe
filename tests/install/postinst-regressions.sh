@@ -508,6 +508,108 @@ fi
 kill "$UPGRADE_PID" 2>/dev/null
 rm -rf "$upgrade_fixture"
 
+# ── Root never writes through a name the user controls ───────────────────
+# The state directory belongs to the user, and postinst runs as root. Each of
+# these names used to be truncated, chmod-ed and chown-ed by root: with a
+# symlink planted at it, that handed the user the file it pointed to. Every
+# write must now leave the symlink's target exactly as it was and end with a
+# plain file of its own at the name.
+symlink_fixture=$(mktemp -d)
+symlink_failures=0
+victim="$symlink_fixture/victim"
+printf 'not yours\n' > "$victim"
+chmod 0644 "$victim"
+victim_before="$(stat -c '%a %u %g %s %Y' "$victim")"
+STATE_DIR="$symlink_fixture/state"
+mkdir -p "$STATE_DIR"
+
+symlink_check() {
+    local label="$1" path="$2"
+    if [ "$(stat -c '%a %u %g %s %Y' "$victim")" != "$victim_before" ] || \
+       [ "$(cat "$victim")" != "not yours" ]; then
+        echo "FAIL: ${label}: the symlink's target was written, chmod-ed or chown-ed"
+        symlink_failures=$((symlink_failures + 1))
+        printf 'not yours\n' > "$victim"
+        chmod 0644 "$victim"
+        victim_before="$(stat -c '%a %u %g %s %Y' "$victim")"
+    elif [ -L "$path" ] || [ ! -f "$path" ]; then
+        echo "FAIL: ${label}: no plain file of its own was left at the name"
+        symlink_failures=$((symlink_failures + 1))
+    fi
+}
+
+SERVER_RUNTIME_GENERATION_FILE="$STATE_DIR/server-runtime-generation"
+SERVER_RUNTIME_GENERATION="not"
+ln -s "$victim" "$SERVER_RUNTIME_GENERATION_FILE"
+if ! server_runtime_generation_changed; then
+    echo "FAIL: the runtime generation was read through a symlink"
+    symlink_failures=$((symlink_failures + 1))
+fi
+SERVER_RUNTIME_GENERATION="generation-under-test"
+record_server_runtime_generation
+symlink_check "runtime generation" "$SERVER_RUNTIME_GENERATION_FILE"
+if server_runtime_generation_changed || \
+   [ "$(stat -c %a "$SERVER_RUNTIME_GENERATION_FILE" 2>/dev/null)" != "600" ]; then
+    echo "FAIL: the recorded runtime generation does not read back, or is not private"
+    symlink_failures=$((symlink_failures + 1))
+fi
+
+ln -s "$victim" "$STATE_DIR/update-restart-required"
+write_user_state_file "$STATE_DIR/update-restart-required"
+symlink_check "restart-required flag" "$STATE_DIR/update-restart-required"
+ln -s "$symlink_fixture/nowhere" "$STATE_DIR/dangling"
+write_user_state_file "$STATE_DIR/dangling" "line"
+if [ -e "$symlink_fixture/nowhere" ] || [ "$(cat "$STATE_DIR/dangling" 2>/dev/null)" != "line" ]; then
+    echo "FAIL: a dangling symlink was followed into a new file"
+    symlink_failures=$((symlink_failures + 1))
+fi
+
+ln -s "$victim" "$STATE_DIR/upgrade.log"
+printf '#!/bin/sh\necho "IPC server listening"\nexec sleep 60\n' > "$symlink_fixture/scribe-server"
+chmod +x "$symlink_fixture/scribe-server"
+HOT_RELOAD_READY_TIMEOUT_SECS=10
+UPGRADE_PID=""
+if ! spawn_upgrade_server "$symlink_fixture/scribe-server" >/dev/null 2>&1; then
+    echo "FAIL: a symlinked upgrade log kept the successor from being seen ready"
+    symlink_failures=$((symlink_failures + 1))
+fi
+symlink_check "upgrade log" "$STATE_DIR/upgrade.log"
+if [ "$(readlink "/proc/${UPGRADE_PID}/fd/1" 2>/dev/null)" != "$STATE_DIR/upgrade.log" ]; then
+    echo "FAIL: the successor does not write to the state-dir log that replaced the symlink"
+    symlink_failures=$((symlink_failures + 1))
+fi
+builtin kill "$UPGRADE_PID" 2>/dev/null
+
+# The directory itself: a symlink is refused and its target left alone, a
+# missing one is created private, and one owned by somebody else is not safe.
+mkdir "$symlink_fixture/victim-dir"
+chmod 0755 "$symlink_fixture/victim-dir"
+STATE_DIR="$symlink_fixture/linked-state"
+ln -s "$symlink_fixture/victim-dir" "$STATE_DIR"
+if ensure_state_dir || [ "$(stat -c %a "$symlink_fixture/victim-dir")" != "755" ]; then
+    echo "FAIL: a symlinked state directory was accepted or its target was chmod-ed"
+    symlink_failures=$((symlink_failures + 1))
+fi
+STATE_DIR="$symlink_fixture/fresh-state"
+if ! ensure_state_dir || [ "$(stat -c %a "$STATE_DIR" 2>/dev/null)" != "700" ]; then
+    echo "FAIL: a missing state directory was not created private to the user"
+    symlink_failures=$((symlink_failures + 1))
+fi
+TARGET_UID=$(( $(id -u) + 4242 ))
+if state_dir_is_safe; then
+    echo "FAIL: a state directory owned by somebody else was accepted"
+    symlink_failures=$((symlink_failures + 1))
+fi
+TARGET_UID="$(id -u)"
+
+if [ "$symlink_failures" -eq 0 ]; then
+    echo "PASS: state files and the state directory are written without following a planted symlink"
+else
+    failures=$((failures + symlink_failures))
+fi
+rm -rf "$symlink_fixture"
+unset STATE_DIR
+
 # ── AI SessionEnd hooks install and clear without payload parsing ────────
 if command -v python3 >/dev/null 2>&1; then
     hook_fixture=$(mktemp -d)
@@ -1024,6 +1126,13 @@ printf '[appearance]\nprompt_bar_bg = "tomato"\n' > "$bar_config"
 bar_before="$(cat "$bar_config")"
 migrate_prompt_bar_config "$bar_config" >/dev/null
 bar_expect "rewrote a legacy value it could not parse" "$bar_before"
+
+# `configure` reaches the migration through this wrapper, which hands the
+# functions to a shell running as the user: the result has to be the same.
+printf '[appearance]\nprompt_bar_bg = "#1a2b3c"\n' > "$bar_config"
+migrate_prompt_bar_config_as_user "$bar_config" >/dev/null
+bar_expect "did not run through the as-user wrapper" '[appearance]
+prompt_bar_second_row_bg = "#1A2B3C"'
 
 if [ "$bar_failures" -eq 0 ] && migrate_prompt_bar_config "$bar_fixture/missing.toml"; then
     echo "PASS: prompt-bar migration rewrites only the legacy key and is a no-op otherwise"
