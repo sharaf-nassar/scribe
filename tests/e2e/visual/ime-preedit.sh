@@ -29,6 +29,8 @@
 # imagemagick.
 set -e
 
+. /tests/visual/lib.bash
+
 CLIENT_LOG="${SCRIBE_CLIENT_LOG:-/output/client.log}"
 # The CangJie3 radical keys for 我 (竹手戈). Distinctive as a latin substring,
 # so its presence in the PTY is unambiguous evidence of a leak.
@@ -50,13 +52,6 @@ fail() {
     echo "--- ibus engine ---"
     ibus engine 2>&1 || true
     exit 1
-}
-
-find_window() {
-    local wid
-    wid=$(xdotool search --class '[Ss]cribe' 2>/dev/null | tail -1)
-    [ -z "$wid" ] && wid=$(xdotool search --name '[Ss]cribe' 2>/dev/null | tail -1)
-    printf '%s' "$wid"
 }
 
 focus() {
@@ -88,25 +83,6 @@ window_diff() {
         \( "$2" -crop "${GRID_W}x${GRID_H}+${GRID_X}+${GRID_Y}" +repage \) \
         null: 2>&1 || true)
     printf '%s' "${value%%.*}"
-}
-
-count_log() {
-    grep -acF "$1" "$CLIENT_LOG" 2>/dev/null || true
-}
-
-wait_for_log_growth() {
-    local pattern="$1" baseline="$2" timeout_secs="${3:-15}" now started
-    started=$(date +%s)
-    while true; do
-        now=$(count_log "$pattern")
-        if [ "$now" -gt "$baseline" ]; then
-            return 0
-        fi
-        if [ $(( "$(date +%s)" - started )) -ge "$timeout_secs" ]; then
-            return 1
-        fi
-        sleep 0.3
-    done
 }
 
 # Type one key through XTEST, slowly enough that the IME's own event loop keeps

@@ -30,6 +30,8 @@
 # imagemagick, python3.
 set -e
 
+. /tests/visual/lib.bash
+
 RECORD="${SHARE_WIRE_RECORD:-/output/share-wire.jsonl}"
 CLIENT_LOG="${SCRIBE_CLIENT_LOG:-/output/client.log}"
 SERVER_LOG="${SCRIBE_SERVER_LOG:-/output/server.log}"
@@ -48,13 +50,6 @@ GRID_X=0
 GRID_Y=0
 GRID_W=0
 GRID_H=0
-
-find_window() {
-    local wid
-    wid=$(xdotool search --class '[Ss]cribe' 2>/dev/null | tail -1)
-    [ -z "$wid" ] && wid=$(xdotool search --name '[Ss]cribe' 2>/dev/null | tail -1)
-    printf '%s' "$wid"
-}
 
 focus() {
     local wid
@@ -75,12 +70,6 @@ focus() {
     GRID_H="$HEIGHT"
 }
 
-shot() {
-    sleep 0.3
-    scrot -o "$1"
-    echo "captured $1"
-}
-
 # Lit pixels inside the client window of a full-screen capture. Rendered text is
 # near-white on a near-black background, so a luminance threshold separates the
 # pane's ink from its background.
@@ -99,29 +88,6 @@ send_keys() {
 type_text() {
     xdotool type --clearmodifiers --delay 40 "$1"
     sleep 0.6
-}
-
-count_log() {
-    grep -acF "$1" "$CLIENT_LOG" 2>/dev/null || true
-}
-
-last_log_line() {
-    grep -F "$1" "$CLIENT_LOG" 2>/dev/null | tail -1 | sed -e 's/\x1b\[[0-9;]*m//g'
-}
-
-wait_for_log_growth() {
-    local pattern="$1" baseline="$2" timeout_secs="${3:-15}" now started
-    started=$(date +%s)
-    while true; do
-        now=$(count_log "$pattern")
-        if [ "$now" -gt "$baseline" ]; then
-            return 0
-        fi
-        if [ $(( "$(date +%s)" - started )) -ge "$timeout_secs" ]; then
-            return 1
-        fi
-        sleep 0.3
-    done
 }
 
 fail() {

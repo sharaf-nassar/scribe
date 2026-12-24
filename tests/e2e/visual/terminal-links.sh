@@ -32,6 +32,8 @@
 # Requires: visual container; xdotool, scrot.
 set -e
 
+. /tests/visual/lib.bash
+
 CLIENT_LOG="${SCRIBE_CLIENT_LOG:-/output/client.log}"
 OPENED=/output/xdg-open.log
 # The shell's directory for phase 3. A relative link resolved against anything
@@ -51,40 +53,12 @@ fail() {
     exit 1
 }
 
-find_window() {
-    local wid
-    wid=$(xdotool search --class '[Ss]cribe' 2>/dev/null | tail -1)
-    [ -z "$wid" ] && wid=$(xdotool search --name '[Ss]cribe' 2>/dev/null | tail -1)
-    printf '%s' "$wid"
-}
-
-focus() {
-    local wid
-    wid=$(find_window)
-    [ -n "$wid" ] || fail "no Scribe window found"
-    xdotool windowactivate --sync "$wid" 2>/dev/null \
-        || xdotool windowfocus --sync "$wid" 2>/dev/null || true
-    # Past the X11 focus guard's 300 ms reactivation debounce.
-    sleep 0.8
-}
-
-shot() {
-    sleep 0.3
-    scrot -o "$1"
-    echo "captured $1"
-}
-
 type_text() {
     # Paste one shell command so fixture setup does not spend the visual
     # container's fixed budget on per-character XTEST events.
     printf '%s' "$1" | xclip -selection clipboard >/dev/null 2>&1
     xdotool key --clearmodifiers ctrl+shift+v
     sleep 0.3
-}
-
-send_keys() {
-    xdotool key --clearmodifiers "$@"
-    sleep 0.5
 }
 
 # Run one command in the focused pane's shell and wait for it to finish.

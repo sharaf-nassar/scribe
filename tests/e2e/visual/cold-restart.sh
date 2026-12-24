@@ -40,6 +40,8 @@
 # Requires: visual container (no share tap); xdotool, scrot, python3.
 set -e
 
+. /tests/visual/lib.bash
+
 CLIENT_LOG="${SCRIBE_CLIENT_LOG:-/output/client.log}"
 SERVER_LOG="${SCRIBE_SERVER_LOG:-/output/server.log}"
 SESSION="${SESSION:?the entrypoint must export a created SESSION}"
@@ -86,52 +88,6 @@ wait_for_log_growth() {
 }
 
 count_server_log() { grep -c "$1" "$SERVER_LOG" 2>/dev/null || true; }
-
-find_window() {
-    local wid
-    wid=$(xdotool search --class '[Ss]cribe' 2>/dev/null | tail -1)
-    [ -z "$wid" ] && wid=$(xdotool search --name '[Ss]cribe' 2>/dev/null | tail -1)
-    printf '%s' "$wid"
-}
-
-focus() {
-    local wid
-    wid=$(find_window)
-    [ -n "$wid" ] || fail "no Scribe window found"
-    xdotool windowactivate --sync "$wid" 2>/dev/null \
-        || xdotool windowfocus --sync "$wid" 2>/dev/null || true
-    # Past the X11 focus guard's 300 ms reactivation debounce.
-    sleep 0.8
-}
-
-shot() {
-    sleep 0.3
-    scrot -o "$1"
-    echo "captured $1"
-}
-
-send_keys() {
-    xdotool key --clearmodifiers "$@"
-    sleep 0.5
-}
-
-wait_for_client_exit() {
-    local timeout_secs="$1" started
-    started=$(date +%s)
-    while pgrep -f 'scribe-client' >/dev/null 2>&1; do
-        if [ $(( "$(date +%s)" - started )) -ge "$timeout_secs" ]; then
-            return 1
-        fi
-        sleep 0.3
-    done
-    return 0
-}
-
-launch_client() {
-    scribe-client >>"$CLIENT_LOG" 2>&1 &
-    xdotool search --sync --name "Scribe" >/dev/null 2>&1 || true
-    sleep 2
-}
 
 # Geometry is one file per window, and the entrypoint's first client left one
 # behind, so the record under test has to be addressed by the live window's id —

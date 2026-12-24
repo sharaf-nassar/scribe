@@ -25,6 +25,8 @@
 # imagemagick.
 set -e
 
+. /tests/visual/lib.bash
+
 CLIENT_LOG="${SCRIBE_CLIENT_LOG:-/output/client.log}"
 
 WID=""
@@ -32,13 +34,6 @@ GRID_X=0
 GRID_Y=0
 GRID_W=0
 GRID_H=0
-
-find_window() {
-    local wid
-    wid=$(xdotool search --class '[Ss]cribe' 2>/dev/null | tail -1)
-    [ -z "$wid" ] && wid=$(xdotool search --name '[Ss]cribe' 2>/dev/null | tail -1)
-    printf '%s' "$wid"
-}
 
 fail() {
     echo "$1"
@@ -64,12 +59,6 @@ focus() {
     GRID_H="$HEIGHT"
 }
 
-shot() {
-    sleep 0.3
-    scrot -o "$1"
-    echo "captured $1"
-}
-
 # Lit pixels inside the client window of a full-screen capture, used only to
 # prove the window is really rendering a pane before any bell is sent.
 grid_ink() {
@@ -77,25 +66,6 @@ grid_ink() {
     value=$(convert "$1" -crop "${GRID_W}x${GRID_H}+${GRID_X}+${GRID_Y}" +repage \
         -colorspace Gray -threshold 35% -format "%[fx:mean*w*h]" info:)
     printf '%s' "${value%.*}"
-}
-
-count_log() {
-    grep -acF "$1" "$CLIENT_LOG" 2>/dev/null || true
-}
-
-wait_for_log_growth() {
-    local pattern="$1" baseline="$2" timeout_secs="${3:-15}" now started
-    started=$(date +%s)
-    while true; do
-        now=$(count_log "$pattern")
-        if [ "$now" -gt "$baseline" ]; then
-            return 0
-        fi
-        if [ $(( "$(date +%s)" - started )) -ge "$timeout_secs" ]; then
-            return 1
-        fi
-        sleep 0.3
-    done
 }
 
 # `xprop` prints the urgency line only when the WM_HINTS urgency flag is

@@ -22,6 +22,8 @@
 # Requires: visual container; xdotool, xprop.
 set -e
 
+. /tests/visual/lib.bash
+
 CLIENT_LOG="${SCRIBE_CLIENT_LOG:-/output/client.log}"
 SERVER_LOG="${SCRIBE_SERVER_LOG:-/output/server.log}"
 STATE_DIR="${XDG_STATE_HOME:?the entrypoint must export XDG_STATE_HOME}/scribe"
@@ -95,15 +97,6 @@ dump_records() {
     done
 }
 
-focus() {
-    local wid
-    wid=$(find_window)
-    [ -n "$wid" ] || fail "no Scribe window found"
-    xdotool windowactivate --sync "$wid" 2>/dev/null \
-        || xdotool windowfocus --sync "$wid" 2>/dev/null || true
-    sleep 0.8
-}
-
 count_log_lines() {
     grep -cF "$2" "$1" 2>/dev/null || true
 }
@@ -115,17 +108,6 @@ wait_for_log_count() {
         sleep 0.1
     done
     return 1
-}
-
-send_keys() {
-    xdotool key --clearmodifiers "$@"
-    sleep 0.5
-}
-
-shot() {
-    sleep 0.3
-    scrot -o "$1"
-    echo "captured $1"
 }
 
 # Ask the window manager to maximize the live window.
@@ -199,18 +181,6 @@ xlib.XSendEvent(
 xlib.XFlush(ctypes.c_void_p(display))
 PY
     sleep 1.5
-}
-
-wait_for_client_exit() {
-    local timeout_secs="$1" started
-    started=$(date +%s)
-    while pgrep -f 'scribe-client' >/dev/null 2>&1; do
-        if [ $(( "$(date +%s)" - started )) -ge "$timeout_secs" ]; then
-            return 1
-        fi
-        sleep 0.3
-    done
-    return 0
 }
 
 launch_client() {

@@ -4,6 +4,8 @@
 # e2e-env: SCRIBE_SHARE_TAP=1
 set -euo pipefail
 
+. /tests/visual/lib.bash
+
 # @lat: [[test#GPUI Workspace Drag]]
 # All workspace moves are confirmed from the real command palette. No pointer
 # input is used anywhere in this script.
@@ -48,7 +50,6 @@ reset_record() {
 }
 
 ORACLE=/tests/visual/workspace-tree-oracle.py
-oracle() { python3 "$ORACLE" "$RECORD" "$@"; }
 
 focus
 oracle wait-leaves 1 1 >/dev/null || fail "initial workspace never became live"

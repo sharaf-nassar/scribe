@@ -7,15 +7,11 @@
 # Requires: visual container (optional GPU passthrough via SCRIBE_E2E_GPUS), xdotool, scrot.
 set -e
 
+. /tests/visual/lib.bash
+
 fail() {
     echo "FAIL: $1" >&2
     exit 1
-}
-
-pixel_diff() {
-    local value
-    value=$(compare -metric AE "$1" "$2" null: 2>&1 || true)
-    printf '%s' "${value%%.*}"
 }
 
 find_window() {

@@ -5,6 +5,8 @@
 # e2e-env: SCRIBE_SHARE_TAP_SESSION_CREATED_DELAY_MS=1200
 set -euo pipefail
 
+. /tests/visual/lib.bash
+
 . /tests/visual/tab-geometry-common.bash
 
 # @lat: [[test#GPUI Workspace Drag]]
@@ -113,7 +115,6 @@ reset_record() {
 }
 
 ORACLE=/tests/visual/workspace-tree-oracle.py
-oracle() { python3 "$ORACLE" "$RECORD" "$@"; }
 
 wait_for_tree_change() {
     local before=$1 deadline=$((SECONDS + 25)) current
