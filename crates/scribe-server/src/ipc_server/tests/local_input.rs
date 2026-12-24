@@ -380,6 +380,24 @@ async fn the_key_after_a_literal_next_is_not_an_interrupt() {
     typed_behind_a_blocked_write(&mut fixture, &frames, b"started;typed;\x16\x03;after").await;
 }
 
+/// A focus change between the two keys writes nothing to a program that did
+/// not ask for focus reports, so the terminal is still waiting for its
+/// literal byte and the Ctrl+C after it is still not an interrupt.
+#[tokio::test]
+async fn a_focus_change_does_not_use_up_a_literal_next() {
+    let mut fixture = transfer_fixture([None, None]).await;
+    let id = fixture.left_session;
+    let frames = [
+        key(id, b"started;"),
+        key(id, b"typed;"),
+        key(id, b"\x16"),
+        ClientMessage::FocusChanged { gained: Some(id), lost: None },
+        key(id, b"\x03"),
+        key(id, b";after"),
+    ];
+    typed_behind_a_blocked_write(&mut fixture, &frames, b"started;typed;\x16\x03;after").await;
+}
+
 /// Only the byte right after an unquoted literal-next is quoted. A second
 /// Ctrl+V is itself the quoted byte and quotes nothing, so the interrupt
 /// after it is one, and discards what was typed before it.
