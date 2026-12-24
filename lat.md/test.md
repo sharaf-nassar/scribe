@@ -2377,6 +2377,15 @@ proving lookup finds the target user's executable `~/.local/bin/bd` without
 running it; a forced miss must remain nonfatal and explain that boards stay
 hidden until `bd` is installed.
 
+Both one-shot migrations that `postinst` runs as root on every configure are
+pinned too. The prompt-bar colour migration must leave a config without the
+legacy key untouched down to its inode, rename a lone `prompt_bar_bg` while
+keeping value comments and file mode, re-mix an old two-colour override through
+the documented formulas, drop the legacy key beside its replacement, and leave
+an unparseable value alone. The workspace-notes cleanup must delete only
+`workspace_notes.toml` and its `.tmp` siblings, be idempotent, and refuse a
+state directory that is a symlink.
+
 The last block drives `upgrade_running_server`, the `configure` path for a
 server that is already running, the way dpkg does: under `set -e`, against a
 fixture state directory, with `systemctl`, `pgrep`, predecessor retirement, the
@@ -2472,8 +2481,8 @@ Package regressions prove Scribe can repair its own global Pi extension without 
 
 `tests/install/postinst-regressions.sh` covers fresh mode-0644 installation,
 identical-content no-op, atomic replacement of stale marked content, readable
-refusal of unmarked files and every symlink or non-regular collision, sibling
-preservation, and target-user deferral. Package payload checks belong to the
+refusal of unmarked files and every symlink or non-regular collision, and
+sibling preservation. Package payload checks belong to the
 package extraction and release jobs rather than source-text greps here.
 Startup and settings tests require repair only while enabled and only once on a
 false-to-true transition; disabling leaves the installed file available for a

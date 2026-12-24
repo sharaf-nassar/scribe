@@ -495,57 +495,6 @@ else
     echo "SKIP: Codex installer fixtures require python3"
 fi
 
-# ── pi_integration_enabled defaults on and only reads the [terminal] key ─
-pi_fixture=$(mktemp -d)
-pi_config="$pi_fixture/config.toml"
-
-if pi_integration_enabled "$pi_fixture/does-not-exist.toml"; then
-    echo "PASS: pi_integration_enabled defaults to enabled when the config file is missing"
-else
-    echo "FAIL: pi_integration_enabled treated a missing config file as disabled"
-    failures=$((failures + 1))
-fi
-
-printf '[terminal]\npi_integration = false\n' > "$pi_config"
-if pi_integration_enabled "$pi_config"; then
-    echo "FAIL: pi_integration_enabled ignored an explicit false under [terminal]"
-    failures=$((failures + 1))
-else
-    echo "PASS: pi_integration_enabled honors an explicit false under [terminal]"
-fi
-
-printf '[terminal]\npi_integration = true\n' > "$pi_config"
-if pi_integration_enabled "$pi_config"; then
-    echo "PASS: pi_integration_enabled honors an explicit true under [terminal]"
-else
-    echo "FAIL: pi_integration_enabled ignored an explicit true under [terminal]"
-    failures=$((failures + 1))
-fi
-
-# A key of the same name outside [terminal] must not gate setup — only the
-# [terminal] section's own pi_integration key is load-bearing.
-printf '[other]\npi_integration = false\n[terminal]\nclaude_code_integration = true\n' > "$pi_config"
-if pi_integration_enabled "$pi_config"; then
-    echo "PASS: pi_integration_enabled ignores a same-named key outside [terminal]"
-else
-    echo "FAIL: pi_integration_enabled leaked state from an unrelated section"
-    failures=$((failures + 1))
-fi
-rm -rf "$pi_fixture"
-
-if ai_setup_target_known 0 ""; then
-    echo "FAIL: AI setup treated an ambiguous root package invocation as user-scoped"
-    failures=$((failures + 1))
-elif ! ai_setup_target_known 0 1000; then
-    echo "FAIL: AI setup rejected a root invocation with a known sudo/pkexec user"
-    failures=$((failures + 1))
-elif ! ai_setup_target_known 1000 ""; then
-    echo "FAIL: AI setup rejected a direct non-root invocation"
-    failures=$((failures + 1))
-else
-    echo "PASS: AI setup defers ambiguous root installs and accepts known users"
-fi
-
 # ── setup-pi-extension.sh installs, repairs, and never clobbers unowned files
 setup_pi="$repo_root/dist/setup-pi-extension.sh"
 pi_extension_fixture=$(mktemp -d)
@@ -704,6 +653,117 @@ else
     echo "PASS: Missing bd emits a nonfatal Beads board warning"
 fi
 rm -rf "$beads_fixture"
+
+# ── Legacy prompt-bar colour migration rewrites only what it owns ─────────
+# postinst runs this as root over the user's config.toml on every configure,
+# so it has to be a no-op on every config it has nothing to say about.
+bar_fixture=$(mktemp -d)
+bar_config="$bar_fixture/config.toml"
+bar_failures=0
+
+bar_expect() {
+    local label="$1" expected="$2"
+    if [ "$(cat "$bar_config")" != "$expected" ]; then
+        echo "FAIL: prompt-bar migration ${label}"
+        sed 's/^/    | /' "$bar_config"
+        bar_failures=$((bar_failures + 1))
+    fi
+}
+
+# No legacy key: the file is not even replaced. A same-named key outside
+# [appearance] is somebody else's.
+printf '[other]\nprompt_bar_bg = "#111111"\n[appearance]\nprompt_bar_second_row_bg = "#222222"\n' > "$bar_config"
+bar_before="$(cat "$bar_config")"
+bar_inode="$(stat -c %i "$bar_config")"
+migrate_prompt_bar_config "$bar_config" >/dev/null
+bar_expect "rewrote a config without a legacy key" "$bar_before"
+if [ "$(stat -c %i "$bar_config")" != "$bar_inode" ]; then
+    echo "FAIL: prompt-bar migration replaced a config it had nothing to change in"
+    bar_failures=$((bar_failures + 1))
+fi
+
+# The legacy key alone becomes the second-row key; value case, trailing
+# comment, every other line and the file mode survive.
+printf '# mine\n[appearance]\nprompt_bar_bg = "#1a2b3c"  # keep\nfont = "x"\n\n[terminal]\nscrollback = 5\n' > "$bar_config"
+chmod 0640 "$bar_config"
+migrate_prompt_bar_config "$bar_config" >/dev/null
+bar_expect "mangled a lone legacy key" '# mine
+[appearance]
+prompt_bar_second_row_bg = "#1A2B3C"  # keep
+font = "x"
+
+[terminal]
+scrollback = 5'
+if [ "$(stat -c %a "$bar_config")" != "640" ]; then
+    echo "FAIL: prompt-bar migration changed the config file mode to $(stat -c %a "$bar_config")"
+    bar_failures=$((bar_failures + 1))
+fi
+
+# With an old first-row override both colours go through the old mixed-fill
+# formulas: shell = mix(legacy, first, 14%), first' = mix(shell, first, 50%),
+# second' = mix(shell, legacy, 8%).
+printf '[appearance]\nprompt_bar_first_row_bg = "#f0e0d0"\nprompt_bar_bg = "#1a2b3c"\n' > "$bar_config"
+migrate_prompt_bar_config "$bar_config" >/dev/null
+bar_expect "mixed an old two-colour override wrongly" '[appearance]
+prompt_bar_first_row_bg = "#949291"
+prompt_bar_second_row_bg = "#36424F"'
+
+# A config that already has the new key only loses the dead one.
+printf '[appearance]\nprompt_bar_bg = "#1a2b3c"\nprompt_bar_second_row_bg = "#222222"\n' > "$bar_config"
+migrate_prompt_bar_config "$bar_config" >/dev/null
+bar_expect "did not drop a legacy key beside its replacement" '[appearance]
+prompt_bar_second_row_bg = "#222222"'
+
+# A value it cannot parse is left exactly as written.
+printf '[appearance]\nprompt_bar_bg = "tomato"\n' > "$bar_config"
+bar_before="$(cat "$bar_config")"
+migrate_prompt_bar_config "$bar_config" >/dev/null
+bar_expect "rewrote a legacy value it could not parse" "$bar_before"
+
+if [ "$bar_failures" -eq 0 ] && migrate_prompt_bar_config "$bar_fixture/missing.toml"; then
+    echo "PASS: prompt-bar migration rewrites only the legacy key and is a no-op otherwise"
+else
+    failures=$((failures + bar_failures + 1))
+fi
+rm -rf "$bar_fixture"
+
+# ── Retired workspace-notes cleanup deletes exactly its own files ────────
+notes_fixture=$(mktemp -d)
+PRIVILEGED_USER_UID=""
+WORKSPACE_NOTES_STATE_DIR="$notes_fixture/state/scribe"
+mkdir -p "$WORKSPACE_NOTES_STATE_DIR" "$notes_fixture/elsewhere"
+: > "$WORKSPACE_NOTES_STATE_DIR/workspace_notes.toml"
+: > "$WORKSPACE_NOTES_STATE_DIR/.workspace_notes.toml.abc123.tmp"
+: > "$WORKSPACE_NOTES_STATE_DIR/workspace_notes.toml.bak"
+: > "$WORKSPACE_NOTES_STATE_DIR/restore.json"
+if ! delete_workspace_notes_data; then
+    echo "FAIL: workspace-notes cleanup failed on an ordinary state directory"
+    failures=$((failures + 1))
+elif [ -e "$WORKSPACE_NOTES_STATE_DIR/workspace_notes.toml" ] || \
+     [ -e "$WORKSPACE_NOTES_STATE_DIR/.workspace_notes.toml.abc123.tmp" ]; then
+    echo "FAIL: workspace-notes cleanup left the notes file or its temp sibling behind"
+    failures=$((failures + 1))
+elif [ ! -e "$WORKSPACE_NOTES_STATE_DIR/restore.json" ] || \
+     [ ! -e "$WORKSPACE_NOTES_STATE_DIR/workspace_notes.toml.bak" ]; then
+    echo "FAIL: workspace-notes cleanup deleted a file it does not own"
+    failures=$((failures + 1))
+elif ! delete_workspace_notes_data; then
+    echo "FAIL: workspace-notes cleanup is not idempotent"
+    failures=$((failures + 1))
+else
+    # A state directory that is a symlink could point the deletion anywhere.
+    : > "$notes_fixture/elsewhere/workspace_notes.toml"
+    WORKSPACE_NOTES_STATE_DIR="$notes_fixture/state/linked"
+    ln -s "$notes_fixture/elsewhere" "$WORKSPACE_NOTES_STATE_DIR"
+    if delete_workspace_notes_data || [ ! -e "$notes_fixture/elsewhere/workspace_notes.toml" ]; then
+        echo "FAIL: workspace-notes cleanup followed a symlinked state directory"
+        failures=$((failures + 1))
+    else
+        echo "PASS: workspace-notes cleanup deletes only its own files and refuses a symlinked directory"
+    fi
+fi
+rm -rf "$notes_fixture"
+unset WORKSPACE_NOTES_STATE_DIR
 
 # ── upgrade_running_server: the configure path for a running server ──────
 # Each case runs the real function the way dpkg does (`set -e`, called as a

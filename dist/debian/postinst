@@ -388,6 +388,20 @@ user_state_home() {
     printf '%s/.local/state\n' "$home_dir"
 }
 
+# ── One-shot migration: retired workspace-notes data ──────────────────────
+# Deletes `workspace_notes.toml` left by servers that still had the feature.
+# First shipped in v0.1.4 (795fa9a8); specs/018-remove-workspace-notes requires
+# it to retry on every configure, so running it each time is deliberate.
+#
+# Removal condition: upgrading straight from a release older than v0.1.4 is no
+# longer supported. That is a product decision — nothing else needs the block.
+# Removing it takes resolve_workspace_notes_state_dir, delete_workspace_notes_data,
+# warn_workspace_notes_cleanup_pending, attempt_workspace_notes_cleanup, every
+# WORKSPACE_NOTES_* variable in `configure` and `upgrade_running_server`, and
+# their entries in compute_server_runtime_generation. Dropping those entries
+# changes the runtime-generation stamp, which hot-reloads every running server
+# once on the next install: do it in a release that replaces the server binary
+# anyway.
 WORKSPACE_NOTES_STATE_DIR=""
 
 resolve_workspace_notes_state_dir() {
@@ -483,6 +497,18 @@ attempt_workspace_notes_cleanup() {
     echo "  ✓ Retired workspace annotation data cleaned for ${APP_SLUG}."
 }
 
+# ── One-shot migration: legacy prompt-bar colours ─────────────────────────
+# Rewrites the `prompt_bar_bg` key in the user's config.toml to the two-row
+# keys, re-mixing the saved colours so the bar keeps its old appearance. First
+# shipped in v0.0.6 (fdf4c7b4); only v0.0.1–v0.0.5 could write the old key.
+#
+# Removal condition: upgrading straight from a release older than v0.0.6 is no
+# longer supported. That is a product decision — nothing else needs the block.
+# Removing it takes is_hex_color, normalize_hex_color, mix_hex_colors,
+# migrate_prompt_bar_config and its one call in `configure`; none of them is
+# part of compute_server_runtime_generation. The config loader goes on reading
+# the old key through its serde alias, so all such an upgrade would lose is
+# the colour re-mix.
 is_hex_color() {
     [[ "$1" =~ ^#?[0-9A-Fa-f]{6}$ ]]
 }
@@ -606,47 +632,6 @@ migrate_prompt_bar_config() {
     chown "$owner" "$tmp_path" 2>/dev/null || true
     mv "$tmp_path" "$config_path"
     echo "  Migrated legacy prompt bar colors in ${config_path}."
-}
-
-# pi_integration_enabled CONFIG_PATH
-# Returns 0 (true) unless the config file's [terminal] section sets
-# pi_integration = false. Defaults to enabled — matching
-# TerminalAiIntegrationConfig's Rust default — when the file, section, or key
-# is missing or unreadable.
-pi_integration_enabled() {
-    local config_path="$1"
-    local in_terminal=0
-    local line=""
-
-    [ -r "$config_path" ] || return 0
-
-    while IFS= read -r line || [ -n "$line" ]; do
-        if [[ "$line" =~ ^[[:space:]]*\[([[:alnum:]_.-]+)\][[:space:]]*$ ]]; then
-            if [ "${BASH_REMATCH[1]}" = "terminal" ]; then
-                in_terminal=1
-            else
-                in_terminal=0
-            fi
-            continue
-        fi
-
-        if [ "$in_terminal" = "1" ] && \
-            [[ "$line" =~ ^[[:space:]]*pi_integration[[:space:]]*=[[:space:]]*(true|false) ]]; then
-            [ "${BASH_REMATCH[1]}" = "false" ] && return 1
-            return 0
-        fi
-    done < "$config_path"
-
-    return 0
-}
-
-# Automatic user-scoped setup is unsafe when a root package invocation carries
-# no sudo/pkexec caller identity. In that case the normal client startup repair
-# runs later as the real user instead of creating integration files in /root.
-ai_setup_target_known() {
-    local effective_uid="${1:-$(id -u)}"
-    local privileged_uid="${2-$PRIVILEGED_USER_UID}"
-    [ "$effective_uid" != "0" ] || [ -n "$privileged_uid" ]
 }
 
 run_user_command() {
@@ -1329,33 +1314,12 @@ case "$1" in
             fi
         fi
 
-        # ── Pi AI extension setup (both fresh and upgrade) ───────────────
-        # Unlike Claude/Codex above, this does not require a pre-existing
-        # ~/.pi directory: a fresh enabled install creates Pi's extension
-        # directory itself, ready for Pi's global auto-discovery whenever the
-        # user installs Pi. It is gated on the user's own
-        # terminal.pi_integration setting (default enabled) rather than an
-        # existing-tool probe.
-        SETUP_SCRIPT="${SHARE_DIR}/setup-pi-extension.sh"
-        if [ "$AUTO_SETUP_HOOKS" = "1" ] && [ -x "$SETUP_SCRIPT" ]; then
-            if ! ai_setup_target_known; then
-                echo "  Deferring Pi extension setup until Scribe starts as the target user."
-            else
-                TARGET_HOME=$(eval echo "~$(id -un "$TARGET_UID")" 2>/dev/null) || true
-                PI_CONFIG_PATH="$(user_config_home || true)/${APP_SLUG}/config.toml"
-
-                if [ -n "$TARGET_HOME" ] && pi_integration_enabled "$PI_CONFIG_PATH"; then
-                    echo "  Setting up Pi AI integration extension..."
-                    if [ -n "$PRIVILEGED_USER_UID" ]; then
-                        sudo -u "#${PRIVILEGED_USER_UID}" \
-                            HOME="$TARGET_HOME" \
-                            "$SETUP_SCRIPT" --extension-source "$SHARE_DIR" 2>&1 | sed 's/^/  /'
-                    else
-                        "$SETUP_SCRIPT" --extension-source "$SHARE_DIR" 2>&1 | sed 's/^/  /'
-                    fi
-                fi
-            fi
-        fi
+        # The Pi extension is not installed here. The client installs and
+        # repairs it as the real user at every packaged start
+        # (hook_setup::repair_pi_extension_if_enabled), from the same
+        # setup-pi-extension.sh and with the config loader's own reading of
+        # terminal.pi_integration, so a second copy of that decision in this
+        # root-run script could only drift from it.
 
         ;;
 esac
