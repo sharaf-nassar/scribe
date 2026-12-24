@@ -204,7 +204,7 @@ Scribe behavior.
 
 Scribe pins Rust 1.95 for local builds, release CI, and the functional and visual test images so GPUI builds use one supported compiler and native dependency set.
 
-`dist/ci/install-tool.sh` verifies pinned SHA-256 digests before extracting `just`, `cargo-deb` or Minisign into a runner-local directory. `just` and Minisign come from upstream releases. `cargo-quickinstall` supplies `cargo-deb` for both Linux architectures.
+`dist/ci/install-tool.sh` verifies pinned SHA-256 digests before extracting `just`, `cargo-deb`, Minisign, `cargo-deny`, `cargo-machete` or gitleaks into a runner-local directory. All but `cargo-deb` come from their upstream releases; `cargo-quickinstall` supplies `cargo-deb` for both Linux architectures. The last three are pinned for x86-64 Linux only, the one runner the Quality `hygiene` job and `advisories.yml` use; gitleaks is the same release as the pre-commit hook.
 
 The Docker test images install GPUI's font, TLS, Vulkan, Wayland, X11/XKB,
 zstd, and Clang prerequisites. The visual image also selects lavapipe's
