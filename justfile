@@ -482,6 +482,12 @@ e2e-visual-remote-window-adopt: (e2e-visual "visual/remote-window-adopt.sh")
 e2e-visual-remote-window-clipboard:
     SCRIBE_E2E_DOCKER_ARGS="--cap-add NET_ADMIN" just e2e-visual visual/remote-window-clipboard.sh
 
+# Run the E2E for what that second desktop is told, and is left with, when the
+# owning machine's view of the shared window is killed, comes back, quits, or
+# closes the window. Same rig, so the same capability.
+e2e-visual-remote-window-close:
+    SCRIBE_E2E_DOCKER_ARGS="--cap-add NET_ADMIN" just e2e-visual visual/remote-window-close.sh
+
 # Run the cold-restart restore E2E against the real client. No wire tap: the run
 # restarts the real server, and the tap renames the socket `scribe-test server`
 # addresses. It kills the client, cold-restarts the server, and relaunches, so
@@ -800,6 +806,7 @@ e2e-all-visual: (_ensure-e2e-image "visual")
         'visual/remote-control.sh|e2e-visual-remote-control'
         'visual/remote-window-adopt.sh|e2e-visual-remote-window-adopt'
         'visual/remote-window-clipboard.sh|e2e-visual-remote-window-clipboard'
+        'visual/remote-window-close.sh|e2e-visual-remote-window-close'
         'visual/restore-child-focus-recency.sh|e2e-visual-restore-child-focus-recency'
         'visual/scrollbar.sh|e2e-visual-scrollbar'
         'visual/selection-release.sh|e2e-visual'

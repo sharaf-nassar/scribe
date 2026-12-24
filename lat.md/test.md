@@ -4384,6 +4384,14 @@ The rig is a real second desktop ([[tests/e2e/visual/remote-desktop-common.bash]
 
 Phase 1 types an OSC 52 `printf` at the remote desktop: its clipboard gets the text, the owning machine's keeps what was seeded, and the wire tap, which records the owning machine's client only, holds no `ClipboardBridgeWrite` or prompt. Phase 2 clicks and types in the owning machine's view and requires the reverse, with exactly one recorded frame. Phase 3 goes back. Before the change to [[server#Sessions#Clipboard Gating#Who a request goes to]] phase 1 failed with the copy on the owning machine's clipboard.
 
+### Remote desktops told of a closing
+
+`tests/e2e/visual/remote-window-close.sh` proves what a remote desktop is told, and is left with, when the owning machine's view of a shared window goes away. `just e2e-visual-remote-window-close` runs it.
+
+The rig is the second desktop of [[test#Test Harness#Visual E2E Tests#Copies in a remote-created window]], and a variable set in its shell tells the same shell from a new one. The outcomes are those of [[server#Remote Control#Sharing#When the owning machine's view goes]]. Phase 1 kills the owning machine's client: the remote is sent a roster, paints the notice, and goes on typing. Phase 2 starts that client again and requires its two restored windows and no third, one of them back in the remote's share. Phase 3 quits Scribe there: the remote is told the owner closed the window and then displaced, paints the banner, and a command typed at it does not run; one Enter claims the window within four seconds and finds the same shell. Phase 4 has the owning machine open the window again and kill it: the remote window stays up under its banner instead of vanishing, and one Enter closes it.
+
+Before the change phase 1 failed: the remote was displaced from the window it had created.
+
 ### Client relaunch handling
 
 The Docker visual relaunch cases cover singleton focus routing, cross-process restore-child recency, and stale-restore refusal against real GPUI windows and the server.
@@ -7224,7 +7232,7 @@ Covers the record an update leaves for each remote window it closes ([[server#Se
 
 Confirms the ported  — the transport-agnostic displaced-client state from the winit  — names the new controller and gates reclaim to Enter only.
 
-The suite asserts the headline renders `Controlled by <device>` and that reclaim fires on `Enter` while every other key stays suppressed, matching the FR-009b banner copy and one-action reclaim obligation.
+The suite asserts the headline renders `Controlled by <device>` and that reclaim fires on `Enter` while every other key stays suppressed, matching the FR-009b banner copy and one-action reclaim obligation. A window lost with its share gets the reason for a headline and a hint that says what Enter does ([[client#Remote Control#Displaced and Lost Control#A share that ended]]).
 
 ### GPUI LAN device approval
 
@@ -7359,6 +7367,10 @@ The seat `Welcome` named is a guest when another desktop owns the window. A remo
 #### Ended notice
 
 `ShareEnded` clears the roster and leaves a transient notice that has not yet aged out.
+
+#### Owner's view closing is announced
+
+A roster that loses the owning machine's seat while this guest stays raises a transient notice; the owning machine's own client gets none for its guest leaving.
 
 ### GPUI local share join
 
