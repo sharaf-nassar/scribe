@@ -6532,6 +6532,8 @@ A forwarded right press comes up off the grid and is released; a left release in
 
 A press is forwarded in one pane, the focus moves to another, and the button comes up there. The first pane gets its release at the last cell it heard of; the other sees neither a drag nor a release.
 
+When the other pane reports every motion, its own motion report does not move that cell: the release still names a cell of the first pane's grid.
+
 #### A lost release ends the gesture on the next bare move
 
 A forwarded press whose button-up never arrives is released by the next motion with no button down, and by a window deactivation. A selection drag in the same situation stops following the pointer.
