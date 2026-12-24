@@ -14,7 +14,7 @@
 //!
 //! A local window's interrupt key clears its session's lane of the typing
 //! that has not started, when the terminal itself would flush its input for
-//! that key (see [`Sender::Local`] and [`terminal_interrupts`]). It still
+//! that key (see [`Sender::Local`] and [`key_kind`]). It still
 //! waits behind the write that has started: nothing here reorders bytes
 //! within a write, so a Ctrl+C at a paste the program is not reading follows
 //! that paste.
@@ -45,10 +45,10 @@
 //! nothing.
 
 use super::{
-    ClientDispatchContext, ClientMessage, ConnState, HashMap, LegacyInputData, LegacyInputHandles,
-    SessionId, VecDeque, WindowId, attached_contains, connection_may_type, guard, owned_session_id,
-    prepare_focus_event, prepare_key_input, prepare_paste_input, pty_input,
-    session_message_is_authorized, session_owned_by_window, share_connection_may_type,
+    ClientDispatchContext, ClientMessage, ConnState, HashMap, HashSet, LegacyInputData,
+    LegacyInputHandles, SessionId, VecDeque, WindowId, attached_contains, connection_may_type,
+    guard, owned_session_id, prepare_focus_event, prepare_key_input, prepare_paste_input,
+    pty_input, session_message_is_authorized, session_owned_by_window, share_connection_may_type,
 };
 use futures_util::{StreamExt as _, future::BoxFuture, stream::FuturesUnordered};
 use std::io;
@@ -91,14 +91,15 @@ pub(super) enum Sender {
     /// * **Disconnect.** Admitted input gets [`LOCAL_DRAIN_GRACE`] to reach
     ///   its PTY, then what is still queued is discarded.
     /// * **Interrupt.** A key the terminal would answer by flushing its own
-    ///   input queue (see [`terminal_interrupts`]) does the same to the keys
+    ///   input queue (see [`key_kind`]) does the same to the keys
     ///   and pastes still waiting in its lane, and takes their place behind
     ///   the write that is already running. The kernel throws away what it
     ///   holds for a Ctrl+C at a shell; this throws away the rest of what
     ///   was typed before it, which only has not reached the kernel yet. In
     ///   a raw-mode program the same byte is ordinary data and discards
-    ///   nothing. An interrupt is admitted even by a lane that is refusing
-    ///   input, and ends the refusal.
+    ///   nothing, and so it is right after a literal-next key (Ctrl+V), which
+    ///   makes the terminal take it as it is. An interrupt is admitted even
+    ///   by a lane that is refusing input, and ends the refusal.
     Local,
     /// A desktop on another machine.
     ///
@@ -116,6 +117,11 @@ type Write<'a> = BoxFuture<'a, (SessionId, usize, io::Result<()>)>;
 enum Kind {
     /// A key or a paste: what an interrupt discards.
     Typed,
+    /// A key the terminal answers by taking the next byte literally (Ctrl+V
+    /// at a shell). Typing like any other, except that the key admitted after
+    /// it for the same session is not an interrupt whatever it is: the kernel
+    /// neither signals nor flushes for it.
+    LiteralNext,
     /// A key the terminal answers by flushing its input. It discards the
     /// typing queued before it and is never discarded itself: each one
     /// pressed reaches the program.
@@ -146,6 +152,10 @@ pub(super) struct Pending<'a> {
     sender: Sender,
     active: FuturesUnordered<Write<'a>>,
     lanes: HashMap<SessionId, Lane<'a>>,
+    /// Sessions whose last admitted input was a literal-next key, so that the
+    /// next one is taken literally. Kept apart from the lanes: it outlives a
+    /// lane that has emptied.
+    literal_next: HashSet<SessionId>,
     frames: usize,
     paste_bytes: usize,
 }
@@ -164,10 +174,16 @@ pub(super) fn is_input(msg: &ClientMessage) -> bool {
     guard(msg).is_ordered_input()
 }
 
-/// Whether the session's terminal would answer the key `data` by flushing its
-/// input queue: the line discipline has signals on (`ISIG`), flushes on them
-/// (`NOFLSH` clear), and `data` is exactly its interrupt, quit or suspend
-/// character as the program has them set now.
+/// What the session's terminal would do with the key `data`, as far as the
+/// interrupt rule cares.
+///
+/// [`Kind::Interrupt`] when it would answer by flushing its input queue: the
+/// line discipline has signals on (`ISIG`), flushes on them (`NOFLSH` clear),
+/// and `data` is exactly its interrupt, quit or suspend character as the
+/// program has them set now. [`Kind::LiteralNext`] when it would take the
+/// following byte literally instead: canonical mode with extended processing
+/// (`ICANON` and `IEXTEN`) and `data` is its literal-next character, Ctrl+V
+/// by default.
 ///
 /// That is asked of the terminal, not assumed. A program in raw mode (an
 /// editor, ssh, a TUI) has `ISIG` off and receives Ctrl+C as a byte like any
@@ -175,20 +191,30 @@ pub(super) fn is_input(msg: &ClientMessage) -> bool {
 /// `tcgetattr` on the PTY master, which reports the slave's modes, and it is
 /// only made for a frame that is a single control byte. A terminal whose
 /// modes cannot be read interrupts nothing.
-fn terminal_interrupts(data: &[u8], tty: &OwnedFd) -> bool {
+fn key_kind(data: &[u8], tty: &OwnedFd) -> Kind {
     use rustix::termios::{LocalModes, SpecialCodeIndex};
 
     // 0x00 and 0xff are how a terminal says a character is disabled.
-    let &[byte] = data else { return false };
+    let &[byte] = data else { return Kind::Typed };
     if !(0x01..=0x1f).contains(&byte) && byte != 0x7f {
-        return false;
+        return Kind::Typed;
     }
-    let Ok(modes) = rustix::termios::tcgetattr(tty) else { return false };
-    modes.local_modes.contains(LocalModes::ISIG)
-        && !modes.local_modes.contains(LocalModes::NOFLSH)
-        && [SpecialCodeIndex::VINTR, SpecialCodeIndex::VQUIT, SpecialCodeIndex::VSUSP]
-            .into_iter()
-            .any(|index| modes.special_codes[index] == byte)
+    let Ok(modes) = rustix::termios::tcgetattr(tty) else { return Kind::Typed };
+    let local = modes.local_modes;
+    let is = |index: SpecialCodeIndex| modes.special_codes[index] == byte;
+    // The kernel looks for a signal character first.
+    if local.contains(LocalModes::ISIG)
+        && !local.contains(LocalModes::NOFLSH)
+        && (is(SpecialCodeIndex::VINTR)
+            || is(SpecialCodeIndex::VQUIT)
+            || is(SpecialCodeIndex::VSUSP))
+    {
+        return Kind::Interrupt;
+    }
+    if local.contains(LocalModes::ICANON | LocalModes::IEXTEN) && is(SpecialCodeIndex::VLNEXT) {
+        return Kind::LiteralNext;
+    }
+    Kind::Typed
 }
 
 /// One checked input, ready to queue.
@@ -228,9 +254,10 @@ pub(super) async fn admit<'a>(
                 conn.attached_ids,
             )
             .await;
-            let interrupts = sender == Sender::Local
-                && handles.as_ref().is_some_and(|handles| terminal_interrupts(data, &handles.tty));
-            let kind = if interrupts { Kind::Interrupt } else { Kind::Typed };
+            let kind = match &handles {
+                Some(handles) if sender == Sender::Local => key_kind(data, &handles.tty),
+                _ => Kind::Typed,
+            };
             (*session_id, handles, 0, kind)
         }
         ClientMessage::PasteInput { session_id, text, generation } => {
@@ -276,6 +303,7 @@ impl<'a> Pending<'a> {
             sender,
             active: FuturesUnordered::new(),
             lanes: HashMap::new(),
+            literal_next: HashSet::new(),
             frames: 0,
             paste_bytes: 0,
         }
@@ -308,7 +336,12 @@ impl<'a> Pending<'a> {
     }
 
     fn push(&mut self, job: Job<'a>, paste_bytes: usize) -> Result<(), Full> {
-        let (id, kind) = (job.id, job.kind);
+        let id = job.id;
+        // The byte after a literal-next is taken as it is, whatever it is.
+        let kind = match job.kind {
+            Kind::Interrupt | Kind::LiteralNext if self.literal_next.contains(&id) => Kind::Typed,
+            kind => kind,
+        };
         if kind == Kind::Interrupt {
             self.discard_unstarted_typing(id);
         }
@@ -341,6 +374,13 @@ impl<'a> Pending<'a> {
         } else {
             self.active.push(write);
         }
+        // Whatever was admitted is what the terminal reads next, so it uses
+        // up a literal-next before it, and only a literal-next leaves one.
+        if kind == Kind::LiteralNext {
+            self.literal_next.insert(id);
+        } else {
+            self.literal_next.remove(&id);
+        }
         Ok(())
     }
 
@@ -352,7 +392,7 @@ impl<'a> Pending<'a> {
         let Some(lane) = self.lanes.get_mut(&id) else { return };
         let (mut frames, mut paste_bytes) = (0usize, 0usize);
         lane.waiting.retain(|queued| {
-            let discard = queued.kind == Kind::Typed;
+            let discard = matches!(queued.kind, Kind::Typed | Kind::LiteralNext);
             if discard {
                 frames += 1;
                 paste_bytes += queued.paste_bytes;
