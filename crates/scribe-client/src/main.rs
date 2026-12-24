@@ -52,6 +52,7 @@ use scribe_client::bell::{BellController, BellEvent};
 use scribe_client::button::stop_activation_key;
 use scribe_client::chrome_metadata::{ChromeMetadata, SessionChrome};
 use scribe_client::ci_bar::{self, CiBarColors, CiBarModel, CiRunBars};
+use scribe_client::client_mode::ClientMode;
 use scribe_client::clipboard::{
     self, ArboardClipboard, BridgeJob, ClipboardBackend as _, ClipboardBridge, ClipboardPrompt,
     FocusGate,
@@ -243,43 +244,10 @@ use crate::{
 
 const CLIENT_USAGE: &str = "Usage: scribe-client [--settings]";
 
-#[derive(Debug, PartialEq, Eq)]
-enum ClientAction {
-    Run,
-    Help,
-    Version,
-    Unknown(String),
-}
-
-fn parse_client_args<'a>(input: impl IntoIterator<Item = &'a str>) -> ClientAction {
-    let items = input.into_iter().collect::<Vec<_>>();
-    if items.contains(&"--help") {
-        return ClientAction::Help;
-    }
-    if items.contains(&"--version") {
-        return ClientAction::Version;
-    }
-
-    for flag in &items {
-        if !is_known_client_argument(flag) {
-            return ClientAction::Unknown((*flag).to_owned());
-        }
-    }
-    ClientAction::Run
-}
-
-fn is_known_client_argument(flag: &str) -> bool {
-    matches!(
-        flag,
-        "--settings"
-            | "--vulkan-probe"
-            | "--terminal-image-renderer-probe"
-            | restore_replay::RESTORE_CHILD_ARG
-            | server_lifecycle::FINISH_UPDATE_RESTART_ARG
-    ) || scribe_common::macos_launchd::LaunchdSlot::registration_from_args([flag]).is_some()
-        || scribe_common::macos_launchd::LaunchdSlot::inactive_unregistration_from_args([flag])
-            .is_some()
-        || server_lifecycle::client_relaunch_request([flag]).is_some()
+/// Read what this process was started to do. `main` calls it once, and every
+/// later step asks the [`ClientMode`] it returns instead of the arguments.
+fn parse_client_args<'a>(input: impl IntoIterator<Item = &'a str>) -> ClientMode {
+    ClientMode::from_args(input)
 }
 
 fn write_client_stdout(message: &str) {
@@ -294,24 +262,23 @@ fn write_client_stderr(message: &str) {
     drop(stderr.write_all(b"\n"));
 }
 
-fn client_argument_exit() -> Option<std::process::ExitCode> {
-    let args = std::env::args().skip(1).collect::<Vec<_>>();
-    match parse_client_args(args.iter().map(String::as_str)) {
-        ClientAction::Run => None,
-        ClientAction::Help => {
+fn client_argument_exit(mode: &ClientMode) -> Option<std::process::ExitCode> {
+    match mode {
+        ClientMode::Help => {
             write_client_stdout(CLIENT_USAGE);
             Some(std::process::ExitCode::SUCCESS)
         }
-        ClientAction::Version => {
+        ClientMode::Version => {
             write_client_stdout(&format!("scribe-client {}", env!("CARGO_PKG_VERSION")));
             Some(std::process::ExitCode::SUCCESS)
         }
-        ClientAction::Unknown(argument) => {
+        ClientMode::Unknown(argument) => {
             write_client_stderr(&format!(
                 "error: unrecognized argument '{argument}'\n\n{CLIENT_USAGE}"
             ));
             Some(std::process::ExitCode::from(2))
         }
+        _ => None,
     }
 }
 
@@ -1602,7 +1569,7 @@ impl ColdStart {
     }
 
     /// Claim one restore entry and load the claimed window's geometry.
-    fn resolve() -> Self {
+    fn resolve(restore_child: bool) -> Self {
         let Some((snapshot, remaining)) = RestoreStore::new().claim_first_window() else {
             return Self::for_window(None);
         };
@@ -1615,7 +1582,7 @@ impl ColdStart {
         // A fanned-out child claims exactly one entry and must never fan out
         // again: otherwise one crashed multi-window session would spawn windows
         // without bound.
-        let siblings = if restore_replay::is_restore_child(std::env::args()) {
+        let siblings = if restore_child {
             tracing::info!("restore child — not fanning out further windows");
             0
         } else {
@@ -16792,10 +16759,8 @@ fn start_window_backend(terminal_size: TerminalSize, window: WindowBackend) -> (
     handles
 }
 
-fn launchd_command_exit() -> Option<std::process::ExitCode> {
-    if let Some(active_slot) =
-        scribe_common::macos_launchd::LaunchdSlot::registration_from_args(std::env::args())
-    {
+fn launchd_command_exit(mode: &ClientMode) -> Option<std::process::ExitCode> {
+    if let ClientMode::RegisterLaunchdReplacement(active_slot) = *mode {
         let _ = active_slot;
         #[cfg(target_os = "macos")]
         return Some(
@@ -16818,11 +16783,7 @@ fn launchd_command_exit() -> Option<std::process::ExitCode> {
         #[cfg(not(target_os = "macos"))]
         return Some(std::process::ExitCode::FAILURE);
     }
-    if let Some(active_slot) =
-        scribe_common::macos_launchd::LaunchdSlot::inactive_unregistration_from_args(
-            std::env::args(),
-        )
-    {
+    if let ClientMode::UnregisterInactiveLaunchdSlot(active_slot) = *mode {
         let _ = active_slot;
         #[cfg(target_os = "macos")]
         return Some(
@@ -16845,7 +16806,7 @@ fn launchd_command_exit() -> Option<std::process::ExitCode> {
         #[cfg(not(target_os = "macos"))]
         return Some(std::process::ExitCode::FAILURE);
     }
-    if server_lifecycle::is_finish_update_restart(std::env::args()) {
+    if matches!(mode, ClientMode::FinishUpdateRestart) {
         return Some(match server_lifecycle::finish_update_restart() {
             Ok(()) => std::process::ExitCode::SUCCESS,
             Err(error) => {
@@ -16854,9 +16815,8 @@ fn launchd_command_exit() -> Option<std::process::ExitCode> {
             }
         });
     }
-    if let Some((old_server_pid, client_pids)) =
-        server_lifecycle::client_relaunch_request(std::env::args())
-    {
+    if let ClientMode::RelaunchClients { old_server_pid, clients } = mode {
+        let (old_server_pid, client_pids) = (*old_server_pid, clients.clone());
         let _ = (&old_server_pid, &client_pids);
         #[cfg(target_os = "macos")]
         return Some(
@@ -17410,10 +17370,10 @@ fn fail_unopened_bootstrap(shared: &Shared) {
 /// IPC or GPUI initialization. Exec preserves PID/arguments without mutating
 /// environment variables in a process that may already have library threads.
 #[cfg(target_os = "linux")]
-fn native_window_exit() -> Option<std::process::ExitCode> {
+fn native_window_exit(mode: &ClientMode) -> Option<std::process::ExitCode> {
     use std::os::unix::process::CommandExt as _;
 
-    match scribe_client::native_window::relaunch_command() {
+    match scribe_client::native_window::relaunch_command(mode) {
         Ok(None) => None,
         Ok(Some(mut command)) => {
             write_client_stderr(
@@ -17430,31 +17390,44 @@ fn native_window_exit() -> Option<std::process::ExitCode> {
     }
 }
 
+/// Run a one-shot probe mode to completion, if this process is one.
+fn probe_mode_exit(mode: &ClientMode) -> Option<std::process::ExitCode> {
+    match mode {
+        ClientMode::VulkanProbe => {
+            if let Err(error) = probe_vulkan() {
+                tracing::error!(%error, "Scribe Vulkan probe failed");
+                return Some(std::process::ExitCode::FAILURE);
+            }
+            Some(std::process::ExitCode::SUCCESS)
+        }
+        ClientMode::TerminalImageRendererProbe => {
+            terminal_image_renderer_probe::run();
+            Some(std::process::ExitCode::SUCCESS)
+        }
+        _ => None,
+    }
+}
+
 fn main() -> std::process::ExitCode {
-    if let Some(exit) = client_argument_exit() {
+    // The one read of the arguments: every step below asks `mode`.
+    let args = std::env::args().skip(1).collect::<Vec<_>>();
+    let mode = parse_client_args(args.iter().map(String::as_str));
+    if let Some(exit) = client_argument_exit(&mode) {
         return exit;
     }
 
     #[cfg(target_os = "linux")]
-    if let Some(exit) = native_window_exit() {
+    if let Some(exit) = native_window_exit(&mode) {
         return exit;
     }
 
     PROCESS_START.get_or_init(Instant::now);
     init_tracing();
-    if let Some(exit) = launchd_command_exit() {
+    if let Some(exit) = launchd_command_exit(&mode) {
         return exit;
     }
-    if std::env::args().skip(1).any(|arg| arg == "--vulkan-probe") {
-        if let Err(error) = probe_vulkan() {
-            tracing::error!(%error, "Scribe Vulkan probe failed");
-            return std::process::ExitCode::FAILURE;
-        }
-        return std::process::ExitCode::SUCCESS;
-    }
-    if std::env::args().skip(1).any(|arg| arg == "--terminal-image-renderer-probe") {
-        terminal_image_renderer_probe::run();
-        return std::process::ExitCode::SUCCESS;
+    if let Some(exit) = probe_mode_exit(&mode) {
+        return exit;
     }
     // Arm the perf rig's runtime probe before anything can paint or type; it
     // stays inert unless `SCRIBE_PERF_PROBE` names a report path.
@@ -17466,10 +17439,16 @@ fn main() -> std::process::ExitCode {
     // of the terminal shell. The singleton absorbs the retired settings app's
     // `settings.lock`/`settings.sock`: a second launch hands focus to the
     // running window and exits here.
-    if std::env::args().skip(1).any(|arg| arg == "--settings") {
+    if mode == ClientMode::Settings {
         run_settings();
         return std::process::ExitCode::SUCCESS;
     }
+    // Every other mode has run and returned above. One without a branch must
+    // not fall through into opening a terminal.
+    let ClientMode::Terminal { restore_child } = mode else {
+        tracing::error!(?mode, "client mode has no startup path");
+        return std::process::ExitCode::FAILURE;
+    };
 
     let process_shutdown = match ProcessShutdown::install() {
         Ok(shutdown) => shutdown,
@@ -17483,7 +17462,6 @@ fn main() -> std::process::ExitCode {
         return std::process::ExitCode::FAILURE;
     }
 
-    let restore_child = restore_replay::is_restore_child(std::env::args());
     let (terminal_socket_path, focus_setup) = match prepare_terminal_focus_launch(restore_child) {
         Ok(TerminalFocusLaunch::AlreadyRunning) => {
             tracing::info!("terminal client already running; sent focus and exiting");
@@ -17505,7 +17483,8 @@ fn main() -> std::process::ExitCode {
     // Claimed before the backend connects: the claimed snapshot's geometry is
     // what the window is opened at, and it is only findable under that
     // snapshot's own (pre-crash) window id.
-    let cold_start = if remote { ColdStart::for_window(None) } else { ColdStart::resolve() };
+    let cold_start =
+        if remote { ColdStart::for_window(None) } else { ColdStart::resolve(restore_child) };
     let terminal_size = default_terminal_size();
     // `SCRIBE_JOIN_WINDOW` (unset for a user-launched client) names a window
     // another local process already holds: the server resolves that non-takeover
@@ -25025,9 +25004,9 @@ mod tests {
 
     #[test]
     fn client_parser_stops_non_startup_arguments_before_client_setup() {
-        assert_eq!(parse_client_args(["--help"]), ClientAction::Help);
-        assert_eq!(parse_client_args(["--version"]), ClientAction::Version);
-        assert_eq!(parse_client_args(["--setings"]), ClientAction::Unknown("--setings".to_owned()));
+        assert_eq!(parse_client_args(["--help"]), ClientMode::Help);
+        assert_eq!(parse_client_args(["--version"]), ClientMode::Version);
+        assert_eq!(parse_client_args(["--setings"]), ClientMode::Unknown("--setings".to_owned()));
         for arguments in [
             &["--settings"][..],
             &[restore_replay::RESTORE_CHILD_ARG][..],
@@ -25036,7 +25015,8 @@ mod tests {
             &["--unregister-launchd-inactive-for=primary"][..],
             &["--relaunch-clients-after-server=unchanged:7@70"][..],
         ] {
-            assert_eq!(parse_client_args(arguments.iter().copied()), ClientAction::Run);
+            let mode = parse_client_args(arguments.iter().copied());
+            assert!(client_argument_exit(&mode).is_none(), "{mode:?}");
         }
     }
 

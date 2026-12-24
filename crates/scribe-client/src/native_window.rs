@@ -10,6 +10,8 @@ use std::{env, ffi::OsString, process::Command, sync::mpsc, time::Duration};
 use wayland_client::{Connection, Dispatch, QueueHandle, protocol::wl_registry};
 use x11rb::{connection::Connection as _, protocol::xproto::ConnectionExt as _};
 
+use crate::client_mode::ClientMode;
+
 const DECORATION_MANAGER: &str = "zxdg_decoration_manager_v1";
 const PROBE_TIMEOUT: Duration = Duration::from_secs(2);
 const DESKTOP_WAYLAND_DISPLAY: &str = "SCRIBE_DESKTOP_WAYLAND_DISPLAY";
@@ -118,20 +120,12 @@ fn x11_has_window_manager() -> bool {
         .is_ok_and(|reply| reply.value32().and_then(|mut windows| windows.next()) == Some(wm))
 }
 
-fn needs_probe(args: &[OsString], compositor: &str) -> bool {
-    compositor == "Wayland"
-        && !args.iter().any(|arg| {
-            matches!(
-                arg.to_str(),
-                Some(
-                    "--settings"
-                        | "--vulkan-probe"
-                        | "--terminal-image-renderer-probe"
-                        | "--help"
-                        | "--version"
-                )
-            )
-        })
+/// Only a process that goes on to open a terminal window needs an OS-owned
+/// frame. Every other mode, the windowless update and launchd helpers
+/// included, skips the probe: a probe failure exits the process, and a helper
+/// that exits has not done the restart it was spawned for.
+fn needs_probe(mode: &ClientMode, compositor: &str) -> bool {
+    compositor == "Wayland" && mode.opens_terminal_window()
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -190,11 +184,13 @@ fn x11_command(executable: OsString, arguments: &[OsString], wayland_display: Os
 ///
 /// Called before GPUI, hook repair, singleton acquisition or session restore.
 /// No launcher/config file is written and no server process is restarted.
-pub fn relaunch_command() -> Result<Option<Command>, NativeWindowError> {
-    let args: Vec<OsString> = env::args_os().skip(1).collect();
-    if !needs_probe(&args, gpui::guess_compositor()) || probe_backend()? == NativeBackend::Wayland {
+/// `mode` is what `main` read from the arguments; they are read again here
+/// only to hand the same ones to the re-exec.
+pub fn relaunch_command(mode: &ClientMode) -> Result<Option<Command>, NativeWindowError> {
+    if !needs_probe(mode, gpui::guess_compositor()) || probe_backend()? == NativeBackend::Wayland {
         return Ok(None);
     }
+    let args: Vec<OsString> = env::args_os().skip(1).collect();
     let executable = env::current_exe().map_err(NativeWindowError::Executable)?;
     Ok(Some(x11_command(
         executable.into_os_string(),
@@ -210,18 +206,41 @@ mod tests {
     // @lat: [[test#GPUI Client Headless Suites#Native window backend selection]]
     #[test]
     fn only_interactive_wayland_terminals_probe_decorations() {
-        assert!(needs_probe(&[], "Wayland"));
-        assert!(needs_probe(&["--restore-child".into()], "Wayland"));
-        assert!(!needs_probe(&[], "X11"));
-        assert!(!needs_probe(&[], "Headless"));
-        for mode in [
+        let mode = |args: &[&str]| ClientMode::from_args(args);
+        assert!(needs_probe(&mode(&[]), "Wayland"));
+        assert!(needs_probe(&mode(&["--restore-child"]), "Wayland"));
+        assert!(!needs_probe(&mode(&[]), "X11"));
+        assert!(!needs_probe(&mode(&[]), "Headless"));
+        for flag in [
             "--settings",
             "--help",
             "--version",
             "--vulkan-probe",
             "--terminal-image-renderer-probe",
         ] {
-            assert!(!needs_probe(&[mode.into()], "Wayland"), "{mode}");
+            assert!(!needs_probe(&mode(&[flag]), "Wayland"), "{flag}");
+        }
+    }
+
+    // A windowless helper that probed could be stopped by a probe failure
+    // before it did its work: the update-restart helper's parent has already
+    // asked every window to quit by then.
+    // @lat: [[test#GPUI Client Headless Suites#Native window backend selection]]
+    #[test]
+    fn windowless_helper_modes_never_probe_decorations() {
+        for flag in [
+            crate::server_lifecycle::FINISH_UPDATE_RESTART_ARG,
+            "--register-launchd-replacement-for=alternate",
+            "--unregister-launchd-inactive-for=primary",
+            "--relaunch-clients-after-server=unchanged:7@70",
+        ] {
+            let mode = ClientMode::from_args([flag]);
+            assert!(!mode.opens_terminal_window(), "{flag}");
+            assert!(!needs_probe(&mode, "Wayland"), "{flag}");
+            // Also when the flag rides beside a terminal one, as the re-exec
+            // test below passes them.
+            let beside = ClientMode::from_args(["--restore-child", flag]);
+            assert!(!needs_probe(&beside, "Wayland"), "--restore-child {flag}");
         }
     }
 
