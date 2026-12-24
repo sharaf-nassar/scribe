@@ -965,6 +965,24 @@ impl LiveReaderFixture {
         assert_eq!(nix::unistd::write(&self.slave, bytes).unwrap(), bytes.len());
     }
 
+    /// Write `bytes` as the child would, from a thread of its own, for more
+    /// than a PTY is sure to hold.
+    ///
+    /// A write to the slave blocks once the PTY is full, and how much that is
+    /// differs by platform: Linux takes several kilobytes, macOS about one.
+    /// The reader runs on the test's own thread, so [`Self::child_writes`]
+    /// with that much would wait for a reader that cannot run.
+    fn child_writes_in_background(&self, bytes: Vec<u8>) -> std::thread::JoinHandle<()> {
+        let slave = self.slave.try_clone().unwrap();
+        std::thread::spawn(move || {
+            let mut rest = bytes.as_slice();
+            while !rest.is_empty() {
+                let written = nix::unistd::write(&slave, rest).unwrap();
+                rest = &rest[written..];
+            }
+        })
+    }
+
     /// Bytes the Term has consumed so far.
     async fn commit(&self) -> u64 {
         let _term = self.attach.term.lock().await;
@@ -1261,12 +1279,13 @@ async fn a_character_the_settle_ended_inside_is_finished_before_the_reader_parks
 async fn a_string_longer_than_the_align_budget_is_left_open_and_the_reader_parks() {
     let (fx, read, pause) = settled_inside_a_sequence(b"\x1b_G").await;
 
-    fx.child_writes(&[b'a'; 5000]);
+    let child = fx.child_writes_in_background(vec![b'a'; 5000]);
     run_tasks_until("the reader parked", || fx.attach.exit_gate.is_reader_parked()).await;
     tokio::time::resume();
 
     assert_eq!(fx.commit().await, read + 4096, "the reader read past its byte budget");
     assert_eq!(fx.read_as_successor(904).await, [b'a'; 904]);
+    child.join().unwrap();
     drop(pause);
 }
 
