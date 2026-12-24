@@ -5146,6 +5146,36 @@ The helper takes a per-install advisory lock and removes its own PID from the cl
 
 Zombie process states count as exited because their tasks are already gone and cannot respond to signals, preventing an unreaped desktop child from blocking the replacement client.
 
+### Cold restart runs its steps in one order
+
+[[crates/scribe-client/src/server_lifecycle.rs#cold_restart]] against a fake [[crates/scribe-client/src/server_lifecycle.rs#ColdRestartHost]]: stop the service, terminate each server, look again, clear the runtime files, start, wait for readiness.
+
+Neither platform's real sequence can run in a test (no systemd or launchd in CI or in the E2E containers), so the order lives in one function a recording host can observe.
+
+### Cold restart keeps the sockets of a surviving server
+
+A server still listed after termination ends the restart with an error naming it, before the sockets are cleared or the service is started.
+
+A survivor still holds the singleton lock and its sessions. This was the macOS rule only; Linux removed both sockets regardless.
+
+### Cold restart stops at the first failed step
+
+A failure in stopping the service, terminating a server, clearing the runtime files or starting the service is returned as is, and no later step runs.
+
+### A signal names exactly one process
+
+[[crates/scribe-client/src/server_lifecycle.rs#signal_process]] refuses PID 0, which would address the caller's whole process group, and reports this process as alive.
+
+### Terminating a process ends it with SIGTERM
+
+[[crates/scribe-client/src/server_lifecycle.rs#terminate_pid]] on a real child: the child dies of SIGTERM without waiting out the escalation window, and terminating it again once it is gone is a success.
+
+### Servers are found by their executable
+
+The Linux cold restart lists servers by `/proc/PID/exe`, including the ` (deleted)` form an upgraded package leaves, and never a longer or shorter path such as `scribe-dev` beside `scribe-dev-server`.
+
+A live child is found by its own executable and by no other path, which is the property that keeps an editor or debugger opened on the binary from being signalled or from blocking the restart as a survivor.
+
 ### Postinst gives a client the same time to exit
 
 Reads `CLIENT_STOP_WAIT_ATTEMPTS` out of `dist/debian/postinst` and requires that many 0.2 s polls to equal [[crates/scribe-client/src/server_lifecycle.rs#CLIENT_EXIT_TIMEOUT]].
