@@ -9,7 +9,7 @@ boundaries; those are fixed here too and listed
 [separately](#defects-found-beyond-the-audit).
 
 - Base commit: `872925f5` (tag `v0.3.4`). Branch: `llm/great-fermi-akieic`,
-  321 commits of code and tests over the base, plus this report.
+  324 commits of code and tests over the base, plus this report.
 - Findings register: [`findings/`](findings/README.md), one file per audited
   scope, with a status for every finding.
 - Two sections need the owner:
@@ -20,8 +20,8 @@ boundaries; those are fixed here too and listed
 
 | | At the base | On this branch |
 |---|---|---|
-| Automated tests (`#[test]` and friends) | 1,936 | 2,517 |
-| `cargo test --workspace` | 1 failure in this container | 2,490 passed, 0 failed |
+| Automated tests (`#[test]` and friends) | 1,936 | 2,524 |
+| `cargo test --workspace` | 1 failure in this container | 2,497 passed, 0 failed |
 | Installer regression cases | 24, run in no pipeline | 65, run in CI |
 | `lat check` errors | 28 | 0 |
 | CI Quality jobs | 4 | 8, plus a weekly advisory check |
@@ -66,9 +66,14 @@ made is stated first; change it if it is not what you want.
 2. **`ConfigReloaded`, `CheckForUpdates`, `ListReleases` and the keystore
    probe are now local-only**, and thirteen window-control frames are refused
    from a peer that is no longer a member of its window.
-3. **A remote controller's "always allow" on a clipboard prompt counts as
-   "allow once".** Scoping an "always" to the peer's control would need state
-   that every sever path must revert; treating it as once fails closed.
+3. **A remote controller's "always" on a clipboard prompt is remembered for
+   that device only.** It applies to requests addressed to that device, for
+   the life of the session and across its reconnects, and is ignored once the
+   owner or another device controls the window. It never changes the
+   session's own policy. The owner's own "always" reloads the config, which
+   clears every device's record. Answering "always" in a remote window no
+   longer writes the answering machine's own `config.toml`; see
+   [below](#defects-found-beyond-the-audit).
 4. **Remote peers can neither list nor attach a session that no window owns.**
    Local clients still can; that is how sessions restored by a handoff are
    adopted.
@@ -426,6 +431,11 @@ All are fixed on this branch unless marked.
   leaving or the session moving to another window.
 - **A phone's lapsed control lease could release a queued clipboard answer
   with content.**
+- **A remote controller's "always allow" on a clipboard prompt became the
+  session's policy**, so after the owner took the window back programs there
+  read the host's clipboard unprompted. Separately, answering "always" in a
+  remote window rewrote the answering machine's own clipboard policy in its
+  `config.toml`.
 - **The Debian installer, as root, followed symlinks in a user-owned
   directory** (truncating, chmod and chown of the target) **and signalled
   PIDs read from a user-writable file**; writing `-1` there made root kill
@@ -466,7 +476,7 @@ All are fixed on this branch unless marked.
 ## Verification
 
 - **Gates.** Every push followed a green run of the gate list above. At the
-  final tip all ten pass: 2,490 tests passed, 0 failed and 4 ignored; clippy
+  final tip all ten pass: 2,497 tests passed, 0 failed and 4 ignored; clippy
   and the format check are clean; `lat check` reports 0 errors; the installer
   harness passes its 65 cases. The phone bridge passes its own 28 tests and
   the Flutter app its 72.
@@ -478,12 +488,13 @@ All are fixed on this branch unless marked.
   [what remains](#what-remains). The handoff, the server attachment model and
   the client input and focus work each went through two to four rounds.
 - **End to end.** The E2E scripts were run natively (Xvfb, software Vulkan)
-  against the base, at several points along the branch and at the final tip.
-  At the final tip, of 137 scripts 120 pass and 17 fail. One of the 17 is a
+  against the base, at several points along the branch and at commit
+  `9293c5ef`, three commits before the final tip; the three after it change
+  clipboard decisions and were checked by the gates and by the remote-control,
+  share-control and smoke scripts. At `9293c5ef`, of 137 scripts 120 pass and 17 fail. One of the 17 is a
   flake that passed 10 of 10 on rerun. The other 16 are listed
   [below](#e2e-scripts-that-fail-in-the-audit-harness); none of them is
-  known to pass on the base. No script passes on the base and fails at the
-  tip, and `func/viewport-debounce.sh` went from failing to passing. The
+  known to pass on the base. No script passes on the base and fails there, and `func/viewport-debounce.sh` went from failing to passing. The
   upgrade continuity script passed 30 of 30. Seven of the eleven PR-blocking
   scripts passed 3 of 3; the other four are among the 16.
 - **Mutation checks.** Regression tests for bug fixes were run against the
@@ -536,12 +547,12 @@ sources.
 
 ### E2E scripts that fail in the audit harness
 
-Each fails at the final tip with the assertion shown. "Base" says how the
+Each fails at `9293c5ef` with the assertion shown. "Base" says how the
 same script behaves on the base commit in the same harness. For none of them
 is it established whether the cause is the harness or the product; the first
 four are PR-blocking in the project's own CI, which was green on the base.
 
-| Script | Assertion at the tip | Base |
+| Script | Assertion | Base |
 |---|---|---|
 | `visual/titlebar.sh` | region-titlebar tab title is not compact (87x31) | same |
 | `visual/workspace-drag-tearout.sh` | dragging zero-tab empty chrome did not move the window | same |
