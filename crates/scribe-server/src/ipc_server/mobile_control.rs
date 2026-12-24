@@ -34,8 +34,11 @@ struct Target {
     ai_state_revision: Option<u64>,
 }
 
-async fn target(server: &IpcServerState, session: SessionId) -> Result<Target, Refusal> {
-    let sessions = server.live_sessions.read().await;
+async fn target(
+    live_sessions: &super::LiveSessionRegistry,
+    session: SessionId,
+) -> Result<Target, Refusal> {
+    let sessions = live_sessions.read().await;
     let live = sessions.get(&session).ok_or(Refusal::SessionNotFound)?;
     Ok(Target {
         writer: Arc::clone(&live.handles.pty_write),
@@ -86,7 +89,7 @@ pub(super) async fn status(
     renew: bool,
 ) -> ControlStatus {
     expire(access, attachment).await;
-    let Ok(target) = target(access.server, attachment.session).await else {
+    let Ok(target) = target(&access.server.live_sessions, attachment.session).await else {
         return ControlStatus::default();
     };
     let permission = eligible(access.server, attachment.session, &target.sinks).await;
@@ -176,7 +179,7 @@ pub(super) async fn sharing_changed(server: &IpcServerState) {
 }
 
 pub(super) async fn deadline(access: Access<'_>, attachment: &Attachment) -> Option<Instant> {
-    let target = target(access.server, attachment.session).await.ok()?;
+    let target = target(&access.server.live_sessions, attachment.session).await.ok()?;
     target
         .authority
         .lock()
@@ -185,7 +188,7 @@ pub(super) async fn deadline(access: Access<'_>, attachment: &Attachment) -> Opt
 }
 
 pub(super) async fn expire(access: Access<'_>, attachment: &mut Attachment) {
-    let Ok(target) = target(access.server, attachment.session).await else {
+    let Ok(target) = target(&access.server.live_sessions, attachment.session).await else {
         attachment.held = None;
         return;
     };
@@ -204,7 +207,7 @@ pub(super) async fn disconnect(access: Access<'_>, attachment: &mut Attachment) 
     let had_lease = held.is_some();
     let old = held.and_then(|held| held.window);
     let mut owned = false;
-    if let Ok(target) = target(access.server, attachment.session).await {
+    if let Ok(target) = target(&access.server.live_sessions, attachment.session).await {
         // The connection's write future has finished or was cancelled before
         // cleanup. Invalidate only this connection, never a later holder.
         let mut authority =
@@ -253,8 +256,12 @@ pub(super) async fn desktop_attached(server: &IpcServerState, window: WindowId) 
 
 /// Every control transition ends here: focus reporting follows the effective
 /// controller, and a geometry override ends with the desktop size restored.
+///
+/// An `AttachSessions` that ends a claim is the exception, because it brings
+/// a size of its own. It does both parts itself, as it attaches
+/// (`attach_flow`), and leaves no override behind for a later call here.
 pub(super) async fn after_control_change(server: &IpcServerState, session: SessionId) {
-    refresh_focus(server, session).await;
+    refresh_focus(&server.live_sessions, session).await;
     let restore = {
         let sessions = server.live_sessions.read().await;
         sessions.get(&session).and_then(|live| {
@@ -273,8 +280,15 @@ pub(super) async fn after_control_change(server: &IpcServerState, session: Sessi
     }
 }
 
-async fn refresh_focus(server: &IpcServerState, session: SessionId) {
-    let Ok(target) = target(server, session).await else { return };
+/// [`refresh_focus`] on a task of its own, for an attach: a program that is
+/// not reading its input must not hold the attach's replay back.
+pub fn refresh_focus_soon(live_sessions: &super::LiveSessionRegistry, session: SessionId) {
+    let live_sessions = Arc::clone(live_sessions);
+    tokio::spawn(async move { refresh_focus(&live_sessions, session).await });
+}
+
+async fn refresh_focus(live_sessions: &super::LiveSessionRegistry, session: SessionId) {
+    let Ok(target) = target(live_sessions, session).await else { return };
     let update = async {
         let _handoff = target.handoff.lock().await;
         let mut writer = target.writer.lock().await;
@@ -369,7 +383,7 @@ async fn claim(access: Access<'_>, attachment: &mut Attachment) -> Result<(), Re
     if !attachment.ready || access.server.remote_control.shares_input() {
         return Err(Refusal::NotReady);
     }
-    let target = target(access.server, attachment.session).await?;
+    let target = target(&access.server.live_sessions, attachment.session).await?;
     let operation = async {
         let _handoff = target.handoff.lock().await;
         let _writer = target.writer.lock().await;
@@ -430,7 +444,7 @@ pub(super) async fn decide_desktop(
     if !super::session_access::desktop_may_control(context, session_id).await {
         return;
     }
-    let Ok(target) = target(context.server, session_id).await else { return };
+    let Ok(target) = target(&context.server.live_sessions, session_id).await else { return };
     let decision = async {
         let _handoff = target.handoff.lock().await;
         let _writer = target.writer.lock().await;
@@ -577,7 +591,7 @@ async fn input(
     };
     let session = attachment.session;
     let shared_sequence = &mut attachment.shared_sequence;
-    let target = target(access.server, session).await?;
+    let target = target(&access.server.live_sessions, session).await?;
     let mut admitted = false;
     let operation = async {
         let _handoff = target.handoff.lock().await;

@@ -1014,3 +1014,136 @@ async fn fenced_input_is_answered_with_the_current_inventory() {
     assert!(matches!(next, ServerMessage::WindowList { .. }), "{next:?}");
     finish(phone).await;
 }
+
+const DESKTOP: TerminalSize = TerminalSize { cols: 100, rows: 30, cell_width: 8, cell_height: 16 };
+
+/// A phone that holds the session at 40x10, its own size, over a desktop
+/// size of 100x30.
+async fn phone_at_its_own_size() -> (Phone, u64) {
+    let mut phone = phone(64 * 1024).await;
+    opt_in(&mut phone.fixture).await;
+    let epoch = phone.ready_claim().await.epoch.unwrap();
+    let resize = Request::Resize {
+        request_id: phone.id(),
+        attachment_id: phone.attachment.clone(),
+        epoch,
+        columns: 40,
+        rows: 10,
+    };
+    assert!(matches!(request(&mut phone.socket, &resize).await, Response::Resized { .. }));
+    let session_id = phone.fixture.left_session;
+    dispatch_message(ClientMessage::Resize { session_id, size: DESKTOP }, &mut phone.desktop())
+        .await;
+    assert_eq!(phone.winsize(), (40, 10), "the desktop's size waits for the phone to finish");
+    (phone, epoch)
+}
+
+/// The attach ends the phone's control and sets its own size. What the phone
+/// does afterwards, still holding its old epoch, must not put the size from
+/// before its control over that.
+// @lat: [[server#Server#Sessions#Detach and Reattach#An attach moves the input generation only to end control]]
+#[tokio::test]
+async fn a_phone_an_attach_displaced_cannot_restore_the_size_from_before_it() {
+    let (mut phone, epoch) = phone_at_its_own_size().await;
+    let session = phone.fixture.left_session;
+    let wide = TerminalSize { cols: 140, rows: 50, ..DESKTOP };
+
+    handle_attach_sessions(&[session], &[wide], &mut phone.desktop()).await;
+    assert_eq!(phone.winsize(), (140, 50));
+
+    assert!(!control(phone.release(epoch).await).yours());
+    // The release restores on a task of its own.
+    tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+    assert_eq!(phone.winsize(), (140, 50), "the phone's release resized the desktop");
+    assert_eq!(grid(phone.read().await), (140, 50));
+    finish(phone).await;
+}
+
+/// An attach that names no grid, as a pane repair does, ends the phone's
+/// control too, and leaves the session at the desktop's size, not the phone's.
+// @lat: [[server#Server#Sessions#Detach and Reattach#An attach moves the input generation only to end control]]
+#[tokio::test]
+async fn an_attach_without_a_size_gives_the_desktop_its_size_back() {
+    let (mut phone, _) = phone_at_its_own_size().await;
+    let session = phone.fixture.left_session;
+
+    handle_attach_sessions(&[session], &[TerminalSize::default()], &mut phone.desktop()).await;
+
+    assert_eq!(phone.winsize(), (100, 30));
+    assert_eq!(grid(phone.read().await), (100, 30));
+    finish(phone).await;
+}
+
+/// The attach ended the phone's control and then lost the session before its
+/// own size went in. The session still leaves the phone's size.
+// @lat: [[server#Server#Sessions#Detach and Reattach#An attach moves the input generation only to end control]]
+#[tokio::test]
+async fn an_attach_severed_before_its_resize_still_ends_the_phones_size() {
+    let (mut phone, _) = phone_at_its_own_size().await;
+    let session = phone.fixture.left_session;
+    let (term, images, sinks) = {
+        let sessions = phone.fixture.server.live_sessions.read().await;
+        let handles = &sessions[&session].handles;
+        (
+            Arc::clone(&handles.term),
+            Arc::clone(&handles.terminal_images),
+            Arc::clone(&handles.client_writer),
+        )
+    };
+    let busy_term = term.lock().await;
+    let (server, writer, window_id) = (
+        phone.fixture.server.clone(),
+        Arc::clone(&phone.fixture.writer),
+        phone.fixture.source_window,
+    );
+    let attach = tokio::spawn(async move {
+        let wide = TerminalSize { cols: 140, rows: 50, ..DESKTOP };
+        let mut context =
+            ClientDispatchContext { server: &server, writer: &writer, window_id, is_remote: false };
+        handle_attach_sessions(&[session], &[wide], &mut context).await;
+    });
+    tokio::time::timeout(std::time::Duration::from_secs(3), async {
+        while images.try_lock().is_ok() {
+            tokio::time::sleep(std::time::Duration::from_millis(2)).await;
+        }
+    })
+    .await
+    .expect("the attach never reached its resize");
+
+    assert!(lock_sinks(&sinks).detach(&phone.fixture.writer));
+    drop(busy_term);
+    attach.await.unwrap();
+
+    assert_eq!(phone.winsize(), (100, 30));
+    assert_eq!(grid(phone.read().await), (100, 30));
+    finish(phone).await;
+}
+
+/// A program is told it has focus while a phone controls it. An attach that
+/// ends that tells it what the desktop's focus is.
+// @lat: [[server#Server#Sessions#Detach and Reattach#An attach moves the input generation only to end control]]
+#[tokio::test]
+async fn an_attach_that_ends_a_lease_reports_the_desktops_focus_again() {
+    let mut phone = phone(64 * 1024).await;
+    opt_in(&mut phone.fixture).await;
+    let term = {
+        let sessions = phone.fixture.server.live_sessions.read().await;
+        Arc::clone(&sessions[&phone.fixture.left_session].handles.term)
+    };
+    let mut parser: vte::ansi::Processor = vte::ansi::Processor::new();
+    parser.advance(&mut *term.lock().await, b"\x1b[?1004h");
+    assert!(phone.ready_claim().await.yours());
+    assert_eq!(phone.pty_bytes(3), b"\x1b[I");
+
+    phone.desktop_attach().await;
+
+    phone.peer.set_nonblocking(false).unwrap();
+    phone.peer.set_read_timeout(Some(std::time::Duration::from_secs(3))).unwrap();
+    let mut peer = phone.peer.try_clone().unwrap();
+    let told = tokio::task::spawn_blocking(move || {
+        let mut told = [0; 3];
+        peer.read_exact(&mut told).map(|()| told)
+    });
+    assert_eq!(&told.await.unwrap().expect("no focus report"), b"\x1b[O");
+    finish(phone).await;
+}

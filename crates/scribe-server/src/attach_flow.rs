@@ -12,7 +12,8 @@ use scribe_common::screen_replay::{SessionReplay, build_session_replay};
 use crate::ipc_server::{
     AttachAuthority, AttachSessionData, LiveSessionRegistry, SharedWriter, TermCommit,
     TerminalGridTarget, drain_image_replay_debt, finish_sink_attach, lock_sinks,
-    note_unpaced_resize_apply, resize_term_while, send_message, set_pty_winsize,
+    note_unpaced_resize_apply, refresh_focus_soon, resize_term_while, send_message,
+    set_pty_winsize,
 };
 use crate::session_manager::snapshot_term;
 
@@ -197,14 +198,22 @@ async fn attach_one_session(
         info!(session_id = %entry.session_id, "session exited while attach queued; not attaching");
         return false;
     }
-    if !authority.begin_sink_attach(entry, writer, additive).await {
+    let Some(began) = authority.begin_sink_attach(entry, writer, additive).await else {
         info!(
             session_id = %entry.session_id,
             "connection lost the session while its attach was queued; not attaching"
         );
         return false;
+    };
+    if began.claim_ended {
+        refresh_focus_soon(live_sessions, entry.session_id);
     }
-    let Some(snapshot_commit) = send_attach_replay(entry, writer, live_sessions).await else {
+    let snapshot_commit = if resize_for_attach(entry, writer, live_sessions, began.restore).await {
+        send_attach_replay(entry, writer).await
+    } else {
+        None
+    };
+    let Some(snapshot_commit) = snapshot_commit else {
         info!(
             session_id = %entry.session_id,
             "connection lost the session while its attach was in flight; nothing more was sent"
@@ -239,41 +248,74 @@ fn still_installed(entry: &AttachSessionData, writer: &SharedWriter) -> bool {
     lock_sinks(&entry.client_writer).contains(writer)
 }
 
-/// Resize, announce, snapshot and send the session's replay; returns the commit
+/// Put the session at the size this attach asked for, before its snapshot.
+/// Returns whether the connection still has the session ([`still_installed`]).
+///
+/// `restore` is the desktop size a phone's own size had replaced, if this
+/// attach ended that. The size asked for wins over it. It is applied when the
+/// attach named no grid, as a pane repair does, and when the connection lost
+/// the session before its size went in: the phone's control has ended either
+/// way, and nothing later would take the session off the phone's size. The
+/// caller holds the replay order, so the next attach's size comes after it.
+async fn resize_for_attach(
+    entry: &AttachSessionData,
+    writer: &SharedWriter,
+    live_sessions: &LiveSessionRegistry,
+    restore: Option<TerminalSize>,
+) -> bool {
+    let mut attached = true;
+    if let Some(size) = entry.target_dims.filter(|size| size.has_grid()) {
+        // Asked with the Term held, so a sever that lands while this waits
+        // for it leaves the grid and the PTY at the size they had.
+        attached = apply_attach_size(entry, size, live_sessions, || still_installed(entry, writer))
+            .await
+            .is_some();
+        if attached {
+            return true;
+        }
+    }
+    if let Some(size) = restore {
+        apply_attach_size(entry, size, live_sessions, || true).await;
+    }
+    attached
+}
+
+/// Resize the grid and the PTY to `size` if `still` says so with the Term
+/// held, and `None` if it does not.
+async fn apply_attach_size(
+    entry: &AttachSessionData,
+    size: TerminalSize,
+    live_sessions: &LiveSessionRegistry,
+    still: impl FnOnce() -> bool,
+) -> Option<()> {
+    let session_id = entry.session_id;
+    let target = TerminalGridTarget {
+        session_id,
+        term: Arc::clone(&entry.term),
+        images: Arc::clone(&entry.terminal_images),
+        client_writer: Arc::clone(&entry.client_writer),
+        sharing: Arc::clone(&entry.image_sharing),
+    };
+    resize_term_while(&target, size, still).await?;
+    if let Err(error) = set_pty_winsize(entry.resize_fd.as_ref(), size) {
+        warn!(%session_id, "pre-snapshot TIOCSWINSZ failed: {error}");
+    }
+    // This apply bypasses the session's pacer, so the pacer has to be
+    // told: a size a previous client's drag left armed must not mature
+    // over the geometry this client just attached at, and the report
+    // this client sends next belongs in the window that starts here.
+    note_unpaced_resize_apply(session_id, live_sessions).await;
+    Some(())
+}
+
+/// Announce, snapshot and send the session's replay; returns the commit
 /// cursor value the snapshot was taken at, or `None` when the connection lost
 /// the session on the way ([`still_installed`]) and the attach stops.
 ///
 /// A failed replay build reports cursor 0 so the flush replays everything it
 /// buffered — the client is better served by live output than by silence.
-async fn send_attach_replay(
-    entry: &AttachSessionData,
-    writer: &SharedWriter,
-    live_sessions: &LiveSessionRegistry,
-) -> Option<u64> {
+async fn send_attach_replay(entry: &AttachSessionData, writer: &SharedWriter) -> Option<u64> {
     let session_id = entry.session_id;
-
-    if let Some(size) = entry.target_dims
-        && size.has_grid()
-    {
-        let target = TerminalGridTarget {
-            session_id,
-            term: Arc::clone(&entry.term),
-            images: Arc::clone(&entry.terminal_images),
-            client_writer: Arc::clone(&entry.client_writer),
-            sharing: Arc::clone(&entry.image_sharing),
-        };
-        // Asked with the Term held, so a sever that lands while this waits
-        // for it leaves the grid and the PTY at the size they had.
-        resize_term_while(&target, size, || still_installed(entry, writer)).await?;
-        if let Err(error) = set_pty_winsize(entry.resize_fd.as_ref(), size) {
-            warn!(%session_id, "pre-snapshot TIOCSWINSZ failed: {error}");
-        }
-        // This apply bypasses the session's pacer, so the pacer has to be
-        // told: a size a previous client's drag left armed must not mature
-        // over the geometry this client just attached at, and the report
-        // this client sends next belongs in the window that starts here.
-        note_unpaced_resize_apply(session_id, live_sessions).await;
-    }
 
     if !still_installed(entry, writer) {
         return None;
@@ -422,7 +464,6 @@ mod tests {
 
     #[tokio::test]
     async fn send_attach_replay_emits_session_created_then_session_replay() {
-        let live_sessions = crate::ipc_server::new_live_session_registry();
         let workspace_id = WorkspaceId::new();
         let session_id = SessionId::new();
         let entry = sample_entry(session_id, workspace_id);
@@ -434,11 +475,11 @@ mod tests {
 
         // With no sink of this connection on the session the attach has
         // nothing to announce: the connection lost the session on the way.
-        assert_eq!(send_attach_replay(&entry, &writer, &live_sessions).await, None);
+        assert_eq!(send_attach_replay(&entry, &writer).await, None);
         assert!(crate::ipc_server::lock_sinks(&entry.client_writer).is_empty());
 
         crate::ipc_server::begin_sink_attach(&entry.client_writer, &writer, false).await;
-        assert!(send_attach_replay(&entry, &writer, &live_sessions).await.is_some());
+        assert!(send_attach_replay(&entry, &writer).await.is_some());
 
         let msg1 = read_message::<ServerMessage, _>(&mut client_read).await.unwrap();
         let ServerMessage::SessionCreated {
