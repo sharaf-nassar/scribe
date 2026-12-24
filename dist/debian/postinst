@@ -39,6 +39,12 @@ HOT_RELOAD_READY_TIMEOUT_SECS="${HOT_RELOAD_READY_TIMEOUT_SECS:-30}"
 # them before the upgrade is reported as degraded. Running out of this never
 # stops it: by then it is the only owner of every PTY.
 HOT_RELOAD_RESTORE_TIMEOUT_SECS="${HOT_RELOAD_RESTORE_TIMEOUT_SECS:-300}"
+# How long a successor may sit at `committed` without serving before the old
+# server it replaced is retired there and then. A conforming old server is
+# gone within a second or two of the ACK; one still alive after this long is
+# holding the singleton lock the successor is waiting for, and no amount of
+# further waiting gets the successor past that.
+HOT_RELOAD_PREDECESSOR_GRACE_SECS="${HOT_RELOAD_PREDECESSOR_GRACE_SECS:-15}"
 # Opaque launch-contract stamp recorded for the running server. It is computed
 # from the runtime-critical maintainer-script behavior and installed service
 # unit so package installs hot-reload the server whenever those inputs change,
@@ -1051,17 +1057,73 @@ upgrade_handoff_committed() {
     return 1
 }
 
+# captured_predecessor_alive
+# Whether any server process captured before the install is still running.
+captured_predecessor_alive() {
+    local record=""
+
+    [ "${SERVER_PROCESS_SCAN_OK:-0}" = "1" ] || return 1
+    for record in "${ORIGINAL_SERVER_RECORDS[@]}"; do
+        [ -n "$record" ] || continue
+        if server_process_record_is_alive "$record"; then
+            return 0
+        fi
+    done
+    return 1
+}
+
+# retire_predecessor POLLS
+# Retire the old server after a committed handoff, once per upgrade: mark a
+# systemd-owned one as intentionally stopped, give it POLLS x 0.2 s to exit by
+# itself, then TERM and KILL it by the exact identity captured before the
+# install. Only ever called once the successor's ACK is known to be out:
+# before that the old server owns the sessions and hangs them up when stopped.
+# The successor and the handed-off PTY children are not among the captured
+# identities, and KillMode=process keeps the unit stop off the children.
+#
+# The unit stop is queued, not waited for. A wedged old server ignores the
+# SIGTERM systemd sends, and a blocking stop sat out the unit's whole stop
+# timeout before the identity wait below could do in two seconds what it was
+# waiting for.
+retire_predecessor() {
+    [ "${PREDECESSOR_RETIRED:-0}" = "0" ] || return 0
+    [ "${SERVER_PROCESS_SCAN_OK:-0}" = "1" ] || return 0
+    PREDECESSOR_RETIRED=1
+
+    run_user_systemctl stop --no-block "$SERVICE_NAME" || true
+    if wait_for_server_process_records_exit "$1" "${ORIGINAL_SERVER_RECORDS[@]}"; then
+        WORKSPACE_NOTES_CLEANUP_SAFE=1
+    else
+        WORKSPACE_NOTES_CLEANUP_BLOCK_REASON="a captured old server process did not exit after hot handoff."
+    fi
+}
+
 # wait_for_upgrade_ready SECONDS
 # Wait for a successor that may no longer be stopped to start serving.
 # Returns 0 once it is ready, 1 if it died first, and 2 if it is still alive
 # and not serving when the time runs out.
+#
+# A successor that stays at `committed` while a captured old server is still
+# alive is waiting for that server's singleton lock. Waiting longer cannot
+# help, so after HOT_RELOAD_PREDECESSOR_GRACE_SECS the old server is retired
+# here and the wait goes on. Never earlier, and never on `committing`: only
+# the ACK makes the old server safe to stop.
 wait_for_upgrade_ready() {
-    local remaining="$1"
+    local remaining="$1" phase="" committed_for=0
 
     while :; do
-        [ "$(upgrade_successor_phase)" != "ready" ] || return 0
+        phase="$(upgrade_successor_phase)"
+        [ "$phase" != "ready" ] || return 0
         kill -0 "$UPGRADE_PID" 2>/dev/null || return 1
         [ "$remaining" -gt 0 ] || return 2
+        if [ "$phase" = "committed" ]; then
+            committed_for=$((committed_for + 1))
+            if [ "$committed_for" -gt "$HOT_RELOAD_PREDECESSOR_GRACE_SECS" ] && \
+                [ "${PREDECESSOR_RETIRED:-0}" = "0" ] && captured_predecessor_alive; then
+                echo "  The previous server has not exited and is holding the new one up; retiring it."
+                retire_predecessor 5
+            fi
+        fi
         sleep 1
         remaining=$((remaining - 1))
     done
@@ -1315,55 +1377,55 @@ upgrade_running_server() {
         else
             echo "${APP_DISPLAY_NAME} server runtime changed. Starting hot-reload..."
         fi
+        PREDECESSOR_RETIRED=0
         UPGRADE_RESULT=0
         spawn_upgrade_server "$UPGRADE_BIN" || UPGRADE_RESULT=$?
         case "$UPGRADE_RESULT" in
             0|2)
                 ;;
             *)
-                # Not taken over, or dead. Stop it — unless the handoff
-                # began at the last moment, which makes it outcome 2.
+                # Not taking over, or dead. Stop it — unless the handoff
+                # began at the last moment. Then it was left alone, and it
+                # gets the time any other such successor gets before
+                # anything is said about it.
                 if stop_uncommitted_upgrade_server; then
                     UPGRADE_RESULT=1
                 else
-                    UPGRADE_RESULT=2
+                    UPGRADE_RESULT=0
+                    wait_for_upgrade_ready "$HOT_RELOAD_RESTORE_TIMEOUT_SECS" || UPGRADE_RESULT=$?
                 fi
                 ;;
         esac
 
+        # Once the handoff has committed, the successor owns every session
+        # and the old server has been told to exit. That is all retiring the
+        # old server depends on, whether or not the successor serves yet.
+        # Before the ACK the old server still owns them, so a successor that
+        # only got as far as `committing` retires nothing.
         HANDOFF_COMMITTED=0
         if [ "$UPGRADE_RESULT" != "1" ] && upgrade_handoff_committed; then
             HANDOFF_COMMITTED=1
+            if [ "$PREDECESSOR_RETIRED" = "0" ] && [ "$SERVER_PROCESS_SCAN_OK" = "1" ]; then
+                # A conforming predecessor exits cleanly after the ACK.
+                # Older processes can wedge during runtime teardown after
+                # logging `scribe-server stopped`; the bounded identity
+                # wait retires those without touching the successor or
+                # the handed-off PTY children.
+                retire_predecessor 50
+                if [ "$UPGRADE_RESULT" = "2" ]; then
+                    # The old server may be what the successor was waiting
+                    # on. Look once more before calling the upgrade degraded:
+                    # a successor that is ready now gets its clients back.
+                    UPGRADE_RESULT=0
+                    wait_for_upgrade_ready "$HOT_RELOAD_READY_TIMEOUT_SECS" || UPGRADE_RESULT=$?
+                fi
+            fi
         fi
 
         if [ "$UPGRADE_RESULT" != "1" ]; then
-            # Once the handoff has committed, the successor owns every session
-            # and the old server has been told to exit. That is all the
-            # retirement below depends on, whether or not the successor serves
-            # yet. Before the ACK the old server still owns them, so a
-            # successor that only got as far as `committing` retires nothing.
             if [ "$HANDOFF_COMMITTED" = "1" ]; then
                 record_server_runtime_generation
             fi
-            if [ "$HANDOFF_COMMITTED" = "1" ] && [ "$SERVER_PROCESS_SCAN_OK" = "1" ]; then
-                # Mark a systemd-owned predecessor as intentionally
-                # stopped before the exact process-identity wait falls
-                # back to TERM/KILL. KillMode=process preserves every
-                # handed-off PTY child, and a detached predecessor makes
-                # this stop a no-op.
-                run_user_systemctl stop "$SERVICE_NAME" || true
-                if wait_for_server_process_records_exit \
-                    50 "${ORIGINAL_SERVER_RECORDS[@]}"; then
-                    WORKSPACE_NOTES_CLEANUP_SAFE=1
-                else
-                    WORKSPACE_NOTES_CLEANUP_BLOCK_REASON="a captured old server process did not exit after hot handoff."
-                fi
-            fi
-            # A conforming predecessor exits cleanly after the ACK.
-            # Older processes can wedge during runtime teardown after
-            # logging `scribe-server stopped`; the bounded identity
-            # wait above retires those without touching the successor or
-            # the handed-off PTY children.
 
             if [ "$UPGRADE_RESULT" = "0" ]; then
                 echo "  ✓ ${APP_DISPLAY_NAME} server hot-reloaded successfully."

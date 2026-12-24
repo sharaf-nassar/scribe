@@ -1195,7 +1195,13 @@ pgrep() {
     kill -0 "$old_server_pid" 2>/dev/null && printf '%s\n' "$old_server_pid"
 }
 run_user_systemctl() { echo "systemctl $*" >> "$upgrade_calls"; }
-wait_for_server_process_records_exit() { echo "retire $*" >> "$upgrade_calls"; }
+# Kept under another name for the cases that need a predecessor really retired.
+eval "real_$(declare -f wait_for_server_process_records_exit)"
+retire_for_real=""
+wait_for_server_process_records_exit() {
+    echo "retire $*" >> "$upgrade_calls"
+    [ -z "$retire_for_real" ] || real_wait_for_server_process_records_exit "$@"
+}
 cold_restart_server() {
     echo "cold_restart_server" >> "$upgrade_calls"
     return "$cold_restart_status"
@@ -1234,6 +1240,8 @@ upgrade_case_begin() {
     WORKSPACE_NOTES_CLEANUP_BLOCK_REASON=""
     HOT_RELOAD_READY_TIMEOUT_SECS=3
     HOT_RELOAD_RESTORE_TIMEOUT_SECS=2
+    HOT_RELOAD_PREDECESSOR_GRACE_SECS=15
+    retire_for_real=""
 
     printf '#!/bin/sh\nSTATUS=%q\n%s\n' "$STATE_DIR/upgrade-status" "$1" > "$SERVER_BIN_PATH"
     chmod +x "$SERVER_BIN_PATH"
@@ -1320,7 +1328,7 @@ if [ "$SERVER_READY" != "1" ] || ! upgrade_case_said "hot-reloaded successfully"
     upgrade_case_fail "a ready successor was not reported as a successful hot-reload"
 elif ! kill -0 "$UPGRADE_PID" 2>/dev/null || upgrade_case_called "cold_restart_server"; then
     upgrade_case_fail "a ready successor was stopped or cold-restarted over"
-elif ! upgrade_case_called "systemctl stop scribe-server" || \
+elif ! upgrade_case_called "systemctl stop --no-block scribe-server" || \
      ! upgrade_case_called "retire 50 fixture-record"; then
     upgrade_case_fail "a ready successor did not retire the captured predecessor"
 elif [ "$(cat "$SERVER_RUNTIME_GENERATION_FILE" 2>/dev/null)" != "fixture-generation" ]; then
@@ -1414,7 +1422,7 @@ elif upgrade_case_said "hot-reloaded successfully" || \
 elif upgrade_case_called "stop_client_processes" || upgrade_case_called "launch_user_binary" || \
      ! upgrade_case_said "Skipping client relaunch until the server finishes restoring sessions."; then
     upgrade_case_fail "a client was relaunched against a server that is still restoring"
-elif ! upgrade_case_called "systemctl stop scribe-server" || \
+elif ! upgrade_case_called "systemctl stop --no-block scribe-server" || \
      ! upgrade_case_called "retire 50 fixture-record"; then
     upgrade_case_fail "a committed handoff did not retire the predecessor it replaced"
 elif [ "$(cat "$SERVER_RUNTIME_GENERATION_FILE" 2>/dev/null)" != "fixture-generation" ]; then
@@ -1495,6 +1503,78 @@ else
 fi
 upgrade_case_end
 
+# ── A successor held up by the old server is unblocked, then judged ──────
+# After its ACK the successor waits for the old server's singleton lock. An
+# old server that never lets go (wedged in teardown) keeps it at `committed`
+# for ever, and the only thing that frees it is retiring that old server.
+# These stand-ins turn ready only once the old server is gone, as a successor
+# blocked on that lock does; the old server here is really retired, by its
+# captured identity.
+held_up_successor='printf "committed %s\n" "$$" > "$STATUS"
+while kill -0 "$SCRIBE_FIXTURE_OLD_PID" 2>/dev/null &&
+      ! grep -q "^State:[[:space:]]*Z" "/proc/$SCRIBE_FIXTURE_OLD_PID/status" 2>/dev/null; do
+    sleep 0.2
+done
+printf "ready %s\n" "$$" > "$STATUS"
+exec sleep 60'
+upgrade_case_capture_old_server() {
+    export SCRIBE_FIXTURE_OLD_PID="$old_server_pid"
+    ORIGINAL_SERVER_RECORDS=("${old_server_pid}:$(awk '{print $22}' "/proc/$old_server_pid/stat"):$(sha256sum "/proc/$old_server_pid/exe" | cut -d' ' -f1)")
+    retire_for_real=1
+}
+
+# The wait used to run its full 300 s first and retire the old server only
+# afterwards: every terminal frozen for five minutes, then a degraded report
+# for a successor that was ready milliseconds later. Now the old server is
+# retired once `committed` has held for the grace period, and the wait goes
+# on to see the successor ready.
+upgrade_case_begin "$held_up_successor"
+upgrade_case_capture_old_server
+HOT_RELOAD_PREDECESSOR_GRACE_SECS=2
+HOT_RELOAD_RESTORE_TIMEOUT_SECS=120
+held_up_started=$SECONDS
+upgrade_case_run
+held_up_elapsed=$((SECONDS - held_up_started))
+if [ "$SERVER_READY" != "1" ] || [ "$SERVER_STILL_RESTORING" != "0" ] || \
+   ! upgrade_case_said "hot-reloaded successfully"; then
+    upgrade_case_fail "a successor held up by the old server was not seen ready after the old server was retired"
+elif [ "$held_up_elapsed" -ge 40 ]; then
+    upgrade_case_fail "retiring the old server that held the successor up took ${held_up_elapsed} s"
+elif ! upgrade_case_said "retiring it" || ! upgrade_case_called "systemctl stop --no-block scribe-server" || \
+     ! pid_has_exited "$old_server_pid"; then
+    upgrade_case_fail "the old server holding the successor up was not retired during the wait"
+elif [ "$(grep -c '^retire ' "$upgrade_calls")" -ne 1 ]; then
+    upgrade_case_fail "the old server was retired more than once"
+elif ! kill -0 "$UPGRADE_PID" 2>/dev/null || upgrade_case_called "cold_restart_server" || \
+     ! upgrade_case_called "launch_user_binary $CLIENT_BIN_PATH" || \
+     [ "$WORKSPACE_NOTES_CLEANUP_SAFE" != "1" ]; then
+    upgrade_case_fail "the unblocked successor was disturbed, or its clients were not relaunched"
+else
+    echo "PASS: old server holding the successor up is retired after the grace period and the upgrade completes (${held_up_elapsed} s)"
+fi
+upgrade_case_end
+
+# When the wait runs out before the grace period, the old server is retired
+# at the end as before — and the outcome is looked at once more, so a
+# successor that is ready a moment later is not reported as degraded and its
+# clients are relaunched.
+upgrade_case_begin "$held_up_successor"
+upgrade_case_capture_old_server
+upgrade_case_run
+if [ "$SERVER_READY" != "1" ] || [ "$SERVER_STILL_RESTORING" != "0" ] || \
+   ! upgrade_case_said "hot-reloaded successfully" || upgrade_case_said "It was left running"; then
+    upgrade_case_fail "a successor that became ready once the old server was retired was reported as degraded"
+elif ! pid_has_exited "$old_server_pid" || ! kill -0 "$UPGRADE_PID" 2>/dev/null || \
+     upgrade_case_called "cold_restart_server"; then
+    upgrade_case_fail "the final retirement did not retire the old server, or disturbed the successor"
+elif ! upgrade_case_called "launch_user_binary $CLIENT_BIN_PATH" || [ -e "$STATE_DIR/upgrade-client-pids" ]; then
+    upgrade_case_fail "the clients of a successor promoted to ready were not relaunched"
+else
+    echo "PASS: outcome is looked at again after the old server is retired, and promoted to ready"
+fi
+upgrade_case_end
+unset SCRIBE_FIXTURE_OLD_PID
+
 # ── Stopping a successor: look, freeze, look again, then decide ──────────
 # `kill` is wrapped so each case sees the signals in order, and can make a
 # commit land in the gap the old code left open: after the last look and
@@ -1559,6 +1639,32 @@ for commit_on_stop in committing committed; do
     upgrade_case_end
 done
 commit_on_stop=""
+
+# A handoff that begins at the very end of the window is not stopped — and is
+# not written off either. It used to be declared "still restoring" on the
+# spot; now it gets the same wait as any other successor, and this one is
+# ready within it.
+upgrade_case_begin 'while [ ! -e "$STATUS" ]; do sleep 0.2; done
+sleep 0.5
+printf "ready %s\n" "$$" > "$STATUS"
+exec sleep 60'
+upgrade_signals="$upgrade_case_dir/signals"
+: > "$upgrade_signals"
+commit_on_stop="committed"
+upgrade_case_run
+commit_on_stop=""
+if [ "$(upgrade_signals_sent)" != "-STOP -CONT " ]; then
+    upgrade_case_fail "a successor that committed at the last moment was signalled '$(upgrade_signals_sent)'"
+elif [ "$SERVER_READY" != "1" ] || [ "$SERVER_STILL_RESTORING" != "0" ] || \
+     ! upgrade_case_said "hot-reloaded successfully"; then
+    upgrade_case_fail "a successor that committed at the last moment was written off without being waited for"
+elif ! upgrade_case_called "retire 50 fixture-record" || \
+     ! upgrade_case_called "launch_user_binary $CLIENT_BIN_PATH"; then
+    upgrade_case_fail "a last-moment hot-reload skipped predecessor retirement or the client relaunch"
+else
+    echo "PASS: successor that commits at the last moment is waited for and ends as a normal hot-reload"
+fi
+upgrade_case_end
 unset -f kill
 
 # `committing` is written before the ACK, so it means "do not signal me" and

@@ -2467,6 +2467,15 @@ committing is replaced by a cold restart. `stop_uncommitted_upgrade_server`
 must refuse a successor whose commit landed late, ignore a symlinked status
 file, and stop only a successor with nothing to its name.
 
+Two cases use a successor that turns ready only once the old server is gone,
+as one blocked on the singleton lock does, and retire a real captured process.
+With the grace period at 2 s and the restore timeout at 120 s the upgrade must
+end ready, with clients relaunched, in a few seconds and with one retirement.
+With the restore timeout shorter than the grace period the final retirement
+must be followed by a second look that promotes the outcome to ready. A
+successor whose commit lands as it is being stopped must be waited for and end
+as a normal hot-reload.
+
 The stop itself is driven with `kill` wrapped to record every signal. A
 successor with no marker must receive exactly SIGSTOP then SIGKILL. One whose
 `committing` or `committed` marker appears between the last look and the stop

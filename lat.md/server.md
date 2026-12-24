@@ -1045,10 +1045,16 @@ The commit also authorises predecessor retirement. Debian `postinst` stops the o
 service main process under `KillMode=process`, waits for every exact PID/start
 identity captured before installation, then escalates TERM to KILL for an older
 detached server wedged in runtime teardown. These signals never target the
-successor or handed-off PTY children. Retirement runs once the successor is
-ready, or once it has committed and the restore wait has run out, because a
-predecessor that never released the singleton lock is what such a successor
-is waiting on.
+successor or handed-off PTY children. Retirement (`retire_predecessor`) runs
+once per upgrade: when the successor is ready, or earlier, while the installer
+is still waiting, once the successor has sat at `committed` for
+`HOT_RELOAD_PREDECESSOR_GRACE_SECS` (15 s) with a captured predecessor still
+alive. Such a successor is blocked on the predecessor's singleton lock, and
+only retiring the predecessor frees it; waiting out the restore timeout first
+froze every terminal for five minutes. The unit stop is queued with
+`--no-block`, because a wedged predecessor ignores systemd's SIGTERM and a
+blocking stop sat out the unit's stop timeout. `committing` never authorises
+retirement.
 
 ### Installer status file
 
@@ -1059,7 +1065,7 @@ An `--upgrade` server tells its installer how far the takeover got through `upgr
 Debian `postinst` (`spawn_upgrade_server`, `upgrade_successor_phase`) removes any leftover file before spawning, ignores a file whose PID is not the successor it spawned, and distinguishes three outcomes:
 
 - **Not committing** within `HOT_RELOAD_READY_TIMEOUT_SECS` (30 s), or dead: the old server still serves, so the successor is stopped and the consented cold-restart path decides. `stop_uncommitted_upgrade_server` is the only place a successor is signalled. It reads the log and then the status file (builtins only), sends SIGSTOP, waits until every thread shows as stopped in `/proc`, and reads the status file again: a frozen process without a marker has not sent its ACK and gets SIGKILL, one with a marker gets SIGCONT and is left alone. The earlier look-then-SIGTERM left about 20 ms in which a commit could land and the committed successor was still killed.
-- **Committed but not ready** after a further `HOT_RELOAD_RESTORE_TIMEOUT_SECS` (300 s): the successor is never signalled and never cold-restarted over. The predecessor is retired, the runtime generation is recorded, no client is relaunched, and the install reports a degraded upgrade with the successor's PID and log path.
+- **Committed but not ready** after a further `HOT_RELOAD_RESTORE_TIMEOUT_SECS` (300 s): the successor is never signalled and never cold-restarted over. If the predecessor was not retired during the wait it is retired now, and readiness is awaited once more for `HOT_RELOAD_READY_TIMEOUT_SECS`, which turns a successor that was only waiting on the predecessor into the ready outcome. Otherwise the runtime generation is recorded, no client is relaunched, and the install reports a degraded upgrade with the successor's PID and log path. A successor that the stop refused to signal, because its handoff began at the end of the first window, gets this same wait rather than being reported at once.
 - **Ready**: the predecessor is retired and changed clients are relaunched.
 
 The previous watchdog treated "readiness log line not seen in 30 s" as failure and sent SIGTERM to the successor before it had a handler, which closed every session whenever restoration was slow or `RUST_LOG` filtered the `info` line. The log lines remain as a fallback for a server that left no status file: `"IPC server listening"` reads as ready and `"handoff received"`, which is logged after the ACK, reads as committed.
