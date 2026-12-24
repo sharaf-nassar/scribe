@@ -1351,6 +1351,10 @@ pub enum ClipboardCommand {
     /// to it is resolved as denied, since nobody else is allowed to answer it
     /// and nothing would otherwise end it before the session does.
     AddresseeGone { writer: std::sync::Weak<ClientSink> },
+    /// `device` is no longer trusted. The "always" answers it gave as a
+    /// remote controller are forgotten, so that a device approved again
+    /// later is asked again.
+    DeviceRevoked { device: crate::lan::trust::DeviceId },
 }
 
 /// State captured when the server emits a `ClipboardPromptRequest` and is
@@ -2052,6 +2056,9 @@ async fn serve_connection<R>(
     // Unix-socket connections carry neither.
     let (remote_identity, mut sever_rx) = match remote {
         Some(ctx) => {
+            // From here on the sink says which device it is, for code that
+            // has only the sink to go by.
+            writer.set_remote_device(ctx.device_id);
             (Some(RemoteIdentity { node_name: ctx.node_name, audit: ctx.audit }), Some(ctx.sever))
         }
         None => (None, None),
@@ -2745,7 +2752,15 @@ async fn handle_transient_list_trusted_devices(server: &IpcServerState, writer: 
 /// construction.
 async fn handle_transient_revoke_trusted_device(server: &IpcServerState, device_id: String) {
     info!("transient client requested to revoke a trusted device");
+    let revoked = crate::lan::trust::decode_device_id_hex(&device_id);
     server.remote_control.revoke_trusted_device(device_id).await;
+    // What it answered "always" to goes with its trust. Its connections are
+    // severed and it cannot control anything until it is approved again;
+    // approved again, it is asked again.
+    let Some(device) = revoked else { return };
+    for session in server.live_sessions.read().await.values() {
+        drop(session.clipboard_command_tx.send(ClipboardCommand::DeviceRevoked { device }));
+    }
 }
 
 /// Feature 013: serve a transient `GetRemoteEnv` — whether Tailscale is
@@ -4195,29 +4210,6 @@ async fn dispatch_mirror_message(msg: ClientMessage, context: &ClientDispatchCon
     }
 }
 
-/// What an OSC 52 prompt decision counts for, by where it came from.
-///
-/// "Always allow" and "always deny" change the session's clipboard policy
-/// until the next config reload. From the owning machine that is the user
-/// changing their own setting. A remote controller's decision is honoured for
-/// the request it answers and no further: an "always" from a peer would go on
-/// applying after the owner had taken the window back, so a peer that once
-/// held it could leave the host's clipboard open to every later program in
-/// that session, or shut for the owner. Nothing here records which connection
-/// an "always" came from, so it cannot be undone when that connection loses
-/// control; not accepting it is the choice that fails closed.
-fn clipboard_decision_from(
-    decision: scribe_common::protocol::ClipboardDecision,
-    is_remote: bool,
-) -> scribe_common::protocol::ClipboardDecision {
-    use scribe_common::protocol::ClipboardDecision;
-    match decision {
-        ClipboardDecision::AlwaysAllow if is_remote => ClipboardDecision::AllowOnce,
-        ClipboardDecision::AlwaysDeny if is_remote => ClipboardDecision::DenyOnce,
-        other => other,
-    }
-}
-
 async fn dispatch_clipboard_answer(msg: ClientMessage, context: &mut ClientDispatchContext<'_>) {
     match msg {
         ClientMessage::ClipboardPromptResponse { request_id, decision } => {
@@ -4225,7 +4217,7 @@ async fn dispatch_clipboard_answer(msg: ClientMessage, context: &mut ClientDispa
                 context,
                 ClipboardCommand::PromptResponse {
                     request_id,
-                    decision: clipboard_decision_from(decision, context.is_remote),
+                    decision,
                     from: Arc::clone(context.writer),
                 },
             )
@@ -4326,6 +4318,9 @@ fn reclone_clipboard_command(cmd: &ClipboardCommand) -> ClipboardCommand {
         }
         ClipboardCommand::AddresseeGone { writer } => {
             ClipboardCommand::AddresseeGone { writer: std::sync::Weak::clone(writer) }
+        }
+        ClipboardCommand::DeviceRevoked { device } => {
+            ClipboardCommand::DeviceRevoked { device: *device }
         }
     }
 }
@@ -10723,6 +10718,9 @@ async fn handle_clipboard_command(state: &mut PtyReaderState, cmd: ClipboardComm
         ClipboardCommand::AddresseeGone { writer } => {
             handle_clipboard_addressee_gone(state, &writer).await;
         }
+        ClipboardCommand::DeviceRevoked { device } => {
+            state.clipboard_burst.device_always.forget(&device);
+        }
         ClipboardCommand::RefreshPolicy { policy } => {
             handle_clipboard_policy_refresh(state, policy);
             // Spec 020: the `ConfigReloaded` that broadcast this refresh is
@@ -10787,6 +10785,9 @@ fn handle_clipboard_policy_refresh(
         "applying OSC 52 policy refresh to live session"
     );
     state.clipboard_burst.policy = policy;
+    // A reload ends every "always", the owner's by replacing the policy it
+    // changed and a remote device's by forgetting it.
+    state.clipboard_burst.device_always.clear();
 }
 
 async fn process_pty_chunk(state: &mut PtyReaderState, bytes: &[u8]) {
@@ -11809,8 +11810,30 @@ async fn reusable_clipboard_decision(
     None
 }
 
+/// The "always" answer that stands for a request raised now, if there is
+/// one: the request would be put to a remote controller, and that device has
+/// answered "always" for `op` before ([`DeviceAlways`]).
+///
+/// Whoever else the request would go to, the owning machine after it took
+/// the window back or a different device, gets nothing from this and is
+/// asked under the session's own mode, as if the answer had never been
+/// given. The device's answer is about its own clipboard and is never spent
+/// on another's. Returned with the connection, which is where what it allows
+/// is sent.
+///
+/// [`DeviceAlways`]: crate::clipboard_state::DeviceAlways
+async fn standing_clipboard_decision(
+    state: &PtyReaderState,
+    op: scribe_common::protocol::ClipboardOp,
+) -> Option<(scribe_common::protocol::ClipboardDecision, SharedWriter)> {
+    let target = clipboard_target(state).await?;
+    let device = target.remote_device()?;
+    let decision = state.clipboard_burst.device_always.decision_for(&device, op)?;
+    Some((decision, target))
+}
+
 /// A resolved OSC 52 decision and the connection it speaks for: the one that
-/// answered the prompt, or the one a reused answer belongs to.
+/// answered the prompt, or the one a reused or standing answer belongs to.
 ///
 /// What a decision allows is sent to that connection and to no other. Its
 /// own clipboard is the one it decided about, and the window's controller can
@@ -11931,6 +11954,11 @@ async fn handle_clipboard_store_prompt(
 ) {
     use scribe_common::protocol::ClipboardOp;
 
+    if let Some((decision, target)) = standing_clipboard_decision(state, ClipboardOp::Write).await {
+        let verdict = ClipboardVerdict { decision, to: Some(&target) };
+        apply_clipboard_write_decision(state, verdict, selection, text);
+        return;
+    }
     if state.clipboard_burst.outstanding_prompt.is_some() {
         defer_clipboard_write_during_prompt(state, selection, text);
         return;
@@ -12058,6 +12086,11 @@ async fn handle_clipboard_load_prompt(
 ) {
     use scribe_common::protocol::ClipboardOp;
 
+    if let Some((decision, target)) = standing_clipboard_decision(state, ClipboardOp::Read).await {
+        let verdict = ClipboardVerdict { decision, to: Some(&target) };
+        apply_clipboard_read_decision(state, verdict, selection, formatter).await;
+        return;
+    }
     if state.clipboard_burst.outstanding_prompt.is_some() {
         defer_clipboard_read_during_prompt(state, selection, &formatter);
         return;
@@ -12256,10 +12289,12 @@ async fn apply_clipboard_read_decision(
 /// Apply the user's `ClipboardPromptResponse` decision (spec 010 C4 prompt
 /// resolution). Clears the in-flight prompt slot, records the decision for
 /// the FR-017 burst-reuse window, drains every deferred same-op request
-/// out of `pending_for_prompt`, and on `AlwaysAllow` / `AlwaysDeny`
-/// mutates the in-memory policy snapshot so the next OSC 52 op outside
-/// the burst window already sees the new mode without waiting for the
-/// `ConfigReloaded` round-trip (T043).
+/// out of `pending_for_prompt`, and on `AlwaysAllow` / `AlwaysDeny` from
+/// the owning machine mutates the in-memory policy snapshot so the next
+/// OSC 52 op outside the burst window already sees the new mode without
+/// waiting for the `ConfigReloaded` round-trip (T043). From a remote
+/// controller an "always" is kept for its device instead
+/// ([`standing_clipboard_decision`]).
 async fn handle_clipboard_prompt_response(
     state: &mut PtyReaderState,
     request_id: scribe_common::protocol::PromptId,
@@ -12277,7 +12312,14 @@ async fn handle_clipboard_prompt_response(
     state.clipboard_burst.outstanding_prompt = None;
     state.clipboard_burst.record_decision(pending.op, effective);
     state.clipboard_decided_by = Arc::downgrade(from);
-    apply_always_decision_to_policy(state, pending.op, effective);
+    // An "always" from the owning machine changes the session's policy. One
+    // from a remote controller is kept for that device alone and leaves the
+    // policy as it is, so it cannot outlast the device's control of the
+    // window or reach anyone else's clipboard.
+    match from.remote_device() {
+        Some(device) => state.clipboard_burst.device_always.record(device, pending.op, effective),
+        None => apply_always_decision_to_policy(state, pending.op, effective),
+    }
 
     // A mobile input holder never inherits a pending desktop clipboard grant.
     let verdict = ClipboardVerdict { decision: effective, to: Some(from) };

@@ -24,6 +24,7 @@ use super::capabilities::{Cap, ConnectionCaps, SharedCaps};
 #[cfg(test)]
 use super::new_live_session_registry;
 use super::{LiveSessionRegistry, REMOTE_SEVER_NOTICE_TIMEOUT, repair_session};
+use crate::lan::trust::DeviceId;
 
 /// Per-connection cap on queued droppable `PtyOutput` payload bytes
 /// (feature 013 T029, research D5, PR-004). When the backlog would exceed this
@@ -72,6 +73,8 @@ pub struct ClientSink {
     queue: OutputSink,
     /// See [`ClientSink::key`].
     key: usize,
+    /// See [`ClientSink::remote_device`].
+    remote_device: std::sync::OnceLock<DeviceId>,
 }
 
 /// The next [`ClientSink::key`]. A server would have to accept a connection
@@ -82,7 +85,26 @@ impl ClientSink {
     /// Wrap a connection's enqueue handle as its client sink.
     pub(crate) fn new(sink: OutputSink) -> Self {
         let key = NEXT_CLIENT_KEY.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        Self { queue: sink, key }
+        Self { queue: sink, key, remote_device: std::sync::OnceLock::new() }
+    }
+
+    /// Record the approved device this connection authenticated as. The
+    /// shared dispatch does it for every remote connection before it serves
+    /// one frame; it is set once and a second call changes nothing.
+    pub(super) fn set_remote_device(&self, device: DeviceId) {
+        if self.remote_device.set(device).is_err() {
+            debug!("a connection's remote device was set twice; keeping the first");
+        }
+    }
+
+    /// The approved remote device behind this connection: the pinned
+    /// `SHA-256(SPKI)` of the certificate it presented, which a device keeps
+    /// for as long as it keeps its identity, across reconnects and on either
+    /// transport. `None` for a connection on the local socket. This is what
+    /// names a remote user where the connection itself is too short-lived a
+    /// name, since the device name it advertises is a label and no key.
+    pub(super) fn remote_device(&self) -> Option<DeviceId> {
+        self.remote_device.get().copied()
     }
 
     /// Clone the lock-free enqueue handle, for a holder that needs the queue
