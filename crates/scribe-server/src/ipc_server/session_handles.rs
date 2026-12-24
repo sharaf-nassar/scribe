@@ -3,7 +3,8 @@
 use super::{
     Arc, AtomicBool, AtomicUsize, ClientWriter, InitialAttachment, Mutex, Ordering, OwnedFd,
     SessionAttachment, SessionCommit, SessionExitGate, SessionImageState, SessionSearchCache,
-    SharedImageSharing, WriteHalf, initial_client_writer, new_session_image_sharing,
+    SharedImageSharing, TerminalGridObserverHandle, WriteHalf, initial_client_writer,
+    new_session_image_sharing,
 };
 use crate::session_manager::SessionDefaults;
 
@@ -34,6 +35,11 @@ pub struct SessionHandles {
     /// reload can export this session's committed scene, paused framing, and
     /// in-flight transfer into the successor's payload.
     pub(super) terminal_images: SessionImageState,
+    /// Payload-free observation of the grid, taken out of `terminal_images`
+    /// once so neither half locks the seam to reach it. It also carries the
+    /// session's cell size in pixels as of the last applied resize or attach,
+    /// which is what the reader answers a text-area size query from.
+    pub(super) grid_observer: TerminalGridObserverHandle,
     /// Server-owned image capability and master-switch state, latched
     /// independently of viewer count so detach, reattach, and controller
     /// changes cannot change what the running application was already told.
@@ -75,7 +81,7 @@ impl SessionHandles {
         pty_write: WriteHalf<scribe_pty::async_fd::AsyncPtyFd>,
         resize_fd: OwnedFd,
         term: Arc<Mutex<alacritty_terminal::Term<scribe_pty::event_listener::ScribeEventListener>>>,
-        terminal_images: SessionImageState,
+        (terminal_images, grid_observer): (SessionImageState, TerminalGridObserverHandle),
         initial_attachment: InitialAttachment<'_>,
     ) -> Self {
         // Seed the session's attached-sink set with the initial client (if any) so
@@ -90,6 +96,7 @@ impl SessionHandles {
             term,
             term_commit: Arc::default(),
             terminal_images,
+            grid_observer,
             image_sharing: new_session_image_sharing(),
             search_cache: Arc::default(),
             client_writer,
