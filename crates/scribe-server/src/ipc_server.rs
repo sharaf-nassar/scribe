@@ -888,6 +888,9 @@ struct SessionRuntimeContext<'a> {
     /// Feature 015 (T006): the per-window share registry, consulted by the PTY
     /// reader for the controller's spec-010 clipboard-gating bit.
     window_shares: &'a WindowShares,
+    /// Asked, once a session is registered, whether a reload has replaced the
+    /// defaults it was stamped with.
+    session_manager: &'a SessionManager,
 }
 
 #[derive(Clone, Copy)]
@@ -7813,6 +7816,7 @@ async fn handle_create_session(
             live_sessions: &context.server.live_sessions,
             git_ref_watcher: &context.server.git_ref_watcher,
             window_shares: &context.server.window_shares,
+            session_manager: &context.server.session_manager,
         },
     ))
     .await;
@@ -8010,7 +8014,7 @@ async fn start_session(
     let ManagedSession {
         slot, pty_fd, resize_fd, child_pid, child_pidfd, child_identity, term, ansi_processor,
         osc_parser, event_rx, workspace_id: _, pty, meta, env_window_id, env_envelope_id,
-        image_state, defaults,
+        image_state, defaults, defaults_epoch,
     } = session;
     let (cell_width, cell_height) = (meta.cell_width, meta.cell_height);
     let (pty_read, pty_write) = tokio::io::split(pty_fd);
@@ -8038,6 +8042,9 @@ async fn start_session(
         _slot: slot,
     };
     let ai_provider = register_session(&runtime, session_id, child_pidfd, child_pid, live).await;
+    let defaults =
+        converge_on_current_defaults(runtime.session_manager, &handles, (defaults_epoch, defaults))
+            .await;
     spawn_pty_reader(
         PtyReaderInputs {
             ids,
@@ -8078,6 +8085,39 @@ async fn register_session(
     runtime.live_sessions.write().await.insert(session_id, live);
     spawn_child_exit_watcher(child_pidfd, child_pid, session_id, exit_handles, runtime);
     ai_provider
+}
+
+/// Bring a session that has just entered the registry onto the config in
+/// force now, returning the defaults it ends on.
+///
+/// The manager stamped the session when it built it, and a reload's walk only
+/// reaches sessions already in the registry. A reload landing in between used
+/// to leave this one session on the old values until the next reload. Reading
+/// the manager's defaults after the insert closes that: a reload either staged
+/// its walk after the insert, and reaches the session itself, or wrote the
+/// manager's defaults before it, and is seen here. The loop reads again until
+/// the epoch stands still, so a walk racing this write cannot leave an older
+/// value on top of a newer one.
+///
+/// Only a newer epoch changes anything, and only a reload advances it. A
+/// session whose stamp differs from the manager's defaults on purpose, one
+/// restored at a deeper history than new sessions get, is left as it is.
+async fn converge_on_current_defaults(
+    session_manager: &SessionManager,
+    handles: &SessionHandles,
+    stamped: (u64, SessionDefaults),
+) -> SessionDefaults {
+    let (mut epoch, mut defaults) = stamped;
+    loop {
+        let (current_epoch, current) = session_manager.session_defaults_at_epoch();
+        if current_epoch == epoch {
+            return defaults;
+        }
+        handles.term.lock().await.set_options(build_term_config(current.scrollback_lines));
+        handles.scrollback_lines.store(current.scrollback_lines, Ordering::Relaxed);
+        handles.preserve_ai_scrollback.store(current.preserve_ai_scrollback, Ordering::Relaxed);
+        (epoch, defaults) = (current_epoch, current);
+    }
 }
 
 /// What only the PTY reader task takes from a starting session, beside its
@@ -10438,8 +10478,11 @@ impl LiveSession {
 /// only writer after startup. Live
 /// ones: refresh the alacritty `TermConfig`, the scrollback cap, the
 /// AI-scrollback flag, and the OSC 52 `ClipboardPolicyConfig` snapshot
-/// (FR-010). Both from the one `cfg`, so a session created during the walk
-/// and a session the walk reaches end on the same values. Extracted from
+/// (FR-010). Both from the one `cfg`. The walk reaches only sessions already
+/// in the registry, so the defaults are written first and bump the manager's
+/// epoch: a session registered after the walk staged its list sees the newer
+/// epoch in [`converge_on_current_defaults`] and applies the same values to
+/// itself. Extracted from
 /// [`handle_config_reloaded`] so the parent stays below the cognitive-
 /// complexity budget while keeping the per-session fan-out in one place.
 ///
@@ -14390,6 +14433,7 @@ pub async fn activate_pending_sessions(
                     live_sessions,
                     git_ref_watcher,
                     window_shares,
+                    session_manager,
                 },
             ))
             .await;
@@ -14759,6 +14803,7 @@ fn resolve_window_assignment<V>(
 mod tests {
     mod agent_compat;
     mod ci_delivery;
+    mod config_applied;
     mod remote_pty;
     mod session_graphics;
     mod session_input;

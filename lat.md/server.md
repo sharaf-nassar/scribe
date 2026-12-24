@@ -1392,6 +1392,8 @@ The fallback ends at the first load that succeeds, which replaces every value ab
 
 [[crates/scribe-server/src/session_manager.rs#SessionManager]] holds the current set, written at startup and by [[crates/scribe-server/src/ipc_server.rs#apply_reload_to_sessions]] on each applied reload, and stamps a copy on every session it creates or restores. [[crates/scribe-server/src/ipc_server.rs#start_session]] seeds the session's shared flags and its reader's clipboard policy from that stamp, so starting a session opens no config file. A tab opened while `config.toml` is unparsable therefore keeps the last applied policy instead of the struct defaults, the limit a reader trims AI redraw history to is the same clamped depth its grid was built with, and a unit test that starts a session does not read the developer's own config. A session created after the file changed but before a `ConfigReloaded` starts from the previous values and converges with every live session on that reload.
 
+A reload can land after a session is stamped and before it enters the registry, where the reload's walk cannot see it. Each write of the manager's defaults advances an epoch that the stamp records; once the session is registered, [[crates/scribe-server/src/ipc_server.rs#converge_on_current_defaults]] compares the two and, if a reload happened in between, applies the newer defaults to the session's `Term`, its shared flags and its reader's starting clipboard policy. Only a newer epoch changes anything, so a session restored at a deeper history than new sessions get is left alone.
+
 ## Hook Channel
 
 Structured IPC by which AI-tool hook subprocesses report state to the server, replacing the OSC-over-`/dev/tty` path that Claude Code v2.1.139 made unusable.
