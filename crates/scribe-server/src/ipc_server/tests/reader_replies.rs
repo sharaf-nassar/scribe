@@ -584,36 +584,6 @@ async fn a_clipboard_prompt_ends_when_the_connection_it_was_sent_to_leaves() {
     timeout(LIMIT, asked).await.expect("the new controller was not asked");
 }
 
-/// A clipboard read that is allowed when its window has nobody to ask is
-/// answered empty at once, as any headless read is. It used to be parked for
-/// a reply nobody had been asked for.
-// @lat: [[server#Sessions#Clipboard Gating#Only the addressee answers]]
-#[tokio::test]
-async fn a_clipboard_read_with_nobody_to_ask_is_answered_empty() {
-    let (mut fixture, mut program) = prompting_for_reads().await;
-    let mut frames = host_frames(&mut fixture);
-    let server = fixture.server.clone();
-
-    program.write_all(b"\x1b]52;c;?\x07").await.unwrap();
-    let prompt = frame_within(&mut frames, LIMIT, clipboard_read_prompted)
-        .await
-        .expect("the host was asked");
-
-    // The window loses its share between the prompt and the host's answer,
-    // which reaches the reader all the same.
-    server.window_shares.write().await.remove(&fixture.source_window);
-    let allow = ClipboardCommand::PromptResponse {
-        request_id: prompt,
-        decision: scribe_common::protocol::ClipboardDecision::AllowOnce,
-        from: Arc::clone(&fixture.writer),
-    };
-    let sessions = server.live_sessions.read().await;
-    assert!(sessions[&fixture.left_session].clipboard_command_tx.send(allow).is_ok());
-    drop(sessions);
-
-    expect_empty_clipboard_replies(&mut program, 1).await;
-}
-
 /// A remote controller's "always" counts for the request it answers and no
 /// further. It used to change the session's clipboard mode for good, so the
 /// mode stayed on allow after the owner took the window back, and every later
@@ -893,4 +863,38 @@ async fn a_peers_clipboard_decision_is_not_reused_after_the_owner_takes_the_wind
         matches!(first, ServerMessage::ClipboardPromptRequest { .. }),
         "the owner's clipboard was read on the peer's say-so: {first:?}"
     );
+}
+
+/// What a decision allows is served through the connection that made it. The
+/// window's controller can change between an answer and its use, and the
+/// reader used to look the controller up again at that point: one
+/// connection's "allow" then asked another connection for its clipboard.
+/// Here the host is asked, the window passes to someone else before the
+/// reader has heard of it, and the host's answer arrives.
+// @lat: [[server#Sessions#Clipboard Gating#Only the addressee answers]]
+#[tokio::test]
+async fn a_clipboard_allow_is_served_through_the_connection_that_gave_it() {
+    let (mut fixture, mut program) = prompting_for_reads().await;
+    let (server, window_id, id) =
+        (fixture.server.clone(), fixture.source_window, fixture.left_session);
+    program.write_all(b"\x1b]52;c;?\x07").await.unwrap();
+    let request_id =
+        timeout(LIMIT, next_clipboard_read_prompt(&mut fixture.client_read)).await.unwrap();
+
+    let (other, mut other_client) = ci_test_writer();
+    other.queue().set_capability(Cap::ClipboardGating, true);
+    let share = WindowShare::new_single_controller(Participant::local(&other));
+    server.window_shares.write().await.insert(window_id, share);
+    attach_alongside(&server.live_sessions, id, &other).await;
+    let allow = ClipboardCommand::PromptResponse {
+        request_id,
+        decision: scribe_common::protocol::ClipboardDecision::AllowOnce,
+        from: Arc::clone(&fixture.writer),
+    };
+    assert!(server.live_sessions.read().await[&id].clipboard_command_tx.send(allow).is_ok());
+
+    let asked = timeout(LIMIT, next_clipboard_frame(&mut fixture.client_read)).await.unwrap();
+    assert!(matches!(asked, ServerMessage::ClipboardBridgeReadRequest { .. }), "{asked:?}");
+    let stray = timeout(SILENCE, next_clipboard_frame(&mut other_client)).await;
+    assert!(stray.is_err(), "another connection's clipboard was asked for: {stray:?}");
 }

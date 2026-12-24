@@ -11792,17 +11792,45 @@ async fn send_clipboard_to_target(state: &PtyReaderState, msg: &ServerMessage) {
 /// reused the peer's "allow" and was sent to the owner as a bridge read,
 /// whose clipboard reached the program unasked. A decision made by anyone
 /// but the present addressee is dropped, and the request prompts.
+///
+/// Returned with that connection, which is where what it allows is sent.
 async fn reusable_clipboard_decision(
     state: &mut PtyReaderState,
     op: scribe_common::protocol::ClipboardOp,
-) -> Option<scribe_common::protocol::ClipboardDecision> {
+) -> Option<(scribe_common::protocol::ClipboardDecision, SharedWriter)> {
     let cached = state.clipboard_burst.reusable_decision(op)?;
     let target = clipboard_target(state).await;
-    if target.is_some_and(|target| is_clipboard_addressee(&state.clipboard_decided_by, &target)) {
-        return Some(cached);
+    if let Some(target) = target
+        && is_clipboard_addressee(&state.clipboard_decided_by, &target)
+    {
+        return Some((cached, target));
     }
     forget_clipboard_decision(state);
     None
+}
+
+/// A resolved OSC 52 decision and the connection it speaks for: the one that
+/// answered the prompt, or the one a reused answer belongs to.
+///
+/// What a decision allows is sent to that connection and to no other. Its
+/// own clipboard is the one it decided about, and the window's controller can
+/// change between the decision and its use: resolving the controller again
+/// at that point sent one connection's "allow" to another's clipboard. `to`
+/// is `None` when nobody is left to send to, which is always a denial.
+#[derive(Clone, Copy)]
+struct ClipboardVerdict<'a> {
+    decision: scribe_common::protocol::ClipboardDecision,
+    to: Option<&'a SharedWriter>,
+}
+
+impl<'a> ClipboardVerdict<'a> {
+    /// The connection to serve the request through, if it was allowed.
+    fn allowed_to(self) -> Option<&'a SharedWriter> {
+        use scribe_common::protocol::ClipboardDecision;
+        let allowed =
+            matches!(self.decision, ClipboardDecision::AllowOnce | ClipboardDecision::AlwaysAllow);
+        self.to.filter(|_| allowed)
+    }
 }
 
 /// Drop the cached burst decision and the reference to who made it.
@@ -11907,8 +11935,9 @@ async fn handle_clipboard_store_prompt(
         defer_clipboard_write_during_prompt(state, selection, text);
         return;
     }
-    if let Some(cached) = reusable_clipboard_decision(state, ClipboardOp::Write).await {
-        apply_clipboard_write_decision(state, cached, selection, text).await;
+    if let Some((decision, target)) = reusable_clipboard_decision(state, ClipboardOp::Write).await {
+        let verdict = ClipboardVerdict { decision, to: Some(&target) };
+        apply_clipboard_write_decision(state, verdict, selection, text);
         return;
     }
     // Nobody to ask: headless, and a headless write is dropped.
@@ -12033,8 +12062,9 @@ async fn handle_clipboard_load_prompt(
         defer_clipboard_read_during_prompt(state, selection, &formatter);
         return;
     }
-    if let Some(cached) = reusable_clipboard_decision(state, ClipboardOp::Read).await {
-        apply_clipboard_read_decision(state, cached, selection, formatter).await;
+    if let Some((decision, target)) = reusable_clipboard_decision(state, ClipboardOp::Read).await {
+        let verdict = ClipboardVerdict { decision, to: Some(&target) };
+        apply_clipboard_read_decision(state, verdict, selection, formatter).await;
         return;
     }
     // Nobody to ask: headless, and a headless read is answered empty.
@@ -12075,14 +12105,25 @@ async fn forward_clipboard_read(
         queue_empty_pty_reply(state, &formatter);
         return;
     };
+    forward_clipboard_read_to(state, &target, selection, formatter);
+}
+
+/// Ask `target` for its clipboard, and park `formatter` for the reply under a
+/// fresh id together with who was asked.
+fn forward_clipboard_read_to(
+    state: &mut PtyReaderState,
+    target: &SharedWriter,
+    selection: scribe_common::protocol::ClipboardSelection,
+    formatter: ClipboardReplyFormatter,
+) {
     let request_id = allocate_prompt_id();
     let request = ServerMessage::ClipboardBridgeReadRequest {
         session_id: state.session_id,
         request_id,
         selection,
     };
-    send_message(&target, &request).await;
-    let addressee = Arc::downgrade(&target);
+    target.send(&request);
+    let addressee = Arc::downgrade(target);
     state.pending_clipboard_reads.insert(request_id, PendingClipboardRead { formatter, addressee });
 }
 
@@ -12123,7 +12164,10 @@ async fn handle_clipboard_addressee_gone(
         request_id = ?pending.request_id,
         "OSC 52 prompt denied: the connection it was sent to can no longer answer",
     );
-    let denied = scribe_common::protocol::ClipboardDecision::DenyOnce;
+    let denied = ClipboardVerdict {
+        decision: scribe_common::protocol::ClipboardDecision::DenyOnce,
+        to: None,
+    };
     state.clipboard_burst.outstanding_prompt = None;
     apply_pending_prompt_decision(state, pending, denied).await;
     drain_pending_for_prompt(state, denied).await;
@@ -12172,42 +12216,37 @@ fn queue_empty_pty_reply(state: &mut PtyReaderState, formatter: &ClipboardReplyF
     state.replies.push(PtyReply::Bytes(formatter("").into_bytes()));
 }
 
-/// Apply a resolved `ClipboardDecision` to a Write request whose payload
-/// already passed the size-cap check. Used by the burst-reuse fast path
-/// and by `handle_clipboard_prompt_response`'s drain loop.
-async fn apply_clipboard_write_decision(
-    state: &mut PtyReaderState,
-    decision: scribe_common::protocol::ClipboardDecision,
+/// Apply a resolved decision to a Write request whose payload already passed
+/// the size-cap check. Used by the burst-reuse fast path and by
+/// `handle_clipboard_prompt_response`'s drain loop. An allowed write goes to
+/// the clipboard of the connection the decision speaks for.
+fn apply_clipboard_write_decision(
+    state: &PtyReaderState,
+    verdict: ClipboardVerdict<'_>,
     selection: scribe_common::protocol::ClipboardSelection,
     payload: String,
 ) {
-    use scribe_common::protocol::ClipboardDecision;
-    let allowed = matches!(decision, ClipboardDecision::AllowOnce | ClipboardDecision::AlwaysAllow);
-    if !allowed {
-        // Deny: silent drop (no host clipboard mutation, no PTY reply).
-        return;
-    }
-    send_clipboard_to_target(
-        state,
-        &ServerMessage::ClipboardBridgeWrite { session_id: state.session_id, selection, payload },
-    )
-    .await;
+    // Deny: silent drop (no host clipboard mutation, no PTY reply).
+    let Some(to) = verdict.allowed_to() else { return };
+    to.send(&ServerMessage::ClipboardBridgeWrite {
+        session_id: state.session_id,
+        selection,
+        payload,
+    });
 }
 
-/// Apply a resolved `ClipboardDecision` to a Read request. On Allow,
-/// forwards a `ClipboardBridgeReadRequest` to the client and stashes the
-/// formatter for the reply fan-in; on Deny, formats an empty OSC 52 reply
-/// inline.
+/// Apply a resolved decision to a Read request. On Allow, sends a
+/// `ClipboardBridgeReadRequest` to the connection the decision speaks for
+/// and stashes the formatter for the reply fan-in; on Deny, formats an empty
+/// OSC 52 reply inline.
 async fn apply_clipboard_read_decision(
     state: &mut PtyReaderState,
-    decision: scribe_common::protocol::ClipboardDecision,
+    verdict: ClipboardVerdict<'_>,
     selection: scribe_common::protocol::ClipboardSelection,
     formatter: ClipboardReplyFormatter,
 ) {
-    use scribe_common::protocol::ClipboardDecision;
-    let allowed = matches!(decision, ClipboardDecision::AllowOnce | ClipboardDecision::AlwaysAllow);
-    if allowed {
-        forward_clipboard_read(state, selection, formatter).await;
+    if let Some(to) = verdict.allowed_to() {
+        forward_clipboard_read_to(state, to, selection, formatter);
     } else {
         // Deny: PTY-side program sees an empty OSC 52 reply (UX-002).
         send_pty_reply(state, PtyReply::Bytes(formatter("").into_bytes())).await;
@@ -12241,8 +12280,9 @@ async fn handle_clipboard_prompt_response(
     apply_always_decision_to_policy(state, pending.op, effective);
 
     // A mobile input holder never inherits a pending desktop clipboard grant.
-    apply_pending_prompt_decision(state, pending, effective).await;
-    drain_pending_for_prompt(state, effective).await;
+    let verdict = ClipboardVerdict { decision: effective, to: Some(from) };
+    apply_pending_prompt_decision(state, pending, verdict).await;
+    drain_pending_for_prompt(state, verdict).await;
 }
 
 /// Take the in-flight `pending_clipboard_prompt` only if its `request_id`
@@ -12322,19 +12362,19 @@ fn apply_always_decision_to_policy(
 async fn apply_pending_prompt_decision(
     state: &mut PtyReaderState,
     pending: PendingClipboardPrompt,
-    decision: scribe_common::protocol::ClipboardDecision,
+    verdict: ClipboardVerdict<'_>,
 ) {
     use scribe_common::protocol::ClipboardOp;
 
     match pending.op {
         ClipboardOp::Write => {
             if let Some(payload) = pending.write_payload {
-                apply_clipboard_write_decision(state, decision, pending.selection, payload).await;
+                apply_clipboard_write_decision(state, verdict, pending.selection, payload);
             }
         }
         ClipboardOp::Read => {
             if let Some(formatter) = pending.read_formatter {
-                apply_clipboard_read_decision(state, decision, pending.selection, formatter).await;
+                apply_clipboard_read_decision(state, verdict, pending.selection, formatter).await;
             } else {
                 debug!(
                     session_id = %state.session_id,
@@ -12348,10 +12388,7 @@ async fn apply_pending_prompt_decision(
 /// Drain every deferred OSC 52 request out of the burst queue and replay
 /// the same `decision` against each one (FR-016 / T040). The queue is
 /// emptied by [`crate::clipboard_state::ClipboardBurstState::drain_pending`].
-async fn drain_pending_for_prompt(
-    state: &mut PtyReaderState,
-    decision: scribe_common::protocol::ClipboardDecision,
-) {
+async fn drain_pending_for_prompt(state: &mut PtyReaderState, verdict: ClipboardVerdict<'_>) {
     use scribe_common::protocol::ClipboardOp;
 
     for deferred in state.clipboard_burst.drain_pending() {
@@ -12360,19 +12397,18 @@ async fn drain_pending_for_prompt(
             session_id = %state.session_id,
             ?request_id,
             op = ?deferred.op,
-            ?decision,
+            decision = ?verdict.decision,
             "draining deferred OSC 52 request against resolved prompt decision",
         );
         match deferred.op {
             ClipboardOp::Write => {
                 if let Some(payload) = deferred.payload_for_write {
-                    apply_clipboard_write_decision(state, decision, deferred.selection, payload)
-                        .await;
+                    apply_clipboard_write_decision(state, verdict, deferred.selection, payload);
                 }
             }
             ClipboardOp::Read => {
                 if let Some(formatter) = deferred.read_formatter {
-                    apply_clipboard_read_decision(state, decision, deferred.selection, formatter)
+                    apply_clipboard_read_decision(state, verdict, deferred.selection, formatter)
                         .await;
                 }
             }
