@@ -12772,8 +12772,11 @@ fn trim_term_scrollback_inner(
 /// A reader that panicked calls the funnel too, watcher or not. Its child is
 /// probably still alive, so no exit is coming for a watcher to report, and a
 /// session nobody reads is over as far as its window is concerned: the funnel
-/// publishes `SessionExited`, removes the registry entry with its session
-/// slot, and hangs the program up, exactly as a close would.
+/// publishes `SessionExited` and removes the registry entry with its session
+/// slot. For a session this server spawned, removing the entry tears its
+/// `Pty` down, which sends SIGHUP. A handoff-restored session has no `Pty`
+/// and the funnel signals nothing, unlike a close: its program is hung up by
+/// the kernel once the last master fd closes, as this reader's state drops.
 async fn finalize_pty_reader(state: PtyReaderState, stop: ReaderStop) {
     info!(session_id = %state.session_id, ?stop, "PTY reader task exited");
     // Release the watcher's drain wait before anything else, whichever way the
