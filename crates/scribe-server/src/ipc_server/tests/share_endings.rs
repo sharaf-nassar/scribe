@@ -482,3 +482,26 @@ async fn claiming_a_window_that_was_killed_leaves_nothing_behind() {
     let windows = fixture.server.workspace_manager.read().await.window_ids_with_sessions();
     assert!(!windows.contains(&window));
 }
+
+/// The owning machine also comes back to a window it opened itself: a remote
+/// took it over under take control, and sharing was then switched on. Who
+/// started it decides nothing here, only that remotes alone share it.
+// @lat: [[server#Remote Control#Sharing#When the owning machine's view goes]]
+#[tokio::test]
+async fn the_owning_machine_comes_back_to_its_own_window_once_it_is_shared() {
+    let fixture = transfer_fixture([None, None]).await;
+    let mut taker = Controller::joins(&fixture, remote(), ClaimIntent::Takeover).await;
+    let snapshot = SharingSnapshot {
+        mode: scribe_config::SharingMode::FreeForAll,
+        ..SharingSnapshot::default()
+    };
+    *fixture.server.remote_control.sharing.lock().unwrap() = snapshot;
+    reconcile_shares_for_mode_change(&fixture.server, snapshot).await;
+    told(&mut taker).await;
+
+    // Fails in here if the claim is answered with another window.
+    let back = Controller::joins(&fixture, ControllerIdentity::Local, ClaimIntent::Plain).await;
+
+    assert_eq!(is_in_the_window(&back, fixture.left_session).await, (true, true));
+    assert_eq!(standing(&told(&mut taker).await), ["roster of 2"]);
+}

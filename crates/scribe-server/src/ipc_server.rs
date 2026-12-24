@@ -3296,8 +3296,8 @@ enum ClaimMode {
     ShareJoin,
     /// A plain local claim naming a shared window only remote desktops are in:
     /// the owning machine coming back to a share that went on without it
-    /// ([`WindowShare::outlives_owner`]). It joins, as it did the first time,
-    /// and is told of its other windows as any returning client is.
+    /// ([`WindowShare::outlives_owner`]), or to its own window that a remote
+    /// desktop took over before sharing was switched on. It joins, and is told of its other windows as any returning client is.
     OwnerReturn,
     /// Remote auto-reconnect (sharing off) — lost-control rather than a silent
     /// seize.
@@ -3442,7 +3442,10 @@ async fn resolve_and_register_claim(
         let left_running = claim
             .requested_window_id
             .and_then(|window_id| shares.get(&window_id))
-            .is_some_and(|share| share.outlives_owner() && share.local_participant().is_none());
+            .is_some_and(|share| {
+                share.mode == scribe_config::SharingMode::FreeForAll
+                    && share.local_participant().is_none()
+            });
         let mode = match mode {
             ClaimMode::LocalPlain if left_running => ClaimMode::OwnerReturn,
             mode => mode,
