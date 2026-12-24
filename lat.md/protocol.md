@@ -752,6 +752,44 @@ when negotiated keyboard flags require one. `Written` acknowledges PTY
 write completion, not command execution. `Uncertain` ends control and requires
 inspection rather than retry. Reconnecting restores observation only.
 
+## Local Compatibility Shims
+
+A local client and server can be two different builds, because a window is a process that outlives a server upgrade. Each extra wire spelling kept for that pair is listed here with what ends its need.
+
+The local socket has no version gate like [[crates/scribe-common/src/protocol.rs#REMOTE_PROTOCOL_VERSION]]. Negotiation is the serde-default capability fields of `Hello` and `Welcome` ([[protocol#Client Messages#Connection]]); those are not shims and are not listed. Server-to-server handoff state and the client's restore snapshots are separate compatibility surfaces with their own versions.
+
+### What a mixed pair needs
+
+Whether a change needs a shim follows from what the older reader does with a frame it cannot decode.
+
+- A client frame the server cannot decode is skipped ([[server#Server#Startup#Frame Error Policy]]). A new or changed `ClientMessage` needs no shim.
+- A field added to an existing message is ignored by an older reader, and `#[serde(default)]` lets a newer reader accept a frame without it. It needs no shim.
+- A server message type the client has no name for is skipped by clients built since 2026-12-23 ([[client#GPUI Client Spike#Session Lifecycle#Frames from a newer server]]). An older client ends the connection on it and redials without end, so a new type is sent only to a client whose `Hello` advertised it.
+- A known server message whose body the client cannot decode ends the connection in every build: a new enum value such as `AiProvider::Pi`, or a field the old build requires. This case needs a capability bit plus a downgrade, or the old field kept.
+
+### Sunset rule
+
+A shim is deleted when the oldest build still supported as a local peer no longer needs it. That floor is a decision recorded here and raised by hand; today none is set, so nothing below is deleted.
+
+Nothing enforces the floor at run time. A peer below it is not refused or disconnected; it stops being shimmed and degrades as the previous section describes. A shim that also crosses a remote link is deleted together with a [[crates/scribe-common/src/protocol.rs#REMOTE_PROTOCOL_VERSION]] bump, because that link is exact-match.
+
+A new shim gets a row in the inventory in the commit that adds it.
+
+### Inventory
+
+Every local shim in [[crates/scribe-common/src/protocol.rs]] and what it is waiting for.
+
+| Shim | Kept for | What ends it |
+| --- | --- | --- |
+| `CodexTaskLabelChanged` and `CodexTaskLabelCleared`, still the spelling the server sends for Codex labels | Clients built before 2026-05-02, which have no provider-tagged `TaskLabelChanged` | First the server sends `TaskLabelChanged { provider: CodexCode }`, once those clients are below the floor. Then the variants are deleted, once servers older than that change are below it too. |
+| `SessionInfo.codex_task_label`, written beside `task_label` and read as its fallback | The same clients, and servers built before 2026-05-02 | The server stops writing it and the client stops reading it in the same two steps. Handoff state keeps its own copy under its own version. |
+| `ScrollBottom`, which no server has sent since 2026-08-16 | Servers built before 2026-08-16 | Deleted once those servers are below the floor. A client that drops the variant skips the frame instead of snapping to the bottom. |
+| `LegacyLogin`, an empty `login_name` still written in `ControllerInfo`, `ParticipantInfo` and `WindowTakenOver` | Clients built before remote protocol 14, which require the key | Deleted once those clients are below the floor. |
+| `Hello.pi_provider` and `Welcome.pi_provider`, with `pi_launch_metadata` and `make_pi_provider_compatible` | Peers that cannot decode `AiProvider::Pi` | The downgrades and the legacy `ShellTool::Pi` launch path are deleted once peers that do not advertise the bit are below the floor. |
+| `Hello.ai_background_wait` with `make_background_wait_compatible` | Clients that cannot decode `AiState::WaitingForBackground` | The downgrade is deleted once clients that do not advertise the bit are below the floor. |
+
+`ScrollBottom`, the two Codex variants and `LegacyLogin` are also remote-visible, so each of those deletions carries the version bump the sunset rule names.
+
 ## Remote Protocol
 
 Feature 013 carries the existing framed protocol over TCP to another of the user's tailnet machines, layering a remote-only preamble, single-controller takeover, and typed refusals over the local message catalogue.
