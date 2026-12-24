@@ -4044,10 +4044,18 @@ async fn claim_hello_window(
     local: Option<&mut LocalSlot>,
 ) -> Option<WindowId> {
     let caps = ConnectionCaps::from_hello(&hello);
-    let ClientMessage::Hello { window_id, takeover, join_window, terminal_images, .. } = hello
+    let ClientMessage::Hello {
+        window_id,
+        takeover,
+        join_window,
+        terminal_images,
+        protocol_generation,
+        ..
+    } = hello
     else {
         return None;
     };
+    info!(client_generation = ?protocol_generation, "Hello: client protocol generation");
     // Long-lived: exchange the pending permit for one of the 32 client slots.
     // A full pool closes the connection, exactly as the pre-017 accept-time
     // rejection did — minus the accept.
@@ -4781,6 +4789,7 @@ fn welcome_message(
         // Hello capability it sent.
         tab_transfer: true,
         config_fallback,
+        protocol_generation: Some(scribe_common::protocol::LOCAL_PROTOCOL_GENERATION),
     }
 }
 

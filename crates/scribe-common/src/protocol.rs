@@ -95,6 +95,22 @@ pub use tree::{
 /// nothing answers.
 pub const REMOTE_PROTOCOL_VERSION: u32 = 14;
 
+/// Generation of the local protocol this build speaks. The desktop client
+/// announces it in [`ClientMessage::Hello`] and the server in
+/// [`ServerMessage::Welcome`], as `protocol_generation`.
+///
+/// It names a build to its peer, which logs it; nothing is refused or gated
+/// on it. A peer that announces none was built before the field existed.
+///
+/// Raise it by one in the commit that adds a local compatibility shim, and
+/// give that shim's row under "Local Compatibility Shims" in
+/// `lat.md/protocol.md` the new number: peers at or past it do not need the
+/// shim, so it can be deleted once the oldest supported local peer is there.
+///
+/// Generation `1` is the first build to announce one. Such a build needs none
+/// of the shims that predate the field.
+pub const LOCAL_PROTOCOL_GENERATION: u32 = 1;
+
 /// One desktop paste protected against input-control handoff, including large prompts.
 /// Larger pastes are refused before any bytes reach the PTY.
 pub const MAX_ATOMIC_PASTE_BYTES: usize = 4 * 1024 * 1024;
@@ -749,6 +765,10 @@ pub enum ClientMessage {
         /// Accept `MessagePack` binary payloads for PTY output and session replay.
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         binary_output: bool,
+        /// The sender's [`LOCAL_PROTOCOL_GENERATION`]. Absent from a client
+        /// built before the field, and from harnesses that stand in for one.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        protocol_generation: Option<u32>,
     },
     /// Close this window and destroy all its sessions.  Sent when the user
     /// chooses "Close this window only" from the close dialog.
@@ -995,6 +1015,7 @@ impl ClientMessage {
             ai_background_wait: false,
             lan_approval_dismiss: false,
             binary_output: false,
+            protocol_generation: None,
         }
     }
 }
@@ -1336,6 +1357,10 @@ pub enum ServerMessage {
         /// the fallback has ended.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         config_fallback: Option<String>,
+        /// The server's [`LOCAL_PROTOCOL_GENERATION`]. Absent from a server
+        /// built before the field.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        protocol_generation: Option<u32>,
     },
     /// One bounded live terminal-image record at an output boundary.
     TerminalImageLive {
@@ -1908,6 +1933,7 @@ impl ServerMessage {
             workspace_move: false,
             tab_transfer: false,
             config_fallback: None,
+            protocol_generation: None,
         }
     }
 

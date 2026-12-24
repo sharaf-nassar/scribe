@@ -18269,6 +18269,7 @@ where
             ai_background_wait: true,
             lan_approval_dismiss: true,
             binary_output: true,
+            protocol_generation: Some(scribe_common::protocol::LOCAL_PROTOCOL_GENERATION),
         },
     )
     .await
@@ -21713,11 +21714,13 @@ fn on_welcome(
         workspace_move,
         tab_transfer,
         config_fallback,
+        protocol_generation,
         ..
     } = welcome
     else {
         return;
     };
+    tracing::info!(server_generation = ?protocol_generation, "welcome: server protocol generation");
     registry.adopt_window(window_id);
     if let Ok(mut ci) = ctx.shared.ci_runs.lock() {
         ci.begin_replay();
