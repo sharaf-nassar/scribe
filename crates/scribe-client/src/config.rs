@@ -350,7 +350,7 @@ impl ClientConfig {
     /// Reload from disk, returning the change plan.
     #[must_use]
     pub fn reload_from_disk(&mut self) -> ConfigReloadPlan {
-        self.reload_from(load_config())
+        self.reload_from(load_for_reload())
     }
 
     /// Apply the result of a reload. A failed one keeps the config in force,
@@ -372,6 +372,31 @@ impl ClientConfig {
             }
         }
     }
+}
+
+/// Load `config.toml` for a live reload.
+///
+/// This differs from the load at startup in one case. A file that is there and
+/// holds nothing parses as the defaults, which is right for a window starting
+/// on a fresh install, but in a running window it is almost always an editor
+/// that truncates in place and has not written yet. Applying the defaults for
+/// that instant would switch off whatever the user's file tightens (and repaint
+/// the window in the default theme) until the next watcher event. A reload
+/// therefore treats an empty file as one it could not read: the config in
+/// force stays, and the write that follows the truncation loads normally.
+fn load_for_reload() -> Result<ScribeConfig, scribe_common::error::ScribeError> {
+    let path = current_config_dir().map(|dir| dir.join("config.toml"));
+    if path.as_deref().is_some_and(is_empty_file) {
+        return Err(scribe_common::error::ScribeError::ConfigError {
+            reason: "config.toml is empty".to_owned(),
+        });
+    }
+    load_config()
+}
+
+/// Whether `path` is a file with nothing in it. A missing file is not one.
+fn is_empty_file(path: &Path) -> bool {
+    std::fs::metadata(path).is_ok_and(|metadata| metadata.is_file() && metadata.len() == 0)
 }
 
 /// A cross-thread "the config file changed" flag.
@@ -532,7 +557,7 @@ impl ConfigRuntime {
     /// [`ClientConfig::reload_from_disk`]) and reports an empty plan, so a
     /// half-written file mid-save never blanks the window.
     pub fn poll_reload(&mut self) -> Option<ConfigReloadPlan> {
-        self.take_pending().then(|| self.reload_from(load_config()))
+        self.take_pending().then(|| self.reload_from(load_for_reload()))
     }
 
     /// Apply the result of a reload, noting for the user when it ends a
