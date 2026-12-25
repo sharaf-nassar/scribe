@@ -9,7 +9,10 @@ boundaries; those are fixed here too and listed
 [separately](#defects-found-beyond-the-audit).
 
 - Base commit: `872925f5` (tag `v0.3.4`). Branch: `llm/great-fermi-akieic`,
-  324 commits of code and tests over the base, plus this report.
+  about 380 commits over the base, including three merges of `main` and this
+  report. Pull request: #8.
+- The report was first written at commit `0c9c063e`. Work done after the pull
+  request opened is in [its own section](#after-the-pull-request-opened).
 - Findings register: [`findings/`](findings/README.md), one file per audited
   scope, with a status for every finding.
 - Two sections need the owner:
@@ -20,11 +23,12 @@ boundaries; those are fixed here too and listed
 
 | | At the base | On this branch |
 |---|---|---|
-| Automated tests (`#[test]` and friends) | 1,936 | 2,524 |
-| `cargo test --workspace` | 1 failure in this container | 2,497 passed, 0 failed |
+| Automated tests (`#[test]` and friends) | 1,936 | about 2,630 |
+| `cargo test --workspace` | 1 failure in this container | 2,601 passed, 0 failed |
 | Installer regression cases | 24, run in no pipeline | 65, run in CI |
 | `lat check` errors | 28 | 0 |
 | CI Quality jobs | 4 | 8, plus a weekly advisory check |
+| macOS clippy and unit-test job | cancelled at its time limit in every run seen on `main` | passes |
 | Lint suppressions on the allowlist | 12 | 11 |
 | Output lost across a hot upgrade under load | 988 to 4,130 lines in 9 of 11 runs | contiguous in 30 of 30 runs at the final tip |
 
@@ -86,6 +90,10 @@ made is stated first; change it if it is not what you want.
 7. **An emptied `config.toml` is applied as the defaults only after it has
    stayed empty for 1.5 seconds**, so a save caught mid-write never switches
    policy.
+
+Decisions 22 to 28, made after the pull request opened, are listed
+[further down](#decisions-made-after-the-pull-request-opened); most of them
+concern remote desktops.
 
 **Terminal behaviour**
 
@@ -167,15 +175,16 @@ Docker daemon, no systemd session, no macOS and no Wayland compositor. A
 native harness ran the E2E scripts under Xvfb with software Vulkan, which
 covers a great deal, but not these:
 
-**On macOS** (nothing macOS-only could be compiled)
+**On macOS** (compiled, linted and unit-tested by the macOS CI job on the
+pull request; nothing was run by hand)
 
-- The branch builds. The macOS-only edits are: `macos_proc.rs` moved to
-  `scribe-common` (verbatim), the client's `LaunchdHost` cold-restart path,
-  the hook-setup stamp, the late handoff ACK branch, and the client mode
-  dispatch for the launchd and relay helpers.
 - First launch of an updated packaged app runs both AI-hook setup scripts
   once and leaves `hook-setup-{claude,codex}.stamp`; the second launch runs
   neither.
+- A session whose shell reports no directory now follows the shell's real
+  working directory (the probe never worked on macOS before; see
+  [below](#after-the-pull-request-opened)). Open a tab, `cd` in a shell
+  without shell integration, and check the workspace name follows.
 - `cargo test -p scribe-test -- --ignored` (17 probes are ignored off Linux
   until one green Mac run).
 
@@ -211,19 +220,27 @@ covers a great deal, but not these:
   attaching; the guest should see why it lost the window and receive nothing
   further.
 
+**Remote desktops and phones, on real machines**
+
+- Everything about remote desktops in
+  [the later section](#after-the-pull-request-opened) was exercised with a
+  second desktop client on the same host (its own X display and home
+  directory, through mutual TLS and the approval prompt), not on two
+  machines, not over Tailscale and not with a real Pi. Copy from a program in
+  a window the other machine has adopted; kill, quit and crash the owning
+  machine's client and read what the remote shows.
+- No phone was used. The fixes to a phone's terminal size after a desktop
+  takes a session back were tested at the server only.
+
 **In CI**
 
-- The four workflows changed here need one real run: `quality.yml` (new
-  formatting, hygiene, installer and fish jobs), `mobile.yml` (generator
-  freshness, Rust lints), the new weekly `advisories.yml`, and the E2E
-  workflow with rig headers now read from each script.
-- Four PR-blocking E2E scripts fail in the native harness on the base commit
-  as well (`visual/titlebar`, `visual/workspace-drag-tearout`, both
-  `beads-board` scripts), while the project's own E2E run on the base was
-  green. That points at the harness environment, not the branch, but it means
-  those four have not validated this work. Twelve more scripts also fail in
-  the harness; all sixteen are
-  [listed with their assertions](#e2e-scripts-that-fail-in-the-audit-harness).
+- Every job the pull request triggers ran and passed at the final code tip
+  `1ec101d3`, including the PR-blocking E2E scripts in the project's Docker
+  images and the macOS job. The new weekly `advisories.yml` runs on a
+  schedule and has not run yet.
+- The nightly full E2E suite does not run on a pull request. The scripts it
+  covers were run here natively (see [verification](#verification)); one
+  nightly run on `main` after the merge is the real confirmation.
 
 ## How the audit was run
 
@@ -473,30 +490,142 @@ All are fixed on this branch unless marked.
   attach by the last session it had seen.
 - A link-opener unit test raced other tests' forks when running its script.
 
+## After the pull request opened
+
+The pull request (#8) brought four things the first version of this report
+did not have: a request from the owner for two remote-desktop fixes, the
+project's own CI running on the branch for the first time, three merges of
+`main`, and a correction to this report.
+
+### Two remote-desktop fixes the owner asked for
+
+**A program's copy reaches the machine being typed on.** With sharing on,
+the owning machine's client adopts a window a remote desktop created, which
+made the owning machine the window's controller, and OSC 52 copies (Pi's
+included) landed on its clipboard instead of the remote's. Now a copy, a
+paste request and the prompt for either go to the one desktop that last sent
+the session a key, a paste or a mouse press, provided it is still in the
+window's share, attached, admitted and able to handle clipboard frames;
+failing that the typist before it, then the controller. A pointer merely
+passing over a window is not typing. Phones never receive clipboard frames.
+
+**Remotes are told what became of a window.**
+
+| The owning machine | A window a remote started | Its own shared window |
+|---|---|---|
+| kills the window, closes its last session, or moves its last workspace away | The remote is told the window was closed there; Enter closes it | Same |
+| quits | The remote is told the owner left; the sessions run on and Enter reopens the window | Same |
+| crashes, is updated or drops | The share goes on: new roster and a notice, and the remote keeps output, input, control and copies | As for quitting |
+| switches sharing off | The remote is told; the owning machine controls the window | Same |
+
+Before, Kill Window sent remotes only the session exits, so their window
+vanished without a word, and a returning owner was handed an empty extra
+window instead of rejoining its own.
+
+### Defects found on the way
+
+- **Keystrokes typed around a tab switch could be dropped** (on `main` since
+  October, default sharing mode). Every exclusive attach advanced the
+  session's input generation, and keys stamped with the old one were
+  discarded silently until the next inventory arrived: a short gap locally,
+  the start of a command on a slow link. An attach now advances it only when
+  it ends something: a phone's lease or request, another connection's sink,
+  or an unowned session being adopted. Fenced input is now answered with the
+  current inventory.
+- **macOS never read a process's working directory** (since March). The
+  probe passed the kernel a buffer 48 bytes smaller than the struct it asked
+  for, so the call always failed and a shell that reports no directory kept
+  its launch directory.
+- **Opening a tab could close the region's Beads board**, its detail panel
+  and Flow graph, when a frame was drawn before the new tab's directory
+  arrived.
+- **A phone's terminal size could come back after a desktop had taken the
+  session over**, in three interleavings of release, resize and attach.
+- **A remote's clipboard answer, parked behind a busy program, could still
+  be written after its share ended.**
+- **A displaced remote kept receiving tab-mirror frames** after a takeover,
+  and a mirror of a tab moved to another window was never ended.
+- **The owning machine could be locked out of its own window** by
+  `participant_limit`, which counted it as a participant.
+- **A macOS-only hang in one of this branch's own tests**: it wrote more to
+  a PTY from the test's only thread than macOS buffers. The macOS job sat in
+  it until its time limit.
+
+### Decisions made after the pull request opened
+
+22. **Clipboard requests follow the typist, not the controller.** This
+    departs from spec 015 FR-013, which sent a shared window's requests to
+    the owning machine.
+23. **A program reads a remote device's clipboard only on that device's own
+    word.** Its own "always allow" or "always deny" wins in both directions.
+    Under a host policy of "allow", a guest typing in a window the owning
+    machine is also in is asked once; a remote that has the window to itself
+    is read under the host's policy, as before. Copies are never prompted
+    beyond what the host's write policy says.
+24. **A share a remote started outlives the owning machine's client**
+    unless that machine quit, killed the window or switched sharing off. If
+    the remote that started it drops while the owning machine has the window
+    open, the window becomes the owning machine's.
+25. **Remote peers cannot ask the server to run a resume command**
+    (`CreateSession.resume_program`). `main` ran one if a trust rule named
+    it; the server never tells a remote peer a resume command, so a remote
+    client has none to send.
+26. **The Program Resume policy is read from the applied config**, like
+    every other server setting on this branch, not from the file at each
+    spawn. A failed reload keeps the last applied policy.
+27. **A shell that exits by itself in a window's last tab still closes the
+    remote's window with no banner**, as a local window closes.
+28. **A client built from `main` shows a "controlled by" banner when the
+    owning machine kills its window**, where it used to close. Enter there
+    claims a window that no longer exists and the client then closes; nothing
+    is left behind on the host. Closing it at once would need a new frame.
+
+Still open from this work: closing only the local view of an adopted window
+needs a button the close dialog does not have; two rare last-session races
+still show remotes only the session exits (a session being created at that
+instant, a shell exiting by itself at that instant); and
+`apply_session_resize` checks for a phone's size before it waits for the
+terminal, so a phone that records its size in that wait can be resized over.
+
+### The correction
+
+The first version said four PR-blocking E2E scripts failed only in the audit
+harness "while the project's own E2E run on the base was green". That was
+wrong, and the pull request's first CI run showed it; see
+[the E2E section](#e2e-scripts-that-were-red-before-the-audit).
+
 ## Verification
 
 - **Gates.** Every push followed a green run of the gate list above. At the
-  final tip all ten pass: 2,497 tests passed, 0 failed and 4 ignored; clippy
+  final tip all ten pass: 2,601 tests passed, 0 failed and 4 ignored; clippy
   and the format check are clean; `lat check` reports 0 errors; the installer
   harness passes its 65 cases. The phone bridge passes its own 28 tests and
-  the Flutter app its 72.
-- **Independent reviews.** Twenty-two reviews by reviewers who had not seen
-  the implementer's reasoning, covering every package that touched
-  concurrency, a trust boundary, a wire format or shared view state. They
-  rated 21 defects major and about 90 minor, and none a blocker. Every major
+  the Flutter app its 72 (both last run before the pull request; nothing
+  under `apps/mobile` changed since).
+- **The project's CI.** All checks on the pull request pass, among them the
+  macOS clippy and unit-test job, which does not finish on `main`, and the
+  PR-blocking E2E scripts in Docker.
+- **Independent reviews.** Twenty-six reviews (four of them after the pull
+  request opened) by reviewers who had not seen the implementer's reasoning, covering every package that touched
+  concurrency, a trust boundary, a wire format or shared view state. Up
+  to the pull request they rated 21 defects major and about 90 minor, and
+  none a blocker; the four later reviews found one blocker, seven major and
+  21 minor, all fixed or listed in the later section. The fixes for the
+  last two of those reviews were gated and tested but not reviewed again. Every major
   one is fixed; the minor ones are fixed except the few listed under
   [what remains](#what-remains). The handoff, the server attachment model and
   the client input and focus work each went through two to four rounds.
 - **End to end.** The E2E scripts were run natively (Xvfb, software Vulkan)
-  against the base, at several points along the branch and at commit
-  `9293c5ef`, three commits before the final tip; the three after it change
-  clipboard decisions and were checked by the gates and by the remote-control,
-  share-control and smoke scripts. At `9293c5ef`, of 137 scripts 120 pass and 17 fail. One of the 17 is a
-  flake that passed 10 of 10 on rerun. The other 16 are listed
-  [below](#e2e-scripts-that-fail-in-the-audit-harness); none of them is
-  known to pass on the base. No script passes on the base and fails there, and `func/viewport-debounce.sh` went from failing to passing. The
-  upgrade continuity script passed 30 of 30. Seven of the eleven PR-blocking
-  scripts passed 3 of 3; the other four are among the 16.
+  against the base, at several points along the branch, and all of them at
+  the final code tip `1ec101d3`: of 142 scripts 138 pass. The four that do
+  not are the ones this container cannot run: two need tools that are not
+  installed (`yazi`, `chafa`), one is not a standalone script, and
+  `visual/window-chrome-bands.sh` passes in the project's nightly run and
+  fails here on a font difference. Every script that was red on `main`
+  [now passes](#e2e-scripts-that-were-red-before-the-audit), bar the one
+  that needs `yazi`. The upgrade continuity script passed 30 of 30 at
+  `9293c5ef`. The PR-blocking scripts also pass in the project's own Docker
+  CI on the pull request.
 - **Mutation checks.** Regression tests for bug fixes were run against the
   code without the fix and seen to fail; where that was not done the commit
   or its report says so.
@@ -545,31 +674,45 @@ sources.
 - A phone control operation that loses its link does not redial; the read
   loops do.
 
-### E2E scripts that fail in the audit harness
+### E2E scripts that were red before the audit
 
-Each fails at `9293c5ef` with the assertion shown. "Base" says how the
-same script behaves on the base commit in the same harness. For none of them
-is it established whether the cause is the harness or the product; the first
-four are PR-blocking in the project's own CI, which was green on the base.
+Sixteen scripts failed in the audit harness at `9293c5ef`, and failed the
+same way on the base commit. An earlier version of this report said the
+project's own E2E run on the base was green and put the failures down to the
+harness. That was wrong. The project's nightly run on `main` fails the same
+assertions; it is marked informational, so it does not turn the run red, and
+the PR-blocking smoke job does not run on `main` at all. The first pull
+request for this branch was the first run to block on them.
 
-| Script | Assertion | Base |
+Thirteen were then traced to their causes. Eleven were tests that had not
+followed a product change and two were races in the test rig; one script
+also uncovered a product bug. None was skipped or loosened; each fix was checked by breaking the
+guarded behaviour and seeing the script fail.
+
+| Script | Cause | Fix |
 |---|---|---|
-| `visual/titlebar.sh` | region-titlebar tab title is not compact (87x31) | same |
-| `visual/workspace-drag-tearout.sh` | dragging zero-tab empty chrome did not move the window | same |
-| `visual/beads-board.sh` | could not measure A2 board top | same |
-| `func/beads-board.sh` | real bd board never painted | same |
-| `visual/clipboard-osc52.sh` | phase 3: releasing the selection did not copy it | same |
-| `visual/tab-switching.sh` | phase 4: clicking the first titlebar tab never attached | same |
-| `visual/mouse-reporting.sh` | expected one 30px jump control, found 0 | same |
-| `visual/pane-grid-width.sh` | phase 2: a line of 116 characters painted 38 rows, the same as 115 | same |
-| `visual/session-tooling.sh` | phase 4: the server sent no ScreenSnapshot for the session | same |
-| `visual/window-chrome-bands.sh` | status bar at y=697 is not on screen | same |
-| `func/pi-ai-lifecycle.sh` | expected signal 9 but child exited with code 137 | same |
-| `visual/ai-indicator.sh` | provider hook did not paint the pane border | fails differently |
-| `visual/settings-scrollbar.sh` | the overflowing page painted 0px of thumb | fails differently |
-| `visual/terminal-images-visual.sh` | `chafa: command not found`, after its 14 render phases pass | fails differently |
-| `visual/terminal-image-apps.sh` | `yazi: command not found` | not run |
-| `terminal-image-release-gate.sh` | needs a candidate SHA; not a standalone script | not run |
+| `visual/titlebar.sh` (PR-blocking) | The workspace pill gained a frame (`3dc9cdca`), so the script measured the pill's label instead of the tab title. Titles are still 27x10. | `9a3c71ee` measures the open tab's title; limits unchanged |
+| `visual/workspace-drag-tearout.sh` (PR-blocking) | The press landed after the 1.2 s window in which the region has no tab; a 6 px gap beside the pill had hidden that. | `db0a1215` holds the tab back and asserts none arrived during the gesture |
+| `visual/beads-board.sh`, `func/beads-board.sh` (PR-blocking) | Both hovered a fixed point; the Beads mark moved 3 px. | `88eef550` finds the mark with the shared image oracle |
+| `func/beads-board.sh` (now and then) | **Product bug.** Opening a tab could close the region's Beads board, detail panel and Flow graph: the new tab is shown before its directory is reported and was treated as another project. | `ca9d5b48`, with a unit test |
+| `visual/tab-switching.sh` | The crop included the pane card's outline (`067e8ae9`), so the click hit the second tab. | `a1015c15` |
+| `visual/clipboard-osc52.sh` | The drag started on card padding, not the grid; pastes are now `PasteInput` frames (`fe1d8559`). | `dedd9bab` |
+| `visual/mouse-reporting.sh` | A tight crop for the jump control, a config rewrite that dropped the shared pane's sharing mode, and a stale scrollbar position. | `f4cb9173` |
+| `visual/pane-grid-width.sh` | The card outline counted as ink on every row. Phase 1 also could not fail for the defect it guards (a client publishing two columns too many passed). | `35b30a19`; the mutant now fails |
+| `visual/session-tooling.sh` | `RequestSnapshot` has been answered with a `SessionReplay` since `53ddcfbd`. | `3804a314`, with `scribe-test replay decode` and one client log line |
+| `visual/settings-scrollbar.sh` | A new palette (`a3b6bff0`) put the thumb under a fixed brightness limit. | `7b5460a6` measures against the page's own ground |
+| `visual/ai-indicator.sh` | The border moved to the card edge (`067e8ae9`); in CI the first check passed only because the baseline screenshot was blank. | `4f6ea0e3` |
+| `visual/terminal-image-apps.sh` | The second client started while the first still held the singleton and exited at once. | `e3cdc533`; verified here only up to the relaunch (yazi, chafa and gnuplot are not installed) |
+| `func/pi-ai-lifecycle.sh` | An AI tab's process is now the shell, which exits 137 (`ed2cf71f`). | `ac64fb86` |
+
+Still failing in the audit harness only:
+
+- `visual/window-chrome-bands.sh`: all seven phases pass in the project's
+  nightly run. Natively the 8 px status bar is in the capture but under the
+  script's ink minimum, probably a font difference. The threshold was left
+  alone.
+- `visual/terminal-images-visual.sh` and `terminal-image-release-gate.sh`
+  need tools or inputs the harness does not have (`chafa`; a candidate SHA).
 
 ## Findings register
 
